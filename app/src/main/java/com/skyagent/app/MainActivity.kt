@@ -119,6 +119,12 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    // v1.0.5: 권한 설정 화면(오버레이·접근성)에서 돌아오면 MainScreen이 권한 상태를 즉시 다시 읽는다.
+    override fun onResume() {
+        super.onResume()
+        AgentState.resumeTick.value = AgentState.resumeTick.value + 1
+    }
 }
 
 @Composable
@@ -149,17 +155,30 @@ fun MainScreen() {
     var showGuide by remember { mutableStateOf(false) }
 
     var micGranted by remember { mutableStateOf(false) }
+    var notifGranted by remember { mutableStateOf(false) }
     var overlayGranted by remember { mutableStateOf(false) }
     var accessibilityOn by remember { mutableStateOf(false) }
+    // v1.0.5: 첫 권한 상태 읽기가 끝나기 전에는 자동 유도를 시작하지 않는다(이미 허용된 권한을 다시 요청하지 않게).
+    var permissionsChecked by remember { mutableStateOf(false) }
+
+    // v1.0.5: 첫 실행 자동 권한 유도는 앱 진입 1회당 한 번만 트리거한다(무한 루프 방지).
+    var autoPrompted by remember { mutableStateOf(false) }
+    var autoOpenedOverlay by remember { mutableStateOf(false) }
+    var autoOpenedAccessibility by remember { mutableStateOf(false) }
 
     val running by AgentState.running.collectAsState()
     val muted by AgentState.muted.collectAsState()
     val status by AgentState.status.collectAsState()
     val lastCrash by AgentState.lastCrash.collectAsState()
+    val resumeTick by AgentState.resumeTick.collectAsState()
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { /* 권한 상태는 아래 폴링으로 갱신된다 */ }
+    ) {
+        // 결과를 즉시 반영하고, 나머지 상태는 아래 폴링/ON_RESUME 갱신이 이어서 맞춘다.
+        micGranted = recordAudioGranted(context)
+        notifGranted = notificationPermissionGranted(context)
+    }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -182,14 +201,53 @@ fun MainScreen() {
 
     LaunchedEffect(Unit) {
         while (true) {
-            micGranted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
+            micGranted = recordAudioGranted(context)
+            notifGranted = notificationPermissionGranted(context)
             overlayGranted = Settings.canDrawOverlays(context)
             accessibilityOn = isAccessibilityServiceEnabled(context) ||
                 AgentState.accessibilityConnected.value
+            permissionsChecked = true
             delay(600)
+        }
+    }
+
+    // v1.0.5: ON_RESUME(설정 화면에서 돌아온 순간)마다 권한 상태를 즉시 다시 읽는다.
+    LaunchedEffect(resumeTick) {
+        micGranted = recordAudioGranted(context)
+        notifGranted = notificationPermissionGranted(context)
+        overlayGranted = Settings.canDrawOverlays(context)
+        accessibilityOn = isAccessibilityServiceEnabled(context) ||
+            AgentState.accessibilityConnected.value
+        permissionsChecked = true
+    }
+
+    val runtimePermissionsGranted = micGranted && notifGranted
+    val allPermissionsGranted = runtimePermissionsGranted && overlayGranted && accessibilityOn
+
+    // v1.0.5: 첫 실행 자동 권한 유도.
+    //  1) 런타임 권한(마이크 + Android 13+ 알림)이 없으면 시스템 권한 팝업을 바로 띄운다.
+    //  2) 런타임 권한이 모두 허용되면 미허용 특수 권한(다른 앱 위에 표시 → 접근성) 설정 화면을 차례로 연다.
+    //  사용자가 뒤로 가기로 닫아도 같은 진입에서는 다시 자동으로 열지 않는다(아래 권한 카드 버튼으로 수동 허용 가능).
+    LaunchedEffect(permissionsChecked, runtimePermissionsGranted, overlayGranted, accessibilityOn) {
+        if (!permissionsChecked) return@LaunchedEffect
+        if (allPermissionsGranted) return@LaunchedEffect
+        if (!runtimePermissionsGranted) {
+            if (!autoPrompted) {
+                autoPrompted = true
+                micLauncher.launch(runtimePermissionArray())
+            }
+            return@LaunchedEffect
+        }
+        if (!overlayGranted) {
+            if (!autoOpenedOverlay) {
+                autoOpenedOverlay = true
+                openOverlaySettings(context)
+            }
+            return@LaunchedEffect
+        }
+        if (!accessibilityOn && !autoOpenedAccessibility) {
+            autoOpenedAccessibility = true
+            openAccessibilitySettings(context)
         }
     }
 
@@ -197,6 +255,7 @@ fun MainScreen() {
         when {
             apiKey.isBlank() -> message = "Gemini API 키를 입력하고 저장해 주세요."
             !micGranted -> message = "마이크 권한을 먼저 허용해 주세요."
+            !notifGranted -> message = "알림 권한을 먼저 허용해 주세요."
             !overlayGranted -> message = "다른 앱 위에 표시(오버레이) 권한을 먼저 켜 주세요."
             !accessibilityOn -> message = "접근성 서비스(Sky Agent 화면 제어)를 먼저 켜 주세요."
             else -> {
@@ -271,7 +330,8 @@ fun MainScreen() {
                 StatusBadge(running = running)
             }
 
-            // ---------------- 상태 카드
+            // ---------------- 상태 카드 (v1.0.5: 모든 권한이 허용되면 대기 중에는 숨기고, 실행 중에만 표시)
+            if (!allPermissionsGranted || running) {
             SurfaceCard {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -353,6 +413,7 @@ fun MainScreen() {
                     }
                 }
             }
+            }
 
             // ---------------- 최근 오류 (v1.0.4: 크래시 원인을 화면에서 바로 확인)
             if (lastCrash.isNotBlank()) {
@@ -433,7 +494,8 @@ fun MainScreen() {
                 }
             }
 
-            // ---------------- 권한 카드
+            // ---------------- 권한 카드 (v1.0.5: 필수 권한 4가지가 모두 허용되면 카드 전체를 완전히 숨긴다)
+            if (!allPermissionsGranted) {
             SurfaceCard {
                 Text(
                     "권한",
@@ -445,38 +507,17 @@ fun MainScreen() {
                 PermissionRow(
                     title = "마이크 · 알림",
                     desc = "16kHz 음성 듣기, 실행 알림",
-                    granted = micGranted,
+                    granted = micGranted && notifGranted,
                     actionLabel = "허용",
-                    onAction = {
-                        val perms = if (Build.VERSION.SDK_INT >= 33) {
-                            arrayOf(
-                                Manifest.permission.RECORD_AUDIO,
-                                Manifest.permission.POST_NOTIFICATIONS
-                            )
-                        } else {
-                            arrayOf(Manifest.permission.RECORD_AUDIO)
-                        }
-                        micLauncher.launch(perms)
-                    }
+                    onAction = { micLauncher.launch(runtimePermissionArray()) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
                     title = "다른 앱 위에 표시",
-                    desc = "엣지 글로우 · 커서 · 발화 자막",
+                    desc = "엣지 글로우 · 커서 · 발화 자막 · AI 배지",
                     granted = overlayGranted,
                     actionLabel = "설정",
-                    onAction = {
-                        try {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
-                                )
-                            )
-                        } catch (_: Throwable) {
-                            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
-                        }
-                    }
+                    onAction = { openOverlaySettings(context) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
@@ -484,9 +525,7 @@ fun MainScreen() {
                     desc = "탭 · 스와이프 · 입력 · 앱 열기",
                     granted = accessibilityOn,
                     actionLabel = "설정",
-                    onAction = {
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    }
+                    onAction = { openAccessibilitySettings(context) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
@@ -496,6 +535,7 @@ fun MainScreen() {
                     actionLabel = "시작",
                     onAction = { startSession() }
                 )
+            }
             }
 
             // ---------------- 시작 버튼 (고대비 화이트 CTA, 정적)
@@ -558,7 +598,8 @@ fun MainScreen() {
                 }
             }
 
-            // ---------------- 사용 방법 (접이식)
+            // ---------------- 사용 방법 (접이식 — v1.0.5: 모든 권한이 허용되면 숨김)
+            if (!allPermissionsGranted) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -587,10 +628,13 @@ fun MainScreen() {
                 if (showGuide) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "API 키 저장 → 마이크 허용 → 오버레이 켜기 → 접근성 서비스 켜기 → 시작 → 화면 공유 허용.\n" +
-                            "실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
+                        "처음 실행하면 마이크·알림 권한 팝업 → 다른 앱 위에 표시 → 접근성 서비스 설정 화면이 차례로 열리고, " +
+                            "네 가지 권한을 모두 허용하면 이 안내와 권한 카드가 사라지고 API 설정과 시작 버튼만 남습니다.\n" +
+                            "시작하면 화면 공유를 허용하세요. 실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
                             "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
                             "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
+                            "화면 하단에는 현재 사용 중인 AI(Gemini / ChatGPT / Claude) 배지가 항상 표시되고, " +
+                            "AI 사용 중에도 화면 터치는 그대로 동작합니다. " +
                             "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
                             "화면 중앙의 마우스 커서가 탭·스와이프 위치로 미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
                             "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
@@ -600,6 +644,7 @@ fun MainScreen() {
                         color = TextTertiary
                     )
                 }
+            }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -915,6 +960,54 @@ private fun GlyphIcon(
                 drawPath(p, tint, style = stroke)
             }
         }
+    }
+}
+
+private fun recordAudioGranted(context: Context): Boolean =
+    ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+
+/** Android 13+(API 33+)부터 알림 권한(POST_NOTIFICATIONS)이 필수다. 그 미만에서는 항상 허용으로 본다. */
+private fun notificationPermissionGranted(context: Context): Boolean =
+    Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+
+/** 첫 실행/권한 버튼에서 바로 요청할 런타임 권한 배열(마이크 + API 33+ 알림). */
+private fun runtimePermissionArray(): Array<String> =
+    if (Build.VERSION.SDK_INT >= 33) {
+        arrayOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.POST_NOTIFICATIONS
+        )
+    } else {
+        arrayOf(Manifest.permission.RECORD_AUDIO)
+    }
+
+private fun openOverlaySettings(context: Context) {
+    try {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${context.packageName}")
+            )
+        )
+    } catch (_: Throwable) {
+        try {
+            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+private fun openAccessibilitySettings(context: Context) {
+    try {
+        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    } catch (_: Throwable) {
     }
 }
 

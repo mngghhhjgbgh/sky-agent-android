@@ -587,7 +587,11 @@ class SkyAccessibilityService : AccessibilityService() {
 
     // ---------------------------------------------------------------- input_text
 
-    fun inputText(text: String): JSONObject {
+    /**
+     * 현재 포커스된 입력창의 글자를 text로 덮어쓴다.
+     * v1.0.5: submit=true 면 입력 후 검색/엔터(IME 검색·이동 액션, 불가 시 화면의 '검색/검색 버튼' 클릭)를 누른다.
+     */
+    suspend fun inputText(text: String, submit: Boolean = false): JSONObject {
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
         var editable: AccessibilityNodeInfo? = null
@@ -624,10 +628,139 @@ class SkyAccessibilityService : AccessibilityService() {
             Log.w(TAG, "ACTION_SET_TEXT failed", t)
             false
         }
-        return if (ok) {
-            okJson("입력창에 글자를 넣었어요").put("text", text)
-        } else {
-            errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 포커스를 준 뒤 다시 시도해 주세요", retryable = true)
+        if (!ok) {
+            return errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 포커스를 준 뒤 다시 시도해 주세요", retryable = true)
+        }
+        val response = okJson("입력창에 글자를 넣었어요").put("text", text)
+        if (submit) {
+            // 입력이 반영된 뒤 검색/엔터를 누른다.
+            delay(180L)
+            val method = submitInput(target)
+            if (method.isNotEmpty()) {
+                response.put("submitted", true)
+                response.put("submit_method", method)
+                response.put("message", "입력창에 글자를 넣고 검색/엔터를 눌렀어요 (${method})")
+            } else {
+                response.put("submitted", false)
+                response.put(
+                    "hint",
+                    "글자는 넣었지만 검색/엔터 버튼을 자동으로 누르지 못했어요. get_ui_tree로 '검색' 버튼을 찾아 tap_text('검색') 또는 tap으로 직접 누르세요."
+                )
+            }
+        }
+        return response
+    }
+
+    /**
+     * 입력 후 검색/엔터를 실행한다.
+     *  1) API 30+: AccessibilityNodeInfo.ACTION_IME_ENTER (imeOptions=actionSearch/Go/Done 처리)
+     *  2) 불가하면 화면에서 클릭 가능한 '검색/Search/확인/Go' 버튼을 찾아 ACTION_CLICK
+     */
+    private suspend fun submitInput(target: AccessibilityNodeInfo): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ok = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok) return "ACTION_IME_ENTER"
+            val focused = try {
+                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (_: Throwable) {
+                null
+            }
+            if (focused != null) {
+                val ok2 = try {
+                    focused.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok2) return "ACTION_IME_ENTER"
+            }
+        }
+        // 폴백: 화면에서 클릭 가능한 검색/확인 버튼을 찾아 클릭 (입력창 자체는 제외)
+        val labels = listOf("검색", "search", "확인", "enter", "go", "이동", "완료")
+        for (root in collectWindowRoots()) {
+            val hit = findClickableByLabels(root, labels, 0) ?: continue
+            val label = hit.text?.toString()?.takeIf { it.isNotBlank() }
+                ?: hit.contentDescription?.toString().takeIf { it.isNotBlank() }
+                ?: "버튼"
+            val clicked = try {
+                hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Throwable) {
+                false
+            }
+            if (clicked) return "검색 버튼 클릭: $label"
+        }
+        return ""
+    }
+
+    /** 화면 트리에서 클릭 가능하고 편집 가능하지 않은(입력창이 아닌) 노드 중 라벨이 일치하는 첫 노드를 찾는다. */
+    private fun findClickableByLabels(node: AccessibilityNodeInfo?, labels: List<String>, depth: Int): AccessibilityNodeInfo? {
+        if (node == null || depth > 30) return null
+        try {
+            val editable = node.isEditable
+            val clickable = node.isClickable && node.isEnabled && !editable
+            if (clickable) {
+                val text = node.text?.toString()?.trim().orEmpty().lowercase()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty().lowercase()
+                if (labels.any { text == it || desc == it || text.contains(it) || desc.contains(it) }) {
+                    return node
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            val found = findClickableByLabels(child, labels, depth + 1)
+            if (found != null) return found
+        }
+        return null
+    }
+
+    /**
+     * 현재 포그라운드 앱의 (패키지명, 앱 이름)을 돌려준다. (toolResponse의 foreground_app/foreground_package 용)
+     * 알 수 없거나 우리 앱이면 null.
+     */
+    fun foregroundAppInfo(): Pair<String, String>? {
+        return try {
+            var pkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+            if (pkg.isEmpty() || pkg == packageName) {
+                val wins = windows
+                if (wins != null) {
+                    for (w in wins) {
+                        try {
+                            if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
+                                val p = w.root?.packageName?.toString().orEmpty()
+                                if (p.isNotEmpty() && p != packageName) {
+                                    pkg = p
+                                    break
+                                }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+            if (pkg.isEmpty() || pkg == packageName) return null
+            val label = try {
+                val pm = packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            } catch (_: Throwable) {
+                pkg
+            }
+            pkg to label
+        } catch (_: Throwable) {
+            null
         }
     }
 

@@ -33,6 +33,9 @@ object AgentState {
     /** v1.0.4: 마지막으로 잡은 오류/크래시 요약. 메인 화면에 보여 줘 원인을 바로 알 수 있게 한다. */
     val lastCrash = MutableStateFlow("")
 
+    /** v1.0.5: MainActivity가 onResume될 때마다 증가 — 권한 설정 화면에서 돌아오면 상태를 즉시 갱신한다. */
+    val resumeTick = MutableStateFlow(0)
+
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
         t.printStackTrace(java.io.PrintWriter(sw))

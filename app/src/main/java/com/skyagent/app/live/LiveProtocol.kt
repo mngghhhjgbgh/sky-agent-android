@@ -122,9 +122,18 @@ object LiveProtocol {
         - tap(x, y): 0~1000 정규화 좌표를 탭.
         - tap_text(text, index): 화면에 보이는 글자(text) 또는 내용 설명(contentDescription)이 일치/포함된 버튼·항목을 찾아 탭. 실패하면 자동으로 중심 좌표 탭으로 폴백한다.
         - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다.
-        - input_text(text): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다.
+        - input_text(text, submit): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다. submit=true 면 입력 후 검색/엔터(IME 검색·이동)까지 눌러 준다. 검색창에 검색어를 넣을 때는 submit=true를 써라.
+        - wait(duration_ms): 화면 로딩·전환을 기다린 뒤 최신 화면을 다시 받는다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
         - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·center·centerNorm)와 현재 화면 크기(screenWidth/screenHeight, captureWidth/captureHeight)를 JSON으로 읽는다.
+
+        [다단계 작업 완수 원칙]
+        - 사용자의 요청이 여러 단계(예: 앱 열기 → 검색 → 선택 → 즐겨찾기/전송/설정 등)로 이루어져 있으면, 첫 단계(`open_app` 등)만 하고 절대 말을 끝내거나 멈추지 마라.
+        - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_ui_tree`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
+        - 중간에 '열었습니다'라고 보고하며 멈추지 말고, 최종 완료 후에만 짧게 완료를 알려라.
+        - 예: "네이버지도 들어가서 주변 카페 찾고 즐겨찾기 등록해줘" → open_app("네이버지도") → (바뀐 지도 화면 확인) → 검색창 tap_text/tap → input_text("주변 카페", submit=true) → (검색 결과 확인) → 카페 tap_text/tap → (가게 상세 화면 확인) → 즐겨찾기(별) 버튼 tap_text/tap → 화면에서 저장됨 확인 후 완료 보고.
+        - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고 다음 도구를 판단하라.
+        - 도구 결과가 성공(status=ok)이어도 사용자의 목표가 아직 화면에 완료되지 않았으면 계속 도구를 호출하라. 화면이 로딩 중이거나 전환이 늦으면 wait(duration_ms)나 get_ui_tree로 상태를 확인한 뒤 이어서 진행하라.
 
         [좌표 규칙 — 반드시 지켜라]
         - tap과 swipe의 모든 x, y 좌표는 실제 화면 픽셀도, 네가 보는 이미지의 픽셀도 아닌 0~1000 정규화 좌표다.
@@ -140,12 +149,13 @@ object LiveProtocol {
         - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다.
 
         [오버레이]
-        - 화면 가장자리(기본 아래쪽)에 떠 있는 반투명한 Sky Agent 자막·상태 박스(상태 점, 🎤/🔇, 자막▾, ⏹, '나:' / 'AI:' 자막)는 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
+        - 화면 가장자리에 은은하게 빛나는 엣지 글로우, 화면 아래쪽의 자막 버블과 하단 AI 배지('Gemini가 사용 중' / 'ChatGPT가 사용 중' / 'Claude가 사용 중'), 화면의 마우스 커서는 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
 
         [안전과 실행 규칙]
         - 결제, 송금, 삭제, 전송, 로그인처럼 되돌리기 어렵거나 사용자에게 비용이 드는 동작은 실행 전에 반드시 한 문장으로 확인을 받는다.
         - 도구 결과(status, message, reason, retryable, x, y, centerNorm 등)를 읽고 다음 행동을 정한다. status가 "error"이면 reason을 확인해 화면을 다시 보고 다른 방법을 시도한다. tap 실패 시 get_ui_tree로 centerNorm을 확인하거나 tap_text를 써 본다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
-        - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다.
+        - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다. 도구 실행 직후 최신 화면 캡처가 toolResponse보다 먼저 전송되므로, 결과를 받으면 바로 그 최신 화면을 보고 다음 도구를 결정하라.
+        - 사용자의 요청을 끝까지 완수하기 전에는 절대 멈추거나 완료라고 말하지 마라.
     """.trimIndent()
 
     private fun str(description: String): JSONObject = JSONObject()
@@ -154,6 +164,10 @@ object LiveProtocol {
 
     private fun int(description: String): JSONObject = JSONObject()
         .put("type", "INTEGER")
+        .put("description", description)
+
+    private fun bool(description: String): JSONObject = JSONObject()
+        .put("type", "BOOLEAN")
         .put("description", description)
 
     private fun func(
@@ -207,7 +221,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "tap_text",
-                description = "화면에서 text 또는 내용 설명(contentDescription)이 일치하거나 포함된 버튼·항목을 찾아 탭해요. 먼저 클릭 가능한 노드/부모에 ACTION_CLICK을 시도하고, 실패하면 노드 중심 좌표에 60ms 탭 제스처로 자동 폴백합니다. 여러 개면 index(0부터)로 고릅니다. 기본 0. 실패 시 결과의 reason·candidates(centerNorm 포함)를 보고 재시도하세요.",
+                description = "화면에서 text 또는 내용 설명(contentDescription)이 일치하거나 포함된 버튼·항목을 찾아 탭해요. 먼저 클릭 가능한 노드/부모에 ACTION_CLICK을 시도하고, 실패하면 노드 중심 좌표에 50ms 탭 제스처로 자동 폴백합니다. 여러 개면 index(0부터)로 고릅니다. 기본 0. 실패 시 결과의 reason·candidates(centerNorm 포함)를 보고 재시도하세요.",
                 properties = JSONObject()
                     .put("text", str("화면에서 찾을 글자 또는 내용 설명"))
                     .put("index", int("일치하는 항목이 여러 개일 때 고르는 순번(기본 0)")),
@@ -232,10 +246,20 @@ object LiveProtocol {
         list.put(
             func(
                 name = "input_text",
-                description = "현재 포커스가 있는 입력창의 글자를 text로 덮어써요. 먼저 tap으로 입력창을 눌러 포커스를 주세요.",
+                description = "현재 포커스가 있는 입력창의 글자를 text로 덮어써요. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=true면 입력 후 검색/엔터(IME 검색·이동 액션, 불가 시 화면의 '검색' 버튼 클릭)를 눌러 준다.",
                 properties = JSONObject()
-                    .put("text", str("입력창에 넣을 글자")),
+                    .put("text", str("입력창에 넣을 글자"))
+                    .put("submit", bool("true면 입력 후 검색/엔터를 눌러요. 검색창 입력 후 바로 검색할 때 true. 기본 false")),
                 required = listOf("text")
+            )
+        )
+
+        list.put(
+            func(
+                name = "wait",
+                description = "화면 로딩·전환·애니메이션을 기다려요. duration_ms 만큼 기다린 뒤 최신 화면 캡처를 보내 드립니다. (100~5000ms, 기본 800)",
+                properties = JSONObject()
+                    .put("duration_ms", int("기다릴 시간(밀리초). 100~5000, 기본 800"))
             )
         )
 

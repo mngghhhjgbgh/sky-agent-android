@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -17,11 +18,20 @@ import java.util.concurrent.ConcurrentHashMap
  * Live API toolCall을 백그라운드 코루틴에서 실행하고 결과를 toolResponse 콜백으로 돌려준다.
  * v1.0.1: 도구 실행을 Mutex로 직렬화해, 동시에 dispatchGesture가 나가 서로를 취소(onCancelled)하는 문제를 막는다.
  * toolCallCancellation이 오면 대기/실행 중인 작업을 취소한다.
+ *
+ * v1.0.5 다단계 작업 완수 개선:
+ *  - 도구 실행 후 화면 전환이 반영될 만큼 잠깐 기다린다(open_app ~1200ms, tap·tap_text·swipe·input_text·back·home ~550ms,
+ *    wait 는 지정 시간). 그다음 최신 화면 캡처 1장을 즉시 Live API로 먼저 보내고(onFreshFrame),
+ *    그 직후에 toolResponse를 보낸다. → 모델이 방금 바뀐 화면(예: 네이버지도)을 바로 보고 다음 도구를 연달아 호출한다.
+ *  - toolResponse에 next_step_hint 와 foreground_app/foreground_package 를 담아 목표가 실제로 완료될 때까지
+ *    멈추지 않고 도구를 계속 호출하도록 안내한다.
  */
 class ToolExecutor(
     private val onToolResult: (id: String, name: String, response: JSONObject) -> Unit,
     private val onToolStarted: (name: String) -> Unit,
-    private val onToolFinished: (name: String, summary: String) -> Unit
+    private val onToolFinished: (name: String, summary: String) -> Unit,
+    /** v1.0.5: 도구 실행 후 최신 화면 프레임 1장을 Live API로 보내고 전송 완료를 기다린다. (성공 시 true) */
+    private val onFreshFrame: suspend (toolName: String) -> Boolean = { false }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -32,7 +42,11 @@ class ToolExecutor(
         val job = scope.launch {
             onToolStarted(name)
             val response = try {
-                actionMutex.withLock { execute(name, args) }
+                actionMutex.withLock {
+                    val result = execute(name, args)
+                    // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
+                    postProcess(name, args, result)
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "tool $name failed", t)
                 error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
@@ -100,16 +114,73 @@ class ToolExecutor(
                 }
             }
 
-            "input_text" -> service.inputText(args.optString("text", ""))
+            "input_text", "type_text" -> service.inputText(
+                text = args.optString("text", ""),
+                submit = args.optBoolean("submit", false)
+            )
 
-            "press_back" -> if (service.performBack()) ok("뒤로 갔어요") else error("뒤로 가기에 실패했어요", retryable = true)
+            "press_back", "back" -> if (service.performBack()) ok("뒤로 갔어요") else error("뒤로 가기에 실패했어요", retryable = true)
 
-            "press_home" -> if (service.performHome()) ok("홈으로 이동했어요") else error("홈 이동에 실패했어요", retryable = true)
+            "press_home", "home" -> if (service.performHome()) ok("홈으로 이동했어요") else error("홈 이동에 실패했어요", retryable = true)
+
+            "wait" -> {
+                val ms = args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
+                ok("${ms}ms 기다렸어요")
+            }
 
             "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 60))
 
             else -> error("알 수 없는 도구예요: $name", retryable = false)
         }
+    }
+
+    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). */
+    private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
+        "open_app" -> 1200L
+        "tap", "tap_text", "swipe", "press_back", "back", "press_home", "home" -> 550L
+        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 800L else 550L
+        "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
+        else -> 0L
+    }
+
+    /**
+     * v1.0.5: 도구 실행 후처리.
+     *  1) 화면 전환이 반영되도록 잠깐 대기
+     *  2) 최신 화면 캡처 1장을 즉시 Live API로 먼저 전송 (onFreshFrame → GeminiLiveClient.sendVideoFrame)
+     *  3) toolResponse에 다음 단계 안내(next_step_hint)·현재 포그라운드 앱(foreground_app)을 담는다.
+     */
+    private suspend fun postProcess(name: String, args: JSONObject, response: JSONObject): JSONObject {
+        val waitMs = settleDelayMs(name, args)
+        if (waitMs > 0L) {
+            try {
+                delay(waitMs)
+            } catch (_: Throwable) {
+            }
+        }
+        val frameSent = try {
+            onFreshFrame(name)
+        } catch (t: Throwable) {
+            Log.w(TAG, "fresh frame failed after $name", t)
+            false
+        }
+        try {
+            response.put("screen_updated", frameSent)
+            response.put(
+                "next_step_hint",
+                "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
+            )
+            val fg = try {
+                SkyAccessibilityService.instance?.foregroundAppInfo()
+            } catch (_: Throwable) {
+                null
+            }
+            if (fg != null) {
+                response.put("foreground_package", fg.first)
+                response.put("foreground_app", fg.second)
+            }
+        } catch (_: Throwable) {
+        }
+        return response
     }
 
     private fun ok(message: String): JSONObject = JSONObject()
@@ -125,6 +196,10 @@ class ToolExecutor(
             "hint",
             if (retryable) "get_ui_tree로 화면의 텍스트와 centerNorm(0~1000 정규화 좌표)을 확인한 뒤 tap_text 또는 tap(x, y)으로 다시 시도하세요."
             else "화면 상태를 확인한 뒤 다시 시도하세요."
+        )
+        .put(
+            "next_step_hint",
+            "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
         )
 
     companion object {

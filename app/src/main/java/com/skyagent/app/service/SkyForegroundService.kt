@@ -31,6 +31,8 @@ import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.ToolExecutor
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 /**
@@ -365,7 +367,9 @@ class SkyForegroundService : Service() {
                     val buffered = audioRouter?.hasBufferedSpeech() ?: false
                     updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
                 }
-            }
+            },
+            // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
+            onFreshFrame = { sendFreshScreenFrame() }
         )
 
         updateStatus("연결 중…", COLOR_YELLOW)
@@ -373,6 +377,42 @@ class SkyForegroundService : Service() {
     }
 
     // ---------------------------------------------------------------- 화면 크기 변경
+
+    /**
+     * v1.0.5: 도구 실행 직후 최신 화면 캡처 1장을 1 FPS 주기를 기다리지 않고 즉시 Live API로 전송하고,
+     * 전송이 끝날 때까지 기다린다. ToolExecutor가 이 호출이 끝난 직후에 sendToolResponse를 보내므로
+     * 모델은 방금 바뀐 화면을 toolResponse와 함께 바로 보게 된다.
+     */
+    private suspend fun sendFreshScreenFrame(timeoutMs: Long = 900L): Boolean {
+        val capturer = screenCapturer ?: return false
+        val client = liveClient ?: return false
+        if (!running) return false
+        val deferred = CompletableDeferred<Boolean>()
+        val accepted = try {
+            capturer.requestFreshFrame { jpeg, cw, ch ->
+                try {
+                    if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
+                        captureWidth = cw
+                        captureHeight = ch
+                    }
+                    client.sendVideoFrame(jpeg)
+                    if (!deferred.isCompleted) deferred.complete(true)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "fresh frame send failed", t)
+                    if (!deferred.isCompleted) deferred.complete(false)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "fresh frame request failed", t)
+            false
+        }
+        if (!accepted) return false
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun handleContentSizeChanged(newScreenW: Int, newScreenH: Int, newCapW: Int, newCapH: Int) {
         if (newScreenW <= 0 || newScreenH <= 0) return
