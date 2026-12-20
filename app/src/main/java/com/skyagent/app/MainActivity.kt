@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -156,7 +157,14 @@ fun MainScreen() {
                 try {
                     val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
                         as MediaProjectionManager
-                    projectionLauncher.launch(mpm.createScreenCaptureIntent())
+                    // v1.0.1(재빌드): Android 14+에서 '단일 앱 공유'를 고르면 캡처 영역이 화면 전체와 달라져
+                    // 접근성 좌표(getBoundsInScreen)와 어긋난다. 항상 기본 디스플레이 전체 화면을 캡처하도록 요청한다.
+                    val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    } else {
+                        mpm.createScreenCaptureIntent()
+                    }
+                    projectionLauncher.launch(captureIntent)
                 } catch (t: Throwable) {
                     message = "화면 공유 요청 실패: ${t.message ?: ""}"
                 }

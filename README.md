@@ -3,6 +3,17 @@
 Gemini Live API(BidiGenerateContent WebSocket) 기반의 실시간 화면 공유 · 양방향 음성 · 안드로이드 제어 어시스턴트 앱.
 Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew assembleDebug`로 APK를 빌드합니다.
 
+## v1.0.1 재빌드 (versionCode 3)
+
+- **업데이트 설치 불가 수정**: 저장소에 고정 디버그 키스토어 `app/skyagent-debug.p12`(별칭 `skyagent`, 비밀번호 `android`, PKCS12)를 포함하고 `app/build.gradle.kts`의 debug `signingConfigs`가 이 파일을 쓰도록 고정했다. 이제 모든 CI 빌드가 같은 서명 키로 서명되어 기존 설치본 위에 덮어쓰기 업데이트(adb install -r / 패키지 설치)가 가능하다.
+  - 주의: 이 고정 키 이전에 배포된 v1.0.0·v1.0.1(임시 CI 키 서명) 위에는 한 번 삭제 후 설치해야 하며, 이 빌드부터는 업데이트 설치가 된다.
+- **모델 발화 중 사용자 말 입력 누락 수정 (풀듀플렉스)**: `FullDuplexAudioRouter`를 추가해 모델 턴(오디오·툴콜)과 재생 중에는 마이크 입력을 서버로 보내지 않고 로컬에 버퍼링(로컬 VAD + 400ms 프리롤)했다가 `turnComplete` + 재생 종료 직후 20ms 실시간 간격으로 이어서 전송한다. 모델 말은 끊지 않고(`activityHandling: NO_INTERRUPTION`) 다음 턴으로 사용자 발화가 반드시 전달된다. 오디오는 `MODE_IN_COMMUNICATION` + `USAGE_VOICE_COMMUNICATION` 재생 + `VOICE_COMMUNICATION` 입력 + 하드웨어 AEC로 통신 경로에 맞췄고, `inputTranscription` 수신·버퍼링/리플레이 로그를 남긴다.
+- **화면 비율·좌표 인식 수정**:
+  - 화면 크기 기준을 `WindowManager.maximumWindowMetrics.bounds`(API 30+) / `Display.getRealSize()`로 통일해 캡처와 접근성 좌표가 같은 기기 전체 화면(상태바·내비게이션바 포함)을 쓴다.
+  - 캡처는 실제 `image.width/height`와 `rowStride` 패딩을 정확히 crop하고, 가로·세로 같은 배율(짧은 변 720px)로 축소한다.
+  - 회전·리사이즈 시 `MediaProjection.Callback.onCapturedContentResize`(API 34+)와 1초 주기 크기 확인으로 `VirtualDisplay`/`ImageReader`를 새 크기로 다시 맞춰 레터박스·왜곡을 없앴다. Android 14+에서는 `MediaProjectionConfig.createConfigForDefaultDisplay()`로 항상 전체 화면 캡처를 요청한다.
+  - 시스템 프롬프트에 현재 캡처 이미지 크기(`captureWidth×captureHeight`)와 기기 화면 크기(`screenWidth×screenHeight`)를 명시하고, `generationConfig.mediaResolution = MEDIA_RESOLUTION_HIGH`로 화면 글씨 인식률을 높였다. `get_ui_tree` 결과에도 현재 `captureWidth/captureHeight`를 포함한다.
+
 ## v1.0.1 변경 사항
 
 - **실시간 자막 강화**: 내 말(`inputTranscription`)과 제미나이 답변(`outputTranscription`)을 같은 턴은 자연스럽게 이어 붙이고, 새 턴은 구분한다. 플로팅 오버레이의 자막 박스(직전 턴 흐리게 + 현재 턴)와 메인 앱의 대화 목록 양쪽에 표시된다.

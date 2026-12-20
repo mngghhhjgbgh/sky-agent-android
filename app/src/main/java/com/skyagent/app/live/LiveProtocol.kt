@@ -32,13 +32,21 @@ object LiveProtocol {
         return if (trimmed.startsWith("models/")) trimmed else "models/$trimmed"
     }
 
-    fun buildSetupMessage(modelId: String, screenWidth: Int, screenHeight: Int): JSONObject {
+    fun buildSetupMessage(
+        modelId: String,
+        screenWidth: Int,
+        screenHeight: Int,
+        captureWidth: Int,
+        captureHeight: Int
+    ): JSONObject {
         val setup = JSONObject()
 
         setup.put("model", modelResource(modelId))
 
         val generationConfig = JSONObject()
         generationConfig.put("responseModalities", JSONArray().put("AUDIO"))
+        // v1.0.1(재빌드): 화면 글씨·좌표 인식 정확도를 높이기 위해 프레임당 비전 토큰을 HIGH로 할당한다.
+        generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
         setup.put("generationConfig", generationConfig)
 
         // 음성 자막(디버그/표시용)
@@ -48,7 +56,12 @@ object LiveProtocol {
         val systemInstruction = JSONObject()
         systemInstruction.put(
             "parts",
-            JSONArray().put(JSONObject().put("text", buildSystemPrompt(screenWidth, screenHeight)))
+            JSONArray().put(
+                JSONObject().put(
+                    "text",
+                    buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+                )
+            )
         )
         setup.put("systemInstruction", systemInstruction)
 
@@ -58,8 +71,8 @@ object LiveProtocol {
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
         vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-        vad.put("prefixPaddingMs", 200)
-        vad.put("silenceDurationMs", 450)
+        vad.put("prefixPaddingMs", 300)
+        vad.put("silenceDurationMs", 500)
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
@@ -74,8 +87,20 @@ object LiveProtocol {
         return JSONObject().put("setup", setup)
     }
 
-    private fun buildSystemPrompt(screenWidth: Int, screenHeight: Int): String = """
+    private fun buildSystemPrompt(
+        screenWidth: Int,
+        screenHeight: Int,
+        captureWidth: Int,
+        captureHeight: Int
+    ): String = """
         너는 '스카이 에이전트(Sky Agent)'다. 사용자의 안드로이드 폰 화면을 1초에 한 장(JPEG) 실시간으로 보고, 사용자의 음성을 16kHz로 듣고, 24kHz 음성으로 한국어로 대답한다.
+
+        [지금 네가 보고 있는 화면 — 좌표의 기준]
+        - 네가 받는 화면 캡처 이미지(JPEG) 크기: 가로 ${captureWidth}px × 세로 ${captureHeight}px (정확히 이 크기).
+        - 기기 실제 화면(상태바·내비게이션바를 포함한 전체 화면): 가로 ${screenWidth}px × 세로 ${screenHeight}px.
+        - 캡처 이미지는 기기 화면 전체를 가로·세로 같은 비율로 축소한 것이다. 검은 여백(레터박스)은 없다.
+          이미지의 왼쪽 위 모서리 = 화면의 왼쪽 위(0,0), 이미지의 오른쪽 아래 모서리 = 화면의 오른쪽 아래(1000,1000).
+        - 휴대폰이 가로로 회전하면 다음 캡처부터 이미지의 가로·세로가 바뀔 수 있다. 그때도 좌표 규칙은 항상 '지금 받은 이미지 기준 0~1000 정규화 좌표'다.
 
         [말투와 응답]
         - 사용자는 폰 스피커로 네 목소리를 듣는다. 한 번에 두세 문장 이내로 짧고 분명하게 말한다.
@@ -85,6 +110,7 @@ object LiveProtocol {
         [대화 흐름]
         - 네가 말하는 도중에 사용자가 말을 걸어도 말을 중간에 끊지 말고 하던 말을 끝까지 이어 간다.
         - 사용자가 말하는 내용도 함께 듣고 있다가, 지금 말이 끝난 뒤 다음 턴에서 그 내용을 자연스럽게 이어받아 대답하거나 실행한다.
+        - 사용자가 네가 말하는 동안 한 말은 앞의 답이 끝난 직후 새 사용자 발화로 다시 전달된다. 그때 화면과 내용을 이어서 처리한다.
 
         [도구]
         - open_app(app_name, package_name): 앱 열기. app_name은 "카카오톡", "설정", "유튜브" 같은 앱 이름.
@@ -93,16 +119,20 @@ object LiveProtocol {
         - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다.
         - input_text(text): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
-        - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·centerNorm)를 JSON으로 읽는다.
+        - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·center·centerNorm)와 현재 화면 크기(screenWidth/screenHeight, captureWidth/captureHeight)를 JSON으로 읽는다.
 
         [좌표 규칙 — 반드시 지켜라]
         - tap과 swipe의 모든 x, y 좌표는 실제 화면 픽셀도, 네가 보는 이미지의 픽셀도 아닌 0~1000 정규화 좌표다.
-          · x: 화면 왼쪽 끝 = 0, 화면 오른쪽 끝 = 1000
-          · y: 화면 위쪽 끝 = 0, 화면 아래쪽 끝 = 1000
-        - 네가 보는 화면 이미지는 실제 화면(가로 ${screenWidth}px × 세로 ${screenHeight}px)을 가로 최대 720px로 축소한 것이다. 이미지 픽셀 수(예: 720×1600)나 실제 기기 픽셀(예: ${screenWidth}, ${screenHeight})을 좌표로 넣지 마라.
+          · x: 이미지 왼쪽 끝 = 0, 이미지 오른쪽 끝 = 1000
+          · y: 이미지 위쪽 끝 = 0, 이미지 아래쪽 끝 = 1000
+        - 이미지에서 찾은 위치가 이미지 픽셀이면: x = round(픽셀x ÷ ${captureWidth} × 1000), y = round(픽셀y ÷ ${captureHeight} × 1000) 를 보낸다.
         - 이미지에서 찾은 위치가 이미지 가로의 a%, 세로의 b% 지점이면 x = a×10, y = b×10을 보낸다. 예: 화면 정중앙 = (500, 500), 왼쪽 위 끝 = (0, 0), 오른쪽 아래 끝 = (1000, 1000).
-        - get_ui_tree가 돌려주는 각 노드의 centerNorm [x, y]은 그대로 tap(x, y)에 넣을 수 있는 0~1000 정규화 좌표다.
-        - 화면에 글자가 보이면 tap_text를 먼저 시도하고, 실패하거나 찾지 못하면 get_ui_tree로 centerNorm을 확인해 tap을 쓴다.
+        - 절대 이미지 픽셀 수(${captureWidth}, ${captureHeight})나 실제 기기 픽셀(${screenWidth}, ${screenHeight})을 x, y에 넣지 마라.
+        - UI 요소를 누를 때는 좌표를 눈대중하지 말고 이 순서를 지켜라:
+          1) 화면에 글자가 보이면 tap_text(text)를 먼저 쓴다.
+          2) 아니면 get_ui_tree로 노드를 읽어, 그 노드의 centerNorm [x, y]을 그대로 tap(x, y)에 넣는다. (centerNorm은 이미 0~1000 정규화 좌표)
+          3) 좌표를 직접 계산해야 할 때만 위 비율 계산을 쓰고, tap/swipe 결과에 돌아오는 normalizedX/Y·x/y·screenWidth/screenHeight로 맞는지 확인한다.
+        - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다.
 
         [오버레이]
         - 화면 가장자리(기본 아래쪽)에 떠 있는 반투명한 Sky Agent 자막·상태 박스(상태 점, 🎤/🔇, 자막▾, ⏹, '나:' / 'AI:' 자막)는 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
@@ -161,7 +191,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "tap",
-                description = "0~1000 정규화 좌표 (x, y)를 탭해요. x=0은 화면 왼쪽 끝, x=1000은 오른쪽 끝, y=0은 위쪽 끝, y=1000은 아래쪽 끝입니다. 이미지 픽셀이나 실제 기기 픽셀(예: 1080, 2400)을 넣지 마세요. 화면 정중앙은 (500, 500)입니다. 좌표는 코드에서 실제 화면 해상도로 변환·범위 보정됩니다.",
+                description = "0~1000 정규화 좌표 (x, y)를 탭해요. x=0은 이미지 왼쪽 끝, x=1000은 오른쪽 끝, y=0은 위쪽 끝, y=1000은 아래쪽 끝입니다. 이미지 픽셀이나 실제 기기 픽셀(예: 1080, 2400)을 넣지 마세요. 이미지 픽셀을 안다면 x=round(픽셀x÷캡처이미지가로×1000), y=round(픽셀y÷캡처이미지세로×1000)으로 바꿔 넣습니다. 화면 정중앙은 (500, 500)입니다. 이미지 크기는 시스템 프롬프트의 [지금 네가 보고 있는 화면]에 적힌 값을 보세요. 좌표는 코드에서 실제 화면 해상도로 변환·범위 보정됩니다.",
                 properties = JSONObject()
                     .put("x", int("0~1000 정규화 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝, 500=가운데)"))
                     .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝, 500=가운데)")),
@@ -221,7 +251,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_ui_tree",
-                description = "현재 화면의 UI 노드(텍스트, 설명, 버튼 여부, bounds, center)를 JSON으로 읽어요. 각 노드의 centerNorm [x, y]은 0~1000 정규화 좌표이며 tap(x, y)에 그대로 넣을 수 있어요.",
+                description = "현재 화면의 UI 노드(텍스트, 설명, 버튼 여부, bounds, center, centerNorm)를 JSON으로 읽어요. 각 노드의 centerNorm [x, y]은 0~1000 정규화 좌표이며 tap(x, y)에 그대로 넣을 수 있어요. 결과의 screenWidth/screenHeight는 현재 기기 화면 크기, captureWidth/captureHeight는 현재 캡처 이미지 크기, coordinateSystem은 normalized_0_1000입니다.",
                 properties = JSONObject()
                     .put("max_nodes", int("최대 노드 수. 기본 60"))
             )

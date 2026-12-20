@@ -7,22 +7,34 @@ import android.hardware.display.VirtualDisplay
 import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import java.io.ByteArrayOutputStream
+import kotlin.math.roundToInt
 
 /**
- * MediaProjection으로 화면을 1 FPS로 캡처해 가로 최대 720px JPEG로 압축하고 콜백한다.
+ * MediaProjection으로 화면을 1 FPS로 캡처해 최대 변 720px(짧은 변 기준) JPEG로 압축하고 콜백한다.
+ *
+ * v1.0.1(재빌드) 수정점:
+ *  1) 실제 캡처 이미지 크기(image.width/image.height)와 rowStride 패딩을 정확히 잘라낸다.
+ *     (rowPadding = rowStride - pixelStride * width 를 반영해 패딩 폭 비트맵에 복사한 뒤 0,0,width,height로 crop)
+ *  2) 회전·리사이즈: Android 14+ onCapturedContentResize / 1초 주기 화면 크기 확인으로
+ *     VirtualDisplay와 ImageReader(Surface)를 새 가로×세로에 맞춰 다시 만든다.
+ *     → 회전 후 MediaProjection이 흰/검은 레터박스로 축소·왜곡되는 문제를 막는다.
+ *  3) 비율 유지: 가로·세로를 같은 배율로 축소(짧은 변 = maxShortSide)하고 반올림 오차를 보정한다.
  */
 class ScreenCapturer(
     private val mediaProjection: MediaProjection,
-    private val width: Int,
-    private val height: Int,
-    private val densityDpi: Int,
-    private val maxWidth: Int = 720,
-    private val jpegQuality: Int = 60,
-    private val onFrame: (ByteArray, Int, Int) -> Unit
+    private val initialWidth: Int,
+    private val initialHeight: Int,
+    private var densityDpi: Int,
+    private val maxShortSide: Int = DEFAULT_MAX_SHORT_SIDE,
+    private val jpegQuality: Int = DEFAULT_JPEG_QUALITY,
+    private val screenSizeProvider: () -> Pair<Int, Int> = { initialWidth to initialHeight },
+    private val onFrame: (ByteArray, Int, Int) -> Unit,
+    private val onContentSizeChanged: (screenW: Int, screenH: Int, capW: Int, capH: Int) -> Unit = { _, _, _, _ -> }
 ) {
 
     private var imageReader: ImageReader? = null
@@ -31,22 +43,37 @@ class ScreenCapturer(
     private var handler: Handler? = null
 
     @Volatile
+    private var contentWidth: Int = initialWidth
+
+    @Volatile
+    private var contentHeight: Int = initialHeight
+
+    @Volatile
     private var running: Boolean = false
 
     fun start(): Boolean {
         return try {
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(initialWidth, initialHeight, PixelFormat.RGBA_8888, 2)
             imageReader = reader
-            virtualDisplay = mediaProjection.createVirtualDisplay(
+            val vd = mediaProjection.createVirtualDisplay(
                 "SkyAgentScreen",
-                width,
-                height,
+                initialWidth,
+                initialHeight,
                 densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
                 null,
                 null
             )
+            if (vd == null) {
+                Log.e(TAG, "createVirtualDisplay returned null")
+                reader.close()
+                imageReader = null
+                return false
+            }
+            virtualDisplay = vd
+            contentWidth = initialWidth
+            contentHeight = initialHeight
             val ht = HandlerThread("SkyScreenCapture")
             ht.start()
             thread = ht
@@ -58,6 +85,61 @@ class ScreenCapturer(
             Log.e(TAG, "Screen capture start failed", t)
             stop()
             false
+        }
+    }
+
+    /** 현재 캡처(JPEG) 크기. ScreenMetrics 크기와 같은 비율 계산식(outputSizeFor)을 쓴다. */
+    fun captureSize(): Pair<Int, Int> = outputSizeFor(contentWidth, contentHeight)
+
+    /** 현재 캡처 기준 화면 크기(px). */
+    fun contentSize(): Pair<Int, Int> = contentWidth to contentHeight
+
+    /**
+     * MediaProjection.Callback.onCapturedContentResize 등에서 호출.
+     * 실제 캡처 스레드에서 VirtualDisplay/ImageReader를 새 크기로 바꾼다.
+     */
+    fun requestResize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        val h = handler
+        if (h == null) {
+            Log.w(TAG, "requestResize ignored (not started): ${width}x${height}")
+            return
+        }
+        h.post { resizeInternal(width, height) }
+    }
+
+    private fun resizeInternal(width: Int, height: Int) {
+        if (!running) return
+        if (width <= 0 || height <= 0) return
+        if (width == contentWidth && height == contentHeight && imageReader != null) return
+        Log.i(TAG, "Resize capture ${contentWidth}x${contentHeight} -> ${width}x${height} (dpi=$densityDpi)")
+        try {
+            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val vd = virtualDisplay
+            if (vd != null) {
+                // Android 14+ 회전 시 새 Surface를 붙이기 전에 기존 Surface를 떼어낸다.
+                try {
+                    vd.setSurface(null)
+                } catch (_: Throwable) {
+                }
+                vd.resize(width, height, densityDpi)
+                vd.setSurface(newReader.surface)
+            }
+            val old = imageReader
+            imageReader = newReader
+            contentWidth = width
+            contentHeight = height
+            try {
+                old?.close()
+            } catch (_: Throwable) {
+            }
+            val (capW, capH) = outputSizeFor(width, height)
+            try {
+                onContentSizeChanged(width, height, capW, capH)
+            } catch (_: Throwable) {
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Resize capture failed", t)
         }
     }
 
@@ -74,6 +156,16 @@ class ScreenCapturer(
     }
 
     private fun captureOnce() {
+        // 회전 등으로 전체 화면 크기가 바뀌면(Android 13 이하처럼 onCapturedContentResize 콜백이 없는 기기 포함)
+        // VirtualDisplay와 ImageReader를 새 크기로 다시 맞춘다.
+        try {
+            val (curW, curH) = screenSizeProvider()
+            if (curW > 0 && curH > 0 && (curW != contentWidth || curH != contentHeight)) {
+                resizeInternal(curW, curH)
+            }
+        } catch (_: Throwable) {
+        }
+
         val reader = imageReader ?: return
         var img: Image? = null
         try {
@@ -82,40 +174,101 @@ class ScreenCapturer(
         }
         val image: Image = img ?: return
         try {
+            val imgW = image.width
+            val imgH = image.height
+            if (imgW <= 0 || imgH <= 0) return
             val plane = image.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * width
-            val paddedWidth = width + rowPadding / pixelStride
+            if (pixelStride <= 0 || rowStride <= 0) return
 
-            val raw = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-            buffer.rewind()
-            raw.copyPixelsFromBuffer(buffer)
-            val cropped = if (paddedWidth != width) {
-                Bitmap.createBitmap(raw, 0, 0, width, height)
-            } else {
-                raw
+            val rowPadding = rowStride - pixelStride * imgW
+            var bitmap: Bitmap? = null
+
+            if (pixelStride == 4 && rowPadding >= 0 && rowStride % pixelStride == 0) {
+                // RGBA_8888 표준 경로: rowStride 패딩을 포함한 폭으로 복사한 뒤 정확히 imgW×imgH만 잘라낸다.
+                try {
+                    val paddedW = rowStride / pixelStride
+                    if (paddedW == imgW) {
+                        val raw = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                        buffer.rewind()
+                        raw.copyPixelsFromBuffer(buffer)
+                        bitmap = raw
+                    } else {
+                        val raw = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
+                        buffer.rewind()
+                        raw.copyPixelsFromBuffer(buffer)
+                        val cropped = Bitmap.createBitmap(raw, 0, 0, imgW, imgH)
+                        raw.recycle()
+                        bitmap = cropped
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "Fast rowStride copy failed (paddedW=${rowStride / pixelStride}); falling back", t)
+                    bitmap = null
+                }
+            }
+            if (bitmap == null) {
+                // 예외 레이아웃(픽셀 스트라이드가 4가 아니거나 버퍼 크기가 패딩 포함 비트맵보다 작은 경우):
+                // 행 단위로 읽어 ARGB 픽셀로 변환한다.
+                Log.w(TAG, "Non-standard image layout pixelStride=$pixelStride rowStride=$rowStride w=$imgW cap=${buffer.capacity()}")
+                val total = buffer.capacity().coerceAtLeast(rowStride * imgH)
+                val bytes = ByteArray(total)
+                buffer.rewind()
+                buffer.get(bytes, 0, minOf(bytes.size, buffer.remaining()))
+                val pixels = IntArray(imgW * imgH)
+                for (row in 0 until imgH) {
+                    val rowBase = row * rowStride
+                    for (col in 0 until imgW) {
+                        val p = rowBase + col * pixelStride
+                        if (p + 3 >= bytes.size) continue
+                        val r = bytes[p].toInt() and 0xFF
+                        val g = bytes[p + 1].toInt() and 0xFF
+                        val b = bytes[p + 2].toInt() and 0xFF
+                        val a = bytes[p + 3].toInt() and 0xFF
+                        pixels[row * imgW + col] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                    }
+                }
+                val raw = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                raw.setPixels(pixels, 0, imgW, 0, 0, imgW, imgH)
+                bitmap = raw
             }
 
-            val scale = if (width > maxWidth) maxWidth.toFloat() / width else 1f
-            val outW = (width * scale).toInt().coerceAtLeast(1)
-            val outH = (height * scale).toInt().coerceAtLeast(1)
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(cropped, outW, outH, true)
+            var frame: Bitmap = bitmap ?: return
+
+            // 일부 기기에서 cropRect가 잘려 있을 수 있으므로 반영한다.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    val crop = image.cropRect
+                    if (crop != null &&
+                        crop.width() > 0 && crop.height() > 0 &&
+                        (crop.left != 0 || crop.top != 0 || crop.width() != frame.width || crop.height() != frame.height) &&
+                        crop.left >= 0 && crop.top >= 0 &&
+                        crop.right <= frame.width && crop.bottom <= frame.height
+                    ) {
+                        val cut = Bitmap.createBitmap(frame, crop.left, crop.top, crop.width(), crop.height())
+                        frame.recycle()
+                        frame = cut
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            val (outW, outH) = outputSizeFor(frame.width, frame.height)
+            val scaled = if (frame.width != outW || frame.height != outH) {
+                Bitmap.createScaledBitmap(frame, outW, outH, true)
             } else {
-                cropped
+                frame
             }
 
             val bos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, bos)
             val bytes = bos.toByteArray()
 
-            if (scaled !== cropped) scaled.recycle()
-            if (cropped !== raw) cropped.recycle()
-            raw.recycle()
+            if (scaled !== frame) scaled.recycle()
+            frame.recycle()
 
-            if (bytes.isNotEmpty()) onFrame(bytes, outW, outH)
+            if (running && bytes.isNotEmpty()) onFrame(bytes, outW, outH)
         } catch (t: Throwable) {
             Log.w(TAG, "frame encode failed", t)
         } finally {
@@ -153,5 +306,21 @@ class ScreenCapturer(
     companion object {
         private const val TAG = "SkyScreenCapture"
         const val FRAME_INTERVAL_MS = 1000L
+        const val DEFAULT_MAX_SHORT_SIDE = 720
+        const val DEFAULT_JPEG_QUALITY = 60
+
+        /**
+         * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서
+         * 짧은 변을 maxShortSide 이하로 줄인다. (예: 1080×2400 → 720×1600, 2400×1080 → 1600×720)
+         */
+        fun outputSizeFor(width: Int, height: Int, maxShortSide: Int = DEFAULT_MAX_SHORT_SIDE): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return 1 to 1
+            val shortSide = minOf(width, height)
+            if (shortSide <= maxShortSide) return width to height
+            val scale = maxShortSide.toDouble() / shortSide.toDouble()
+            val outW = (width * scale).roundToInt().coerceAtLeast(1)
+            val outH = (height * scale).roundToInt().coerceAtLeast(1)
+            return outW to outH
+        }
     }
 }

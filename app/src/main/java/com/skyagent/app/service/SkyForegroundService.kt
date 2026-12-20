@@ -6,7 +6,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.hardware.display.DisplayManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -14,8 +15,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
-import android.view.Display
-import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.skyagent.app.AgentState
@@ -24,7 +23,9 @@ import com.skyagent.app.R
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.audio.AudioPlayer
 import com.skyagent.app.audio.AudioStreamer
+import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.ScreenCapturer
+import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.overlay.OverlayController
@@ -34,9 +35,10 @@ import org.json.JSONObject
 
 /**
  * 세션 전체를 소유하는 포그라운드 서비스.
- *  - MediaProjection 화면 캡처(1 FPS JPEG)
- *  - AudioRecord 16kHz PCM 송신(모델 발화 중에도 계속) / AudioTrack 24kHz PCM 재생
- *  - 서버 interrupted:true일 때만 재생 비움 (activityHandling=NO_INTERRUPTION)
+ *  - MediaProjection 화면 캡처(1 FPS JPEG, 회전 시 VirtualDisplay/ImageReader 재조정)
+ *  - AudioRecord 16kHz PCM 송신 / AudioTrack 24kHz PCM 재생 (통신 오디오 모드 + 하드웨어 AEC)
+ *  - FullDuplexAudioRouter: 모델이 말하는 동안의 사용자 발화는 로컬에 버퍼링했다가
+ *    turnComplete + 재생 종료 직후 새 턴 입력으로 이어서 전송 (모델 말은 끊지 않음, NO_INTERRUPTION)
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
  *  - 플로팅 오버레이 상태/음소거/중지
@@ -49,12 +51,30 @@ class SkyForegroundService : Service() {
     private var liveClient: GeminiLiveClient? = null
     private var audioStreamer: AudioStreamer? = null
     private var audioPlayer: AudioPlayer? = null
+    private var audioRouter: FullDuplexAudioRouter? = null
     private var screenCapturer: ScreenCapturer? = null
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
 
+    private var audioManager: AudioManager? = null
+    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
+    private var communicationDeviceSelected: Boolean = false
+
     private var apiKey: String = ""
+    private var modelId: String = ""
     private var setupMessage: JSONObject? = null
+
+    @Volatile
+    private var screenWidth: Int = 0
+
+    @Volatile
+    private var screenHeight: Int = 0
+
+    @Volatile
+    private var captureWidth: Int = 0
+
+    @Volatile
+    private var captureHeight: Int = 0
 
     @Volatile
     private var running: Boolean = false
@@ -62,6 +82,8 @@ class SkyForegroundService : Service() {
     @Volatile
     private var reconnectAttempts: Int = 0
     private var speakingNotified = false
+
+    @Volatile
     private var currentToolName: String? = null
 
     private val reconnectRunnable = Runnable {
@@ -118,7 +140,7 @@ class SkyForegroundService : Service() {
 
         val settings = SecureSettings(this)
         apiKey = settings.apiKey.trim()
-        val modelId = settings.modelId
+        modelId = settings.modelId
         if (apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
             stopSelf()
@@ -183,16 +205,34 @@ class SkyForegroundService : Service() {
                     stopAgent()
                 }
             }
+
+            // API 34+: 캡처 영역 크기가 바뀌면(회전 등) 정확한 새 크기를 알려 준다.
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                Log.i(TAG, "onCapturedContentResize ${width}x${height}")
+                if (!running || width <= 0 || height <= 0) return
+                val (capW, capH) = ScreenCapturer.outputSizeFor(width, height)
+                handleContentSizeChanged(width, height, capW, capH)
+                screenCapturer?.requestResize(width, height)
+            }
         }, mainHandler)
 
         val metrics = resolveScreenMetrics()
-        val screenW = metrics.first
-        val screenH = metrics.second
+        val sw = metrics.first
+        val sh = metrics.second
         val densityDpi = metrics.third
-        setupMessage = LiveProtocol.buildSetupMessage(modelId, screenW, screenH)
-        Log.i(TAG, "Screen ${screenW}x${screenH} dpi=$densityDpi model=$modelId")
+        val (capW, capH) = ScreenCapturer.outputSizeFor(sw, sh)
+        screenWidth = sw
+        screenHeight = sh
+        captureWidth = capW
+        captureHeight = capH
+        setupMessage = LiveProtocol.buildSetupMessage(modelId, sw, sh, capW, capH)
+        Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
 
-        // 3) 오디오 출력 (24kHz PCM)
+        // 3) 음성 통신 오디오 모드 + 출력(24kHz PCM)
+        //    v1.0.1(재빌드): MODE_IN_COMMUNICATION + 통신 장치(스피커/헤드셋) 라우팅을 맞춰
+        //    VOICE_COMMUNICATION 마이크와 USAGE_VOICE_COMMUNICATION 재생을 같은 통신 경로로 묶는다.
+        //    → 갤럭시 등에서 모델 음성 재생 중에도 하드웨어 AEC가 동작하고 마이크가 뮤트되지 않는다.
+        enterCommunicationAudio()
         val player = AudioPlayer()
         audioPlayer = player
         if (!player.start()) {
@@ -201,11 +241,25 @@ class SkyForegroundService : Service() {
             return
         }
 
-        // 4) 마이크 입력 (16kHz PCM)
-        //    v1.0.1: 모델이 말하는 중에도 마이크 스트림을 계속 열어 두고 사용자의 말을 함께 듣는다.
-        //    로컬 RMS 기반 강제 중단(barge-in)은 하지 않는다(activityHandling=NO_INTERRUPTION).
+        // 4) 마이크 입력 (16kHz PCM) + 풀듀플렉스 라우터
+        val router = FullDuplexAudioRouter(
+            sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
+            isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null },
+            onBufferedSpeechStateChanged = { active ->
+                if (currentToolName == null) {
+                    if (active) {
+                        updateStatus("말 듣는 중… (곧 이어서 처리)", COLOR_BLUE)
+                    } else if (running) {
+                        updateStatus("듣는 중", COLOR_GREEN)
+                    }
+                }
+            }
+        )
+        audioRouter = router
+        router.start()
+
         val streamer = AudioStreamer(
-            onAudioChunk = { chunk -> liveClient?.sendAudio(chunk) }
+            onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) }
         )
         audioStreamer = streamer
         if (!streamer.start()) {
@@ -214,15 +268,25 @@ class SkyForegroundService : Service() {
             return
         }
 
-        // 5) 화면 캡처 (1 FPS, 가로 최대 720px JPEG)
+        // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG)
         val capturer = ScreenCapturer(
             mediaProjection = projection,
-            width = screenW,
-            height = screenH,
+            initialWidth = sw,
+            initialHeight = sh,
             densityDpi = densityDpi,
-            maxWidth = 720,
-            jpegQuality = 60,
-            onFrame = { jpeg, _, _ -> liveClient?.sendVideoFrame(jpeg) }
+            maxShortSide = ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
+            jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
+            screenSizeProvider = { ScreenMetrics.displaySize(this) },
+            onFrame = { jpeg, cw, ch ->
+                if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
+                    captureWidth = cw
+                    captureHeight = ch
+                }
+                liveClient?.sendVideoFrame(jpeg)
+            },
+            onContentSizeChanged = { newSw, newSh, newCw, newCh ->
+                handleContentSizeChanged(newSw, newSh, newCw, newCh)
+            }
         )
         screenCapturer = capturer
         if (!capturer.start()) {
@@ -241,12 +305,43 @@ class SkyForegroundService : Service() {
             onToolFinished = { name, summary ->
                 if (currentToolName == name) currentToolName = null
                 AgentState.addToolLog("$name → $summary")
-                if (running) updateStatus("듣는 중", COLOR_GREEN)
+                if (running) {
+                    val buffered = audioRouter?.hasBufferedSpeech() ?: false
+                    updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
+                }
             }
         )
 
         updateStatus("연결 중…", COLOR_YELLOW)
         connectLive()
+    }
+
+    // ---------------------------------------------------------------- 화면 크기 변경
+
+    private fun handleContentSizeChanged(newScreenW: Int, newScreenH: Int, newCapW: Int, newCapH: Int) {
+        if (newScreenW <= 0 || newScreenH <= 0) return
+        if (newScreenW == screenWidth && newScreenH == screenHeight && newCapW == captureWidth && newCapH == captureHeight) return
+        screenWidth = newScreenW
+        screenHeight = newScreenH
+        captureWidth = newCapW
+        captureHeight = newCapH
+        Log.i(TAG, "Content size changed: screen=${newScreenW}x${newScreenH} capture=${newCapW}x${newCapH}")
+        // 다음 재연결에 새 크기가 반영되도록 setup 메시지를 다시 만든다. (현재 세션은 유지)
+        try {
+            val model = modelId.ifBlank { SecureSettings(this).modelId }
+            setupMessage = LiveProtocol.buildSetupMessage(model, newScreenW, newScreenH, newCapW, newCapH)
+        } catch (t: Throwable) {
+            Log.w(TAG, "rebuild setupMessage failed", t)
+        }
+    }
+
+    /** AccessibilityService의 get_ui_tree 결과에 현재 캡처 크기를 싣기 위한 값. */
+    fun currentCaptureSize(): Pair<Int, Int> {
+        val cw = captureWidth
+        val ch = captureHeight
+        if (cw > 0 && ch > 0) return cw to ch
+        val (sw, sh) = ScreenMetrics.displaySize(this)
+        return ScreenCapturer.outputSizeFor(sw, sh)
     }
 
     // ---------------------------------------------------------------- Live 세션
@@ -258,6 +353,8 @@ class SkyForegroundService : Service() {
             old?.disconnect()
         } catch (_: Throwable) {
         }
+        audioRouter?.resetForNewSession()
+        speakingNotified = false
 
         val setup = setupMessage ?: return
 
@@ -279,6 +376,7 @@ class SkyForegroundService : Service() {
 
             override fun onAudioData(pcm: ByteArray) {
                 if (!isCurrent()) return
+                audioRouter?.onModelActivity()
                 audioPlayer?.enqueue(pcm)
                 if (!speakingNotified) {
                     speakingNotified = true
@@ -289,7 +387,6 @@ class SkyForegroundService : Service() {
             override fun onInterrupted() {
                 if (!isCurrent()) return
                 // 서버가 명시적으로 interrupted:true를 보낸 경우에만 재생을 비운다.
-                // 로컬 마이크 음성 감지로는 끊지 않는다(NO_INTERRUPTION).
                 audioPlayer?.flush()
                 speakingNotified = false
                 updateStatus("듣는 중", COLOR_GREEN)
@@ -298,14 +395,19 @@ class SkyForegroundService : Service() {
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
+                audioRouter?.onTurnComplete()
                 // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다. 마지막 대화는 화면에 유지된다.
                 AgentState.closeTurn()
                 overlay.updateTranscript(AgentState.turns.value)
-                if (currentToolName == null) updateStatus("듣는 중", COLOR_GREEN)
+                if (currentToolName == null) {
+                    val buffered = audioRouter?.hasBufferedSpeech() ?: false
+                    updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
+                }
             }
 
             override fun onInputTranscription(text: String) {
                 if (!isCurrent()) return
+                Log.i(TAG, "inputTranscription(+${text.length}): ${text.take(80)}")
                 AgentState.appendUserText(text)
                 overlay.updateTranscript(AgentState.turns.value)
             }
@@ -318,6 +420,8 @@ class SkyForegroundService : Service() {
 
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
+                // 툴 실행 동안에도 모델 턴이 끝나지 않았으므로 사용자 발화를 버퍼링해 둔다.
+                audioRouter?.onModelActivity()
                 toolExecutor?.handleToolCall(id, name, args)
             }
 
@@ -378,6 +482,7 @@ class SkyForegroundService : Service() {
         audioStreamer?.muted = newMuted
         overlay.setMuted(newMuted)
         if (newMuted) {
+            audioRouter?.clearPending()
             liveClient?.sendAudioStreamEnd()
             updateStatus("음소거됨", COLOR_ORANGE)
         } else {
@@ -404,6 +509,12 @@ class SkyForegroundService : Service() {
         screenCapturer = null
 
         try {
+            audioRouter?.stop()
+        } catch (_: Throwable) {
+        }
+        audioRouter = null
+
+        try {
             audioStreamer?.stop()
         } catch (_: Throwable) {
         }
@@ -428,6 +539,8 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
 
+        exitCommunicationAudio()
+
         overlay.updateTranscript(emptyList())
         overlay.hide()
         AgentState.running.value = false
@@ -441,6 +554,76 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         stopSelf()
+    }
+
+    // ---------------------------------------------------------------- 통신 오디오 모드
+
+    private fun enterCommunicationAudio() {
+        try {
+            val am = getSystemService(AudioManager::class.java) ?: return
+            audioManager = am
+            previousAudioMode = am.mode
+            try {
+                am.mode = AudioManager.MODE_IN_COMMUNICATION
+            } catch (t: Throwable) {
+                Log.w(TAG, "set MODE_IN_COMMUNICATION failed", t)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                try {
+                    val devices = am.availableCommunicationDevices
+                    val preferred = devices.firstOrNull {
+                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                    } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (preferred != null) {
+                        communicationDeviceSelected = am.setCommunicationDevice(preferred)
+                        Log.i(TAG, "Communication device type=${preferred.type} selected=$communicationDeviceSelected")
+                    } else {
+                        setSpeakerphoneLegacy(am, true)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "setCommunicationDevice failed", t)
+                    setSpeakerphoneLegacy(am, true)
+                }
+            } else {
+                setSpeakerphoneLegacy(am, true)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "enterCommunicationAudio failed", t)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setSpeakerphoneLegacy(am: AudioManager, on: Boolean) {
+        try {
+            am.isSpeakerphoneOn = on
+        } catch (t: Throwable) {
+            Log.w(TAG, "isSpeakerphoneOn($on) failed", t)
+        }
+    }
+
+    private fun exitCommunicationAudio() {
+        val am = audioManager ?: return
+        audioManager = null
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (communicationDeviceSelected) {
+                    am.clearCommunicationDevice()
+                }
+            } else {
+                setSpeakerphoneLegacy(am, false)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "clear communication device failed", t)
+        }
+        communicationDeviceSelected = false
+        try {
+            am.mode = previousAudioMode
+        } catch (t: Throwable) {
+            Log.w(TAG, "restore audio mode failed", t)
+        }
     }
 
     // ---------------------------------------------------------------- 보조
@@ -477,27 +660,9 @@ class SkyForegroundService : Service() {
     }
 
     private fun resolveScreenMetrics(): Triple<Int, Int, Int> {
-        val dm = resources.displayMetrics
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val display = getSystemService(DisplayManager::class.java)
-                    ?.getDisplay(Display.DEFAULT_DISPLAY)
-                if (display != null) {
-                    val displayContext = createDisplayContext(display)
-                    val bounds = displayContext
-                        .getSystemService(WindowManager::class.java)
-                        .currentWindowMetrics
-                        .bounds
-                    if (bounds.width() > 0 && bounds.height() > 0) {
-                        return Triple(bounds.width(), bounds.height(), dm.densityDpi)
-                    }
-                }
-            }
-            Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
-        } catch (t: Throwable) {
-            Log.w(TAG, "resolveScreenMetrics fallback", t)
-            Triple(dm.widthPixels, dm.heightPixels, dm.densityDpi)
-        }
+        val (w, h) = ScreenMetrics.displaySize(this)
+        val dpi = ScreenMetrics.densityDpi(this)
+        return Triple(w, h, dpi)
     }
 
     companion object {

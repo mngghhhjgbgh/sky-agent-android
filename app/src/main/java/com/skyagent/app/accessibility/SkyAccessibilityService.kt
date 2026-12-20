@@ -6,15 +6,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
-import android.hardware.display.DisplayManager
-import android.os.Build
 import android.os.Bundle
 import android.util.Log
-import android.view.Display
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.skyagent.app.AgentState
+import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -74,30 +71,11 @@ class SkyAccessibilityService : AccessibilityService() {
 
     // ---------------------------------------------------------------- 화면 크기 · 좌표 변환
 
-    /** 실제 화면 해상도(px). ScreenCapturer의 캡처 크기와 같은 기준(디스플레이 전체)을 사용한다. */
-    fun screenSize(): Pair<Int, Int> {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val display = getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
-                if (display != null) {
-                    val displayContext = createDisplayContext(display)
-                    val bounds = displayContext
-                        .getSystemService(WindowManager::class.java)
-                        .currentWindowMetrics
-                        .bounds
-                    if (bounds.width() > 0 && bounds.height() > 0) {
-                        return bounds.width() to bounds.height()
-                    }
-                }
-            }
-            val dm = resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
-        } catch (t: Throwable) {
-            Log.w(TAG, "screenSize fallback", t)
-            val dm = resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
-        }
-    }
+    /**
+     * 실제 화면 해상도(px). ScreenCapturer·MediaProjection 캡처와 같은 기준(기기 전체 화면, 상태바·내비게이션바 포함)을 쓴다.
+     * ScreenMetrics.displaySize = WindowManager.maximumWindowMetrics.bounds (API 30+) / Display.getRealSize().
+     */
+    fun screenSize(): Pair<Int, Int> = ScreenMetrics.displaySize(this)
 
     /** 0~1000 정규화 좌표 → 실제 화면 픽셀 [0, size-1]. */
     private fun normToPx(normalized: Float, size: Int): Int {
@@ -465,6 +443,14 @@ class SkyAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         null
                     } ?: continue
+                    // 우리 앱의 플로팅 오버레이 창(시스템 창)은 UI 트리·탭 검색 대상에서 제외한다.
+                    val isOwnOverlay = try {
+                        win.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                            root.packageName?.toString() == packageName
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (isOwnOverlay) continue
                     if (roots.none { it == root }) roots.add(root)
                 }
             }
@@ -648,10 +634,17 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             ""
         }
-        val response = okJson("UI 트리를 읽었어요. centerNorm [x, y]은 0~1000 정규화 좌표로 tap(x, y)에 그대로 넣을 수 있어요.")
+        val response = okJson("UI 트리를 읽었어요. centerNorm [x, y]은 현재 화면 전체 기준 0~1000 정규화 좌표로 tap(x, y)에 그대로 넣을 수 있어요.")
         response.put("package", activePkg)
         response.put("screenWidth", w)
         response.put("screenHeight", h)
+        val (capW, capH) = try {
+            SkyForegroundService.instance?.currentCaptureSize() ?: (w to h)
+        } catch (_: Throwable) {
+            w to h
+        }
+        response.put("captureWidth", capW)
+        response.put("captureHeight", capH)
         response.put("nodeCount", nodes.length())
         response.put("coordinateSystem", "normalized_0_1000")
         response.put("nodes", nodes)
