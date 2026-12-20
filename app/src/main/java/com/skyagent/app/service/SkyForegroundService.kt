@@ -40,8 +40,9 @@ import org.json.JSONObject
  * 세션 전체를 소유하는 포그라운드 서비스.
  *  - MediaProjection 화면 캡처(1 FPS JPEG, 회전 시 VirtualDisplay/ImageReader 재조정)
  *  - AudioRecord 16kHz PCM 송신 / AudioTrack 24kHz PCM 재생 (일반 미디어 오디오 경로 — 통화 모드를 쓰지 않음)
- *  - FullDuplexAudioRouter: 모델이 말하는 동안의 사용자 발화는 로컬에 버퍼링했다가
- *    turnComplete + 재생 종료 직후 새 턴 입력으로 이어서 전송 (모델 말은 끊지 않음, NO_INTERRUPTION)
+ *  - FullDuplexAudioRouter: 마이크 20ms 프레임을 게이팅·버퍼링 없이 실시간으로 그대로 전송.
+ *    모델이 말하는 중에 사용자가 말을 시작하면 서버 VAD(START_OF_ACTIVITY_INTERRUPTS)가 interrupted:true를
+ *    보내고 AudioPlayer.flush()로 재생을 즉시 중단한다(기본 바지인/barge-in).
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
  *  - v1.0.3 오버레이: 상시 플로팅 헤더 바는 제거하고 화면 가장자리 엣지 글로우 + 발화 중에만 뜨는 자막 버블 + 상시 커서만 표시
@@ -314,19 +315,10 @@ class SkyForegroundService : Service() {
             return
         }
 
-        // 4) 마이크 입력 (16kHz PCM) + 풀듀플렉스 라우터
+        // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
+        //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
         val router = FullDuplexAudioRouter(
-            sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
-            isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null },
-            onBufferedSpeechStateChanged = { active ->
-                if (currentToolName == null) {
-                    if (active) {
-                        updateStatus("말 듣는 중… (곧 이어서 처리)", COLOR_BLUE)
-                    } else if (running) {
-                        updateStatus("듣는 중", COLOR_GREEN)
-                    }
-                }
-            }
+            sendAudio = { chunk -> liveClient?.sendAudio(chunk) }
         )
         audioRouter = router
         router.start()
@@ -379,8 +371,7 @@ class SkyForegroundService : Service() {
                 if (currentToolName == name) currentToolName = null
                 AgentState.addToolLog("$name → $summary")
                 if (running) {
-                    val buffered = audioRouter?.hasBufferedSpeech() ?: false
-                    updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
+                    updateStatus("듣는 중", COLOR_GREEN)
                 }
             },
             // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
@@ -500,7 +491,6 @@ class SkyForegroundService : Service() {
 
             override fun onAudioData(pcm: ByteArray) {
                 if (!isCurrent()) return
-                audioRouter?.onModelActivity()
                 audioPlayer?.enqueue(pcm)
                 if (!speakingNotified) {
                     speakingNotified = true
@@ -510,24 +500,25 @@ class SkyForegroundService : Service() {
 
             override fun onInterrupted() {
                 if (!isCurrent()) return
-                // 서버가 명시적으로 interrupted:true를 보낸 경우에만 재생을 비운다.
+                // v1.0.7: 사용자가 말을 시작해 서버가 interrupted:true를 보내면 재생 중이던 모델 음성을
+                // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
                 speakingNotified = false
+                // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
+                AgentState.closeTurn()
                 overlay.onTurnComplete()
-                updateStatus("듣는 중", COLOR_GREEN)
+                if (running && currentToolName == null) updateStatus("듣는 중", COLOR_GREEN)
             }
 
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
-                audioRouter?.onTurnComplete()
                 // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
                 // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
-                if (currentToolName == null) {
-                    val buffered = audioRouter?.hasBufferedSpeech() ?: false
-                    updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
+                if (running && currentToolName == null) {
+                    updateStatus("듣는 중", COLOR_GREEN)
                 }
             }
 
@@ -546,8 +537,6 @@ class SkyForegroundService : Service() {
 
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
-                // 툴 실행 동안에도 모델 턴이 끝나지 않았으므로 사용자 발화를 버퍼링해 둔다.
-                audioRouter?.onModelActivity()
                 toolExecutor?.handleToolCall(id, name, args)
             }
 
@@ -673,7 +662,6 @@ class SkyForegroundService : Service() {
         audioStreamer?.muted = newMuted
         overlay.setMuted(newMuted)
         if (newMuted) {
-            audioRouter?.clearPending()
             liveClient?.sendAudioStreamEnd()
             updateStatus("음소거됨", COLOR_ORANGE)
         } else {

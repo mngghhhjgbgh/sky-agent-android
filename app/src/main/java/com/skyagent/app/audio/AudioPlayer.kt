@@ -9,13 +9,14 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Gemini Live가 보내는 24kHz 16-bit mono PCM을 실시간으로 재생한다.
- * flush()는 서버 interrupted:true 또는 세션 종료 시에만 호출되며, 대기 큐와 AudioTrack 버퍼를 비운다.
+ * flush()는 사용자 끼어들기로 서버가 interrupted:true를 보낸 경우(바지인)와 세션 종료 시 호출되며,
+ * 대기 큐와 AudioTrack 버퍼를 즉시 비운다.
  *
  * v1.0.2:
  *  - AudioAttributes를 USAGE_MEDIA / CONTENT_TYPE_SPEECH로 재생한다.
  *    통화 오디오(USAGE_VOICE_COMMUNICATION)나 AudioManager.MODE_IN_COMMUNICATION을 전혀 쓰지 않으므로
  *    시스템이 '전화 통화 중'으로 표시하지 않고, 통화 대역폭(협대역) 제한도 없다.
- *  - isActive(): 재생 중이거나 재생 대기 큐가 남아 있는지 알려준다. (모델 발화 중 마이크 버퍼링 해제 판단용)
+ *  - isActive(): 재생 중이거나 재생 대기 큐가 남아 있는지 알려준다. (오버레이 글로우 상태 판단용)
  */
 class AudioPlayer {
 
@@ -132,8 +133,7 @@ class AudioPlayer {
     }
 
     /**
-     * 서버가 interrupted:true를 보내거나 세션을 종료할 때만 호출한다.
-     * (v1.0.1: 로컬 마이크 음성 감지로는 이 함수를 호출하지 않는다 — 모델 발화 중에도 계속 재생/듣기)
+     * 서버가 interrupted:true(사용자 발화 시작에 의한 바지인)를 보내거나 세션을 종료할 때 호출한다.
      * 대기 중인 오디오와 재생 버퍼를 즉시 비운다. (pause → flush → play)
      */
     fun flush() {

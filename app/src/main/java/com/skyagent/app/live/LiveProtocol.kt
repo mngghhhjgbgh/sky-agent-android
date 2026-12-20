@@ -66,7 +66,8 @@ object LiveProtocol {
         setup.put("systemInstruction", systemInstruction)
 
         // 자동 VAD(서버 측): 사용자 발화의 시작/끝을 감지해 자막·턴 경계를 만든다.
-        // activityHandling=NO_INTERRUPTION이므로 모델 발화를 끊지는 않는다.
+        // activityHandling=START_OF_ACTIVITY_INTERRUPTS: 모델이 말하는 중에 사용자가 말을 시작하면
+        // 모델 발화를 즉시 끊고(interrupted) 사용자의 새 발화를 듣는 기본 바지인(barge-in) 모드.
         val vad = JSONObject()
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
@@ -76,9 +77,9 @@ object LiveProtocol {
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
-        // 모델이 말하는 중에 사용자가 말해도 모델 발화를 중단하지 않는다(NO_INTERRUPTION).
-        // 사용자 입력은 함께 받아 다음 턴에 자연스럽게 이어간다.
-        realtimeInputConfig.put("activityHandling", "NO_INTERRUPTION")
+        // v1.0.7: 기본 바지인 모드 — 모델이 말하는 중에 사용자가 말을 걸면 모델 발화를 끊고
+        // 사용자의 새 말을 듣는다. 서버는 interrupted:true를 보내고 앱은 재생을 즉시 비운다.
+        realtimeInputConfig.put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
         setup.put("realtimeInputConfig", realtimeInputConfig)
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", functionDeclarations()))
@@ -113,9 +114,8 @@ object LiveProtocol {
         - 답변은 한국어로 한다. 도구 이름·영문 용어는 필요할 때만 쓴다.
 
         [대화 흐름]
-        - 네가 말하는 도중에 사용자가 말을 걸어도 말을 중간에 끊지 말고 하던 말을 끝까지 이어 간다.
-        - 사용자가 말하는 내용도 함께 듣고 있다가, 지금 말이 끝난 뒤 다음 턴에서 그 내용을 자연스럽게 이어받아 대답하거나 실행한다.
-        - 사용자가 네가 말하는 동안 한 말은 앞의 답이 끝난 직후 새 사용자 발화로 다시 전달된다. 그때 화면과 내용을 이어서 처리한다.
+        - 사용자가 말을 시작하면(끼어들기/barge-in) 하던 말을 즉시 멈추고 사용자의 새 말을 끝까지 듣는다.
+        - 사용자가 네가 말하는 도중에 새로 요청하면 이전 답은 중단하고, 사용자의 새 요청을 화면과 함께 바로 처리한다.
         - 사용자가 마이크 대신 채팅(텍스트)으로 메시지를 보낼 수 있다. 텍스트로 온 말에도 음성으로 자연스럽게 대답하고, 같은 방식으로 도구를 실행해 요청을 끝까지 처리하라.
 
         [도구]

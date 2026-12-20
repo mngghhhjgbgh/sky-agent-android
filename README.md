@@ -10,7 +10,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
 ## 주요 기능
 
 - **실시간 화면 공유** — `MediaProjection` + 포그라운드 서비스로 기기 전체 화면(상태바·내비게이션바 포함)을 1 FPS JPEG(짧은 변 최대 1080 px, 품질 75 — 긴 변은 항상 1024 px 이상)로 캡처해 `realtimeInput.video`로 보냅니다. 화면이 회전하거나 크기가 바뀌면 `VirtualDisplay`/`ImageReader`를 새 크기에 다시 맞춰 레터박스나 왜곡 없이 유지합니다.
-- **양방향 음성 대화** — 마이크 입력은 `VOICE_RECOGNITION`(실패 시 `MIC`)으로 열어 16 kHz 모노 16-bit little-endian PCM 20 ms 프레임으로 스트리밍하고, 답변은 `USAGE_MEDIA` 24 kHz PCM으로 재생합니다. 통화 모드(`MODE_IN_COMMUNICATION`)를 쓰지 않아 시스템에 "전화 중" 표시가 뜨지 않습니다. 모델이 말하는 동안 사용자가 한 말은 로컬에 버퍼링했다가 앞뒤 무음 패딩과 실시간 페이싱으로 이어 보내므로, 모델의 발화를 끊지 않으면서(`activityHandling: NO_INTERRUPTION`) 사용자 말도 다음 턴에 그대로 전달됩니다. 서버가 `interrupted: true`를 보낸 경우에만 재생 큐를 비웁니다.
+- **양방향 음성 대화** — 마이크 입력은 `VOICE_RECOGNITION`(실패 시 `MIC`)으로 열어 16 kHz 모노 16-bit little-endian PCM 20 ms 프레임으로 스트리밍하고, 답변은 `USAGE_MEDIA` 24 kHz PCM으로 재생합니다. 통화 모드(`MODE_IN_COMMUNICATION`)를 쓰지 않아 시스템에 "전화 중" 표시가 뜨지 않습니다. 모델이 말하는 중에 사용자가 말을 시작하면 즉시 끼어들어(바지인, `activityHandling: START_OF_ACTIVITY_INTERRUPTS`) 모델 발화를 끊고(`interrupted: true` → 재생 큐 즉시 flush) 사용자의 새 말을 듣습니다. 마이크 오디오는 모델 발화 중에도 게이팅·버퍼링 없이 지연 없이 실시간으로 전송됩니다.
 - **화면 제어 (Function Calling)** — `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`(검색 시 `submit=true`로 검색/엔터), `wait`, `press_back`, `press_home`, `get_ui_tree`, `get_screen_elements` 도구를 실행합니다. `get_screen_elements`는 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 0~1000 정규화 중심 좌표 `center [x, y]`와 text/desc/type을 돌려주며, 모든 도구 결과(`toolResponse`)에도 새 화면의 `ui_elements` 상위 목록이 함께 담겨 모델이 눈대중 없이 정확한 좌표를 바로 tap할 수 있습니다. `tap`·`swipe` 좌표는 0~1000 정규화 좌표로 통일해 실제 화면 해상도로 변환하고, `tap_text`는 text와 contentDescription을 검색해 clickable 노드의 `ACTION_CLICK`을 실행한 뒤 실패하면 중심 좌표 탭 제스처로 폴백합니다. 제스처는 Mutex로 직렬화하며 완료·취소·타임아웃 결과를 모델에 반환합니다. **다단계 작업 완수**: 도구 실행 후 화면 전환을 기다리고(`open_app` 약 1.2초, `tap`·`tap_text`·`swipe`·`input_text`·`press_back`·`press_home` 약 0.55초, `wait`는 지정 시간), 최신 화면을 즉시 1장 캡처해 `toolResponse`보다 먼저 Gemini Live API로 보냅니다. `toolResponse`에는 `screen_updated`·`foreground_app`·`next_step_hint`·`ui_elements`를 담고, 시스템 프롬프트가 목표가 화면에서 실제로 완료될 때까지(예: 앱 열기 → 검색 → 선택 → 즐겨찾기 등록) 도구를 연속 호출하도록 지시합니다.
 - **실시간 자막** — 내 말(`inputTranscription`)과 AI 답변(`outputTranscription`)을 같은 턴은 자연스럽게 이어 붙이고 `turnComplete`마다 새 턴으로 구분합니다. 버튼·헤더 없는 옵시디언 반투명 자막 버블이 평소에는 숨겨져 있다가 발화가 들어오면 페이드 인되고, 턴이 끝나 재생이 완료된 뒤(또는 마지막 자막 수신 후) 약 2.0초가 지나면 자동으로 페이드 아웃됩니다. 다시 말하면 타이머를 취소하고 즉시 다시 표시합니다.
 - **엣지 글로우 · 상시 커서 · 하단 AI 배지** — 화면 네 변이 스카이블루 `#3B82F6` → 시안 `#38BDF8` 그라디언트로 빛나는 오버레이가 세션 동안 표시됩니다. **v1.0.6부터 전체 화면 오버레이 창을 없앴습니다**: 엣지 글로우는 화면 끝 14dp 띠만 덮는 상·하·좌·우 4개의 서로 겹치지 않는 얇은 창, 커서는 64dp×64dp 소형 창(창 자체를 `WindowManager.updateViewLayout`으로 이동), 자막 버블과 하단 AI 배지는 `WRAP_CONTENT` 소형 창입니다. 또한 접근성 서비스가 연결돼 있으면 그 서비스의 `WindowManager`로 `TYPE_ACCESSIBILITY_OVERLAY` **신뢰 창**을 만들어, Android 12+ InputDispatcher의 untrusted touch 차단(같은 UID `TYPE_APPLICATION_OVERLAY` 창들의 합산 불투명도 `1 - ∏(1 - alpha)`가 0.8 초과면 터치 폐기)과 삼성 One UI의 "최신 버전의 안드로이드에 최적화되어 있지 않습니다 / 화면 터치가 지연되거나 인식되지 않을 수 있습니다" 경고가 원천적으로 발생하지 않습니다. 모든 오버레이 창은 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`에 창 `alpha` 0.75f를 유지하므로, AI가 말하거나 조작하는 중에도 사용자의 터치는 항상 아래 앱으로 그대로 전달됩니다. 엣지 글로우는 정적 1회 렌더 후 `View.alpha` 하드웨어 속성 애니메이션만 사용해(대기/듣는 중 약 3.6초, AI 말하기·도구 실행 중 약 1.05초 주기, 커서 이동·탭·스와이프 순간 짧은 번쩍임) 매 프레임 전체 화면 재드로우에 따른 CPU·GPU 부하가 없습니다. 커서는 `tap`·`tap_text` 때 목표 지점까지 약 220 ms 이징으로 이동한 뒤 클릭 바운스와 원형 리플을 보여 주고, `swipe` 때는 시작점에서 끝점까지 이동합니다. 세션 동안 화면 하단 중앙(내비게이션 바 위)에는 현재 사용 중인 AI를 알려 주는 옵시디언 캡슐 배지(`Gemini가 사용 중` / 모델 ID에 `gpt`·`openai`·`chatgpt`가 있으면 `ChatGPT가 사용 중`, `claude`·`anthropic`이 있으면 `Claude가 사용 중`)가 상시 표시되며, 자막 버블은 배지와 겹치지 않는 위치(위쪽)에 나타납니다.
@@ -29,7 +29,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
    - 상단 알림창의 커스텀 알림에서 `마이크 끄기`/`마이크 켜기`와 `중지`를 바로 누를 수 있습니다(상태 점·현재 상태 문구도 함께 갱신).
    - 실행 중 다시 앱에 들어오면 상태 점·상태 문구와 `음소거`/`중지` 버튼이 보입니다.
 
-> 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 통화 모드를 쓰지 않고 `VOICE_RECOGNITION` 입력과 모델 발화 중 마이크 게이트(버퍼링)로 에코 피드백을 막습니다.
+> 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 통화 모드를 쓰지 않고 `VOICE_RECOGNITION` 입력과 서버 자동 VAD 바지인으로 대화합니다.
 
 ## 권한
 
@@ -46,7 +46,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
 
 - WebSocket: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=API_KEY`
 - 모델: 기본 `gemini-live-1` (`BidiGenerateContent`, 출력 오디오 전용 `responseModalities: ["AUDIO"]`, 128K 컨텍스트). 앱 설정에서 모델 ID를 바꿀 수 있습니다.
-- 세션 설정(`setup`): 시스템 프롬프트(한국어 음성 인식·좌표 기준 지침 포함), 입력/출력 오디오 전사(`inputAudioTranscription`/`outputAudioTranscription`), `activityHandling: NO_INTERRUPTION`, 자동 VAD(`prefixPaddingMs` 400 ms, `silenceDurationMs` 500 ms), 함수 선언 도구 9종.
+- 세션 설정(`setup`): 시스템 프롬프트(한국어 음성 인식·좌표 기준 지침 포함), 입력/출력 오디오 전사(`inputAudioTranscription`/`outputAudioTranscription`), `activityHandling: START_OF_ACTIVITY_INTERRUPTS`(바지인), 자동 VAD(`prefixPaddingMs` 400 ms, `silenceDurationMs` 500 ms), 함수 선언 도구 9종.
 - 입력: `realtimeInput.audio`(16 kHz PCM), `realtimeInput.video`(JPEG), `realtimeInput.audioStreamEnd`
 - 출력: `serverContent`의 24 kHz PCM 오디오, `inputTranscription`/`outputTranscription`, `interrupted`, `turnComplete`, `toolCall.functionCalls`, `toolCallCancellation`
 - 도구 결과는 `toolResponse.functionResponses`로 `{status, retryable, message}` 형태로 반환합니다.
@@ -62,8 +62,8 @@ app/src/main/java/com/skyagent/app/
   live/LiveProtocol.kt            setup/도구 선언 JSON 규격
   live/GeminiLiveClient.kt        OkHttp WebSocket 클라이언트
   audio/AudioStreamer.kt          16kHz 마이크 스트리밍 + 로컬 VAD
-  audio/AudioPlayer.kt            24kHz 재생 (서버 interrupted 시에만 flush)
-  audio/FullDuplexAudioRouter.kt  모델 발화 중 마이크 게이트·버퍼링·리플레이
+  audio/AudioPlayer.kt            24kHz 재생 (바지인 interrupted 시 즉시 flush)
+  audio/FullDuplexAudioRouter.kt  마이크 실시간 패스스루 라우터 (게이팅·버퍼링 없음)
   capture/ScreenCapturer.kt       MediaProjection 1 FPS JPEG
   capture/ScreenMetrics.kt        전체 화면·캡처 크기·회전 계산
   accessibility/SkyAccessibilityService.kt  제스처/노드/앱 실행
@@ -91,7 +91,7 @@ app/src/main/res/layout/notification_sky_agent.xml  커스텀 알림 레이아�
 ### Key Features
 
 - **Real-time screen sharing** — `MediaProjection` + a foreground service captures the full display (including status and navigation bars) at 1 FPS as JPEG (short side up to 1080 px, quality 75 — long side always 1024 px or more) and sends it as `realtimeInput.video`. Rotation and resize are handled by re-fitting the `VirtualDisplay`/`ImageReader` so there are no letterboxes or distortion.
-- **Full-duplex voice** — microphone audio is opened with `VOICE_RECOGNITION` (falling back to `MIC`) and streamed as 16 kHz mono 16-bit little-endian PCM in 20 ms frames; replies play through `AudioTrack` with `USAGE_MEDIA` at 24 kHz. The app never switches to call mode (`MODE_IN_COMMUNICATION`), so the system does not show a "phone call in progress" state. While the model is speaking, the user's speech is gated and buffered locally, then replayed with silence padding and real-time pacing, so the model is not interrupted (`activityHandling: NO_INTERRUPTION`) and the user's turn is still delivered. Playback is flushed only when the server sends `interrupted: true`.
+- **Full-duplex voice** — microphone audio is opened with `VOICE_RECOGNITION` (falling back to `MIC`) and streamed as 16 kHz mono 16-bit little-endian PCM in 20 ms frames; replies play through `AudioTrack` with `USAGE_MEDIA` at 24 kHz. The app never switches to call mode (`MODE_IN_COMMUNICATION`), so the system does not show a "phone call in progress" state. If you start speaking while the model is talking, your speech barges in (`activityHandling: START_OF_ACTIVITY_INTERRUPTS`): the server sends `interrupted: true` and the app flushes playback immediately to listen to you. Microphone audio is streamed in real time with no gating or buffering.
 - **Phone control (Function Calling)** — an `AccessibilityService` executes `open_app`, `tap`, `tap_text`, `swipe`, `input_text` (`submit=true` presses search/enter), `wait`, `press_back`, `press_home`, `get_ui_tree`, and `get_screen_elements`. `get_screen_elements` returns up to 30 tappable/editable UI elements with their exact 0–1000 normalized center `[x, y]` plus text/desc/type, and every `toolResponse` also carries a top `ui_elements` list of the freshly updated screen so the model can tap exact coordinates without guessing. `tap`/`swipe` use normalized 0–1000 coordinates converted to screen pixels; `tap_text` searches text and contentDescription, invokes `ACTION_CLICK` on the clickable node, and falls back to a gesture tap at the center. Gestures are serialized with a mutex and report completion, cancellation, or timeout back to the model. **Multi-step completion**: after a tool runs, the app waits for the transition (`open_app` ~1.2 s, `tap`/`tap_text`/`swipe`/`input_text`/`press_back`/`press_home` ~0.55 s, `wait` as specified), captures one fresh screen frame and sends it to the Live API *before* the `toolResponse`, and includes `screen_updated`, `foreground_app`, `next_step_hint`, and `ui_elements` so the model keeps calling tools until the user's whole request (e.g. open app → search → select → save to favorites) is actually completed on screen.
 - **Live subtitles** — `inputTranscription` (you) and `outputTranscription` (Sky) are joined within a turn and split on `turnComplete`. A button-less obsidian translucent subtitle bubble stays hidden until speech arrives, fades in, and fades out automatically about 2.0 s after the turn completes and playback finishes (or after the last subtitle). New speech cancels the timer and shows it immediately.
 - **Edge glow + always-on cursor + bottom AI badge** — the four screen edges glow in sky-blue `#3B82F6` → cyan `#38BDF8` for the duration of a session. **Since v1.0.6 there is no full-screen overlay window**: the edge glow is four non-overlapping 14dp strip windows along the top, bottom, left and right edges, the cursor lives in a single 64dp×64dp window moved with `WindowManager.updateViewLayout`, and the subtitle bubble and bottom AI badge are `WRAP_CONTENT` popups. When the accessibility service is connected, the overlays are created with that service's `WindowManager` as trusted `TYPE_ACCESSIBILITY_OVERLAY` windows, so Android 12+'s untrusted-touch blocking (combined opacity `1 - ∏(1 - alpha)` of same-UID `TYPE_APPLICATION_OVERLAY` windows above the touch point exceeding 0.8 drops the touch) and Samsung One UI's "not optimized for the latest version of Android / screen touches may be delayed or not recognized" warning cannot occur. Every overlay window keeps `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` with window `alpha` 0.75f, so the user's touches always reach the app underneath while the AI is speaking or acting. The glow is rendered once and animated only through the hardware `View.alpha` property (breathes softly ~3.6 s while idle/listening, pulses ~1.05 s while the AI speaks or a tool/click is executing, flashes briefly on cursor moves, taps and swipes), so there is no per-frame full-screen redraw load. The cursor glides to each target in about 220 ms with easing, bounces with ripples on tap, and moves from start to end on swipes. For the whole session an obsidian capsule badge at the bottom center (above the navigation bar) shows the AI in use — `Gemini가 사용 중`, or `ChatGPT가 사용 중` when the model ID contains `gpt`/`openai`/`chatgpt`, `Claude가 사용 중` when it contains `claude`/`anthropic` — and the subtitle bubble appears above it without overlapping.
@@ -110,7 +110,7 @@ app/src/main/res/layout/notification_sky_agent.xml  커스텀 알림 레이아�
    - Use the custom notification chips to mute/unmute or stop at any time.
    - Opening the app while running shows the status dot and text plus mute/stop buttons.
 
-> Tip: since the phone speaker and microphone can hear each other, wired or Bluetooth earphones give better recognition. The app avoids call mode and prevents echo feedback with `VOICE_RECOGNITION` input and a mic gate (buffering) while the model speaks.
+> Tip: since the phone speaker and microphone can hear each other, wired or Bluetooth earphones give better recognition. The app avoids call mode and uses `VOICE_RECOGNITION` input with server-side VAD barge-in.
 
 ### Permissions
 
@@ -127,7 +127,7 @@ app/src/main/res/layout/notification_sky_agent.xml  커스텀 알림 레이아�
 
 - WebSocket: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=API_KEY`
 - Model: default `gemini-live-1` (`BidiGenerateContent`, audio-only output `responseModalities: ["AUDIO"]`, 128K context). The model ID is configurable in the app.
-- Session `setup`: system instruction (including Korean speech-recognition and coordinate rules), input/output audio transcription, `activityHandling: NO_INTERRUPTION`, automatic VAD (`prefixPaddingMs` 400 ms, `silenceDurationMs` 500 ms), and 9 function declarations.
+- Session `setup`: system instruction (including Korean speech-recognition and coordinate rules), input/output audio transcription, `activityHandling: START_OF_ACTIVITY_INTERRUPTS` (barge-in), automatic VAD (`prefixPaddingMs` 400 ms, `silenceDurationMs` 500 ms), and 9 function declarations.
 - Input: `realtimeInput.audio` (16 kHz PCM), `realtimeInput.video` (JPEG), `realtimeInput.audioStreamEnd`
 - Output: 24 kHz PCM audio in `serverContent`, `inputTranscription`/`outputTranscription`, `interrupted`, `turnComplete`, `toolCall.functionCalls`, `toolCallCancellation`
 - Tool results are returned as `toolResponse.functionResponses` with `{status, retryable, message}`.
@@ -143,8 +143,8 @@ app/src/main/java/com/skyagent/app/
   live/LiveProtocol.kt            setup/tool declaration JSON spec
   live/GeminiLiveClient.kt        OkHttp WebSocket client
   audio/AudioStreamer.kt          16 kHz mic streaming + local VAD
-  audio/AudioPlayer.kt            24 kHz playback (flush only on server interrupted)
-  audio/FullDuplexAudioRouter.kt  Mic gating, buffering and replay during model speech
+  audio/AudioPlayer.kt            24 kHz playback (flushed immediately on barge-in interrupted)
+  audio/FullDuplexAudioRouter.kt  Real-time mic pass-through router (no gating or buffering)
   capture/ScreenCapturer.kt       MediaProjection 1 FPS JPEG
   capture/ScreenMetrics.kt        Full-display / capture size and rotation math
   accessibility/SkyAccessibilityService.kt  Gestures, nodes, app launch

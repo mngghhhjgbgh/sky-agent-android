@@ -16,8 +16,9 @@ import kotlin.concurrent.thread
  *    VOICE_RECOGNITION(음성 인식용 입력, 통화 대역폭 제한 없음) → MIC 순으로 연다.
  *    통화 경로의 협대역 뭉개짐·과도한 통화용 노이즈 억제가 사라져 한국어 인식이 깨끗해진다.
  *  - AcousticEchoCanceler는 기기에서 지원하면 보조적으로 켜 보되, 없거나 실패해도
- *    FullDuplexAudioRouter가 모델 발화 중 마이크를 게이트/버퍼링하므로 에코 피드백은 막힌다.
- *  - read()가 부분만 돌려줘도 항상 640바이트(20ms) 단위로 맞춰 내보내 리플레이·VAD 타이밍을 일정하게 유지한다.
+ *    서버 자동 VAD(START_OF_ACTIVITY_INTERRUPTS)의 바지인과 스피커 에코 억제로 대화가 이어진다.
+ *  - read()가 부분만 돌려줘도 항상 640바이트(20ms) 단위로 맞춰 내보내 VAD 타이밍을 일정하게 유지한다.
+ *  - v1.0.7: 모델 발화 중에도 마이크 프레임을 게이팅·버퍼링 없이 그대로 실시간 전송한다.
  *  - 전송 포맷: 16000Hz, mono, 16-bit little-endian PCM.
  */
 class AudioStreamer(
