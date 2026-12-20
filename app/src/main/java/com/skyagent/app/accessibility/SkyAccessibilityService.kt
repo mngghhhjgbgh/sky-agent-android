@@ -53,6 +53,16 @@ class SkyAccessibilityService : AccessibilityService() {
         instance = this
         AgentState.accessibilityConnected.value = true
         Log.i(TAG, "Accessibility service connected")
+        // v1.0.6: 이제 오버레이 창을 이 서비스의 WindowManager(TYPE_ACCESSIBILITY_OVERLAY 신뢰 창)로
+        // 만들 수 있으므로, 세션 중이면 오버레이를 신뢰 창으로 다시 붙인다.
+        notifyOverlayHostChanged()
+    }
+
+    private fun notifyOverlayHostChanged() {
+        try {
+            SkyForegroundService.instance?.onOverlayHostChanged()
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -65,12 +75,15 @@ class SkyAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         AgentState.accessibilityConnected.value = false
+        // 접근성 창은 서비스 해제와 함께 시스템이 제거하므로, 일반 오버레이 창으로 다시 붙이게 알린다.
+        notifyOverlayHostChanged()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
         AgentState.accessibilityConnected.value = false
+        notifyOverlayHostChanged()
         super.onDestroy()
     }
 
@@ -781,6 +794,190 @@ class SkyAccessibilityService : AccessibilityService() {
         return null
     }
 
+    // ---------------------------------------------------------------- get_screen_elements (v1.0.6)
+
+    /**
+     * v1.0.6: 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 [maxElements] 개까지 뽑아
+     * 각 요소의 정확한 0~1000 정규화 중심 좌표(center / centerNorm [x, y])를 돌려준다.
+     *  - 1차 패스: 편집 가능(input) 또는 자체 클릭 가능(button) 노드 중 글자·설명이 있는 것
+     *  - 1차 결과가 8개 미만이면 2차 패스: 클릭 가능한 부모 안의 글자 노드나 일반 텍스트까지 포함
+     *  - 같은 중심(3px 이내)의 중복은 하나만 남긴다.
+     * 모델은 이 center [x, y]를 tap(x, y)에 그대로 넣어 눈대중 없이 정확히 누를 수 있다.
+     */
+    fun uiElementsArray(maxElements: Int = 28): JSONArray {
+        val elements = JSONArray()
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return elements
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return elements
+        val limit = maxElements.coerceIn(5, 40)
+        val counter = intArrayOf(0)
+        val centers = ArrayList<Pair<Int, Int>>()
+        for (root in roots) {
+            collectElements(root, elements, counter, limit, 0, w, h, centers, mode = 0)
+            if (elements.length() >= limit) break
+        }
+        // 조작 가능한 요소가 적으면(예: 웹뷰·게임 등) 글자 있는 요소까지 채워 넣는다.
+        if (elements.length() < minOf(8, limit)) {
+            counter[0] = 0
+            for (root in roots) {
+                collectElements(root, elements, counter, limit, 0, w, h, centers, mode = 1)
+                if (elements.length() >= limit) break
+            }
+        }
+        return elements
+    }
+
+    /** get_screen_elements 도구 응답. */
+    fun dumpUiElements(maxElements: Int = 24): JSONObject {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) {
+            return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.", retryable = true)
+        }
+        val (w, h) = screenSize()
+        val elements = uiElementsArray(maxElements)
+        if (elements.length() == 0) {
+            return errorJson("화면에서 조작 가능한 UI 요소를 찾지 못했어요. get_ui_tree로 화면을 확인해 주세요.", retryable = true)
+        }
+        val activePkg = try {
+            rootInActiveWindow?.packageName?.toString() ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val (capW, capH) = try {
+            SkyForegroundService.instance?.currentCaptureSize() ?: (w to h)
+        } catch (_: Throwable) {
+            w to h
+        }
+        val response = okJson(
+            "화면의 주요 조작 가능 UI 요소 ${elements.length()}개를 찾았어요. 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
+        )
+        response.put("package", activePkg)
+        response.put("screenWidth", w)
+        response.put("screenHeight", h)
+        response.put("captureWidth", capW)
+        response.put("captureHeight", capH)
+        response.put("coordinateSystem", "normalized_0_1000")
+        response.put("count", elements.length())
+        response.put("ui_elements", elements)
+        return response
+    }
+
+    private fun collectElements(
+        node: AccessibilityNodeInfo?,
+        out: JSONArray,
+        counter: IntArray,
+        maxElements: Int,
+        depth: Int,
+        screenW: Int,
+        screenH: Int,
+        centers: MutableList<Pair<Int, Int>>,
+        mode: Int
+    ) {
+        if (node == null || depth > 40 || out.length() >= maxElements || counter[0] >= MAX_ELEMENT_SCAN_NODES) return
+        counter[0]++
+
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Throwable) {
+            true
+        }
+        if (visible) {
+            val text = try {
+                node.text?.toString()?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val desc = try {
+                node.contentDescription?.toString()?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val editable = try {
+                node.isEditable
+            } catch (_: Throwable) {
+                false
+            }
+            val clickableSelf = try {
+                node.isClickable && node.isEnabled
+            } catch (_: Throwable) {
+                false
+            }
+            val hasLabel = text.isNotEmpty() || desc.isNotEmpty()
+            val clickableAncestor = if (clickableSelf) true else {
+                try {
+                    findClickableSelfOrAncestor(node, 3) != null
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            val interesting = when (mode) {
+                0 -> (editable || clickableSelf) && (hasLabel || editable)
+                else -> editable || clickableSelf || (clickableAncestor && hasLabel) || hasLabel
+            }
+            if (interesting && (hasLabel || editable)) {
+                val rect = Rect()
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                }
+                val onScreen = rect.width() > 0 && rect.height() > 0 &&
+                    rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
+                if (onScreen) {
+                    val cx = rect.exactCenterX().coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
+                    val cy = rect.exactCenterY().coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
+                    val px = cx.roundToInt()
+                    val py = cy.roundToInt()
+                    var dup = false
+                    for (c in centers) {
+                        if (kotlin.math.abs(c.first - px) <= 3 && kotlin.math.abs(c.second - py) <= 3) {
+                            dup = true
+                            break
+                        }
+                    }
+                    if (!dup) {
+                        centers.add(px to py)
+                        val nx = pxToNorm(cx, screenW)
+                        val ny = pxToNorm(cy, screenH)
+                        val o = JSONObject()
+                        o.put("i", out.length())
+                        if (text.isNotEmpty()) o.put("text", text.take(80))
+                        if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(80))
+                        o.put(
+                            "type",
+                            when {
+                                editable -> "input"
+                                clickableSelf || clickableAncestor -> "button"
+                                else -> "text"
+                            }
+                        )
+                        o.put("clickable", clickableSelf || clickableAncestor)
+                        if (editable) o.put("editable", true)
+                        o.put("center", JSONArray().put(nx).put(ny))
+                        o.put("centerNorm", JSONArray().put(nx).put(ny))
+                        o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+                        out.put(o)
+                    }
+                }
+            }
+        }
+
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            if (out.length() >= maxElements || counter[0] >= MAX_ELEMENT_SCAN_NODES) break
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            collectElements(child, out, counter, maxElements, depth + 1, screenW, screenH, centers, mode)
+        }
+    }
+
     // ---------------------------------------------------------------- get_ui_tree
 
     fun getUiTree(maxNodes: Int): JSONObject {
@@ -963,6 +1160,7 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val TAG = "SkyAccessibility"
         private const val MAX_SCAN_NODES = 600
         private const val MAX_MATCHES = 60
+        private const val MAX_ELEMENT_SCAN_NODES = 900
 
         // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
         const val DEFAULT_TAP_MS = 50L

@@ -130,6 +130,9 @@ class ToolExecutor(
 
             "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 60))
 
+            // v1.0.6: 누를 수 있는 버튼·입력창의 정확한 0~1000 정규화 중심 좌표 목록
+            "get_screen_elements" -> service.dumpUiElements(args.optInt("max_elements", 24))
+
             else -> error("알 수 없는 도구예요: $name", retryable = false)
         }
     }
@@ -178,6 +181,17 @@ class ToolExecutor(
                 response.put("foreground_package", fg.first)
                 response.put("foreground_app", fg.second)
             }
+            // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소(상위 14개)를 toolResponse에 함께 넣어
+            // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
+            if (name != "get_screen_elements" && name != "get_ui_tree") {
+                try {
+                    val elements = SkyAccessibilityService.instance?.uiElementsArray(14)
+                    if (elements != null && elements.length() > 0) {
+                        response.put("ui_elements", elements)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
         } catch (_: Throwable) {
         }
         return response
@@ -194,7 +208,7 @@ class ToolExecutor(
         .put("message", message)
         .put(
             "hint",
-            if (retryable) "get_ui_tree로 화면의 텍스트와 centerNorm(0~1000 정규화 좌표)을 확인한 뒤 tap_text 또는 tap(x, y)으로 다시 시도하세요."
+            if (retryable) "get_screen_elements로 현재 화면의 버튼·입력창 center [x,y](0~1000 정규화 좌표)를 받아 tap_text 또는 tap(x, y)으로 다시 시도하세요."
             else "화면 상태를 확인한 뒤 다시 시도하세요."
         )
         .put(

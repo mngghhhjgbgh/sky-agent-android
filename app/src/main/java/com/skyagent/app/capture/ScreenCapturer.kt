@@ -357,8 +357,16 @@ class ScreenCapturer(
     companion object {
         private const val TAG = "SkyScreenCapture"
         const val FRAME_INTERVAL_MS = 1000L
-        const val DEFAULT_MAX_SHORT_SIDE = 720
-        const val DEFAULT_JPEG_QUALITY = 60
+
+        /**
+         * v1.0.6: 작은 버튼·검색창 좌표가 뭉개지지 않도록 캡처 선명도를 올렸다.
+         *  - 짧은 변을 최대 1080px 까지 유지(예: 1080×2400 기기는 원본 그대로, 1440×3120 기기는 1080×2340)
+         *  - JPEG 품질 75 → 긴 변은 항상 1024px 이상이고, 화면 비율은 정확히 유지된다.
+         *  - JPEG 압축·리사이즈는 전부 HandlerThread("SkyScreenCapture") 위에서 돌아 메인 스레드를 막지 않는다.
+         *  - VirtualDisplay·ImageReader·Bitmap 크기와 ScreenMetrics.displaySize(기기 전체 화면)는 1:1 로 같다.
+         */
+        const val DEFAULT_MAX_SHORT_SIDE = 1080
+        const val DEFAULT_JPEG_QUALITY = 75
 
         /**
          * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서

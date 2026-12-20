@@ -46,6 +46,9 @@ import org.json.JSONObject
  *  - v1.0.3 오버레이: 상시 플로팅 헤더 바는 제거하고 화면 가장자리 엣지 글로우 + 발화 중에만 뜨는 자막 버블 + 상시 커서만 표시
  *  - v1.0.5: 모든 오버레이 창 alpha 0.75f + FLAG_NOT_TOUCHABLE 로 AI 사용 중에도 사용자 터치 항상 통과,
  *    화면 하단 중앙에 현재 사용 중인 AI 배지(Gemini/ChatGPT/Claude가 사용 중) 상시 표시
+ *  - v1.0.6: 전체 화면 오버레이 창 제거(테두리 14dp 스트립 4개 + 64dp 커서 창 + 소형 자막/배지) +
+ *    접근성 서비스 연결 시 TYPE_ACCESSIBILITY_OVERLAY 신뢰 창 사용 → 합산 불투명도 0.8 초과로 인한
+ *    터치 먹통·삼성 "최적화되어 있지 않습니다" 경고 원천 차단, 엣지 글로우는 View.alpha 하드웨어 애니메이션만 사용
  *  - 음소거/중지 제어: 커스텀 RemoteViews 포그라운드 알림의 칩 버튼과 메인 앱 화면에서 제공
  */
 class SkyForegroundService : Service() {
@@ -584,6 +587,18 @@ class SkyForegroundService : Service() {
      */
     fun setOverlayTouchThrough(enabled: Boolean) {
         overlay.setTouchThrough(enabled)
+    }
+
+    /**
+     * v1.0.6: 접근성 서비스 연결/해제로 오버레이 호스트가 바뀌면(신뢰 창 TYPE_ACCESSIBILITY_OVERLAY ↔
+     * 일반 오버레이 창 TYPE_APPLICATION_OVERLAY) 오버레이 창들을 새 호스트로 다시 붙인다.
+     */
+    fun onOverlayHostChanged() {
+        try {
+            overlay.onHostChanged()
+        } catch (t: Throwable) {
+            Log.w(TAG, "overlay host change failed", t)
+        }
     }
 
     /**

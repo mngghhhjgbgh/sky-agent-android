@@ -126,13 +126,14 @@ object LiveProtocol {
         - wait(duration_ms): 화면 로딩·전환을 기다린 뒤 최신 화면을 다시 받는다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
         - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·center·centerNorm)와 현재 화면 크기(screenWidth/screenHeight, captureWidth/captureHeight)를 JSON으로 읽는다.
+        - get_screen_elements(max_elements): 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 정확한 0~1000 정규화 중심 좌표 center [x, y]와 text/desc/type(button·input·text)을 돌려준다. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하라.
 
         [다단계 작업 완수 원칙]
         - 사용자의 요청이 여러 단계(예: 앱 열기 → 검색 → 선택 → 즐겨찾기/전송/설정 등)로 이루어져 있으면, 첫 단계(`open_app` 등)만 하고 절대 말을 끝내거나 멈추지 마라.
-        - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_ui_tree`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
+        - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_screen_elements`, `get_ui_tree`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
         - 중간에 '열었습니다'라고 보고하며 멈추지 말고, 최종 완료 후에만 짧게 완료를 알려라.
         - 예: "네이버지도 들어가서 주변 카페 찾고 즐겨찾기 등록해줘" → open_app("네이버지도") → (바뀐 지도 화면 확인) → 검색창 tap_text/tap → input_text("주변 카페", submit=true) → (검색 결과 확인) → 카페 tap_text/tap → (가게 상세 화면 확인) → 즐겨찾기(별) 버튼 tap_text/tap → 화면에서 저장됨 확인 후 완료 보고.
-        - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고 다음 도구를 판단하라.
+        - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`와 함께 새 화면의 조작 가능 UI 요소 목록 `ui_elements`(각 요소의 text/desc/type과 0~1000 정규화 center [x, y])가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고, 다음에 누를 대상이 `ui_elements`에 있으면 그 center [x, y]를 그대로 tap(x, y)에 넣어 눈대중 없이 정확히 누르고 다음 도구를 판단하라.
         - 도구 결과가 성공(status=ok)이어도 사용자의 목표가 아직 화면에 완료되지 않았으면 계속 도구를 호출하라. 화면이 로딩 중이거나 전환이 늦으면 wait(duration_ms)나 get_ui_tree로 상태를 확인한 뒤 이어서 진행하라.
 
         [좌표 규칙 — 반드시 지켜라]
@@ -144,9 +145,10 @@ object LiveProtocol {
         - 절대 이미지 픽셀 수(${captureWidth}, ${captureHeight})나 실제 기기 픽셀(${screenWidth}, ${screenHeight})을 x, y에 넣지 마라.
         - UI 요소를 누를 때는 좌표를 눈대중하지 말고 이 순서를 지켜라:
           1) 화면에 글자가 보이면 tap_text(text)를 먼저 쓴다.
-          2) 아니면 get_ui_tree로 노드를 읽어, 그 노드의 centerNorm [x, y]을 그대로 tap(x, y)에 넣는다. (centerNorm은 이미 0~1000 정규화 좌표)
-          3) 좌표를 직접 계산해야 할 때만 위 비율 계산을 쓰고, tap/swipe 결과에 돌아오는 normalizedX/Y·x/y·screenWidth/screenHeight로 맞는지 확인한다.
-        - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다.
+          2) 아니면 get_screen_elements로 현재 화면의 버튼·입력창 목록(center [x, y], 0~1000 정규화)을 받아, text/desc/type이 맞는 요소의 center [x, y]를 그대로 tap(x, y)에 넣는다. 직전 도구 결과에 들어 있는 `ui_elements`도 같은 좌표라 바로 쓸 수 있다.
+          3) 그래도 대상이 없으면 get_ui_tree로 노드를 읽어, 그 노드의 centerNorm [x, y]을 그대로 tap(x, y)에 넣는다. (centerNorm은 이미 0~1000 정규화 좌표)
+          4) 좌표를 직접 계산해야 할 때만 위 비율 계산을 쓰고, tap/swipe 결과에 돌아오는 normalizedX/Y·x/y·screenWidth/screenHeight로 맞는지 확인한다.
+        - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다. get_screen_elements의 center / centerNorm도 같은 기준이다.
 
         [오버레이]
         - 화면 가장자리에 은은하게 빛나는 엣지 글로우, 화면 아래쪽의 자막 버블과 하단 AI 배지('Gemini가 사용 중' / 'ChatGPT가 사용 중' / 'Claude가 사용 중'), 화면의 마우스 커서는 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
@@ -283,6 +285,15 @@ object LiveProtocol {
                 description = "현재 화면의 UI 노드(텍스트, 설명, 버튼 여부, bounds, center, centerNorm)를 JSON으로 읽어요. 각 노드의 centerNorm [x, y]은 0~1000 정규화 좌표이며 tap(x, y)에 그대로 넣을 수 있어요. 결과의 screenWidth/screenHeight는 현재 기기 화면 크기, captureWidth/captureHeight는 현재 캡처 이미지 크기, coordinateSystem은 normalized_0_1000입니다.",
                 properties = JSONObject()
                     .put("max_nodes", int("최대 노드 수. 기본 60"))
+            )
+        )
+
+        list.put(
+            func(
+                name = "get_screen_elements",
+                description = "현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 text·desc·type(button/input/text)·clickable·editable과 0~1000 정규화 중심 좌표 center [x, y]를 돌려줘요. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하세요. 결과 ui_elements[i].center [x, y]를 tap의 x, y에 그대로 넣으면 됩니다.",
+                properties = JSONObject()
+                    .put("max_elements", int("가져올 최대 요소 수(5~40, 기본 24)"))
             )
         )
 
