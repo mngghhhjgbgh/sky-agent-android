@@ -295,6 +295,11 @@ class OverlayController(
 
     // ---------------------------------------------------------------- 탭/스와이프 커서 이펙트
 
+    /**
+     * 커서 오버레이(상시 표시)를 추가한다.
+     * FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS 이므로
+     * 화면에는 계속 떠 있지만 터치는 가로채지 않는다.
+     */
     private fun addCursorOverlayLocked() {
         if (cursorView != null) return
         try {
@@ -332,17 +337,32 @@ class OverlayController(
         }
     }
 
-    /** tap/tap_text가 실행된 화면 픽셀 좌표 (x, y)에 커서+리플 이펙트를 표시한다. */
-    fun playTap(x: Float, y: Float) {
+    /**
+     * 커서를 화면 픽셀 (x, y)까지 durationMs 동안 부드럽게 이동시킨다.
+     * 도착하면 onArrived가 메인 스레드에서 호출된다. (오버레이가 없으면 즉시 호출)
+     */
+    fun moveCursorTo(x: Float, y: Float, durationMs: Long = 220L, onArrived: () -> Unit = {}) {
         mainHandler.post {
-            cursorView?.playTap(x, y)
+            val cv = cursorView
+            if (cv == null) {
+                onArrived()
+            } else {
+                cv.moveTo(x, y, durationMs, onArrived)
+            }
         }
     }
 
-    /** swipe가 실행된 화면 픽셀 좌표 (x1,y1)→(x2,y2)에 이동하는 커서 이펙트를 표시한다. */
+    /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. (커서는 그 자리에 계속 남는다) */
+    fun playTapPulse(x: Float, y: Float) {
+        mainHandler.post {
+            cursorView?.pulseTap(x, y)
+        }
+    }
+
+    /** swipe가 실행된 화면 픽셀 좌표 (x1,y1)→(x2,y2)에 드래그하는 커서 궤적을 표시한다. */
     fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
         mainHandler.post {
-            cursorView?.playSwipe(x1, y1, x2, y2, durationMs)
+            cursorView?.startSwipe(x1, y1, x2, y2, durationMs)
         }
     }
 

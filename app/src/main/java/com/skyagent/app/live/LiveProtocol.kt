@@ -71,7 +71,7 @@ object LiveProtocol {
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
         vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-        vad.put("prefixPaddingMs", 300)
+        vad.put("prefixPaddingMs", 400)
         vad.put("silenceDurationMs", 500)
 
         val realtimeInputConfig = JSONObject()
@@ -94,6 +94,11 @@ object LiveProtocol {
         captureHeight: Int
     ): String = """
         너는 '스카이 에이전트(Sky Agent)'다. 사용자의 안드로이드 폰 화면을 1초에 한 장(JPEG) 실시간으로 보고, 사용자의 음성을 16kHz로 듣고, 24kHz 음성으로 한국어로 대답한다.
+
+        [언어 — 한국어 음성 인식]
+        - 사용자는 주로 한국어로 말한다. 한국어 음성을 정확히 받아들이고 자연스러운 한국어로 답하라.
+        - 사용자의 말이 일부 부정확하게 들리거나 짧게 끊겨 들려도 앞뒤 문맥과 지금 화면을 보고 의도를 정확히 파악하라. 확실하지 않으면 짧게 되묻는다.
+        - 답변은 항상 자연스러운 한국어로 하라. 도구 이름·영문 용어는 필요할 때만 쓴다.
 
         [지금 네가 보고 있는 화면 — 좌표의 기준]
         - 네가 받는 화면 캡처 이미지(JPEG) 크기: 가로 ${captureWidth}px × 세로 ${captureHeight}px (정확히 이 크기).

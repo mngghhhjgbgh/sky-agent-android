@@ -3,6 +3,21 @@
 Gemini Live API(BidiGenerateContent WebSocket) 기반의 실시간 화면 공유 · 양방향 음성 · 안드로이드 제어 어시스턴트 앱.
 Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew assembleDebug`로 APK를 빌드합니다.
 
+> English documentation is available in the [English](#english) section below.
+
+## v1.0.2 (versionCode 4)
+
+- **통화 모드 완전 제거 (“전화 중” 표시 없음)**: `AudioManager.MODE_IN_COMMUNICATION`, `setCommunicationDevice`, `isSpeakerphoneOn`, `USAGE_VOICE_COMMUNICATION`, `MODIFY_AUDIO_SETTINGS` 권한을 모두 제거했다. `AudioManager`는 건드리지 않고(MODE_NORMAL 유지), `AudioTrack`은 `USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`로 재생해 시스템이 전화 통화 중으로 표시하지 않고 통화 대역폭 제한도 없다.
+- **한국어 음성 인식 개선**:
+  - `AudioRecord`를 `MediaRecorder.AudioSource.VOICE_RECOGNITION`(실패 시 `MIC`)으로 열어 통화 대역폭(협대역) 제한 없이 16kHz 모노 16-bit little-endian PCM을 받는다.
+  - `FullDuplexAudioRouter`: 평상시에는 지연 없는 direct pass-through. 모델 발화 중 버퍼링한 사용자 발화는 `turnComplete` + 재생 종료 후 **앞 200ms 무음 → 발화(20ms/프레임 실시간 페이싱) → 뒤 400ms 무음**(발화가 이미 끝난 경우)으로 내보내 서버 VAD가 문장 경계를 깔끔하게 잡는다. 프리롤 500ms, VAD 임계값 보수적 조정, 발화가 1.5초 이상 멈춰 `capturing`이 닫혀도 utterance를 게이트 해제까지 보존해 입력 유실을 막았다.
+  - `LiveProtocol` 시스템 프롬프트에 “사용자는 주로 한국어로 말한다. 한국어 음성을 정확히 받아들이고 자연스러운 한국어로 답하라”를 명시하고 VAD `prefixPaddingMs`를 400ms로 늘렸다.
+- **상시 표시 마우스 커서 + 모션**:
+  - 세션이 시작되면 터치 불가 커서 오버레이(`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`)가 화면 중앙 부근에 계속 떠 있으며, 평상시에는 은은하게 숨 쉬는(브리딩) 대기 모션을 한다.
+  - `tap`/`tap_text`: 현재 위치에서 목표 지점까지 약 **220ms** `FastOutSlowIn`(`PathInterpolator(0.4, 0, 0.2, 1)`) 이징으로 미끄러져 이동한 뒤 실제 클릭이 실행되고, 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플 2겹이 퍼진다. 커서는 그 자리에서 사라지지 않고 계속 떠 있다.
+  - `swipe`: 현재 위치 → 시작점 이동(150ms) → 시작점 터치 다운 이펙트 → 실제 스와이프 시간에 맞춰 커서가 드래그(궤적 선 + 꼬리 점) → 끝점에서 놓기 리플 + 바운스.
+  - 세션 종료(`⏹`) 시 커서 오버레이까지 깔끔히 제거.
+
 ## v1.0.1 재빌드 (versionCode 3)
 
 - **업데이트 설치 불가 수정**: 저장소에 고정 디버그 키스토어 `app/skyagent-debug.p12`(별칭 `skyagent`, 비밀번호 `android`, PKCS12)를 포함하고 `app/build.gradle.kts`의 debug `signingConfigs`가 이 파일을 쓰도록 고정했다. 이제 모든 CI 빌드가 같은 서명 키로 서명되어 기존 설치본 위에 덮어쓰기 업데이트(adb install -r / 패키지 설치)가 가능하다.
@@ -27,11 +42,11 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
 | 기능 | 구현 위치 | 설명 |
 | --- | --- | --- |
 | 설정/보안 | `settings/SecureSettings.kt` | 앱 안에서 Gemini API 키·모델 ID 입력, `EncryptedSharedPreferences`(AES-256)로 저장. 기본 모델 `gemini-live-1` |
-| 실시간 음성 (비중단 대화) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt` | `AudioRecord` 16kHz MONO PCM 16-bit 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` 24kHz PCM 재생. `VOICE_COMMUNICATION` 입력 소스 + `AcousticEchoCanceler` 사용, 모델 발화 중에도 마이크는 계속 열려 있음. `activityHandling: NO_INTERRUPTION`으로 모델 말을 끊지 않고 사용자 말을 다음 턴에 이어받음(서버 `interrupted:true`일 때만 재생 비움) |
+| 실시간 음성 (비중단 대화) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt`, `audio/FullDuplexAudioRouter.kt` | `AudioRecord` `VOICE_RECOGNITION` 16kHz MONO PCM 16-bit LE 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` `USAGE_MEDIA` 24kHz PCM 재생(통화 모드 없음). 모델 발화 중 마이크 입력은 로컬 버퍼링 후 무음 패딩·실시간 페이싱으로 리플레이. `activityHandling: NO_INTERRUPTION`으로 모델 말을 끊지 않고 사용자 말을 다음 턴에 이어받음(서버 `interrupted:true`일 때만 재생 비움) |
 | 실시간 자막 | `AgentState.kt`, `OverlayController.kt`, `MainActivity.kt` | `inputTranscription`(내 말) · `outputTranscription`(AI 답변)을 같은 턴은 이어 붙이고 `turnComplete`마다 새 턴으로 구분. 플로팅 오버레이(하단 자막 박스, 직전 턴 + 현재 턴)와 메인 앱 대화 목록에 실시간 표시 |
 | 실시간 화면 공유 | `capture/ScreenCapturer.kt` | `MediaProjection` + Foreground Service로 1 FPS, 가로 최대 720px JPEG(q60) → `realtimeInput.video` |
 | 안드로이드 제어 + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행. `tap`/`swipe` 좌표는 **0~1000 정규화 좌표**로 통일하고 실제 화면 해상도로 변환·clamp. `tap_text`는 text+contentDescription 검색 → `visibleToUser` 확인 → clickable 노드/부모 `ACTION_CLICK` → 실패 시 중심 좌표 60ms 탭 제스처 폴백. `GestureResultCallback` 완료/취소/타임아웃을 정확히 반환하고 제스처를 Mutex로 직렬화. 오버레이는 제스처 중 `FLAG_NOT_TOUCHABLE`로 터치 통과 |
-| 플로팅 오버레이 | `overlay/OverlayController.kt` | `SYSTEM_ALERT_WINDOW` 오버레이(초기 위치 화면 아래쪽 안전 구역, 드래그 가능)로 다른 앱 위에서 상태·실시간 자막 표시, 자막 접기(자막▾), 마이크 음소거(🎤/🔇), 즉시 중지(⏹) |
+| 플로팅 오버레이 · 상시 커서 | `overlay/OverlayController.kt`, `overlay/ClickCursorView.kt` | `SYSTEM_ALERT_WINDOW` 오버레이(초기 위치 화면 아래쪽 안전 구역, 드래그 가능)로 다른 앱 위에서 상태·실시간 자막 표시, 자막 접기(자막▾), 마이크 음소거(🎤/🔇), 즉시 중지(⏹). 화면 중앙에 상시 브리딩 커서가 떠 있고 `tap`/`tap_text` 시 220ms 이징 이동 → 클릭 바운스+리플, `swipe` 시 시작점→끝점 드래그 궤적을 표시 |
 | 권한 온보딩 UI | `MainActivity.kt` (Compose) | API 키 저장 → 마이크 → 오버레이 → 접근성 서비스 → 화면 공유(시작 버튼에서 동의)를 한 화면에서 순서대로 켜고 시작 |
 
 ## 사용법 (권한 허용 순서)
@@ -45,7 +60,7 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
    - 상단 플로팅 바: 상태 점, 🎤 음소거 토글, ⏹ 즉시 중지.
    - 실행 중 다시 앱에 들어오면 `중지` / `음소거` 버튼과 최근 대화·도구 로그를 볼 수 있습니다.
 
-> 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 `VOICE_COMMUNICATION` 입력 소스와 `AcousticEchoCanceler`로 에코를 줄입니다.
+> 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 통화 모드를 쓰지 않고 `VOICE_RECOGNITION` 입력과 모델 발화 중 마이크 게이트(버퍼링)로 에코 피드백을 막습니다.
 
 ## Gemini Live API 규격 (2026-12 기준, 공식 문서 + Gemini 에이전트 교차 확인)
 
@@ -112,3 +127,59 @@ app/src/main/java/com/skyagent/app/
 
 로컬: JDK 17 + Android SDK(compileSdk 34) 환경에서 `./gradlew assembleDebug`
 CI: `.github/workflows/build-apk.yml` — push 시 JDK 17, Gradle Wrapper(8.7), AGP 8.5.2, Kotlin 2.0.20으로 빌드하고 `SkyAgent-debug-apk` 아티팩트로 `SkyAgent-debug.apk`를 업로드합니다.
+
+---
+
+## English
+
+**Sky Agent (Android)** is a real-time screen-sharing, two-way voice assistant that can control your Android phone. It is built with Kotlin + Jetpack Compose on top of the Gemini Live API (`BidiGenerateContent` WebSocket). Capture, voice, and control run entirely on-device: Gemini receives 1 FPS JPEG screen frames and 16 kHz PCM microphone audio, and replies with 24 kHz PCM speech plus function calls (`open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree`) that are executed through an Android `AccessibilityService`.
+
+### Overview
+
+- **Real-time screen sharing** — `MediaProjection` + foreground service captures the full display at 1 FPS as JPEG (short side 720 px, quality 60), handles rotation/resize, and sends it as `realtimeInput.video`.
+- **Full-duplex voice** — microphone audio is read as 16 kHz mono 16-bit little-endian PCM in 20 ms frames. While the model is speaking, the mic is gated and the user's utterance is buffered locally, then replayed with silence padding after the model turn completes, so the user is never cut off and never lost.
+- **Live subtitles** — `inputTranscription` / `outputTranscription` are shown in a floating overlay and in the main app's conversation list.
+- **Phone control** — normalized 0–1000 coordinates are converted to screen pixels; `tap_text` searches text/contentDescription and falls back to a gesture tap. Gestures are serialized with a mutex and report success/failure back to the model.
+- **Floating overlay + always-on cursor** — status pill, live subtitles, mute and stop buttons, plus a persistent mouse cursor that glides to each target (220 ms ease), bounces with ripples on click, and drags along swipes with a trail.
+- **No call-mode audio** — the app never switches `AudioManager` to `MODE_IN_COMMUNICATION` and plays speech with `USAGE_MEDIA`, so the system does not show a "phone call in progress" state.
+
+### Features
+
+| Feature | Location | Notes |
+| --- | --- | --- |
+| Settings & secure storage | `settings/SecureSettings.kt` | Gemini API key and model ID stored with `EncryptedSharedPreferences` (AES-256). Default model `gemini-live-1` |
+| Real-time voice | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt`, `audio/FullDuplexAudioRouter.kt` | `AudioRecord` (`VOICE_RECOGNITION`) 16 kHz mono 16-bit LE → `realtimeInput.audio`; `AudioTrack` (`USAGE_MEDIA`) 24 kHz playback. Buffered mic replay with silence padding during model speech; `activityHandling: NO_INTERRUPTION` |
+| Live subtitles | `AgentState.kt`, `OverlayController.kt`, `MainActivity.kt` | User and model transcripts per turn in the floating overlay and main screen |
+| Screen sharing | `capture/ScreenCapturer.kt` | `MediaProjection` 1 FPS JPEG, full-display capture, rotation-aware resize |
+| Phone control + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` via `AccessibilityService`; 0–1000 normalized coordinates |
+| Floating overlay & cursor | `overlay/OverlayController.kt`, `overlay/ClickCursorView.kt` | Status pill, subtitles, mute/stop chips, draggable; persistent cursor overlay with easing, bounce, ripples and swipe trails |
+| Onboarding UI | `MainActivity.kt` (Compose) | Guided setup for API key → mic → overlay → accessibility → screen sharing |
+
+### Permissions & Setup
+
+Required permissions / services:
+
+- `INTERNET` — Gemini Live API WebSocket connection.
+- `RECORD_AUDIO` — microphone input (asked at runtime together with notifications).
+- `POST_NOTIFICATIONS` — foreground service notification.
+- `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_MICROPHONE` — capture and microphone while running.
+- `SYSTEM_ALERT_WINDOW` — floating overlay (status, subtitles, cursor). Granted from the overlay settings screen.
+- `QUERY_ALL_PACKAGES` — find installed apps for `open_app`.
+- **Accessibility service** — enable `Sky Agent 화면 제어` in Settings → Accessibility to perform taps and gestures.
+- **Screen sharing** — approve the system MediaProjection dialog when pressing Start.
+
+Setup steps:
+
+1. Launch the app, enter your **Gemini API key** and **model ID** (default `gemini-live-1`), and tap **Save**.
+2. Tap **Allow** for microphone and notifications.
+3. Enable **Display over other apps** (overlay).
+4. Open **Accessibility settings** and enable the Sky Agent control service.
+5. Tap **▶ Start (allow screen sharing)** and confirm the system dialog.
+6. Switch to any app and speak; the agent sees the screen, calls tools, and controls the phone for you.
+
+### Build
+
+- Local: JDK 17 + Android SDK (compileSdk 34) → `./gradlew assembleDebug`.
+- CI: `.github/workflows/build-apk.yml` builds on push with JDK 17, Gradle Wrapper 8.7, AGP 8.5.2, Kotlin 2.0.20 and uploads the `SkyAgent-debug-apk` artifact.
+- Debug builds are signed with the fixed debug keystore `app/skyagent-debug.p12` (alias `skyagent`, password `android`) so updates install over the previous version.
+- Release APKs are published on the GitHub Releases page: `SkyAgent-v<version>-debug.apk`.

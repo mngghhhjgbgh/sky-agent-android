@@ -99,6 +99,25 @@ class SkyAccessibilityService : AccessibilityService() {
 
     fun performHome(): Boolean = performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
 
+    // ---------------------------------------------------------------- 커서 이동 대기
+
+    /**
+     * 화면의 상시 커서를 목표 픽셀 (x, y)까지 durationMs 동안 부드럽게 미끄러뜨리고,
+     * 도착할 때까지 기다린다. (오버레이/서비스가 없으면 즉시 반환)
+     */
+    private suspend fun awaitCursorAt(x: Float, y: Float, durationMs: Long) {
+        val svc = SkyForegroundService.instance ?: return
+        withTimeoutOrNull(durationMs + 600L) {
+            withContext(Dispatchers.Main.immediate) {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    svc.moveCursorTo(x, y, durationMs) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 제스처 (정규화 좌표)
 
     data class GestureOutcome(val ok: Boolean, val reason: String)
@@ -116,7 +135,11 @@ class SkyAccessibilityService : AccessibilityService() {
         val y = normToPx(cy, h)
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        SkyForegroundService.instance?.showTapEffect(x.toFloat(), y.toFloat())
+        // 1) 커서가 현재 위치에서 목표 지점까지 미끄러져 이동(≈220ms)한 뒤
+        awaitCursorAt(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
+        // 2) 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플 (커서는 그 자리에 남는다)
+        SkyForegroundService.instance?.showTapPulse(x.toFloat(), y.toFloat())
+        // 3) 실제 탭 제스처
         val outcome = dispatchPath(path, duration)
         if (!outcome.ok) {
             return errorJson(
@@ -169,6 +192,9 @@ class SkyAccessibilityService : AccessibilityService() {
             moveTo(sx.toFloat(), sy.toFloat())
             lineTo(ex.toFloat(), ey.toFloat())
         }
+        // 1) 커서를 스와이프 시작점까지 이동(≈150ms)
+        awaitCursorAt(sx.toFloat(), sy.toFloat(), CURSOR_SWIPE_PREP_MS)
+        // 2) 시작점 터치 다운 → 끝점까지 실제 스와이프 시간에 맞춰 커서가 드래그(궤적 표시)
         SkyForegroundService.instance?.showSwipeEffect(
             sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat(), duration
         )
@@ -348,8 +374,9 @@ class SkyAccessibilityService : AccessibilityService() {
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
 
-        // 화면에 실제로 누르는 위치를 포인터 + 리플로 보여 준다.
-        SkyForegroundService.instance?.showTapEffect(centerX, centerY)
+        // 커서가 목표 지점까지 미끄러져 이동한 뒤, 실제로 누르는 위치에서 바운스 + 리플을 보여 준다.
+        awaitCursorAt(centerX, centerY, CURSOR_TAP_MOVE_MS)
+        SkyForegroundService.instance?.showTapPulse(centerX, centerY)
 
         // 1) ACTION_CLICK: target 또는 클릭 가능한 부모를 타고 올라가 시도
         var method = ""
@@ -798,6 +825,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_MATCHES = 60
 
         const val DEFAULT_TAP_MS = 60L
+        private const val CURSOR_TAP_MOVE_MS = 220L
+        private const val CURSOR_SWIPE_PREP_MS = 150L
         private const val MIN_STROKE_MS = 20L
         private const val MAX_TAP_MS = 250L
         private const val MAX_SWIPE_MS = 4000L

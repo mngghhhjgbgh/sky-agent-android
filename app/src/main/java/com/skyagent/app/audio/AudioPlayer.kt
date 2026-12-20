@@ -11,10 +11,10 @@ import java.util.concurrent.TimeUnit
  * Gemini Live가 보내는 24kHz 16-bit mono PCM을 실시간으로 재생한다.
  * flush()는 서버 interrupted:true 또는 세션 종료 시에만 호출되며, 대기 큐와 AudioTrack 버퍼를 비운다.
  *
- * v1.0.1(재빌드):
- *  - AudioAttributes를 USAGE_VOICE_COMMUNICATION/CONTENT_TYPE_SPEECH로 맞춘다.
- *    (서비스의 AudioManager.MODE_IN_COMMUNICATION·VOICE_COMMUNICATION 마이크와 같은 통신 오디오 경로를 써서
- *     하드웨어 AEC가 스피커 출력을 정확한 기준 신호로 제거하고, 재생 중에도 마이크가 살아 있게 한다.)
+ * v1.0.2:
+ *  - AudioAttributes를 USAGE_MEDIA / CONTENT_TYPE_SPEECH로 재생한다.
+ *    통화 오디오(USAGE_VOICE_COMMUNICATION)나 AudioManager.MODE_IN_COMMUNICATION을 전혀 쓰지 않으므로
+ *    시스템이 '전화 통화 중'으로 표시하지 않고, 통화 대역폭(협대역) 제한도 없다.
  *  - isActive(): 재생 중이거나 재생 대기 큐가 남아 있는지 알려준다. (모델 발화 중 마이크 버퍼링 해제 판단용)
  */
 class AudioPlayer {
@@ -50,7 +50,7 @@ class AudioPlayer {
             AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                         .build()
                 )

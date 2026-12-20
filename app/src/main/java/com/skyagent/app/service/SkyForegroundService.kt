@@ -6,8 +6,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.media.AudioDeviceInfo
-import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -36,12 +34,12 @@ import org.json.JSONObject
 /**
  * 세션 전체를 소유하는 포그라운드 서비스.
  *  - MediaProjection 화면 캡처(1 FPS JPEG, 회전 시 VirtualDisplay/ImageReader 재조정)
- *  - AudioRecord 16kHz PCM 송신 / AudioTrack 24kHz PCM 재생 (통신 오디오 모드 + 하드웨어 AEC)
+ *  - AudioRecord 16kHz PCM 송신 / AudioTrack 24kHz PCM 재생 (일반 미디어 오디오 경로 — 통화 모드를 쓰지 않음)
  *  - FullDuplexAudioRouter: 모델이 말하는 동안의 사용자 발화는 로컬에 버퍼링했다가
  *    turnComplete + 재생 종료 직후 새 턴 입력으로 이어서 전송 (모델 말은 끊지 않음, NO_INTERRUPTION)
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
- *  - 플로팅 오버레이 상태/음소거/중지
+ *  - 플로팅 오버레이 상태/음소거/중지 + 화면에 상시 뜨는 마우스 커서
  */
 class SkyForegroundService : Service() {
 
@@ -55,10 +53,6 @@ class SkyForegroundService : Service() {
     private var screenCapturer: ScreenCapturer? = null
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
-
-    private var audioManager: AudioManager? = null
-    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
-    private var communicationDeviceSelected: Boolean = false
 
     private var apiKey: String = ""
     private var modelId: String = ""
@@ -228,11 +222,10 @@ class SkyForegroundService : Service() {
         setupMessage = LiveProtocol.buildSetupMessage(modelId, sw, sh, capW, capH)
         Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
 
-        // 3) 음성 통신 오디오 모드 + 출력(24kHz PCM)
-        //    v1.0.1(재빌드): MODE_IN_COMMUNICATION + 통신 장치(스피커/헤드셋) 라우팅을 맞춰
-        //    VOICE_COMMUNICATION 마이크와 USAGE_VOICE_COMMUNICATION 재생을 같은 통신 경로로 묶는다.
-        //    → 갤럭시 등에서 모델 음성 재생 중에도 하드웨어 AEC가 동작하고 마이크가 뮤트되지 않는다.
-        enterCommunicationAudio()
+        // 3) 오디오 출력(24kHz PCM)
+        //    v1.0.2: AudioManager의 통화 모드(MODE_IN_COMMUNICATION·setCommunicationDevice·isSpeakerphoneOn 등)를
+        //    전혀 건드리지 않는다(MODE_NORMAL 유지). AudioPlayer는 USAGE_MEDIA/CONTENT_TYPE_SPEECH로 재생해
+        //    시스템이 '전화 통화 중'으로 표시하지 않고 통화 대역폭(협대역) 제한도 없다.
         val player = AudioPlayer()
         audioPlayer = player
         if (!player.start()) {
@@ -475,9 +468,17 @@ class SkyForegroundService : Service() {
         overlay.setTouchThrough(enabled)
     }
 
-    /** tap/tap_text 실행 위치에 마우스 포인터 + 리플 이펙트를 표시한다. */
-    fun showTapEffect(x: Float, y: Float) {
-        overlay.playTap(x, y)
+    /**
+     * 커서를 화면 픽셀 (x, y)까지 durationMs 동안 부드럽게 이동시킨다. 도착하면 onArrived 호출.
+     * SkyAccessibilityService가 커서 이동 완료 후 실제 제스처를 보내는 데 쓴다.
+     */
+    fun moveCursorTo(x: Float, y: Float, durationMs: Long, onArrived: () -> Unit) {
+        overlay.moveCursorTo(x, y, durationMs, onArrived)
+    }
+
+    /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. */
+    fun showTapPulse(x: Float, y: Float) {
+        overlay.playTapPulse(x, y)
     }
 
     /** swipe 실행 경로에 이동하는 포인터 + 리플 이펙트를 표시한다. */
@@ -549,8 +550,6 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
 
-        exitCommunicationAudio()
-
         overlay.updateTranscript(emptyList())
         overlay.hide()
         AgentState.running.value = false
@@ -564,76 +563,6 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         stopSelf()
-    }
-
-    // ---------------------------------------------------------------- 통신 오디오 모드
-
-    private fun enterCommunicationAudio() {
-        try {
-            val am = getSystemService(AudioManager::class.java) ?: return
-            audioManager = am
-            previousAudioMode = am.mode
-            try {
-                am.mode = AudioManager.MODE_IN_COMMUNICATION
-            } catch (t: Throwable) {
-                Log.w(TAG, "set MODE_IN_COMMUNICATION failed", t)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                try {
-                    val devices = am.availableCommunicationDevices
-                    val preferred = devices.firstOrNull {
-                        it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
-                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
-                    } ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                    if (preferred != null) {
-                        communicationDeviceSelected = am.setCommunicationDevice(preferred)
-                        Log.i(TAG, "Communication device type=${preferred.type} selected=$communicationDeviceSelected")
-                    } else {
-                        setSpeakerphoneLegacy(am, true)
-                    }
-                } catch (t: Throwable) {
-                    Log.w(TAG, "setCommunicationDevice failed", t)
-                    setSpeakerphoneLegacy(am, true)
-                }
-            } else {
-                setSpeakerphoneLegacy(am, true)
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "enterCommunicationAudio failed", t)
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun setSpeakerphoneLegacy(am: AudioManager, on: Boolean) {
-        try {
-            am.isSpeakerphoneOn = on
-        } catch (t: Throwable) {
-            Log.w(TAG, "isSpeakerphoneOn($on) failed", t)
-        }
-    }
-
-    private fun exitCommunicationAudio() {
-        val am = audioManager ?: return
-        audioManager = null
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (communicationDeviceSelected) {
-                    am.clearCommunicationDevice()
-                }
-            } else {
-                setSpeakerphoneLegacy(am, false)
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "clear communication device failed", t)
-        }
-        communicationDeviceSelected = false
-        try {
-            am.mode = previousAudioMode
-        } catch (t: Throwable) {
-            Log.w(TAG, "restore audio mode failed", t)
-        }
     }
 
     // ---------------------------------------------------------------- 보조

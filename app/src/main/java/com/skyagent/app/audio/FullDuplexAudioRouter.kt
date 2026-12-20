@@ -15,14 +15,19 @@ import kotlin.math.sqrt
  *  - 그래서 클라이언트에서 직접 처리한다.
  *
  * 동작:
- *  1) 모델 턴 진행 중(서버 modelTurn 오디오/툴콜, 또는 AudioTrack 재생 중)에는 마이크 20ms 프레임을
- *     서버로 보내지 않고 로컬에 담아 둔다. 이때 로컬 VAD(RMS + 적응형 에코 바닥)로
- *     '사용자가 실제로 말한 구간'만 앞의 400ms 프리롤과 함께 utterance 버퍼에 담는다.
- *  2) 서버 turnComplete가 오고 AudioTrack 대기 큐까지 비면(짧은 여운 후) 담아 둔 사용자 발화를
- *     20ms 실시간 간격으로 서버에 이어서 보낸다. → 서버 자동 VAD가 깨끗한 새 사용자 턴으로 인식한다.
- *  3) 평상시(모델이 말하지 않을 때)에는 마이크 프레임을 그대로 실시간 전송한다.
+ *  1) 평상시(모델이 말하지 않을 때)에는 마이크 20ms 프레임을 지연 없이 그대로 실시간 전송한다(direct pass-through).
+ *  2) 모델 턴 진행 중(서버 modelTurn 오디오/툴콜, 또는 AudioTrack 재생/툴 실행 중)에는 마이크 프레임을
+ *     서버로 보내지 않고 로컬에 담아 둔다. 로컬 VAD(RMS + 적응형 에코 바닥)로 '사용자가 실제로 말한 구간'을
+ *     앞의 500ms 프리롤과 함께 utterance 버퍼에 담는다. 발화가 끝난 뒤에도 버퍼는 유지하므로
+ *     모델이 늦게 끝나도 말이 사라지지 않는다.
+ *  3) 서버 turnComplete가 오고 AudioTrack 대기 큐까지 비면(짧은 여운 후) 담아 둔 사용자 발화를
+ *     앞 200ms 무음 → 버퍼링된 발화(20ms/프레임 실시간 페이싱) → 뒤 400ms 무음(발화가 이미 끝난 경우)으로
+ *     이어서 보낸다. → 서버 자동 VAD가 깨끗한 새 사용자 턴으로 인식한다.
+ *     (사용자가 아직 계속 말하는 중이면 뒤 무음을 넣지 않고 바로 이어서 실시간 스트림으로 넘긴다.)
+ *  4) 발화가 끝난 뒤 1.5초가 지나 capturing이 닫혀도 utterance는 게이트가 풀릴 때까지 보존되므로
+ *     "모델이 길게 말하는 사이 잠깐 말하고 멈춘" 경우에도 입력이 유실되지 않는다.
  *
- * 이 방식이면 모델 말은 절대 끊지 않으면서도(NO_INTERRUPTION), 모델이 말하는 동안 사용자가 한 말이
+ * 이 방식이면 모델 말은 절대 끊지 않으면서(NO_INTERRUPTION), 모델이 말하는 동안 사용자가 한 말이
  * 다음 턴으로 반드시 전달된다.
  */
 class FullDuplexAudioRouter(
@@ -110,6 +115,7 @@ class FullDuplexAudioRouter(
         outQueue.clear()
         synchronized(micLock) {
             resetSpeechLocked()
+            gating = false
             bufferedNotified = false
         }
     }
@@ -123,6 +129,7 @@ class FullDuplexAudioRouter(
         val now = SystemClock.elapsedRealtime()
         var notifyState: Boolean? = null
         var replayFrames = 0
+        var replayTrailPad = 0
 
         synchronized(micLock) {
             val playbackActive = try {
@@ -145,29 +152,39 @@ class FullDuplexAudioRouter(
                     notifyState = trackSpeechLocked(frame, now)
                 } else {
                     // 게이트 해제: 담아 둔 사용자 발화를 새 턴 입력으로 내보낸다.
-                    val frames: List<ByteArray>
-                    if (capturing && utterance.isNotEmpty()) {
-                        frames = utterance.toList()
-                    } else {
-                        frames = emptyList()
-                    }
+                    // capturing이 이미 닫혔어도 utterance에 남은 발화는 반드시 전달한다.
+                    val frames: List<ByteArray> = if (utterance.isNotEmpty()) utterance.toList() else emptyList()
+                    val stillSpeaking = capturing
                     resetSpeechLocked()
                     gating = false
                     if (bufferedNotified) {
                         bufferedNotified = false
                         notifyState = false
                     }
-                    for (f in frames) outQueue.offer(f)
+                    if (frames.isNotEmpty()) {
+                        // 앞 200ms 무음: 서버 VAD가 새 발화의 시작을 깔끔하게 잡도록 경계를 만든다.
+                        repeat(LEAD_SILENCE_FRAMES) { outQueue.offer(ByteArray(FRAME_BYTES)) }
+                        for (f in frames) outQueue.offer(f)
+                        if (!stillSpeaking) {
+                            // 발화가 이미 끝났으면 뒤 400ms 무음을 붙여 문장 경계를 만든다.
+                            // (아직 말하는 중이면 무음을 넣지 않고 바로 실시간 오디오로 이어 간다.)
+                            repeat(TRAIL_SILENCE_FRAMES) { outQueue.offer(ByteArray(FRAME_BYTES)) }
+                            replayTrailPad = TRAIL_SILENCE_FRAMES
+                        }
+                    }
                     outQueue.offer(frame)
                     replayFrames = frames.size
                     if (replayFrames > 0) {
                         Log.i(
                             TAG,
-                            "Replaying ${replayFrames} buffered user frames (${replayFrames * FRAME_MS}ms) after model turn"
+                            "Replaying $replayFrames buffered user frames (${replayFrames * FRAME_MS}ms, " +
+                                "lead=${LEAD_SILENCE_FRAMES * FRAME_MS}ms, trail=${replayTrailPad * FRAME_MS}ms, " +
+                                "stillSpeaking=$stillSpeaking) after model turn"
                         )
                     }
                 }
             } else {
+                // 평상시: 지연 없는 direct pass-through (sender 스레드가 20ms 간격으로 실시간 페이싱)
                 outQueue.offer(frame)
             }
         }
@@ -189,6 +206,9 @@ class FullDuplexAudioRouter(
         val voicedNow = rms >= threshold
         if (!voicedNow) {
             noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
+        } else if (!capturing) {
+            // 스피커 에코처럼 계속 큰 소리가 들어와도 바닥이 아주 천천히 적응하도록 한다.
+            noiseFloor = (noiseFloor * 0.995 + rms * 0.005).coerceIn(MIN_NOISE_FLOOR, MAX_NOISE_FLOOR)
         }
         voicedRun = if (voicedNow) voicedRun + 1 else maxOf(0, voicedRun - 1)
 
@@ -218,7 +238,7 @@ class FullDuplexAudioRouter(
             if (voicedNow) lastSpeechAt = now
             while (utterance.size > MAX_BUFFER_FRAMES) utterance.removeFirst()
             if (!voicedNow && now - lastSpeechAt >= IDLE_SEAL_MS) {
-                // 발화가 끝난 것으로 보고 capturing만 닫는다. (버퍼는 유지)
+                // 발화가 끝난 것으로 보고 capturing만 닫는다. (버퍼 utterance는 게이트 해제 시까지 유지)
                 capturing = false
                 voicedRun = 0
                 preRoll.clear()
@@ -297,17 +317,20 @@ class FullDuplexAudioRouter(
         private const val TAG = "SkyAudioRouter"
         private const val FRAME_MS = 20L
         private const val FRAME_BYTES = 640
-        private const val PRE_ROLL_FRAMES = 20        // 400ms
-        private const val SILENCE_GAP_FRAMES = 25     // 500ms
-        private const val SPEECH_TRIGGER_FRAMES = 4   // 80ms 연속
+        private const val PRE_ROLL_FRAMES = 25        // 500ms (첫 음절이 잘리지 않게 여유 있게)
+        private const val LEAD_SILENCE_FRAMES = 10    // 200ms (리플레이 앞 무음 패딩)
+        private const val TRAIL_SILENCE_FRAMES = 20   // 400ms (리플레이 뒤 무음 패딩)
+        private const val SILENCE_GAP_FRAMES = 25     // 500ms (게이트 중 두 발화 사이 간격)
+        private const val SPEECH_TRIGGER_FRAMES = 3   // 60ms 연속
         private const val MAX_BUFFER_FRAMES = 1500    // 30초
         private const val IDLE_SEAL_MS = 1500L        // 1.5초 무음이면 발화 종료로 간주
         private const val RELEASE_GRACE_MS = 300L
 
-        private const val ABS_SPEECH_RMS = 1100.0
-        private const val NOISE_MULTIPLIER = 2.2
-        private const val INITIAL_NOISE_FLOOR = 300.0
-        private const val MIN_NOISE_FLOOR = 120.0
-        private const val MAX_NOISE_FLOOR = 8000.0
+        // v1.0.2: 통화 경로를 없애 에코가 줄어든 만큼 임계값을 낮춰 조용한 목소리의 첫 글자도 담는다.
+        private const val ABS_SPEECH_RMS = 700.0
+        private const val NOISE_MULTIPLIER = 1.8
+        private const val INITIAL_NOISE_FLOOR = 250.0
+        private const val MIN_NOISE_FLOOR = 100.0
+        private const val MAX_NOISE_FLOOR = 6000.0
     }
 }
