@@ -18,7 +18,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearOutSlowInInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.skyagent.app.DialogTurn
@@ -601,7 +601,7 @@ class OverlayController(
                         duration = 1800L
                         repeatCount = ValueAnimator.INFINITE
                         repeatMode = ValueAnimator.RESTART
-                        interpolator = LinearOutSlowInInterpolator()
+                        interpolator = PathInterpolator(0f, 0f, 0.2f, 1f) // LinearOutSlowIn
                         addUpdateListener {
                             pulse = it.animatedValue as Float
                             invalidate()
