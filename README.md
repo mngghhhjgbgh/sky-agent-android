@@ -13,6 +13,8 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
   - 캡처는 실제 `image.width/height`와 `rowStride` 패딩을 정확히 crop하고, 가로·세로 같은 배율(짧은 변 720px)로 축소한다.
   - 회전·리사이즈 시 `MediaProjection.Callback.onCapturedContentResize`(API 34+)와 1초 주기 크기 확인으로 `VirtualDisplay`/`ImageReader`를 새 크기로 다시 맞춰 레터박스·왜곡을 없앴다. Android 14+에서는 `MediaProjectionConfig.createConfigForDefaultDisplay()`로 항상 전체 화면 캡처를 요청한다.
   - 시스템 프롬프트에 현재 캡처 이미지 크기(`captureWidth×captureHeight`)와 기기 화면 크기(`screenWidth×screenHeight`)를 명시하고, `generationConfig.mediaResolution = MEDIA_RESOLUTION_HIGH`로 화면 글씨 인식률을 높였다. `get_ui_tree` 결과에도 현재 `captureWidth/captureHeight`를 포함한다.
+- **클릭 위치 커서·리플 이펙트**: `ClickCursorView`(터치 불가 오버레이: `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`)를 추가해 `tap`·`tap_text`·`swipe` 실행 시 실제 화면 좌표에 화이트/스카이블루 마우스 포인터 + 통통 튀는 원형 리플이 ~550ms 표시된다. 스와이프는 시작점→끝점으로 부드럽게 이동한다.
+- **SkyDive 스타일 UI**: 플로팅 오버레이를 24dp 라운드 글래스모피즘 알약(짙은 네이비 반투명 + 스카이블루/민트 포인트)으로 바꾸고 상태 점 펄스·팝, 상태 글씨/자막 박스/버튼 오버슈트 바운스를 넣었다. 메인 Compose 화면도 다크 네이비 + 스카이블루/민트 팔레트, 24dp 라운드 카드, 스프링(`Spring.DampingRatioMediumBouncy`) 버튼 눌림·상태 전환 바운스, 펄스 링으로 다듬었다.
 
 ## v1.0.1 변경 사항
 

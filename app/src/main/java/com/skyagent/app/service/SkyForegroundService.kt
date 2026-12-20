@@ -475,6 +475,16 @@ class SkyForegroundService : Service() {
         overlay.setTouchThrough(enabled)
     }
 
+    /** tap/tap_text 실행 위치에 마우스 포인터 + 리플 이펙트를 표시한다. */
+    fun showTapEffect(x: Float, y: Float) {
+        overlay.playTap(x, y)
+    }
+
+    /** swipe 실행 경로에 이동하는 포인터 + 리플 이펙트를 표시한다. */
+    fun showSwipeEffect(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+        overlay.playSwipe(x1, y1, x2, y2, durationMs)
+    }
+
     fun toggleMute() {
         if (!running) return
         val newMuted = !AgentState.muted.value

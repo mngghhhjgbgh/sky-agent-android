@@ -116,6 +116,7 @@ class SkyAccessibilityService : AccessibilityService() {
         val y = normToPx(cy, h)
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        SkyForegroundService.instance?.showTapEffect(x.toFloat(), y.toFloat())
         val outcome = dispatchPath(path, duration)
         if (!outcome.ok) {
             return errorJson(
@@ -168,6 +169,9 @@ class SkyAccessibilityService : AccessibilityService() {
             moveTo(sx.toFloat(), sy.toFloat())
             lineTo(ex.toFloat(), ey.toFloat())
         }
+        SkyForegroundService.instance?.showSwipeEffect(
+            sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat(), duration
+        )
         val outcome = dispatchPath(path, duration)
         if (!outcome.ok) {
             return errorJson(
@@ -343,6 +347,9 @@ class SkyAccessibilityService : AccessibilityService() {
         val rect = target.rect
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+
+        // 화면에 실제로 누르는 위치를 포인터 + 리플로 보여 준다.
+        SkyForegroundService.instance?.showTapEffect(centerX, centerY)
 
         // 1) ACTION_CLICK: target 또는 클릭 가능한 부모를 타고 올라가 시도
         var method = ""
