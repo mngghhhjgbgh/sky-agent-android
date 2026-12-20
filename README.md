@@ -1,0 +1,93 @@
+# Sky Agent (Android)
+
+Gemini Live API(BidiGenerateContent WebSocket) 기반의 실시간 화면 공유 · 양방향 음성 · 안드로이드 제어 어시스턴트 앱.
+Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew assembleDebug`로 APK를 빌드합니다.
+
+## 기능
+
+| 기능 | 구현 위치 | 설명 |
+| --- | --- | --- |
+| 설정/보안 | `settings/SecureSettings.kt` | 앱 안에서 Gemini API 키·모델 ID 입력, `EncryptedSharedPreferences`(AES-256)로 저장. 기본 모델 `gemini-live-1` |
+| 실시간 음성 (양방향 + barge-in) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt` | `AudioRecord` 16kHz MONO PCM 16-bit 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` 24kHz PCM 재생. 서버 `interrupted` 수신 또는 로컬 음성 감지 시 `pause()→flush()→play()`로 즉시 재생 중단 |
+| 실시간 화면 공유 | `capture/ScreenCapturer.kt` | `MediaProjection` + Foreground Service로 1 FPS, 가로 최대 720px JPEG(q60) → `realtimeInput.video` |
+| 안드로이드 제어 + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행. `toolCall` 수신 즉시 백그라운드 코루틴에서 실행(병렬/비동기) 후 `toolResponse` 전송, `toolCallCancellation` 시 취소 |
+| 플로팅 오버레이 | `overlay/OverlayController.kt` | `SYSTEM_ALERT_WINDOW` 오버레이로 다른 앱 위에서 상태 표시, 마이크 음소거(🎤/🔇), 즉시 중지(⏹) |
+| 권한 온보딩 UI | `MainActivity.kt` (Compose) | API 키 저장 → 마이크 → 오버레이 → 접근성 서비스 → 화면 공유(시작 버튼에서 동의)를 한 화면에서 순서대로 켜고 시작 |
+
+## 사용법 (권한 허용 순서)
+
+1. 앱 실행 → **Gemini API 키**와 **모델 ID**(기본 `gemini-live-1`)를 입력하고 **저장**.
+2. **마이크 · 알림** → `허용` (RECORD_AUDIO, POST_NOTIFICATIONS).
+3. **다른 앱 위에 표시(오버레이)** → `켜기` (설정 화면에서 Sky Agent 허용).
+4. **접근성 서비스** → `설정 열기` → `Sky Agent 화면 제어` 켜기.
+5. **▶ 시작 (화면 공유 허용)** → 시스템 화면 공유 동의 팝업에서 `지금 시작`.
+6. 다른 앱으로 가서 말로 명령하면, 에이전트가 화면을 보며 도구를 호출해 대신 조작합니다.
+   - 상단 플로팅 바: 상태 점, 🎤 음소거 토글, ⏹ 즉시 중지.
+   - 실행 중 다시 앱에 들어오면 `중지` / `음소거` 버튼과 최근 대화·도구 로그를 볼 수 있습니다.
+
+> 팁: 폰 스피커와 마이크가 서로를 듣기 때문에, 이어폰(유선/블루투스)을 쓰면 에코 없이 barge-in이 가장 깔끔하게 동작합니다. 앱은 `AcousticEchoCanceler`와 로컬 RMS 감지를 보조로 씁니다.
+
+## Gemini Live API 규격 (2026-12 기준, 공식 문서 + Gemini 에이전트 교차 확인)
+
+- WebSocket: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=API_KEY`
+- 모델: **`gemini-live-1`** (GA, 무료 등급 지원, `BidiGenerateContent` 지원, 출력 오디오 전용 `responseModalities: ["AUDIO"]`, 128K 컨텍스트)
+  - 대안: `gemini-4-live` (`BidiGenerateContent` 유지, thinking LOW/MEDIUM/HIGH + NON_BLOCKING 도구 조합 버그 보고 있음), 레거시 `gemini-3.8-live` / `gemini-3.1-flash-live-preview` / `gemini-2.5-flash-native-audio-preview-12-2025`
+- 첫 메시지 `setup` (camelCase):
+  ```json
+  {
+    "setup": {
+      "model": "models/gemini-live-1",
+      "generationConfig": { "responseModalities": ["AUDIO"] },
+      "inputAudioTranscription": {},
+      "outputAudioTranscription": {},
+      "systemInstruction": { "parts": [{ "text": "..." }] },
+      "realtimeInputConfig": {
+        "automaticActivityDetection": {
+          "disabled": false,
+          "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+          "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+          "prefixPaddingMs": 200,
+          "silenceDurationMs": 450
+        },
+        "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+      },
+      "tools": [{ "functionDeclarations": [ /* open_app, tap, tap_text, swipe, input_text, press_back, press_home, get_ui_tree */ ] }]
+    }
+  }
+  ```
+- 입력:
+  ```json
+  { "realtimeInput": { "audio": { "data": "<BASE64_16KHZ_PCM>", "mimeType": "audio/pcm;rate=16000" } } }
+  { "realtimeInput": { "video": { "data": "<BASE64_JPEG>", "mimeType": "image/jpeg" } } }
+  { "realtimeInput": { "audioStreamEnd": true } }
+  ```
+- 도구 응답:
+  ```json
+  { "toolResponse": { "functionResponses": [{ "id": "call_1", "name": "tap", "response": { "status": "ok", "retryable": false, "message": "..." } }] } }
+  ```
+- 서버 응답: `setupComplete`, `serverContent`(`modelTurn.parts[].inlineData` 24kHz PCM, `outputTranscription`, `inputTranscription`, `interrupted`, `turnComplete`), `toolCall.functionCalls[{id,name,args}]`, `toolCallCancellation.ids`, `goAway.timeLeft`
+- barge-in: `serverContent.interrupted == true` → 대기 PCM 큐 비우기 + `AudioTrack.pause() → flush() → play()`
+
+## 프로젝트 구조
+
+```
+app/src/main/java/com/skyagent/app/
+  MainActivity.kt                 Compose 온보딩/상태 화면
+  AgentState.kt                   UI ↔ 서비스 공유 상태(StateFlow)
+  SkyAgentApp.kt                  NotificationChannel 생성
+  settings/SecureSettings.kt      EncryptedSharedPreferences
+  live/LiveProtocol.kt            setup/도구 선언 JSON 규격
+  live/GeminiLiveClient.kt        OkHttp WebSocket 클라이언트
+  audio/AudioStreamer.kt          16kHz 마이크 스트리밍 + 로컬 VAD
+  audio/AudioPlayer.kt            24kHz 재생 + barge-in flush
+  capture/ScreenCapturer.kt       MediaProjection 1 FPS JPEG
+  accessibility/SkyAccessibilityService.kt  제스처/노드/앱 실행
+  tools/ToolExecutor.kt           toolCall → 백그라운드 실행 → toolResponse
+  overlay/OverlayController.kt    플로팅 상태바/음소거/중지
+  service/SkyForegroundService.kt 세션 오케스트레이션(FGS)
+```
+
+## 빌드
+
+로컬: JDK 17 + Android SDK(compileSdk 34) 환경에서 `./gradlew assembleDebug`
+CI: `.github/workflows/build-apk.yml` — push 시 JDK 17, Gradle Wrapper(8.7), AGP 8.5.2, Kotlin 2.0.20으로 빌드하고 `SkyAgent-debug-apk` 아티팩트로 `SkyAgent-debug.apk`를 업로드합니다.

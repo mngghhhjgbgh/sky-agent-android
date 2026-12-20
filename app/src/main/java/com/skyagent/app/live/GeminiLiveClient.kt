@@ -1,0 +1,295 @@
+package com.skyagent.app.live
+
+import android.util.Base64
+import android.util.Log
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * Gemini Live API BidiGenerateContent WebSocket 클라이언트.
+ * OkHttp WebSocket 기반이며 setup / realtimeInput / toolResponse 메시지를 직접 구성한다.
+ */
+class GeminiLiveClient(private val listener: Listener) {
+
+    interface Listener {
+        fun onOpen()
+        fun onSetupComplete()
+        fun onAudioData(pcm: ByteArray)
+        fun onInterrupted()
+        fun onTurnComplete()
+        fun onInputTranscription(text: String)
+        fun onOutputTranscription(text: String)
+        fun onToolCall(id: String, name: String, args: JSONObject)
+        fun onToolCallCancellation(ids: List<String>)
+        fun onGoAway(timeLeft: String)
+        fun onClosed(code: Int, reason: String)
+        fun onFailure(t: Throwable)
+    }
+
+    @Volatile
+    private var socket: WebSocket? = null
+
+    @Volatile
+    private var ready: Boolean = false
+
+    @Volatile
+    private var closed: Boolean = false
+
+    private val sendLock = Any()
+
+    fun connect(apiKey: String, setupMessage: JSONObject) {
+        closed = false
+        ready = false
+        val request = Request.Builder()
+            .url(LiveProtocol.endpoint(apiKey))
+            .build()
+        socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(TAG, "WebSocket open")
+                listener.onOpen()
+                // 첫 메시지로 setup을 보낸다. setupComplete를 받기 전에는 입력을 보내지 않는다.
+                val ok = webSocket.send(setupMessage.toString())
+                if (!ok) Log.w(TAG, "setup send returned false")
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleMessage(text)
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handleMessage(bytes.utf8())
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "WebSocket closing code=$code reason=$reason")
+                try {
+                    webSocket.close(1000, null)
+                } catch (_: Throwable) {
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "WebSocket closed code=$code reason=$reason")
+                closed = true
+                ready = false
+                listener.onClosed(code, reason)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.w(TAG, "WebSocket failure: ${t.message}", t)
+                closed = true
+                ready = false
+                listener.onFailure(t)
+            }
+        })
+    }
+
+    fun isReady(): Boolean = ready && !closed
+
+    fun disconnect() {
+        closed = true
+        ready = false
+        val ws = socket
+        socket = null
+        try {
+            ws?.close(1000, "bye")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 16kHz 16-bit mono PCM 한 조각을 전송한다. */
+    fun sendAudio(pcm16k: ByteArray) {
+        if (!isReady() || pcm16k.isEmpty()) return
+        val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "audio",
+                JSONObject()
+                    .put("data", b64)
+                    .put("mimeType", LiveProtocol.INPUT_AUDIO_MIME)
+            )
+        )
+        sendRaw(msg.toString())
+    }
+
+    /** 1 FPS JPEG 화면 프레임을 전송한다. */
+    fun sendVideoFrame(jpeg: ByteArray) {
+        if (!isReady() || jpeg.isEmpty()) return
+        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "video",
+                JSONObject()
+                    .put("data", b64)
+                    .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
+            )
+        )
+        sendRaw(msg.toString())
+    }
+
+    /** 마이크를 끌 때 서버에 오디오 스트림 종료를 알린다(자동 VAD 활성 상태에서만 유효). */
+    fun sendAudioStreamEnd() {
+        if (!isReady()) return
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("audioStreamEnd", true)
+        )
+        sendRaw(msg.toString())
+    }
+
+    /** 텍스트 입력(실시간 입력 스트림). */
+    fun sendText(text: String) {
+        if (!isReady()) return
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("text", text)
+        )
+        sendRaw(msg.toString())
+    }
+
+    /** toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다. */
+    fun sendToolResponse(id: String, name: String, response: JSONObject) {
+        if (!isReady()) {
+            Log.w(TAG, "sendToolResponse skipped (not ready): $name")
+            return
+        }
+        val functionResponse = JSONObject()
+            .put("id", id)
+            .put("name", name)
+            .put("response", response)
+        val msg = JSONObject().put(
+            "toolResponse",
+            JSONObject().put(
+                "functionResponses",
+                JSONArray().put(functionResponse)
+            )
+        )
+        sendRaw(msg.toString())
+    }
+
+    private fun sendRaw(payload: String): Boolean {
+        val ws = socket ?: return false
+        if (closed) return false
+        return synchronized(sendLock) {
+            try {
+                ws.send(payload)
+            } catch (t: Throwable) {
+                Log.w(TAG, "send failed", t)
+                false
+            }
+        }
+    }
+
+    private fun handleMessage(text: String) {
+        val json = try {
+            JSONObject(text)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unparseable server message: ${text.take(200)}")
+            return
+        }
+
+        if (json.has("setupComplete")) {
+            ready = true
+            listener.onSetupComplete()
+            return
+        }
+
+        if (json.has("toolCall")) {
+            val toolCall = json.optJSONObject("toolCall") ?: return
+            val calls = toolCall.optJSONArray("functionCalls") ?: return
+            for (i in 0 until calls.length()) {
+                val call = calls.optJSONObject(i) ?: continue
+                val id = call.optString("id", "")
+                val name = call.optString("name", "")
+                val args = call.optJSONObject("args") ?: JSONObject()
+                if (name.isNotEmpty()) listener.onToolCall(id, name, args)
+            }
+            return
+        }
+
+        if (json.has("toolCallCancellation")) {
+            val idsArray = json.optJSONObject("toolCallCancellation")?.optJSONArray("ids")
+            val ids = mutableListOf<String>()
+            if (idsArray != null) {
+                for (i in 0 until idsArray.length()) {
+                    val v = idsArray.optString(i, "")
+                    if (v.isNotEmpty()) ids.add(v)
+                }
+            }
+            listener.onToolCallCancellation(ids)
+            return
+        }
+
+        if (json.has("goAway")) {
+            val timeLeft = json.optJSONObject("goAway")?.optString("timeLeft", "") ?: ""
+            listener.onGoAway(timeLeft)
+            return
+        }
+
+        if (json.has("serverContent")) {
+            val sc = json.optJSONObject("serverContent") ?: return
+            if (sc.optBoolean("interrupted", false)) {
+                listener.onInterrupted()
+            }
+
+            sc.optJSONObject("inputTranscription")?.optString("text", "")?.let {
+                if (it.isNotEmpty()) listener.onInputTranscription(it)
+            }
+            sc.optJSONObject("outputTranscription")?.optString("text", "")?.let {
+                if (it.isNotEmpty()) listener.onOutputTranscription(it)
+            }
+
+            val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val part = parts.optJSONObject(i) ?: continue
+                    val inline = part.optJSONObject("inlineData") ?: continue
+                    val mime = inline.optString("mimeType", "")
+                    val data = inline.optString("data", "")
+                    if (data.isNotEmpty() && mime.startsWith("audio/")) {
+                        try {
+                            val pcm = Base64.decode(data, Base64.DEFAULT)
+                            if (pcm.isNotEmpty()) listener.onAudioData(pcm)
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "audio decode failed", t)
+                        }
+                    }
+                }
+            }
+
+            if (sc.optBoolean("turnComplete", false)) {
+                listener.onTurnComplete()
+            }
+            return
+        }
+
+        if (json.has("error")) {
+            val err = json.optJSONObject("error")
+            val message = err?.optString("message", "") ?: json.optString("error", "")
+            Log.w(TAG, "Server error message: $message")
+            listener.onFailure(RuntimeException("Server error: $message"))
+        }
+    }
+
+    companion object {
+        private const val TAG = "SkyLiveClient"
+
+        // 세션을 여러 번 열고 닫아도 스레드가 쌓이지 않도록 OkHttpClient 하나를 공유한다.
+        private val httpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .pingInterval(20, TimeUnit.SECONDS)
+                .build()
+        }
+    }
+}
