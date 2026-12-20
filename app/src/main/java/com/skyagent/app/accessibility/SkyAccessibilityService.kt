@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import com.skyagent.app.AgentState
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.service.SkyForegroundService
