@@ -501,19 +501,19 @@ class ClickCursorView(context: Context) : View(context) {
         // 그림자
         canvas.save()
         canvas.translate(dp(1.6f) * scale, dp(2.4f) * scale)
-        shadowPaint.alpha = (95f * alpha).toInt().coerceIn(0, 255)
+        shadowPaint.alpha = (70f * alpha).toInt().coerceIn(0, 255)
         canvas.drawPath(pointerPath, shadowPaint)
         canvas.restore()
 
-        // 화이트 본체 + 스카이블루 테두리
+        // 화이트 본체 + 얇은 다크 스트로크 (어떤 배경 위에서도 또렷하게)
         fillPaint.style = Paint.Style.FILL
         fillPaint.color = Color.WHITE
         fillPaint.alpha = (255f * alpha).toInt().coerceIn(0, 255)
         canvas.drawPath(pointerPath, fillPaint)
 
-        strokePaint.color = SKY
-        strokePaint.alpha = (255f * alpha).toInt().coerceIn(0, 255)
-        strokePaint.strokeWidth = dp(1.8f) * scale
+        strokePaint.color = POINTER_STROKE
+        strokePaint.alpha = ((255f * alpha) * 0.8f).toInt().coerceIn(0, 255)
+        strokePaint.strokeWidth = dp(1.4f) * scale
         canvas.drawPath(pointerPath, strokePaint)
     }
 
@@ -522,6 +522,7 @@ class ClickCursorView(context: Context) : View(context) {
         private const val PULSE_MS = 360L
         private const val RIPPLE_TAP_MS = 460L
         private const val RIPPLE_SWIPE_MS = 360L
-        private val SKY = Color.parseColor("#38BDF8")
+        private val SKY = Color.parseColor("#3B82F6")
+        private val POINTER_STROKE = Color.parseColor("#CC09090B")
     }
 }

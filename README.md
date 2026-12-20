@@ -17,6 +17,11 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
   - `tap`/`tap_text`: 현재 위치에서 목표 지점까지 약 **220ms** `FastOutSlowIn`(`PathInterpolator(0.4, 0, 0.2, 1)`) 이징으로 미끄러져 이동한 뒤 실제 클릭이 실행되고, 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플 2겹이 퍼진다. 커서는 그 자리에서 사라지지 않고 계속 떠 있다.
   - `swipe`: 현재 위치 → 시작점 이동(150ms) → 시작점 터치 다운 이펙트 → 실제 스와이프 시간에 맞춰 커서가 드래그(궤적 선 + 꼬리 점) → 끝점에서 놓기 리플 + 바운스.
   - 세션 종료(`⏹`) 시 커서 오버레이까지 깔끔히 제거.
+- **UI 전면 리디자인 (제미나이 디자인 상담 반영)**: “밤티” 피드백에 맞춰 네온 네이비 + 이모지 + 오버슈트 바운스를 걷어내고 **Neutral Obsidian** 다크 디자인으로 정리했다.
+  - 팔레트: 배경 `#09090B`, 카드 `#121215`, 내부 박스/입력필드 `#1A1A1F`, 세컨더리 버튼 `#27272A`, 헤어라인 보더 `#14FFFFFF`, 텍스트 `#F4F4F5` / `#A1A1AA` / `#71717A`, 절제된 단일 액센트 뮤티드 블루 `#3B82F6`(LIVE·사용자 라벨에만), 성공 `#10B981`, 경고 `#F59E0B`, 위험 `#EF4444`.
+  - 메인 화면(`MainActivity.kt`): `SurfaceCard` 20dp 라운드 + 1dp 8% 화이트 보더, 20dp 화면 여백 / 14dp 섹션 간격 / 20dp 카드 패딩, 타이틀 24sp SemiBold(-0.5sp 자간), 섹션 헤더 14sp SemiBold, 본문 14sp/20sp 행간. 이모지를 전부 제거하고 Canvas로 그린 미니멀 벡터 글리프(재생·중지·마이크·마이크 끔·체크·셰브론)로 대체. 권한 행은 켜지면 초록 `CheckCircle` 아이콘만, 꺼져 있으면 단일 액션 칩 버튼으로 통합. 하단 CTA는 화이트 고대비 버튼(54dp·16dp 라운드)으로 바꿔 대기 펄스 제거, 실행 중에는 작은 인디케이터만. 긴 사용법 문단은 접이식 “사용 방법”으로 숨김.
+  - 플로팅 오버레이(`OverlayController.kt`): 90% 옵시디언 블랙 `#E60D0D10` + 1dp 12% 화이트 보더의 캡슐(24dp, 자막 펼침 시 20dp), 상태 점 16dp·점 지름 3.5dp, 1.8초의 은은한 펄스 링. 칩 버튼은 40dp 터치 영역의 원형 벡터 글리프 버튼(자막 셰브론 / 마이크·마이크 끔 / 중지)으로 교체, 자막 박스는 별도 테두리 없이 헤어라인 구분선과 타이포 위계(직전 11sp `#71717A`, 나 12sp `#A1A1AA`, Sky 13sp `#F4F4F5`)로 정리.
+  - 모션: 누름 0.97 `DampingRatioNoBouncy`/`StiffnessHigh`, 카드 크기 변화 `StiffnessMediumLow` 무바운시, 자막 등장은 페이드 + 4dp 상승(180ms Decelerate), 오버레이 등장도 오버슈트 없이 220ms 페이드/상승. 커서는 화이트 본체 + 1.4dp 다크 스트로크(`#CC09090B`) + 뮤티드 블루 리플.
 
 ## v1.0.1 재빌드 (versionCode 3)
 
@@ -142,6 +147,7 @@ CI: `.github/workflows/build-apk.yml` — push 시 JDK 17, Gradle Wrapper(8.7), 
 - **Phone control** — normalized 0–1000 coordinates are converted to screen pixels; `tap_text` searches text/contentDescription and falls back to a gesture tap. Gestures are serialized with a mutex and report success/failure back to the model.
 - **Floating overlay + always-on cursor** — status pill, live subtitles, mute and stop buttons, plus a persistent mouse cursor that glides to each target (220 ms ease), bounces with ripples on click, and drags along swipes with a trail.
 - **No call-mode audio** — the app never switches `AudioManager` to `MODE_IN_COMMUNICATION` and plays speech with `USAGE_MEDIA`, so the system does not show a "phone call in progress" state.
+- **Refined Neutral Obsidian UI (v1.0.2)** — redesigned after a Gemini design consultation: neutral obsidian surfaces (`#09090B` / `#121215` / `#1A1A1F`), hairline white borders, a single muted-blue accent (`#3B82F6`), a crisp 24 sp / 14 sp type scale, custom-drawn minimal vector glyphs instead of emoji, no-bouncy spring motion, a high-contrast white CTA, and an obsidian glass floating overlay with 40 dp circular icon buttons and hairline-separated live subtitles.
 
 ### Features
 

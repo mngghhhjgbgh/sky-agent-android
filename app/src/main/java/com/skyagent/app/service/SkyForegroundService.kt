@@ -615,12 +615,12 @@ class SkyForegroundService : Service() {
 
         private const val MAX_RECONNECTS = 5
 
-        private const val COLOR_GREEN = "#22C55E"
-        private const val COLOR_YELLOW = "#FACC15"
-        private const val COLOR_BLUE = "#60A5FA"
-        private const val COLOR_ORANGE = "#FB923C"
+        private const val COLOR_GREEN = "#10B981"
+        private const val COLOR_YELLOW = "#F59E0B"
+        private const val COLOR_BLUE = "#3B82F6"
+        private const val COLOR_ORANGE = "#F59E0B"
         private const val COLOR_RED = "#EF4444"
-        private const val COLOR_GRAY = "#9CA3AF"
+        private const val COLOR_GRAY = "#71717A"
 
         @Volatile
         var instance: SkyForegroundService? = null

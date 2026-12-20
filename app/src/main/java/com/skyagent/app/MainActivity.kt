@@ -15,10 +15,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -27,8 +25,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -50,11 +50,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -69,13 +67,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -84,20 +90,25 @@ import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
 
-// ---- SkyDive 스타일 팔레트 (다크 네이비 + 스카이블루/민트 포인트)
-private val SkyBlue = Color(0xFF38BDF8)
-private val SkyBlueSoft = Color(0xFF7DD3FC)
-private val Mint = Color(0xFF34D399)
-private val Amber = Color(0xFFFBBF24)
-private val Coral = Color(0xFFFB7185)
-private val BgTop = Color(0xFF07101F)
-private val BgMid = Color(0xFF0C1B34)
-private val BgBottom = Color(0xFF071223)
-private val CardBg = Color(0xCC0F1E38)
-private val CardBorder = Color(0x4038BDF8)
-private val InnerBg = Color(0x99061020)
-private val TextPrimary = Color(0xFFEAF6FF)
-private val TextSecondary = Color(0xFF93A9C8)
+// ---- v1.0.2 UI 리디자인: Neutral Obsidian 다크 + 절제된 단일 액센트(무채색/뮤티드 블루)
+// (제미나이 디자인 상담 반영: 네온 네이비·이모지·과한 오버슈트 모션 제거)
+private val Background = Color(0xFF09090B)
+private val Surface1 = Color(0xFF121215)   // 카드
+private val Surface2 = Color(0xFF1A1A1F)   // 내부 박스·입력필드
+private val Surface3 = Color(0xFF27272A)   // 세컨더리 버튼·액션 칩
+private val BorderSubtle = Color(0x14FFFFFF) // 8% white
+private val BorderFocus = Color(0x4DFFFFFF)  // 30% white
+private val DividerHairline = Color(0x0FFFFFFF) // 6% white
+private val TextPrimary = Color(0xFFF4F4F5)
+private val TextSecondary = Color(0xFFA1A1AA)
+private val TextTertiary = Color(0xFF71717A)
+private val TextBody = Color(0xFFD4D4D8)
+private val AccentLive = Color(0xFF3B82F6)   // 뮤티드 블루 — LIVE/사용자 라벨에만 절제해서 사용
+private val Success = Color(0xFF10B981)
+private val Danger = Color(0xFFEF4444)
+private val DangerTint = Color(0x1AEF4444)   // 10% red
+private val Warning = Color(0xFFF59E0B)
+private val WarningTint = Color(0x1AF59E0B)  // 10% amber
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,12 +125,12 @@ class MainActivity : ComponentActivity() {
 fun SkyAgentTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
-            primary = SkyBlue,
-            onPrimary = Color(0xFF061226),
-            secondary = Mint,
-            onSecondary = Color(0xFF061226),
-            background = BgTop,
-            surface = Color(0xFF0F1E38),
+            primary = TextPrimary,
+            onPrimary = Background,
+            secondary = AccentLive,
+            onSecondary = Color.White,
+            background = Background,
+            surface = Surface1,
             onSurface = TextPrimary,
             onBackground = TextPrimary
         ),
@@ -135,6 +146,7 @@ fun MainScreen() {
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var modelId by remember { mutableStateOf(settings.modelId) }
     var message by remember { mutableStateOf("") }
+    var showGuide by remember { mutableStateOf(false) }
 
     var micGranted by remember { mutableStateOf(false) }
     var overlayGranted by remember { mutableStateOf(false) }
@@ -210,164 +222,153 @@ fun MainScreen() {
         }
     }
 
-    // 상태 글씨가 바뀔 때마다 통통 튀는 스프링 바운스
-    val statusBump = remember { Animatable(1f) }
-    LaunchedEffect(status) {
-        statusBump.snapTo(0.90f)
-        statusBump.animateTo(
-            targetValue = 1f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioMediumBouncy,
-                stiffness = Spring.StiffnessLow
-            )
-        )
+    val statusColor = when {
+        running -> AccentLive
+        status.contains("실패") || status.contains("오류") -> Danger
+        else -> TextTertiary
     }
-    val statusColor by animateColorAsState(
-        targetValue = when {
-            running -> Mint
-            status.contains("실패") || status.contains("오류") -> Coral
-            else -> Color(0xFF64748B)
-        },
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessLow
-        ),
-        label = "statusColor"
-    )
-
-    // 실행 중이 아니면 시작 버튼이 살짝 살아 움직이는 펄스
-    val idleTransition = rememberInfiniteTransition(label = "idlePulse")
-    val idlePulse by idleTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.028f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "idleScale"
-    )
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(BgTop, BgMid, BgBottom)))
+            .background(Background)
+            // 아주 옅은 상단 블루 글로우로 깊이감만 준다 (네이비 그라데이션 아님)
+            .drawBehind {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0x1A3B82F6), Color.Transparent),
+                        center = Offset(size.width * 0.85f, size.height * 0.02f),
+                        radius = size.width * 1.05f
+                    )
+                )
+            }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             // ---------------- 헤더
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         "Sky Agent",
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 24.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.5).sp,
                         color = TextPrimary
                     )
                     Text(
-                        "Gemini Live 실시간 화면 공유 · 양방향 음성 · 폰 제어 어시스턴트",
-                        fontSize = 12.sp,
+                        "실시간 화면 공유 · 음성 제어",
+                        fontSize = 13.sp,
                         color = TextSecondary
                     )
                 }
-                val liveScale by animateFloatAsState(
-                    targetValue = if (running) 1.06f else 0.96f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                        stiffness = Spring.StiffnessLow
-                    ),
-                    label = "liveBadgeScale"
-                )
-                Box(
-                    modifier = Modifier
-                        .graphicsLayer { scaleX = liveScale; scaleY = liveScale }
-                        .clip(RoundedCornerShape(50))
-                        .background(if (running) Color(0x3334D399) else Color(0x2638BDF8))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        if (running) "● LIVE" else "READY",
-                        color = if (running) Mint else SkyBlue,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                StatusBadge(running = running)
             }
 
             // ---------------- 상태 카드
-            GlassCard {
+            SurfaceCard {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    PulseStatusDot(running = running, color = statusColor)
+                    StatusDot(running = running, color = statusColor)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "상태: $status",
-                        fontWeight = FontWeight.Bold,
+                        status,
+                        fontWeight = FontWeight.SemiBold,
                         color = TextPrimary,
-                        fontSize = 15.sp,
-                        modifier = Modifier.graphicsLayer {
-                            scaleX = statusBump.value
-                            scaleY = statusBump.value
-                            transformOrigin = TransformOrigin(0f, 0.5f)
-                        }
+                        fontSize = 15.sp
                     )
                 }
 
                 if (turns.isNotEmpty()) {
-                    Text("실시간 자막 / 대화", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "실시간 대화",
+                        fontSize = 12.sp,
+                        color = TextTertiary,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.4.sp
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(InnerBg)
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Surface2)
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        turns.takeLast(6).forEachIndexed { index, turn ->
-                            if (index > 0) {
-                                HorizontalDivider(color = Color(0x1F38BDF8))
-                            }
+                        turns.takeLast(6).forEach { turn ->
                             if (turn.userText.isNotBlank()) {
-                                Text(
-                                    "🙋 나: ${turn.userText.trim()}",
-                                    fontSize = 13.sp,
-                                    color = SkyBlueSoft,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        "나",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        letterSpacing = 0.4.sp,
+                                        color = AccentLive
+                                    )
+                                    Text(
+                                        turn.userText.trim(),
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                        color = TextSecondary
+                                    )
+                                }
                             }
                             if (turn.agentText.isNotBlank()) {
-                                Text("🤖 AI: ${turn.agentText.trim()}", fontSize = 13.sp, color = TextPrimary)
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        "Sky",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        letterSpacing = 0.4.sp,
+                                        color = TextTertiary
+                                    )
+                                    Text(
+                                        turn.agentText.trim(),
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                        color = TextPrimary
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
                 if (toolLog.isNotEmpty()) {
-                    Text("최근 도구", fontSize = 12.sp, color = TextSecondary, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        "최근 도구",
+                        fontSize = 12.sp,
+                        color = TextTertiary,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.4.sp
+                    )
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(InnerBg)
-                            .padding(12.dp),
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Surface2)
+                            .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         toolLog.forEach { line ->
-                            Text("· $line", fontSize = 12.sp, color = Color(0xFFA7F3D0))
+                            Text("· $line", fontSize = 12.sp, color = TextSecondary)
                         }
                     }
                 }
 
                 if (running) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        BouncyPress(modifier = Modifier.weight(1f)) { interactionSource ->
-                            OutlinedButton(
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PressScale(modifier = Modifier.weight(1f)) { interactionSource ->
+                            Button(
                                 onClick = {
                                     val svc = SkyForegroundService.instance
                                     if (svc != null) {
@@ -377,15 +378,30 @@ fun MainScreen() {
                                     }
                                 },
                                 interactionSource = interactionSource,
-                                shape = RoundedCornerShape(16.dp),
-                                border = BorderStroke(1.dp, SkyBlue.copy(alpha = 0.55f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = SkyBlueSoft),
-                                modifier = Modifier.fillMaxWidth()
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Surface2,
+                                    contentColor = TextPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
                             ) {
-                                Text(if (muted) "🔇 음소거 해제" else "🎤 음소거", fontWeight = FontWeight.SemiBold)
+                                GlyphIcon(
+                                    glyph = if (muted) Glyph.MIC_OFF else Glyph.MIC,
+                                    tint = TextPrimary,
+                                    size = 17.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    if (muted) "음소거 해제" else "음소거",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
-                        BouncyPress(modifier = Modifier.weight(1f)) { interactionSource ->
+                        PressScale(modifier = Modifier.weight(1f)) { interactionSource ->
                             Button(
                                 onClick = {
                                     val svc = SkyForegroundService.instance
@@ -397,14 +413,19 @@ fun MainScreen() {
                                     message = "중지했어요."
                                 },
                                 interactionSource = interactionSource,
-                                shape = RoundedCornerShape(16.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Coral,
-                                    contentColor = Color.White
+                                    containerColor = DangerTint,
+                                    contentColor = Danger
                                 ),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
                             ) {
-                                Text("⏹ 중지", fontWeight = FontWeight.Bold)
+                                GlyphIcon(glyph = Glyph.STOP, tint = Danger, size = 15.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("중지", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -412,12 +433,12 @@ fun MainScreen() {
             }
 
             // ---------------- 설정 카드
-            GlassCard {
+            SurfaceCard {
                 Text(
-                    "1. Gemini API 키와 모델",
-                    fontWeight = FontWeight.Bold,
+                    "API 키와 모델",
+                    fontWeight = FontWeight.SemiBold,
                     color = TextPrimary,
-                    fontSize = 15.sp
+                    fontSize = 14.sp
                 )
                 OutlinedTextField(
                     value = apiKey,
@@ -425,7 +446,7 @@ fun MainScreen() {
                     label = { Text("Gemini API 키") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = skyTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -434,48 +455,59 @@ fun MainScreen() {
                     onValueChange = { modelId = it },
                     label = { Text("모델 ID") },
                     singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = skyTextFieldColors(),
-                    supportingText = { Text("기본 gemini-live-1 (권장) · 대안 gemini-4-live", color = TextSecondary) },
+                    supportingText = {
+                        Text(
+                            "기본 gemini-live-1 (권장) · 대안 gemini-4-live",
+                            color = TextTertiary
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
-                BouncyPress(modifier = Modifier.fillMaxWidth()) { interactionSource ->
-                    Button(
-                        onClick = {
-                            settings.apiKey = apiKey
-                            settings.modelId = modelId
-                            apiKey = settings.apiKey
-                            modelId = settings.modelId
-                            message = "API 키와 모델을 암호화 저장했어요."
-                        },
-                        interactionSource = interactionSource,
-                        shape = RoundedCornerShape(18.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SkyBlue,
-                            contentColor = Color(0xFF061226)
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("💾 API 키 · 모델 저장", fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    PressScale { interactionSource ->
+                        Button(
+                            onClick = {
+                                settings.apiKey = apiKey
+                                settings.modelId = modelId
+                                apiKey = settings.apiKey
+                                modelId = settings.modelId
+                                message = "API 키와 모델을 암호화 저장했어요."
+                            },
+                            interactionSource = interactionSource,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 18.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Surface3,
+                                contentColor = TextPrimary
+                            ),
+                            modifier = Modifier.height(42.dp)
+                        ) {
+                            Text("저장", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
 
             // ---------------- 권한 카드
-            GlassCard {
+            SurfaceCard {
                 Text(
-                    "2. 권한 켜기 (순서대로)",
-                    fontWeight = FontWeight.Bold,
+                    "권한",
+                    fontWeight = FontWeight.SemiBold,
                     color = TextPrimary,
-                    fontSize = 15.sp
+                    fontSize = 14.sp
                 )
 
                 PermissionRow(
                     title = "마이크 · 알림",
-                    desc = "16kHz 음성 듣기, 실행 알림 표시",
+                    desc = "16kHz 음성 듣기, 실행 알림",
                     granted = micGranted,
-                    buttonLabel = "허용",
-                    onClick = {
+                    actionLabel = "허용",
+                    onAction = {
                         val perms = if (Build.VERSION.SDK_INT >= 33) {
                             arrayOf(
                                 Manifest.permission.RECORD_AUDIO,
@@ -487,13 +519,13 @@ fun MainScreen() {
                         micLauncher.launch(perms)
                     }
                 )
-                HorizontalDivider(color = Color(0x1F38BDF8))
+                HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
-                    title = "다른 앱 위에 표시 (오버레이)",
-                    desc = "플로팅 상태바 · 음소거 · 즉시 중지 버튼",
+                    title = "다른 앱 위에 표시",
+                    desc = "플로팅 상태바 · 커서 · 자막",
                     granted = overlayGranted,
-                    buttonLabel = "켜기",
-                    onClick = {
+                    actionLabel = "설정",
+                    onAction = {
                         try {
                             context.startActivity(
                                 Intent(
@@ -506,126 +538,176 @@ fun MainScreen() {
                         }
                     }
                 )
-                HorizontalDivider(color = Color(0x1F38BDF8))
+                HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
                     title = "접근성 서비스",
-                    desc = "탭 · 스와이프 · 입력 · 앱 열기 실행",
+                    desc = "탭 · 스와이프 · 입력 · 앱 열기",
                     granted = accessibilityOn,
-                    buttonLabel = "설정 열기",
-                    onClick = {
+                    actionLabel = "설정",
+                    onAction = {
                         context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                     }
                 )
-                HorizontalDivider(color = Color(0x1F38BDF8))
+                HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
                     title = "화면 공유",
-                    desc = "1 FPS JPEG로 화면을 실시간 전송",
+                    desc = "1 FPS JPEG 실시간 화면 전송",
                     granted = running,
-                    buttonLabel = "시작과 함께 허용",
-                    onClick = { startSession() }
+                    actionLabel = "시작",
+                    onAction = { startSession() }
                 )
             }
 
-            // ---------------- 시작 버튼
-            BouncyPress(modifier = Modifier.fillMaxWidth()) { interactionSource ->
+            // ---------------- 시작 버튼 (고대비 화이트 CTA, 정적)
+            PressScale(modifier = Modifier.fillMaxWidth(), enabled = !running) { interactionSource ->
                 Button(
                     onClick = { startSession() },
                     enabled = !running,
                     interactionSource = interactionSource,
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = SkyBlue,
-                        contentColor = Color(0xFF061226),
-                        disabledContainerColor = Color(0xFF22364F),
-                        disabledContentColor = TextSecondary
+                        containerColor = TextPrimary,
+                        contentColor = Background,
+                        disabledContainerColor = Surface2,
+                        disabledContentColor = TextTertiary
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp)
-                        .graphicsLayer {
-                            val s = if (running) 1f else idlePulse
-                            scaleX = s
-                            scaleY = s
-                        }
+                        .height(54.dp)
                 ) {
-                    Text(
-                        if (running) "실행 중…" else "▶ 시작 (화면 공유 허용)",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    if (running) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            color = TextTertiary,
+                            strokeWidth = 1.5.dp,
+                            trackColor = Color.Transparent
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("실행 중", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        GlyphIcon(glyph = Glyph.PLAY, tint = Background, size = 16.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("시작하기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
 
             if (message.isNotBlank()) {
-                Box(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0x26FBBF24))
-                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(WarningTint)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(message, fontSize = 13.sp, color = Amber, fontWeight = FontWeight.Medium)
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(Warning, CircleShape)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        message,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = Warning,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
 
-            Text(
-                "사용법: API 키 저장 → ① 마이크 허용 → ② 오버레이 켜기 → ③ 접근성 서비스 켜기 → 시작 → 화면 공유 허용. " +
-                    "실행 중에는 플로팅 자막 박스(기본 화면 아래쪽, 드래그로 이동)에서 내 말과 AI 답변을 실시간으로 볼 수 있고, " +
-                    "음소거(🎤), 자막 접기(자막▾), 즉시 중지(⏹)를 할 수 있어요. " +
-                    "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고 이어가며, 내 말은 다음 턴에 자연스럽게 이어받아요. " +
-                    "탭·스와이프할 때는 화면에 마우스 포인터와 리플 이펙트가 표시돼요. 이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
-                fontSize = 12.sp,
-                color = TextSecondary
-            )
-            Spacer(Modifier.height(24.dp))
+            // ---------------- 사용 방법 (접이식)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { showGuide = !showGuide }
+                    .padding(vertical = 4.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "사용 방법",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = TextSecondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    GlyphIcon(
+                        glyph = Glyph.CHEVRON,
+                        tint = TextTertiary,
+                        size = 16.dp,
+                        modifier = Modifier.graphicsLayer { rotationZ = if (showGuide) 180f else 0f }
+                    )
+                }
+                if (showGuide) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "API 키 저장 → 마이크 허용 → 오버레이 켜기 → 접근성 서비스 켜기 → 시작 → 화면 공유 허용.\n" +
+                            "실행 중에는 화면 아래쪽 플로팅 박스(드래그로 이동)에서 실시간 자막과 상태를 볼 수 있고, " +
+                            "음소거·자막 접기·즉시 중지를 할 수 있어요. 화면 중앙의 마우스 커서가 탭·스와이프 위치로 " +
+                            "미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
+                            "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
+                            "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = TextTertiary
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
         }
     }
 }
 
-// ---------------------------------------------------------------- SkyDive 스타일 공통 컴포넌트
+// ---------------------------------------------------------------- 리디자인 공통 컴포넌트
 
 @Composable
-private fun GlassCard(
+private fun SurfaceCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    Card(
+    val shape = RoundedCornerShape(20.dp)
+    Column(
         modifier = modifier
             .fillMaxWidth()
+            .clip(shape)
+            .background(Surface1)
+            .border(1.dp, BorderSubtle, shape)
             .animateContentSize(
                 animationSpec = spring(
-                    dampingRatio = Spring.DampingRatioMediumBouncy,
-                    stiffness = Spring.StiffnessLow
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
                 )
-            ),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = CardBg),
-        border = BorderStroke(1.dp, CardBorder)
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            content = content
-        )
-    }
+            )
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        content = content
+    )
 }
 
 @Composable
 private fun skyTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextPrimary,
     unfocusedTextColor = TextPrimary,
-    focusedContainerColor = Color(0x66061020),
-    unfocusedContainerColor = Color(0x4D061020),
-    cursorColor = SkyBlue,
-    focusedBorderColor = SkyBlue,
-    unfocusedBorderColor = Color(0x5538BDF8),
-    focusedLabelColor = SkyBlue,
-    unfocusedLabelColor = TextSecondary
+    focusedContainerColor = Surface2,
+    unfocusedContainerColor = Surface2,
+    cursorColor = AccentLive,
+    focusedBorderColor = BorderFocus,
+    unfocusedBorderColor = BorderSubtle,
+    focusedLabelColor = TextSecondary,
+    unfocusedLabelColor = TextTertiary,
+    focusedSupportingTextColor = TextTertiary,
+    unfocusedSupportingTextColor = TextTertiary
 )
 
-/** 누르는 순간 살짝 눌렸다가 손을 떼면 스프링처럼 통통 튀며 되돌아오는 래퍼. */
+/** 누르면 0.97로 아주 살짝 눌렸다가 튀지 않고 매끄럽게 복귀한다. (No-Bouncy) */
 @Composable
-private fun BouncyPress(
+private fun PressScale(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     content: @Composable (MutableInteractionSource) -> Unit
@@ -633,12 +715,12 @@ private fun BouncyPress(
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.93f else 1f,
+        targetValue = if (pressed && enabled) 0.97f else 1f,
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessMedium
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessHigh
         ),
-        label = "bouncyPressScale"
+        label = "pressScale"
     )
     Box(
         modifier = modifier.graphicsLayer {
@@ -650,50 +732,95 @@ private fun BouncyPress(
     }
 }
 
-/** 실행 중일 때 펄스 링이 퍼져 나가고, 상태가 바뀌면 스프링처럼 통통 튀는 상태 점. */
+/** 상단 우측 READY / LIVE 캡슐 배지 (6dp 점 + 라벨) */
 @Composable
-private fun PulseStatusDot(running: Boolean, color: Color) {
+private fun StatusBadge(running: Boolean) {
+    val bg = if (running) Color(0x1A3B82F6) else Surface2
+    val dot = if (running) AccentLive else TextSecondary
+    val labelColor = if (running) AccentLive else TextSecondary
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(100))
+            .background(bg)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (running) {
+            PulsingDot(color = dot, size = 6.dp)
+        } else {
+            Box(Modifier.size(6.dp).background(dot, CircleShape))
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (running) "LIVE" else "READY",
+            color = labelColor,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 0.4.sp
+        )
+    }
+}
+
+/** 상태 카드 왼쪽 점: 실행 중에는 1.8초 주기로 은은한 펄스 링 */
+@Composable
+private fun StatusDot(running: Boolean, color: Color) {
     val transition = rememberInfiniteTransition(label = "statusPulse")
     val pulse by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1400, easing = LinearEasing),
+            animation = tween(durationMillis = 1800, easing = LinearOutSlowInEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "pulseProgress"
     )
-    val dotScale by animateFloatAsState(
-        targetValue = if (running) 1f else 0.86f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessLow
-        ),
-        label = "dotScale"
-    )
-    Box(modifier = Modifier.size(26.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
         if (running) {
             Box(
                 modifier = Modifier
-                    .size(11.dp)
+                    .size(6.dp)
                     .graphicsLayer {
-                        val s = 1f + pulse * 1.8f
+                        val s = 1f + pulse * 1.2f
                         scaleX = s
                         scaleY = s
-                        alpha = ((1f - pulse) * 0.55f).coerceIn(0f, 1f)
+                        alpha = ((1f - pulse) * 0.4f).coerceIn(0f, 1f)
                     }
                     .background(color, CircleShape)
             )
         }
         Box(
             modifier = Modifier
-                .size(11.dp)
+                .size(6.dp)
+                .background(color, CircleShape)
+        )
+    }
+}
+
+@Composable
+private fun PulsingDot(color: Color, size: Dp) {
+    val transition = rememberInfiniteTransition(label = "badgePulse")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1800, easing = LinearOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "badgePulseProgress"
+    )
+    Box(modifier = Modifier.size(size), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .size(size)
                 .graphicsLayer {
-                    scaleX = dotScale
-                    scaleY = dotScale
+                    val s = 1f + pulse * 1.2f
+                    scaleX = s
+                    scaleY = s
+                    alpha = ((1f - pulse) * 0.4f).coerceIn(0f, 1f)
                 }
                 .background(color, CircleShape)
         )
+        Box(modifier = Modifier.size(size).background(color, CircleShape))
     }
 }
 
@@ -702,63 +829,148 @@ private fun PermissionRow(
     title: String,
     desc: String,
     granted: Boolean,
-    buttonLabel: String,
-    onClick: () -> Unit
+    actionLabel: String,
+    onAction: () -> Unit
 ) {
-    val chipColor by animateColorAsState(
-        targetValue = if (granted) Mint else TextSecondary,
-        label = "permChipColor"
-    )
-    val chipBg by animateColorAsState(
-        targetValue = if (granted) Color(0x2E34D399) else Color(0x1FFFFFFF),
-        label = "permChipBg"
-    )
-    val chipScale by animateFloatAsState(
-        targetValue = if (granted) 1.04f else 1f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
-            stiffness = Spring.StiffnessLow
-        ),
-        label = "permChipScale"
-    )
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+    ) {
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(title, fontWeight = FontWeight.SemiBold, color = TextPrimary, fontSize = 14.sp)
-            Text(desc, color = TextSecondary, fontSize = 12.sp)
-        }
-        Box(
-            modifier = Modifier
-                .graphicsLayer {
-                    scaleX = chipScale
-                    scaleY = chipScale
-                }
-                .clip(RoundedCornerShape(50))
-                .background(chipBg)
-                .padding(horizontal = 10.dp, vertical = 5.dp)
-        ) {
             Text(
-                if (granted) "✓ 켜짐" else "⬜ 꺼짐",
-                color = chipColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
+                title,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary,
+                fontSize = 14.sp
             )
+            Text(desc, color = TextTertiary, fontSize = 12.sp)
         }
-        if (!granted) {
-            Spacer(Modifier.width(8.dp))
-            BouncyPress { interactionSource ->
-                OutlinedButton(
-                    onClick = onClick,
+        if (granted) {
+            GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = Success, size = 18.dp)
+        } else {
+            PressScale { interactionSource ->
+                Button(
+                    onClick = onAction,
                     interactionSource = interactionSource,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, SkyBlue.copy(alpha = 0.5f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = SkyBlue),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Surface3,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier.height(34.dp)
                 ) {
-                    Text(buttonLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 미니멀 벡터 글리프 (이모지 대체)
+
+private enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON }
+
+@Composable
+private fun GlyphIcon(
+    glyph: Glyph,
+    tint: Color,
+    modifier: Modifier = Modifier,
+    size: Dp = 18.dp
+) {
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val strokeWidth = w * 0.10f
+        val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (glyph) {
+            Glyph.PLAY -> {
+                val p = Path().apply {
+                    moveTo(w * 0.30f, h * 0.20f)
+                    lineTo(w * 0.80f, h * 0.50f)
+                    lineTo(w * 0.30f, h * 0.80f)
+                    close()
+                }
+                drawPath(p, tint)
+            }
+            Glyph.STOP -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.27f, h * 0.27f),
+                    size = Size(w * 0.46f, h * 0.46f),
+                    cornerRadius = CornerRadius(w * 0.10f, w * 0.10f)
+                )
+            }
+            Glyph.MIC, Glyph.MIC_OFF -> {
+                val slash = glyph == Glyph.MIC_OFF
+                // 캡슐 (마이크 몸통)
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.36f, h * 0.12f),
+                    size = Size(w * 0.28f, h * 0.44f),
+                    cornerRadius = CornerRadius(w * 0.14f, w * 0.14f)
+                )
+                // 수음 아치
+                drawArc(
+                    color = tint,
+                    startAngle = 0f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.26f, h * 0.28f),
+                    size = Size(w * 0.48f, h * 0.36f),
+                    style = stroke
+                )
+                // 줄기 + 받침
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.50f, h * 0.64f),
+                    end = Offset(w * 0.50f, h * 0.84f),
+                    strokeWidth = strokeWidth,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.36f, h * 0.86f),
+                    end = Offset(w * 0.64f, h * 0.86f),
+                    strokeWidth = strokeWidth,
+                    cap = StrokeCap.Round
+                )
+                if (slash) {
+                    drawLine(
+                        color = tint,
+                        start = Offset(w * 0.18f, h * 0.18f),
+                        end = Offset(w * 0.82f, h * 0.82f),
+                        strokeWidth = strokeWidth * 1.15f,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+            Glyph.CHECK_CIRCLE -> {
+                drawCircle(
+                    color = tint,
+                    radius = w * 0.42f,
+                    center = Offset(w * 0.5f, h * 0.5f),
+                    style = stroke
+                )
+                val p = Path().apply {
+                    moveTo(w * 0.30f, h * 0.52f)
+                    lineTo(w * 0.45f, h * 0.66f)
+                    lineTo(w * 0.72f, h * 0.36f)
+                }
+                drawPath(p, tint, style = stroke)
+            }
+            Glyph.CHEVRON -> {
+                val p = Path().apply {
+                    moveTo(w * 0.28f, h * 0.40f)
+                    lineTo(w * 0.50f, h * 0.62f)
+                    lineTo(w * 0.72f, h * 0.40f)
+                }
+                drawPath(p, tint, style = stroke)
             }
         }
     }
