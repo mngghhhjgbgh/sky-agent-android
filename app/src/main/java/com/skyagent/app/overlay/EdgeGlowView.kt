@@ -32,7 +32,7 @@ class EdgeGlowView(context: Context) : View(context) {
 
     enum class Mode { IDLE, ACTIVE }
 
-    private val density = resources.displayMetrics.density
+    private val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
     private fun dp(v: Float): Float = v * density
 
     private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -69,6 +69,7 @@ class EdgeGlowView(context: Context) : View(context) {
     private var phase = 0f
     private var flash = 0f
     private var lastFrameMs = 0L
+    private var drawBroken = false
 
     init {
         // 터치 불가 오버레이 내부 뷰라 자체 터치 이벤트는 받지 않는다.
@@ -93,55 +94,90 @@ class EdgeGlowView(context: Context) : View(context) {
         postInvalidateOnAnimation()
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        lastFrameMs = SystemClock.uptimeMillis()
-        phase = 0f
-        postInvalidateOnAnimation()
-    }
-
     override fun onDetachedFromWindow() {
         sweepShader = null
         for (i in cornerShaders.indices) cornerShaders[i] = null
         super.onDetachedFromWindow()
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        drawBroken = false
+        lastFrameMs = SystemClock.uptimeMillis()
+        phase = 0f
+        postInvalidateOnAnimation()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w <= 0 || h <= 0) return
-        cachedW = w
-        cachedH = h
-        shaderCx = w / 2f
-        shaderCy = h / 2f
-        cornerRadiusPx = resolveCornerRadius()
-        bloomRadiusPx = dp(74f)
-        sweepShader = SweepGradient(shaderCx, shaderCy, colors, positions)
+        if (w <= 0 || h <= 0) {
+            cachedW = 0
+            cachedH = 0
+            return
+        }
+        // 그라디언트/셰이더 생성이 실패해도 앱이 죽지 않게 전부 감싼다. 실패하면 글로우를 그리지 않는다.
+        try {
+            val cx = w / 2f
+            val cy = h / 2f
+            val bloom = dp(74f).coerceAtLeast(1f)
+            val sweep = SweepGradient(cx, cy, colors, positions)
 
-        val bloomColors = intArrayOf(CYAN, BLUE, Color.TRANSPARENT)
-        val bloomPositions = floatArrayOf(0f, 0.42f, 1f)
-        cornerCenters[0][0] = 0f
-        cornerCenters[0][1] = 0f
-        cornerCenters[1][0] = w.toFloat()
-        cornerCenters[1][1] = 0f
-        cornerCenters[2][0] = 0f
-        cornerCenters[2][1] = h.toFloat()
-        cornerCenters[3][0] = w.toFloat()
-        cornerCenters[3][1] = h.toFloat()
-        for (i in 0 until 4) {
-            cornerShaders[i] = RadialGradient(
-                cornerCenters[i][0],
-                cornerCenters[i][1],
-                bloomRadiusPx,
-                bloomColors,
-                bloomPositions,
-                Shader.TileMode.CLAMP
-            )
+            val bloomColors = intArrayOf(CYAN, BLUE, Color.TRANSPARENT)
+            val bloomPositions = floatArrayOf(0f, 0.42f, 1f)
+            val centers = Array(4) {
+                when (it) {
+                    0 -> floatArrayOf(0f, 0f)
+                    1 -> floatArrayOf(w.toFloat(), 0f)
+                    2 -> floatArrayOf(0f, h.toFloat())
+                    else -> floatArrayOf(w.toFloat(), h.toFloat())
+                }
+            }
+            val shaders = arrayOfNulls<RadialGradient>(4)
+            for (i in 0 until 4) {
+                shaders[i] = RadialGradient(
+                    centers[i][0],
+                    centers[i][1],
+                    bloom,
+                    bloomColors,
+                    bloomPositions,
+                    Shader.TileMode.CLAMP
+                )
+            }
+            shaderCx = cx
+            shaderCy = cy
+            cornerRadiusPx = resolveCornerRadius()
+            bloomRadiusPx = bloom
+            sweepShader = sweep
+            for (i in 0 until 4) {
+                cornerCenters[i] = centers[i]
+                cornerShaders[i] = shaders[i]
+            }
+            cachedW = w
+            cachedH = h
+        } catch (t: Throwable) {
+            sweepShader = null
+            for (i in cornerShaders.indices) cornerShaders[i] = null
+            cachedW = 0
+            cachedH = 0
         }
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        if (drawBroken) return
+        try {
+            drawGlow(canvas)
+        } catch (t: Throwable) {
+            // onDraw에서 예외가 새어 나가면 앱 메인 스레드가 죽으므로 글로우를 끈다.
+            drawBroken = true
+            sweepShader = null
+            for (i in cornerShaders.indices) cornerShaders[i] = null
+        }
+        if (isAttachedToWindow) postInvalidateOnAnimation()
+    }
+
+    private fun drawGlow(canvas: Canvas) {
         val w = width
         val h = height
         if (w <= 0 || h <= 0 || w != cachedW || h != cachedH) return
@@ -158,7 +194,7 @@ class EdgeGlowView(context: Context) : View(context) {
         // 호흡 주기: IDLE 3.6초(느리고 은은) → ACTIVE 1.05초(빠른 펄스)
         val periodMs = 3600f + (1050f - 3600f) * activeLevel
         phase += dt / periodMs
-        if (phase >= 1f) phase -= 1f
+        if (!phase.isFinite() || phase >= 1f) phase = 0f
 
         val wave = 0.5f - 0.5f * cos((phase * 2.0 * Math.PI).toFloat()) // 0..1..0
         val idleBreath = 0.40f + 0.26f * wave
@@ -166,6 +202,7 @@ class EdgeGlowView(context: Context) : View(context) {
         var brightness = idleBreath + (activePulse - idleBreath) * activeLevel
         brightness += flash * 0.30f
         brightness = brightness.coerceIn(0.04f, 1.15f)
+        if (!brightness.isFinite()) brightness = 0.4f
 
         // 그라디언트를 화면 가장자리를 따라 천천히 회전시킨다.
         val sweep = sweepShader ?: return
@@ -174,7 +211,7 @@ class EdgeGlowView(context: Context) : View(context) {
 
         framePaint.shader = sweep
         for (i in layerWidthsDp.indices) {
-            val stroke = dp(layerWidthsDp[i])
+            val stroke = dp(layerWidthsDp[i]).coerceAtLeast(1f)
             val inset = stroke / 2f + dp(0.5f)
             if (inset * 2f >= w || inset * 2f >= h) continue
             rect.set(inset, inset, w - inset, h - inset)
@@ -192,16 +229,18 @@ class EdgeGlowView(context: Context) : View(context) {
             bloomPaint.alpha = (255f * bloomAlpha).toInt().coerceIn(0, 255)
             canvas.drawCircle(cornerCenters[i][0], cornerCenters[i][1], bloomRadiusPx, bloomPaint)
         }
-
-        postInvalidateOnAnimation()
     }
 
     private fun resolveCornerRadius(): Float {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val r = roundedCornerRadiusApi31()
-            if (r > 0f) return r
+            val r = try {
+                roundedCornerRadiusApi31()
+            } catch (_: Throwable) {
+                0f
+            }
+            if (r.isFinite() && r > 0f) return r
         }
-        return dp(30f)
+        return dp(30f).coerceAtLeast(1f)
     }
 
     @TargetApi(Build.VERSION_CODES.S)

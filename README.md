@@ -5,6 +5,22 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
 
 > English documentation is available in the [English](#english) section below.
 
+## v1.0.4 (versionCode 6) — 시작 직후 크래시 긴급 수정
+
+- **크래시 원인**: v1.0.3의 커스텀 포그라운드 알림 레이아웃(`res/layout/notification_sky_agent.xml`)이 상태 점에 `<View>`를 썼는데, `android.view.View`는 `@RemoteView` 화이트리스트에 없어 SystemUI가 알림을 인플레이트하지 못했다(`Class not allowed to be inflated android.view.View`). 그러면 시스템이 `BadForegroundServiceNotificationException` (`Bad notification for startForeground`)으로 앱 프로세스를 메인 스레드에서 즉시 죽여, **"시작하기" 직후 앱이 튕기고 AI가 전혀 동작하지 않았다.**
+- **수정**: 알림 레이아웃을 RemoteViews 허용 뷰(`LinearLayout`·`TextView`·`ImageView`)만으로 다시 썼다. 상태 점은 `ImageView` + `setImageViewResource`, 음소거 칩은 미리 만든 두 `TextView`(마이크 끄기/켜기)를 `setViewVisibility`로 전환한다. 리플렉션 `setInt("setBackgroundResource")` 호출도 제거했다.
+- **안전장치**:
+  - `startForeground`가 실패하면 커스텀 뷰 없는 기본 알림으로 자동 폴백(`buildSimpleNotification`).
+  - `onStartCommand`·세션 시작·Live 연결 전체를 `try/catch`로 감싸 메인 스레드 예외로 앱이 죽지 않게 했다. `GeminiLiveClient.connect`의 요청 생성도 보호.
+  - `EdgeGlowView`: 셰이더 생성/`onDraw` 예외 보호, NaN·0 크기 방어, 우하단 코너 좌표 초기화 누락 수정, 분리된 창에서는 재드로우 중단.
+  - `OverlayController`: 모든 `Handler.post` 작업을 `postSafe`로 감싸 오버레이 예외가 앱을 죽이지 않게 했다.
+  - `SkyAgentApp`: `Thread.setDefaultUncaughtExceptionHandler`로 치명적 예외를 `filesDir/last_crash.txt`와 메인 화면의 "최근 오류" 카드에 남긴다(세션이 정상 연결되면 자동 삭제).
+
+### English Summary (v1.0.4, versionCode 6) — startup crash hotfix
+- **Root cause**: the v1.0.3 custom foreground notification layout used `<View>` for the status dot. `android.view.View` is not annotated with `@RemoteView`, so SystemUI failed to inflate the notification (`Class not allowed to be inflated android.view.View`), and the system killed the app with `BadForegroundServiceNotificationException` (`Bad notification for startForeground`) right after tapping Start.
+- **Fix**: the notification layout now uses only RemoteViews-whitelisted views (`LinearLayout`, `TextView`, `ImageView`) — `ImageView` + `setImageViewResource` for the dot, two pre-built `TextView` chips toggled with `setViewVisibility` for mute, and no reflective `setInt("setBackgroundResource")` calls.
+- **Safeguards**: automatic fallback to a plain notification if `startForeground` fails; `try/catch` around `onStartCommand`, session startup and Live connect; hardened `EdgeGlowView` (shader/draw guards, NaN/zero-size guards, missing bottom-right corner center fix) and `OverlayController` (`postSafe`); a default uncaught-exception handler that stores the last crash in `last_crash.txt` and shows it in the app's "최근 오류" card.
+
 ## v1.0.3 (versionCode 5)
 
 - **상시 플로팅 컨트롤 바 제거**: 화면 위에 계속 떠 있던 헤더 바(상태 점·자막 접기·음소거·중지 버튼)를 완전히 제거했다. 음소거·중지는 포그라운드 알림과 메인 앱 화면에서 제어한다.

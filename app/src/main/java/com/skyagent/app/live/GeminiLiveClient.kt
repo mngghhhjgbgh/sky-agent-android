@@ -47,10 +47,11 @@ class GeminiLiveClient(private val listener: Listener) {
     fun connect(apiKey: String, setupMessage: JSONObject) {
         closed = false
         ready = false
-        val request = Request.Builder()
-            .url(LiveProtocol.endpoint(apiKey))
-            .build()
-        socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+        try {
+            val request = Request.Builder()
+                .url(LiveProtocol.endpoint(apiKey))
+                .build()
+            socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.i(TAG, "WebSocket open")
                 listener.onOpen()
@@ -88,7 +89,17 @@ class GeminiLiveClient(private val listener: Listener) {
                 ready = false
                 listener.onFailure(t)
             }
-        })
+            })
+        } catch (t: Throwable) {
+            // 잘못된 API 키(URL 문자 포함) 등으로 Request 생성이 실패해도 앱이 죽지 않게 한다.
+            Log.w(TAG, "connect failed", t)
+            closed = true
+            ready = false
+            try {
+                listener.onFailure(t)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     fun isReady(): Boolean = ready && !closed

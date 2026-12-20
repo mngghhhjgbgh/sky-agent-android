@@ -155,6 +155,7 @@ fun MainScreen() {
     val running by AgentState.running.collectAsState()
     val muted by AgentState.muted.collectAsState()
     val status by AgentState.status.collectAsState()
+    val lastCrash by AgentState.lastCrash.collectAsState()
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -350,6 +351,24 @@ fun MainScreen() {
                             }
                         }
                     }
+                }
+            }
+
+            // ---------------- 최근 오류 (v1.0.4: 크래시 원인을 화면에서 바로 확인)
+            if (lastCrash.isNotBlank()) {
+                SurfaceCard {
+                    Text(
+                        "최근 오류",
+                        fontWeight = FontWeight.SemiBold,
+                        color = Danger,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        lastCrash,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = TextSecondary
+                    )
                 }
             }
 

@@ -30,6 +30,27 @@ object AgentState {
     val toolLog = MutableStateFlow<List<String>>(emptyList())
     val accessibilityConnected = MutableStateFlow(false)
 
+    /** v1.0.4: 마지막으로 잡은 오류/크래시 요약. 메인 화면에 보여 줘 원인을 바로 알 수 있게 한다. */
+    val lastCrash = MutableStateFlow("")
+
+    fun recordCrash(where: String, t: Throwable) {
+        val sw = java.io.StringWriter()
+        t.printStackTrace(java.io.PrintWriter(sw))
+        val trace = sw.toString().lineSequence().take(10).joinToString("\n")
+        lastCrash.value = "[$where] ${t.javaClass.name}: ${t.message ?: ""}\n$trace".trim()
+    }
+
+    @Volatile
+    var crashFileCleaner: (() -> Unit)? = null
+
+    fun clearCrash() {
+        lastCrash.value = ""
+        try {
+            crashFileCleaner?.invoke()
+        } catch (_: Throwable) {
+        }
+    }
+
     private const val MAX_TURNS = 8
     private const val TURN_MERGE_WINDOW_MS = 45_000L
 

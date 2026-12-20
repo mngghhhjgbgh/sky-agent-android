@@ -6,7 +6,6 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.Color
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -14,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -98,29 +98,42 @@ class SkyForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
+        // onStartCommand은 메인 스레드에서 불린다. 여기서 예외가 새어 나가면 앱 프로세스가 통째로 죽으므로
+        // 명령 처리 전체를 한 번 더 감싼다.
+        try {
+            when (intent?.action) {
+                ACTION_STOP -> {
+                    stopAgent()
+                    return START_NOT_STICKY
+                }
+
+                ACTION_TOGGLE_MUTE -> {
+                    toggleMute()
+                    return START_NOT_STICKY
+                }
+
+                ACTION_START -> {
+                    val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
+                    @Suppress("DEPRECATION")
+                    val data: Intent? = intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
+                    startAgent(resultCode, data)
+                    return START_NOT_STICKY
+                }
+
+                else -> {
+                    if (!running) stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "onStartCommand failed", t)
+            AgentState.recordCrash("서비스 시작 오류", t)
+            try {
+                updateStatus("시작 오류: ${t.message ?: t.javaClass.simpleName}", COLOR_RED)
                 stopAgent()
-                return START_NOT_STICKY
+            } catch (_: Throwable) {
             }
-
-            ACTION_TOGGLE_MUTE -> {
-                toggleMute()
-                return START_NOT_STICKY
-            }
-
-            ACTION_START -> {
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-                @Suppress("DEPRECATION")
-                val data: Intent? = intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
-                startAgent(resultCode, data)
-                return START_NOT_STICKY
-            }
-
-            else -> {
-                if (!running) stopSelf()
-                return START_NOT_STICKY
-            }
+            return START_NOT_STICKY
         }
     }
 
@@ -155,16 +168,7 @@ class SkyForegroundService : Service() {
 
             else -> 0
         }
-        try {
-            ServiceCompat.startForeground(
-                this,
-                SkyAgentApp.NOTIF_ID,
-                buildNotification("세션 준비 중…"),
-                fgType
-            )
-        } catch (t: Throwable) {
-            Log.e(TAG, "startForeground failed", t)
-            updateStatus("포그라운드 시작 실패: ${t.message ?: ""}", COLOR_RED)
+        if (!startForegroundSafely(fgType)) {
             stopSelf()
             return
         }
@@ -179,6 +183,59 @@ class SkyForegroundService : Service() {
         overlay.updateTranscript(emptyList())
         overlay.setMuted(false)
 
+        try {
+            startSessionComponents(resultCode, data)
+        } catch (t: Throwable) {
+            Log.e(TAG, "startAgent failed", t)
+            AgentState.recordCrash("시작 중 오류", t)
+            try {
+                updateStatus("시작 중 오류: ${t.message ?: t.javaClass.simpleName}", COLOR_RED)
+            } catch (_: Throwable) {
+            }
+            stopAgent()
+        }
+    }
+
+    /**
+     * 포그라운드 승격. 커스텀 RemoteViews 알림이 실패하면 커스텀 뷰 없는 기본 알림으로 한 번 더 시도해
+     * startForeground 자체가 절대 앱을 죽이지 않게 한다.
+     */
+    private fun startForegroundSafely(fgType: Int): Boolean {
+        val custom = try {
+            buildNotification("세션 준비 중…")
+        } catch (t: Throwable) {
+            Log.e(TAG, "buildNotification(custom) failed", t)
+            null
+        }
+        if (custom != null) {
+            try {
+                ServiceCompat.startForeground(this, SkyAgentApp.NOTIF_ID, custom, fgType)
+                return true
+            } catch (t: Throwable) {
+                Log.e(TAG, "startForeground(custom notification) failed", t)
+            }
+        }
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                SkyAgentApp.NOTIF_ID,
+                buildSimpleNotification("세션 준비 중…"),
+                fgType
+            )
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "startForeground(simple notification) failed", t)
+            AgentState.recordCrash("포그라운드 시작 실패", t)
+            try {
+                updateStatus("포그라운드 시작 실패: ${t.message ?: ""}", COLOR_RED)
+            } catch (_: Throwable) {
+            }
+            false
+        }
+    }
+
+    /** 포그라운드 승격 뒤 세션 구성요소(MediaProjection·오디오·화면 캡처·Live 연결)를 차례로 시작한다. */
+    private fun startSessionComponents(resultCode: Int, data: Intent?) {
         // 2) MediaProjection
         val projection = try {
             val mpm = getSystemService(MediaProjectionManager::class.java)
@@ -342,6 +399,17 @@ class SkyForegroundService : Service() {
     // ---------------------------------------------------------------- Live 세션
 
     private fun connectLive() {
+        try {
+            connectLiveInternal()
+        } catch (t: Throwable) {
+            Log.e(TAG, "connectLive failed", t)
+            AgentState.recordCrash("Live 연결 오류", t)
+            updateStatus("연결 오류 · 재연결 중…", COLOR_ORANGE)
+            scheduleReconnect(2000L)
+        }
+    }
+
+    private fun connectLiveInternal() {
         val old = liveClient
         liveClient = null
         try {
@@ -367,6 +435,8 @@ class SkyForegroundService : Service() {
                 reconnectAttempts = 0
                 updateStatus("듣는 중", COLOR_GREEN)
                 AgentState.addToolLog("세션 연결됨")
+                // 세션이 정상 연결됐으니 이전에 남아 있던 크래시 안내는 지운다.
+                AgentState.clearCrash()
             }
 
             override fun onAudioData(pcm: ByteArray) {
@@ -628,24 +698,26 @@ class SkyForegroundService : Service() {
             else -> R.drawable.dot_notif_running
         }
 
-        val rv = RemoteViews(packageName, R.layout.notification_sky_agent)
-        rv.setOnClickPendingIntent(R.id.notif_root, pendingIntent)
-        rv.setTextViewText(R.id.notif_status, subStatus)
-        rv.setInt(R.id.notif_dot, "setBackgroundResource", dotRes)
-
-        // 마이크 칩: 누를 때의 동작 라벨과 포인트 색상(켜짐=뮤티드 블루, 음소거=레드)
-        rv.setTextViewText(R.id.notif_btn_mute, if (muted) "마이크 켜기" else "마이크 끄기")
-        rv.setInt(
-            R.id.notif_btn_mute,
-            "setBackgroundResource",
-            if (muted) R.drawable.bg_notif_chip_mute_muted else R.drawable.bg_notif_chip_mute
-        )
-        rv.setTextColor(
-            R.id.notif_btn_mute,
-            Color.parseColor(if (muted) "#F87171" else "#60A5FA")
-        )
-        rv.setOnClickPendingIntent(R.id.notif_btn_mute, mutePendingIntent)
-        rv.setOnClickPendingIntent(R.id.notif_btn_stop, stopPendingIntent)
+        // v1.0.4: RemoteViews 는 화이트리스트(@RemoteView) 뷰만 인플레이트할 수 있고,
+        // 리플렉션 setInt("setBackgroundResource") 대신 1급 RemoteViews API 만 쓴다.
+        //  - 상태 점: ImageView + setImageViewResource
+        //  - 음소거 칩: 미리 만든 두 TextView(끄기/켜기) 중 하나만 setViewVisibility 로 표시
+        // 실패하면 커스텀 뷰 없는 기본 알림으로 폴백한다.
+        val rv = try {
+            RemoteViews(packageName, R.layout.notification_sky_agent).apply {
+                setOnClickPendingIntent(R.id.notif_root, pendingIntent)
+                setTextViewText(R.id.notif_status, subStatus)
+                setImageViewResource(R.id.notif_dot, dotRes)
+                setViewVisibility(R.id.notif_btn_mute, if (muted) View.GONE else View.VISIBLE)
+                setViewVisibility(R.id.notif_btn_mute_muted, if (muted) View.VISIBLE else View.GONE)
+                setOnClickPendingIntent(R.id.notif_btn_mute, mutePendingIntent)
+                setOnClickPendingIntent(R.id.notif_btn_mute_muted, mutePendingIntent)
+                setOnClickPendingIntent(R.id.notif_btn_stop, stopPendingIntent)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "RemoteViews setup failed, using simple notification", t)
+            return buildSimpleNotification(subStatus)
+        }
 
         return NotificationCompat.Builder(this, SkyAgentApp.NOTIF_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
@@ -653,6 +725,29 @@ class SkyForegroundService : Service() {
             .setContentText(subStatus)
             .setCustomContentView(rv)
             .setCustomBigContentView(rv)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setContentIntent(pendingIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    /** 커스텀 RemoteViews 없이 플랫폼 기본 템플릿만 쓰는 최소 안전 알림. */
+    private fun buildSimpleNotification(statusText: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, SkyAgentApp.NOTIF_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Sky Agent")
+            .setContentText(statusText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)

@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- v1.0.3: 앱 UI(Neutral Obsidian)와 통일된 커스텀 포그라운드 알림 레이아웃 -->
+<!-- v1.0.4: RemoteViews(알림) 레이아웃은 @RemoteView 화이트리스트에 있는 뷰만 쓸 수 있다.
+     LinearLayout / TextView / ImageView 만 사용한다.
+     (v1.0.3에서 상태 점에 쓴 <View>는 android.view.View라 화이트리스트에 없어서
+      SystemUI 인플레이트 실패 → BadForegroundServiceNotificationException 으로
+      앱이 시작 직후 죽었다. 상태 점은 ImageView + setImageViewResource 로 바꿨다.) -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/notif_root"
     android:layout_width="match_parent"
@@ -25,11 +29,12 @@
             android:orientation="horizontal"
             android:gravity="center_vertical">
 
-            <View
+            <ImageView
                 android:id="@+id/notif_dot"
                 android:layout_width="8dp"
                 android:layout_height="8dp"
-                android:background="@drawable/dot_notif_running" />
+                android:src="@drawable/dot_notif_running"
+                android:scaleType="fitCenter" />
 
             <TextView
                 android:id="@+id/notif_title"
@@ -56,6 +61,7 @@
             android:textSize="12sp" />
     </LinearLayout>
 
+    <!-- 음소거 아님: "마이크 끄기" (블루 포인트) -->
     <TextView
         android:id="@+id/notif_btn_mute"
         android:layout_width="wrap_content"
@@ -72,6 +78,25 @@
         android:textColor="#60A5FA"
         android:textSize="12sp"
         android:textStyle="bold" />
+
+    <!-- 음소거 상태: "마이크 켜기" (레드 포인트). setViewVisibility 로 둘 중 하나만 보여 준다. -->
+    <TextView
+        android:id="@+id/notif_btn_mute_muted"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_notif_chip_mute_muted"
+        android:clickable="true"
+        android:focusable="false"
+        android:maxLines="1"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp"
+        android:text="마이크 켜기"
+        android:textColor="#F87171"
+        android:textSize="12sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
 
     <TextView
         android:id="@+id/notif_btn_stop"

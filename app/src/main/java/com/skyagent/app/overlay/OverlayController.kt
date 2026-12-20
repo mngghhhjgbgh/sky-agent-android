@@ -62,16 +62,40 @@ class OverlayController(
 
     private var muted: Boolean = false
 
-    private val hideCheckRunnable = Runnable { checkAndHideSubtitle() }
+    private val hideCheckRunnable = Runnable {
+        try {
+            checkAndHideSubtitle()
+        } catch (t: Throwable) {
+            Log.w(TAG, "hide check failed", t)
+        }
+    }
 
-    fun canDraw(): Boolean = Settings.canDrawOverlays(context)
+    /**
+     * 메인 스레드 Runnable 안에서 예외가 새어 나가면 앱 프로세스가 통째로 죽는다.
+     * 오버레이 작업은 실패해도 앱은 살아 있어야 하므로 모든 post를 이 헴퍼로 감싼다.
+     */
+    private fun postSafe(block: () -> Unit) {
+        mainHandler.post {
+            try {
+                block()
+            } catch (t: Throwable) {
+                Log.w(TAG, "overlay task failed", t)
+            }
+        }
+    }
+
+    fun canDraw(): Boolean = try {
+        Settings.canDrawOverlays(context)
+    } catch (_: Throwable) {
+        false
+    }
 
     fun show() {
-        mainHandler.post {
-            if (sessionShown) return@post
+        postSafe {
+            if (sessionShown) return@postSafe
             if (!canDraw()) {
                 Log.w(TAG, "Overlay permission not granted")
-                return@post
+                return@postSafe
             }
             sessionShown = true
             addEdgeGlowLocked()
@@ -170,18 +194,18 @@ class OverlayController(
      * 부드럽게 페이드 인한 뒤, 2.0초 무음/완료 타이머를 다시 시작한다.
      */
     fun updateTranscript(turns: List<DialogTurn>) {
-        mainHandler.post {
-            if (!sessionShown) return@post
+        postSafe {
+            if (!sessionShown) return@postSafe
             if (turns.isEmpty()) {
                 hideSubtitleImmediatelyLocked()
-                return@post
+                return@postSafe
             }
             val current = turns.lastOrNull()
             val curUser = current?.userText?.trim().orEmpty()
             val curAgent = current?.agentText?.trim().orEmpty()
             if (curUser.isEmpty() && curAgent.isEmpty()) {
                 hideSubtitleImmediatelyLocked()
-                return@post
+                return@postSafe
             }
 
             userLine?.apply {
@@ -204,8 +228,8 @@ class OverlayController(
      * 아직 AudioPlayer 재생이 남아 있으면 재생이 끝난 뒤부터 약 2.0초 뒤에 사라진다.
      */
     fun onTurnComplete() {
-        mainHandler.post {
-            if (!subtitleVisible) return@post
+        postSafe {
+            if (!subtitleVisible) return@postSafe
             lastSpeechActivityAt = SystemClock.uptimeMillis()
             scheduleHideCheck(SUBTITLE_LINGER_MS)
         }
@@ -276,11 +300,14 @@ class OverlayController(
             .setDuration(SUBTITLE_FADE_OUT_MS)
             .setInterpolator(AccelerateInterpolator(1.2f))
             .withEndAction {
-                val view = subtitleRoot ?: return@withEndAction
-                if (!subtitleVisible) {
-                    view.visibility = View.GONE
-                    view.alpha = 0f
-                    view.translationY = 0f
+                try {
+                    val view = subtitleRoot ?: return@withEndAction
+                    if (!subtitleVisible) {
+                        view.visibility = View.GONE
+                        view.alpha = 0f
+                        view.translationY = 0f
+                    }
+                } catch (_: Throwable) {
                 }
             }
             .start()
@@ -394,7 +421,7 @@ class OverlayController(
      * 도착하면 onArrived가 메인 스레드에서 호출된다. (오버레이가 없으면 즉시 호출)
      */
     fun moveCursorTo(x: Float, y: Float, durationMs: Long = 220L, onArrived: () -> Unit = {}) {
-        mainHandler.post {
+        postSafe {
             edgeGlow?.pulse(0.85f)
             val cv = cursorView
             if (cv == null) {
@@ -407,7 +434,7 @@ class OverlayController(
 
     /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. (커서는 그 자리에 계속 남는다) */
     fun playTapPulse(x: Float, y: Float) {
-        mainHandler.post {
+        postSafe {
             edgeGlow?.pulse(1f)
             cursorView?.pulseTap(x, y)
         }
@@ -415,7 +442,7 @@ class OverlayController(
 
     /** swipe가 실행된 화면 픽셀 좌표 (x1,y1)→(x2,y2)에 드래그하는 커서 궤적을 표시한다. */
     fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
-        mainHandler.post {
+        postSafe {
             edgeGlow?.pulse(0.9f)
             cursorView?.startSwipe(x1, y1, x2, y2, durationMs)
         }
@@ -430,14 +457,14 @@ class OverlayController(
      */
     fun updateStatus(text: String, colorHex: String) {
         val active = isActiveStatus(text)
-        mainHandler.post { edgeGlow?.setActive(active) }
+        postSafe { edgeGlow?.setActive(active) }
     }
 
     private fun isActiveStatus(text: String): Boolean =
         text.contains("말하는") || text.startsWith("실행 중")
 
     fun setGlowActive(active: Boolean) {
-        mainHandler.post { edgeGlow?.setActive(active) }
+        postSafe { edgeGlow?.setActive(active) }
     }
 
     fun setMuted(value: Boolean) {
@@ -453,7 +480,7 @@ class OverlayController(
     }
 
     fun hide() {
-        mainHandler.post {
+        postSafe {
             sessionShown = false
             mainHandler.removeCallbacks(hideCheckRunnable)
             subtitleVisible = false
