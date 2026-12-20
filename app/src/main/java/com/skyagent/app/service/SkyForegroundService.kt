@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Color
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.Log
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.skyagent.app.AgentState
@@ -39,7 +41,8 @@ import org.json.JSONObject
  *    turnComplete + 재생 종료 직후 새 턴 입력으로 이어서 전송 (모델 말은 끊지 않음, NO_INTERRUPTION)
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
- *  - 플로팅 오버레이 상태/음소거/중지 + 화면에 상시 뜨는 마우스 커서
+ *  - v1.0.3 오버레이: 상시 플로팅 헤더 바는 제거하고 화면 가장자리 엣지 글로우 + 발화 중에만 뜨는 자막 버블 + 상시 커서만 표시
+ *  - 음소거/중지 제어: 커스텀 RemoteViews 포그라운드 알림의 칩 버튼과 메인 앱 화면에서 제공
  */
 class SkyForegroundService : Service() {
 
@@ -88,8 +91,7 @@ class SkyForegroundService : Service() {
         super.onCreate()
         overlay = OverlayController(
             context = this,
-            onToggleMute = { toggleMute() },
-            onStop = { stopAgent() }
+            isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null }
         )
     }
 
@@ -382,6 +384,7 @@ class SkyForegroundService : Service() {
                 // 서버가 명시적으로 interrupted:true를 보낸 경우에만 재생을 비운다.
                 audioPlayer?.flush()
                 speakingNotified = false
+                overlay.onTurnComplete()
                 updateStatus("듣는 중", COLOR_GREEN)
             }
 
@@ -389,9 +392,10 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 speakingNotified = false
                 audioRouter?.onTurnComplete()
-                // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다. 마지막 대화는 화면에 유지된다.
+                // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
+                // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
                 AgentState.closeTurn()
-                overlay.updateTranscript(AgentState.turns.value)
+                overlay.onTurnComplete()
                 if (currentToolName == null) {
                     val buffered = audioRouter?.hasBufferedSpeech() ?: false
                     updateStatus(if (buffered) "말 듣는 중… (곧 이어서 처리)" else "듣는 중", if (buffered) COLOR_ORANGE else COLOR_GREEN)
@@ -578,6 +582,8 @@ class SkyForegroundService : Service() {
     }
 
     private fun buildNotification(statusText: String): Notification {
+        val muted = AgentState.muted.value
+
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -587,12 +593,69 @@ class SkyForegroundService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        // 알림 액션: 마이크 끄기/켜기 토글 + AI 중지 (앱이 백그라운드여도 알림창에서 즉시 제어)
+        val muteIntent = Intent(this, SkyForegroundService::class.java)
+            .setAction(ACTION_TOGGLE_MUTE)
+        val mutePendingIntent = PendingIntent.getService(
+            this,
+            REQ_MUTE,
+            muteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, SkyForegroundService::class.java)
+            .setAction(ACTION_STOP)
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            REQ_STOP,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // 상태 서브텍스트와 상태 점 색상
+        val subStatus = when {
+            muted -> "마이크 음소거됨"
+            statusText == "듣는 중" || statusText == "말하는 중" -> "화면 보며 대화 중"
+            else -> statusText
+        }
+        val dotRes = when {
+            muted -> R.drawable.dot_notif_muted
+            statusText.startsWith("실행 중") || statusText.contains("말하는") -> R.drawable.dot_notif_active
+            statusText.contains("오류") || statusText.contains("실패") ||
+                statusText.contains("끊김") || statusText.contains("종료") -> R.drawable.dot_notif_error
+            statusText.contains("연결 중") || statusText.contains("준비 중") ||
+                statusText.contains("전환") || statusText.contains("음소거") -> R.drawable.dot_notif_warn
+            else -> R.drawable.dot_notif_running
+        }
+
+        val rv = RemoteViews(packageName, R.layout.notification_sky_agent)
+        rv.setOnClickPendingIntent(R.id.notif_root, pendingIntent)
+        rv.setTextViewText(R.id.notif_status, subStatus)
+        rv.setInt(R.id.notif_dot, "setBackgroundResource", dotRes)
+
+        // 마이크 칩: 누를 때의 동작 라벨과 포인트 색상(켜짐=뮤티드 블루, 음소거=레드)
+        rv.setTextViewText(R.id.notif_btn_mute, if (muted) "마이크 켜기" else "마이크 끄기")
+        rv.setInt(
+            R.id.notif_btn_mute,
+            "setBackgroundResource",
+            if (muted) R.drawable.bg_notif_chip_mute_muted else R.drawable.bg_notif_chip_mute
+        )
+        rv.setTextColor(
+            R.id.notif_btn_mute,
+            Color.parseColor(if (muted) "#F87171" else "#60A5FA")
+        )
+        rv.setOnClickPendingIntent(R.id.notif_btn_mute, mutePendingIntent)
+        rv.setOnClickPendingIntent(R.id.notif_btn_stop, stopPendingIntent)
+
         return NotificationCompat.Builder(this, SkyAgentApp.NOTIF_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Sky Agent 실행 중")
-            .setContentText(statusText)
+            .setContentTitle("Sky Agent")
+            .setContentText(subStatus)
+            .setCustomContentView(rv)
+            .setCustomBigContentView(rv)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setSilent(true)
             .setContentIntent(pendingIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
@@ -614,6 +677,8 @@ class SkyForegroundService : Service() {
         const val EXTRA_PROJECTION_DATA = "projection_data"
 
         private const val MAX_RECONNECTS = 5
+        private const val REQ_MUTE = 11
+        private const val REQ_STOP = 12
 
         private const val COLOR_GREEN = "#10B981"
         private const val COLOR_YELLOW = "#F59E0B"

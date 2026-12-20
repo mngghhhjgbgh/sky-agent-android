@@ -5,6 +5,21 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
 
 > English documentation is available in the [English](#english) section below.
 
+## v1.0.3 (versionCode 5)
+
+- **상시 플로팅 컨트롤 바 제거**: 화면 위에 계속 떠 있던 헤더 바(상태 점·자막 접기·음소거·중지 버튼)를 완전히 제거했다. 음소거·중지는 포그라운드 알림과 메인 앱 화면에서 제어한다.
+- **DroidPod 스타일 엣지 글로우 (`EdgeGlowView.kt`)**: 세션 활성 중 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS` 오버레이로 화면 네 변 끝부분(둥근 코너 대응, 실제 화면 코너 반지름 사용)이 스카이블루 `#3B82F6` ~ 시안 `#38BDF8` 그라디언트로 숨 쉬듯 빛난다. 대기/듣는 중(IDLE)은 약 3.6초 주기의 은은한 호흡, AI가 말하거나 툴/클릭을 실행 중(ACTIVE)일 때는 약 1.05초 주기의 더 선명하고 빠른 펄스로 전환되며, 커서 이동·탭·스와이프 순간 짧게 번쩍인다.
+- **발화 중에만 뜨는 자막 버블**: 버튼·헤더 없는 옵시디언 반투명 캡슐(`#E60D0D10`, 22dp 라운드, 1dp 12% 화이트 헤어라인, `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE`)만 남겼다. 평소엔 완전히 숨겨져 있다가 `inputTranscription`/`outputTranscription` 자막이 들어오면 부드럽게 페이드 인되고, `turnComplete` + `AudioPlayer` 재생 완료 후 또는 마지막 자막 수신 후 약 2.0초가 지나면 자동으로 페이드 아웃되어 화면에서 완전히 사라진다. 다시 말하거나 AI가 말하면 타이머를 취소하고 즉시 다시 표시한다.
+- **커스텀 RemoteViews 알림 (`res/layout/notification_sky_agent.xml`)**: 앱 UI(옵시디언 다크 `#121215` 카드 + `#14FFFFFF` 헤어라인 + 뮤티드 블루 `#3B82F6` 포인트)와 통일된 알림. 왼쪽에 상태 점(`#10B981`/`#3B82F6`, 음소거 `#71717A`)·`Sky Agent` 타이틀·현재 상태 서브텍스트, 오른쪽에 둥근 칩 버튼 `마이크 끄기`↔`마이크 켜기`(`#1A1A1F` + 블루/레드 포인트)와 `중지`(`#26EF4444` + `#F87171`)를 배치했다. `PendingIntent`로 `ACTION_TOGGLE_MUTE`/`ACTION_STOP`에 연결되고, 음소거 상태가 바뀔 때마다 즉시 `NotificationManager.notify`로 라벨·색·상태 문구가 갱신된다.
+- **메인 화면 정리**: 상태 카드에서 실시간 대화 기록과 최근 도구 기록을 제거하고, 상태 점·상태 텍스트·실행 중 제어 버튼(음소거/중지)만 남겼다.
+
+### English Summary (v1.0.3, versionCode 5)
+- **Removed the persistent floating control bar** (status dot, subtitle toggle, mute, stop). Mute and stop are now controlled from the foreground notification and the main app screen.
+- **DroidPod-style edge glow** (`EdgeGlowView.kt`): a full-screen, 100% touch-through overlay (`FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS`) paints a sky-blue `#3B82F6` → cyan `#38BDF8` glow around all four screen edges with rounded-corner support. It breathes softly (~3.6 s) while idle/listening and pulses brighter and faster (~1.05 s) while the AI is speaking or a tool/click is executing; cursor moves, taps and swipes add a brief flash.
+- **Speech-only subtitle bubble**: a button-less obsidian translucent capsule that stays fully hidden until user/AI transcription arrives, fades in, and automatically fades out and disappears about 2.0 s after the turn completes and audio playback finishes (or after the last subtitle). New speech cancels the timer and shows it immediately.
+- **Custom RemoteViews notification** (`res/layout/notification_sky_agent.xml`) in the same Neutral Obsidian style: status dot, title, live status subtext, rounded chip buttons `마이크 끄기`/`마이크 켜기` and `중지` wired to `ACTION_TOGGLE_MUTE`/`ACTION_STOP` via `PendingIntent`s. Labels, accent color and status text update immediately on every mute change.
+- **Main screen cleanup**: removed the conversation log and recent tools log from the status card; only the status dot, status text, and mute/stop controls remain while running.
+
 ## v1.0.2 (versionCode 4)
 
 - **통화 모드 완전 제거 (“전화 중” 표시 없음)**: `AudioManager.MODE_IN_COMMUNICATION`, `setCommunicationDevice`, `isSpeakerphoneOn`, `USAGE_VOICE_COMMUNICATION`, `MODIFY_AUDIO_SETTINGS` 권한을 모두 제거했다. `AudioManager`는 건드리지 않고(MODE_NORMAL 유지), `AudioTrack`은 `USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`로 재생해 시스템이 전화 통화 중으로 표시하지 않고 통화 대역폭 제한도 없다.
@@ -48,10 +63,10 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
 | --- | --- | --- |
 | 설정/보안 | `settings/SecureSettings.kt` | 앱 안에서 Gemini API 키·모델 ID 입력, `EncryptedSharedPreferences`(AES-256)로 저장. 기본 모델 `gemini-live-1` |
 | 실시간 음성 (비중단 대화) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt`, `audio/FullDuplexAudioRouter.kt` | `AudioRecord` `VOICE_RECOGNITION` 16kHz MONO PCM 16-bit LE 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` `USAGE_MEDIA` 24kHz PCM 재생(통화 모드 없음). 모델 발화 중 마이크 입력은 로컬 버퍼링 후 무음 패딩·실시간 페이싱으로 리플레이. `activityHandling: NO_INTERRUPTION`으로 모델 말을 끊지 않고 사용자 말을 다음 턴에 이어받음(서버 `interrupted:true`일 때만 재생 비움) |
-| 실시간 자막 | `AgentState.kt`, `OverlayController.kt`, `MainActivity.kt` | `inputTranscription`(내 말) · `outputTranscription`(AI 답변)을 같은 턴은 이어 붙이고 `turnComplete`마다 새 턴으로 구분. 플로팅 오버레이(하단 자막 박스, 직전 턴 + 현재 턴)와 메인 앱 대화 목록에 실시간 표시 |
+| 실시간 자막 | `AgentState.kt`, `OverlayController.kt` | `inputTranscription`(내 말) · `outputTranscription`(AI 답변)을 같은 턴은 이어 붙이고 `turnComplete`마다 새 턴으로 구분. v1.0.3: 버튼 없는 자막 전용 버블이 발화 중에만 페이드 인되고, 말이 끝나면(재생 완료 후 또는 마지막 자막 후 약 2.0초) 자동으로 페이드 아웃 |
 | 실시간 화면 공유 | `capture/ScreenCapturer.kt` | `MediaProjection` + Foreground Service로 1 FPS, 가로 최대 720px JPEG(q60) → `realtimeInput.video` |
 | 안드로이드 제어 + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행. `tap`/`swipe` 좌표는 **0~1000 정규화 좌표**로 통일하고 실제 화면 해상도로 변환·clamp. `tap_text`는 text+contentDescription 검색 → `visibleToUser` 확인 → clickable 노드/부모 `ACTION_CLICK` → 실패 시 중심 좌표 60ms 탭 제스처 폴백. `GestureResultCallback` 완료/취소/타임아웃을 정확히 반환하고 제스처를 Mutex로 직렬화. 오버레이는 제스처 중 `FLAG_NOT_TOUCHABLE`로 터치 통과 |
-| 플로팅 오버레이 · 상시 커서 | `overlay/OverlayController.kt`, `overlay/ClickCursorView.kt` | `SYSTEM_ALERT_WINDOW` 오버레이(초기 위치 화면 아래쪽 안전 구역, 드래그 가능)로 다른 앱 위에서 상태·실시간 자막 표시, 자막 접기(자막▾), 마이크 음소거(🎤/🔇), 즉시 중지(⏹). 화면 중앙에 상시 브리딩 커서가 떠 있고 `tap`/`tap_text` 시 220ms 이징 이동 → 클릭 바운스+리플, `swipe` 시 시작점→끝점 드래그 궤적을 표시 |
+| 엣지 글로우 · 자막 버블 · 상시 커서 | `overlay/OverlayController.kt`, `overlay/EdgeGlowView.kt`, `overlay/ClickCursorView.kt` | `SYSTEM_ALERT_WINDOW` 터치 통과 오버레이. v1.0.3: 상시 플로팅 헤더 바 제거, 화면 네 변 엣지 글로우(대기/듣는 중 은은한 호흡, 말하는 중/툴·클릭 실행 중 선명한 빠른 펄스), 발화 중에만 뜨는 자막 버블. 화면 중앙에 상시 브리딩 커서가 떠 있고 `tap`/`tap_text` 시 220ms 이징 이동 → 클릭 바운스+리플, `swipe` 시 시작점→끝점 드래그 궤적을 표시. 음소거/중지는 커스텀 알림(`notification_sky_agent.xml`)과 메인 화면에서 제어 |
 | 권한 온보딩 UI | `MainActivity.kt` (Compose) | API 키 저장 → 마이크 → 오버레이 → 접근성 서비스 → 화면 공유(시작 버튼에서 동의)를 한 화면에서 순서대로 켜고 시작 |
 
 ## 사용법 (권한 허용 순서)
@@ -62,8 +77,8 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
 4. **접근성 서비스** → `설정 열기` → `Sky Agent 화면 제어` 켜기.
 5. **▶ 시작 (화면 공유 허용)** → 시스템 화면 공유 동의 팝업에서 `지금 시작`.
 6. 다른 앱으로 가서 말로 명령하면, 에이전트가 화면을 보며 도구를 호출해 대신 조작합니다.
-   - 상단 플로팅 바: 상태 점, 🎤 음소거 토글, ⏹ 즉시 중지.
-   - 실행 중 다시 앱에 들어오면 `중지` / `음소거` 버튼과 최근 대화·도구 로그를 볼 수 있습니다.
+   - 상단 알림창의 커스텀 알림에서 `마이크 끄기`/`마이크 켜기`와 `중지`를 바로 누를 수 있습니다(상태 점·현재 상태 문구도 함께 갱신).
+   - 실행 중 다시 앱에 들어오면 상태 점·상태 문구와 `음소거` / `중지` 버튼이 보입니다. (v1.0.3부터 대화 기록·최근 도구 목록은 표시하지 않습니다.)
 
 > 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 통화 모드를 쓰지 않고 `VOICE_RECOGNITION` 입력과 모델 발화 중 마이크 게이트(버퍼링)로 에코 피드백을 막습니다.
 
@@ -124,8 +139,10 @@ app/src/main/java/com/skyagent/app/
   capture/ScreenCapturer.kt       MediaProjection 1 FPS JPEG
   accessibility/SkyAccessibilityService.kt  제스처/노드/앱 실행
   tools/ToolExecutor.kt           toolCall → 백그라운드 실행 → toolResponse
-  overlay/OverlayController.kt    플로팅 상태바/음소거/중지
-  service/SkyForegroundService.kt 세션 오케스트레이션(FGS)
+  overlay/OverlayController.kt    엣지 글로우/발화 자막 버블/커서 오버레이 관리
+  overlay/EdgeGlowView.kt         DroidPod 스타일 화면 테두리 엣지 글로우
+  overlay/ClickCursorView.kt      상시 커서 + 탭/스와이프 모션
+  service/SkyForegroundService.kt 세션 오케스트레이션(FGS) + 커스텀 RemoteViews 알림
 ```
 
 ## 빌드
@@ -143,9 +160,10 @@ CI: `.github/workflows/build-apk.yml` — push 시 JDK 17, Gradle Wrapper(8.7), 
 
 - **Real-time screen sharing** — `MediaProjection` + foreground service captures the full display at 1 FPS as JPEG (short side 720 px, quality 60), handles rotation/resize, and sends it as `realtimeInput.video`.
 - **Full-duplex voice** — microphone audio is read as 16 kHz mono 16-bit little-endian PCM in 20 ms frames. While the model is speaking, the mic is gated and the user's utterance is buffered locally, then replayed with silence padding after the model turn completes, so the user is never cut off and never lost.
-- **Live subtitles** — `inputTranscription` / `outputTranscription` are shown in a floating overlay and in the main app's conversation list.
+- **Live subtitles (speech-only bubble)** — `inputTranscription` / `outputTranscription` stream into a button-less obsidian translucent capsule that stays hidden until speech arrives, fades in, and disappears about 2.0 s after the turn completes and playback ends. The main app no longer shows a conversation/tool log.
 - **Phone control** — normalized 0–1000 coordinates are converted to screen pixels; `tap_text` searches text/contentDescription and falls back to a gesture tap. Gestures are serialized with a mutex and report success/failure back to the model.
-- **Floating overlay + always-on cursor** — status pill, live subtitles, mute and stop buttons, plus a persistent mouse cursor that glides to each target (220 ms ease), bounces with ripples on click, and drags along swipes with a trail.
+- **Edge glow + always-on cursor (v1.0.3)** — the persistent floating control bar is gone. A touch-through full-screen `EdgeGlowView` makes the four screen edges glow in sky-blue → cyan, breathing softly while idle/listening and pulsing faster/brighter while the AI speaks or a tool/click runs. A persistent mouse cursor still glides to each target (220 ms ease), bounces with ripples on click, and drags along swipes with a trail.
+- **Custom notification controls (v1.0.3)** — a RemoteViews foreground notification styled like the app (obsidian card, hairline border, muted-blue accents) with a status dot, live status text, and rounded `마이크 끄기`/`마이크 켜기` and `중지` chips that update instantly when muted.
 - **No call-mode audio** — the app never switches `AudioManager` to `MODE_IN_COMMUNICATION` and plays speech with `USAGE_MEDIA`, so the system does not show a "phone call in progress" state.
 - **Refined Neutral Obsidian UI (v1.0.2)** — redesigned after a Gemini design consultation: neutral obsidian surfaces (`#09090B` / `#121215` / `#1A1A1F`), hairline white borders, a single muted-blue accent (`#3B82F6`), a crisp 24 sp / 14 sp type scale, custom-drawn minimal vector glyphs instead of emoji, no-bouncy spring motion, a high-contrast white CTA, and an obsidian glass floating overlay with 40 dp circular icon buttons and hairline-separated live subtitles.
 
@@ -155,10 +173,10 @@ CI: `.github/workflows/build-apk.yml` — push 시 JDK 17, Gradle Wrapper(8.7), 
 | --- | --- | --- |
 | Settings & secure storage | `settings/SecureSettings.kt` | Gemini API key and model ID stored with `EncryptedSharedPreferences` (AES-256). Default model `gemini-live-1` |
 | Real-time voice | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt`, `audio/FullDuplexAudioRouter.kt` | `AudioRecord` (`VOICE_RECOGNITION`) 16 kHz mono 16-bit LE → `realtimeInput.audio`; `AudioTrack` (`USAGE_MEDIA`) 24 kHz playback. Buffered mic replay with silence padding during model speech; `activityHandling: NO_INTERRUPTION` |
-| Live subtitles | `AgentState.kt`, `OverlayController.kt`, `MainActivity.kt` | User and model transcripts per turn in the floating overlay and main screen |
+| Live subtitles | `AgentState.kt`, `OverlayController.kt` | Speech-only subtitle bubble (fades in on transcription, fades out after ~2.0 s of silence or turn completion + playback end) |
 | Screen sharing | `capture/ScreenCapturer.kt` | `MediaProjection` 1 FPS JPEG, full-display capture, rotation-aware resize |
 | Phone control + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` via `AccessibilityService`; 0–1000 normalized coordinates |
-| Floating overlay & cursor | `overlay/OverlayController.kt`, `overlay/ClickCursorView.kt` | Status pill, subtitles, mute/stop chips, draggable; persistent cursor overlay with easing, bounce, ripples and swipe trails |
+| Edge glow, subtitle bubble & cursor | `overlay/OverlayController.kt`, `overlay/EdgeGlowView.kt`, `overlay/ClickCursorView.kt` | Touch-through edge glow (soft idle breathing, faster bright pulse while speaking/executing), speech-only subtitle bubble, persistent cursor overlay with easing, bounce, ripples and swipe trails. Mute/stop live in the custom notification and main screen |
 | Onboarding UI | `MainActivity.kt` (Compose) | Guided setup for API key → mic → overlay → accessibility → screen sharing |
 
 ### Permissions & Setup

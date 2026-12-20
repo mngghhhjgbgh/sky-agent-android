@@ -155,8 +155,6 @@ fun MainScreen() {
     val running by AgentState.running.collectAsState()
     val muted by AgentState.muted.collectAsState()
     val status by AgentState.status.collectAsState()
-    val turns by AgentState.turns.collectAsState()
-    val toolLog by AgentState.toolLog.collectAsState()
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -286,83 +284,6 @@ fun MainScreen() {
                         color = TextPrimary,
                         fontSize = 15.sp
                     )
-                }
-
-                if (turns.isNotEmpty()) {
-                    Text(
-                        "실시간 대화",
-                        fontSize = 12.sp,
-                        color = TextTertiary,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.4.sp
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Surface2)
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        turns.takeLast(6).forEach { turn ->
-                            if (turn.userText.isNotBlank()) {
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        "나",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        letterSpacing = 0.4.sp,
-                                        color = AccentLive
-                                    )
-                                    Text(
-                                        turn.userText.trim(),
-                                        fontSize = 14.sp,
-                                        lineHeight = 20.sp,
-                                        color = TextSecondary
-                                    )
-                                }
-                            }
-                            if (turn.agentText.isNotBlank()) {
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        "Sky",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        letterSpacing = 0.4.sp,
-                                        color = TextTertiary
-                                    )
-                                    Text(
-                                        turn.agentText.trim(),
-                                        fontSize = 14.sp,
-                                        lineHeight = 20.sp,
-                                        color = TextPrimary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (toolLog.isNotEmpty()) {
-                    Text(
-                        "최근 도구",
-                        fontSize = 12.sp,
-                        color = TextTertiary,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.4.sp
-                    )
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Surface2)
-                            .padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        toolLog.forEach { line ->
-                            Text("· $line", fontSize = 12.sp, color = TextSecondary)
-                        }
-                    }
                 }
 
                 if (running) {
@@ -522,7 +443,7 @@ fun MainScreen() {
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
                     title = "다른 앱 위에 표시",
-                    desc = "플로팅 상태바 · 커서 · 자막",
+                    desc = "엣지 글로우 · 커서 · 발화 자막",
                     granted = overlayGranted,
                     actionLabel = "설정",
                     onAction = {
@@ -648,9 +569,11 @@ fun MainScreen() {
                     Spacer(Modifier.height(8.dp))
                     Text(
                         "API 키 저장 → 마이크 허용 → 오버레이 켜기 → 접근성 서비스 켜기 → 시작 → 화면 공유 허용.\n" +
-                            "실행 중에는 화면 아래쪽 플로팅 박스(드래그로 이동)에서 실시간 자막과 상태를 볼 수 있고, " +
-                            "음소거·자막 접기·즉시 중지를 할 수 있어요. 화면 중앙의 마우스 커서가 탭·스와이프 위치로 " +
-                            "미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
+                            "실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
+                            "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
+                            "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
+                            "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
+                            "화면 중앙의 마우스 커서가 탭·스와이프 위치로 미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
                             "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
                             "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
                         fontSize = 12.sp,

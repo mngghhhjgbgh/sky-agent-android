@@ -1,186 +1,102 @@
 package com.skyagent.app.overlay
 
-import android.animation.ValueAnimator
 import android.content.Context
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.skyagent.app.DialogTurn
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * SYSTEM_ALERT_WINDOW 플로팅 오버레이 (v1.0.2 리디자인: Neutral Obsidian 다크 글래스).
+ * SYSTEM_ALERT_WINDOW 오버레이 (v1.0.3).
  *
- *  - 다른 앱 위에서도 상태(연결/듣는 중/실행 중)와 실시간 자막(내 말 · AI 답변)을 보여 준다.
- *  - 90% 불투명 옵시디언(#E60D0D10) + 1dp 12% 화이트 헤어라인 보더, 완전 캡슐(24dp) ↔ 자막 펼침 시 20dp.
- *  - 상태 점 16dp(점 3.5dp, 1.8초 은은한 펄스 링), 상태 글씨 13sp Medium #F4F4F5.
- *  - 칩 버튼: 이모지 대신 미니멀 벡터 글리프(자막 셰브론 / 마이크 / 중지)를 그린 40dp 원형 버튼.
- *  - 자막 박스: 별도 테두리 없이 헤어라인 구분선 + 타이포 위계(직전 11sp #71717A / 나 12sp #A1A1AA / Sky 13sp #F4F4F5).
+ *  - 상시 플로팅 헤더 바(상태 점·자막 토글·음소거·중지 버튼)는 완전히 제거했다.
+ *    음소거·중지는 포그라운드 알림(RemoteViews 액션 칩)과 메인 앱 화면에서 제어한다.
+ *  - 화면 전체에 터치 불가 엣지 글로우(EdgeGlowView)를 깔아, 세션 활성 중 화면 네 변 끝부분이
+ *    스카이블루~시안으로 숨 쉬듯 빛난다. 대기/듣는 중엔 은은하게, AI가 말하거나 툴/클릭을
+ *    실행 중일 때는 더 선명하고 빠르게 펄스한다.
+ *  - 순수 자막 전용 버블(버튼·헤더 없는 옵시디언 반투명 캡슐, FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE)은
+ *    평상시 완전히 숨겨져 있다가 발화 자막이 들어올 때만 페이드 인되고,
+ *    말이 끝나면(turnComplete + 재생 완료 후 또는 마지막 자막 수신 후 약 2.0초) 자동으로 페이드 아웃된다.
  *  - 별도 터치 불가 커서 오버레이(ClickCursorView)가 화면에 상시 떠 있고 tap/swipe 모션을 보여 준다.
  */
 class OverlayController(
     private val context: Context,
-    private val onToggleMute: () -> Unit,
-    private val onStop: () -> Unit
+    private val isPlaybackActive: () -> Boolean = { false }
 ) {
 
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val density = context.resources.displayMetrics.density
 
-    private var root: LinearLayout? = null
-    private var statusDot: StatusDotView? = null
-    private var statusText: TextView? = null
-    private var muteButton: OverlayChipButton? = null
-    private var subtitleToggle: OverlayChipButton? = null
-    private var subtitleDivider: View? = null
-    private var subtitleContainer: LinearLayout? = null
-    private var prevUserLine: TextView? = null
-    private var prevAgentLine: TextView? = null
+    private var sessionShown: Boolean = false
+
+    // ---- 순수 자막 버블
+    private var subtitleRoot: LinearLayout? = null
+    private var subtitleParams: WindowManager.LayoutParams? = null
     private var userLine: TextView? = null
     private var agentLine: TextView? = null
-    private var params: WindowManager.LayoutParams? = null
+    private var subtitleVisible: Boolean = false
+    private var lastSpeechActivityAt: Long = 0L
+
+    // ---- 엣지 글로우
+    private var edgeGlow: EdgeGlowView? = null
+    private var edgeGlowParams: WindowManager.LayoutParams? = null
+
+    // ---- 커서
+    private var cursorView: ClickCursorView? = null
+
     private var muted: Boolean = false
 
-    private var cursorView: ClickCursorView? = null
-    private var containerExpanded: Boolean = false
-
-    @Volatile
-    private var touchThrough: Boolean = false
-    private var subtitlesCollapsed: Boolean = false
-    private var subtitleVisible: Boolean = false
-    private var turnsSnapshot: List<DialogTurn> = emptyList()
+    private val hideCheckRunnable = Runnable { checkAndHideSubtitle() }
 
     fun canDraw(): Boolean = Settings.canDrawOverlays(context)
 
     fun show() {
         mainHandler.post {
-            if (root != null) return@post
+            if (sessionShown) return@post
             if (!canDraw()) {
                 Log.w(TAG, "Overlay permission not granted")
                 return@post
             }
-            val maxTextWidth = (context.resources.displayMetrics.widthPixels - dp(52)).coerceAtLeast(dp(170))
+            sessionShown = true
+            addEdgeGlowLocked()
+            addSubtitleWindowLocked()
+            addCursorOverlayLocked()
+        }
+    }
+
+    // ---------------------------------------------------------------- 자막 전용 버블
+
+    private fun addSubtitleWindowLocked() {
+        if (subtitleRoot != null) return
+        try {
+            val maxTextWidth = (context.resources.displayMetrics.widthPixels - dp(64)).coerceAtLeast(dp(180))
 
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(6), dp(6), dp(6))
-                background = containerBackground(expanded = false)
-            }
-
-            // ---- 헤더: 상태 점 + 상태 텍스트 + 자막 토글 + 음소거 + 중지
-            val header = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val d = StatusDotView(context).apply {
-                setStatusColor(Color.parseColor(COLOR_GRAY), pulsing = false)
-            }
-            header.addView(d, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) })
-
-            val label = TextView(context).apply {
-                text = "연결 중…"
-                setTextColor(Color.parseColor("#F4F4F5"))
-                textSize = 13f
-                setTypeface(typeface, android.graphics.Typeface.NORMAL)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(148)
-                letterSpacing = 0.01f
-            }
-            header.addView(
-                label,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(2) }
-            )
-
-            val toggle = OverlayChipButton(context).apply {
-                update(glyph = GLYPH_CHEVRON, tint = Color.parseColor("#A1A1AA"), circleBg = 0, rotated = false)
-                setOnClickListener {
-                    subtitlesCollapsed = !subtitlesCollapsed
-                    renderSubtitles()
-                }
-            }
-            header.addView(toggle, LinearLayout.LayoutParams(dp(40), dp(40)))
-
-            val mute = OverlayChipButton(context).apply {
-                update(glyph = GLYPH_MIC, tint = Color.parseColor("#F4F4F5"), circleBg = 0, rotated = false)
-                setOnClickListener {
-                    muted = !muted
-                    updateMuteIcon()
-                    onToggleMute()
-                }
-            }
-            header.addView(mute, LinearLayout.LayoutParams(dp(40), dp(40)))
-
-            val stop = OverlayChipButton(context).apply {
-                update(
-                    glyph = GLYPH_STOP,
-                    tint = Color.parseColor("#F87171"),
-                    circleBg = Color.parseColor("#26EF4444"),
-                    rotated = false
-                )
-                setOnClickListener { onStop() }
-            }
-            header.addView(stop, LinearLayout.LayoutParams(dp(40), dp(40)))
-
-            container.addView(header)
-
-            // ---- 헤더/자막 사이 헤어라인 구분선 (자막이 보일 때만)
-            val divider = View(context).apply {
-                setBackgroundColor(Color.parseColor("#14FFFFFF"))
+                setPadding(dp(16), dp(10), dp(16), dp(11))
+                background = subtitleBackground()
                 visibility = View.GONE
-            }
-            container.addView(
-                divider,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    dp(0.5f).coerceAtLeast(1)
-                ).apply {
-                    topMargin = dp(4)
-                    marginEnd = dp(6)
-                }
-            )
-
-            // ---- 자막 박스: 직전 턴(흐리게) + 현재 턴(나 / Sky)
-            val subtitle = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(0, dp(7), dp(6), dp(6))
-                visibility = View.GONE
+                alpha = 0f
+                isClickable = false
+                isFocusable = false
             }
 
-            val prevUser = makeSubtitleLine(
-                color = 0xFF71717A.toInt(),
-                sizeSp = 11f,
-                maxLines = 1,
-                maxWidthPx = maxTextWidth
-            )
-            val prevAgent = makeSubtitleLine(
-                color = 0xFF71717A.toInt(),
-                sizeSp = 11f,
-                maxLines = 1,
-                maxWidthPx = maxTextWidth
-            )
             val user = makeSubtitleLine(
                 color = 0xFFA1A1AA.toInt(),
                 sizeSp = 12f,
@@ -195,113 +111,237 @@ class OverlayController(
                 maxWidthPx = maxTextWidth,
                 lineSpacingMult = 1.38f
             )
-            subtitle.addView(prevUser)
-            subtitle.addView(prevAgent)
-            subtitle.addView(user)
-            subtitle.addView(agent)
-            container.addView(
-                subtitle,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                )
-            )
+            container.addView(user)
+            container.addView(agent)
 
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    (if (touchThrough) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
-                // 초기 위치: 화면 하단(내비게이션 바 위) 안전 구역 → 상단/중앙 버튼을 가리지 않는다.
+                // 화면 하단(내비게이션 바 위) 안전 구역
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = dp(72)
+                y = dp(88)
+                title = "SkyAgentSubtitle"
             }
 
-            container.setOnTouchListener(object : View.OnTouchListener {
-                private var initialX = 0
-                private var initialY = 0
-                private var initialTouchX = 0f
-                private var initialTouchY = 0f
-                private var moved = false
+            wm.addView(container, lp)
+            subtitleRoot = container
+            subtitleParams = lp
+            userLine = user
+            agentLine = agent
+            subtitleVisible = false
+        } catch (t: Throwable) {
+            Log.w(TAG, "subtitle overlay add failed", t)
+        }
+    }
 
-                override fun onTouch(v: View, event: MotionEvent): Boolean {
-                    if (touchThrough) return false
-                    when (event.action) {
-                        MotionEvent.ACTION_DOWN -> {
-                            initialX = lp.x
-                            initialY = lp.y
-                            initialTouchX = event.rawX
-                            initialTouchY = event.rawY
-                            moved = false
-                            v.animate().cancel()
-                            v.animate().scaleX(0.985f).scaleY(0.985f).setDuration(90).start()
-                            return true
-                        }
+    private fun subtitleBackground(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(22f)
+        setColor(Color.parseColor("#E60D0D10"))
+        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
+    }
 
-                        MotionEvent.ACTION_MOVE -> {
-                            val dx = (event.rawX - initialTouchX).toInt()
-                            val dy = (event.rawY - initialTouchY).toInt()
-                            if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
-                            if (moved) {
-                                lp.x = initialX + dx
-                                lp.y = initialY + dy
-                                try {
-                                    wm.updateViewLayout(container, lp)
-                                } catch (_: Throwable) {
-                                }
-                            }
-                            return true
-                        }
+    private fun makeSubtitleLine(
+        color: Int,
+        sizeSp: Float,
+        maxLines: Int,
+        maxWidthPx: Int,
+        lineSpacingMult: Float = 1f
+    ): TextView = TextView(context).apply {
+        setTextColor(color)
+        textSize = sizeSp
+        this.maxLines = maxLines
+        ellipsize = TextUtils.TruncateAt.END
+        maxWidth = maxWidthPx
+        setLineSpacing(0f, lineSpacingMult)
+        visibility = View.GONE
+    }
 
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            v.animate().scaleX(1f).scaleY(1f).setDuration(160)
-                                .setInterpolator(DecelerateInterpolator(1.6f)).start()
-                            if (event.action == MotionEvent.ACTION_UP && !moved) v.performClick()
-                            return true
-                        }
-                    }
-                    return false
-                }
-            })
+    /**
+     * 자막 조각이 들어올 때마다 호출: 현재 턴의 발화 내용을 버블에 반영하고
+     * 부드럽게 페이드 인한 뒤, 2.0초 무음/완료 타이머를 다시 시작한다.
+     */
+    fun updateTranscript(turns: List<DialogTurn>) {
+        mainHandler.post {
+            if (!sessionShown) return@post
+            if (turns.isEmpty()) {
+                hideSubtitleImmediatelyLocked()
+                return@post
+            }
+            val current = turns.lastOrNull()
+            val curUser = current?.userText?.trim().orEmpty()
+            val curAgent = current?.agentText?.trim().orEmpty()
+            if (curUser.isEmpty() && curAgent.isEmpty()) {
+                hideSubtitleImmediatelyLocked()
+                return@post
+            }
 
-            try {
-                // 절제된 등장 (튀지 않는 페이드 + 살짝 상승)
-                container.alpha = 0f
-                container.translationY = dpf(8f)
-                wm.addView(container, lp)
-                root = container
-                statusDot = d
-                statusText = label
-                muteButton = mute
-                subtitleToggle = toggle
-                subtitleDivider = divider
-                subtitleContainer = subtitle
-                prevUserLine = prevUser
-                prevAgentLine = prevAgent
-                userLine = user
-                agentLine = agent
-                params = lp
-                containerExpanded = false
-                updateMuteIcon()
-                subtitleVisible = false
-                renderSubtitles()
-                container.animate()
+            userLine?.apply {
+                text = if (curUser.isNotEmpty()) "나 · ${tailTrim(curUser, 140)}" else ""
+                visibility = if (curUser.isNotEmpty()) View.VISIBLE else View.GONE
+            }
+            agentLine?.apply {
+                text = if (curAgent.isNotEmpty()) "Sky · ${tailTrim(curAgent, 260)}" else ""
+                visibility = if (curAgent.isNotEmpty()) View.VISIBLE else View.GONE
+            }
+
+            showSubtitleLocked()
+            lastSpeechActivityAt = SystemClock.uptimeMillis()
+            scheduleHideCheck(SUBTITLE_LINGER_MS)
+        }
+    }
+
+    /**
+     * turnComplete 수신: AI 턴이 끝났음을 알린다.
+     * 아직 AudioPlayer 재생이 남아 있으면 재생이 끝난 뒤부터 약 2.0초 뒤에 사라진다.
+     */
+    fun onTurnComplete() {
+        mainHandler.post {
+            if (!subtitleVisible) return@post
+            lastSpeechActivityAt = SystemClock.uptimeMillis()
+            scheduleHideCheck(SUBTITLE_LINGER_MS)
+        }
+    }
+
+    private fun showSubtitleLocked() {
+        val v = subtitleRoot ?: return
+        val wasVisible = subtitleVisible
+        v.animate().cancel()
+        subtitleVisible = true
+        v.visibility = View.VISIBLE
+        if (wasVisible) {
+            if (v.alpha < 1f) {
+                v.animate()
                     .alpha(1f)
                     .translationY(0f)
-                    .setDuration(220)
+                    .setDuration(140)
                     .setInterpolator(DecelerateInterpolator(1.6f))
                     .start()
-            } catch (t: Throwable) {
-                Log.e(TAG, "addView failed", t)
             }
+            return
+        }
+        v.alpha = 0f
+        v.translationY = dpf(6f)
+        v.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(SUBTITLE_FADE_IN_MS)
+            .setInterpolator(DecelerateInterpolator(1.6f))
+            .start()
+    }
 
-            addCursorOverlayLocked()
+    private fun scheduleHideCheck(delayMs: Long) {
+        mainHandler.removeCallbacks(hideCheckRunnable)
+        mainHandler.postDelayed(hideCheckRunnable, delayMs.coerceAtLeast(0L))
+    }
+
+    private fun checkAndHideSubtitle() {
+        if (!subtitleVisible) return
+        val now = SystemClock.uptimeMillis()
+        val playbackActive = try {
+            isPlaybackActive()
+        } catch (_: Throwable) {
+            false
+        }
+        if (playbackActive) {
+            // AI가 아직 말하는 중(오디오 재생/툴 실행) → 계속 표시하고 재생 종료 시점부터 다시 유예를 센다.
+            lastSpeechActivityAt = now
+            scheduleHideCheck(PLAYBACK_POLL_MS)
+            return
+        }
+        val elapsed = now - lastSpeechActivityAt
+        if (elapsed >= SUBTITLE_LINGER_MS) {
+            fadeOutSubtitleLocked()
+        } else {
+            scheduleHideCheck(SUBTITLE_LINGER_MS - elapsed + 30L)
+        }
+    }
+
+    private fun fadeOutSubtitleLocked() {
+        val v = subtitleRoot ?: return
+        if (!subtitleVisible) return
+        subtitleVisible = false
+        v.animate().cancel()
+        v.animate()
+            .alpha(0f)
+            .translationY(dpf(5f))
+            .setDuration(SUBTITLE_FADE_OUT_MS)
+            .setInterpolator(AccelerateInterpolator(1.2f))
+            .withEndAction {
+                val view = subtitleRoot ?: return@withEndAction
+                if (!subtitleVisible) {
+                    view.visibility = View.GONE
+                    view.alpha = 0f
+                    view.translationY = 0f
+                }
+            }
+            .start()
+    }
+
+    private fun hideSubtitleImmediatelyLocked() {
+        mainHandler.removeCallbacks(hideCheckRunnable)
+        subtitleVisible = false
+        val v = subtitleRoot ?: return
+        v.animate().cancel()
+        v.alpha = 0f
+        v.translationY = 0f
+        v.visibility = View.GONE
+    }
+
+    /** 자막이 길어지면 최신 부분이 보이도록 뒤쪽 maxChars만 남긴다. */
+    private fun tailTrim(text: String, maxChars: Int): String {
+        return if (text.length <= maxChars) text else "…" + text.takeLast(maxChars)
+    }
+
+    // ---------------------------------------------------------------- 엣지 글로우
+
+    private fun addEdgeGlowLocked() {
+        if (edgeGlow != null) return
+        try {
+            val gv = EdgeGlowView(context)
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                title = "SkyAgentEdgeGlow"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            wm.addView(gv, lp)
+            edgeGlow = gv
+            edgeGlowParams = lp
+        } catch (t: Throwable) {
+            Log.w(TAG, "edge glow overlay add failed", t)
+        }
+    }
+
+    private fun removeEdgeGlowLocked() {
+        val gv = edgeGlow ?: return
+        edgeGlow = null
+        edgeGlowParams = null
+        try {
+            wm.removeView(gv)
+        } catch (_: Throwable) {
         }
     }
 
@@ -355,6 +395,7 @@ class OverlayController(
      */
     fun moveCursorTo(x: Float, y: Float, durationMs: Long = 220L, onArrived: () -> Unit = {}) {
         mainHandler.post {
+            edgeGlow?.pulse(0.85f)
             val cv = cursorView
             if (cv == null) {
                 onArrived()
@@ -367,6 +408,7 @@ class OverlayController(
     /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. (커서는 그 자리에 계속 남는다) */
     fun playTapPulse(x: Float, y: Float) {
         mainHandler.post {
+            edgeGlow?.pulse(1f)
             cursorView?.pulseTap(x, y)
         }
     }
@@ -374,199 +416,63 @@ class OverlayController(
     /** swipe가 실행된 화면 픽셀 좌표 (x1,y1)→(x2,y2)에 드래그하는 커서 궤적을 표시한다. */
     fun playSwipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
         mainHandler.post {
+            edgeGlow?.pulse(0.9f)
             cursorView?.startSwipe(x1, y1, x2, y2, durationMs)
         }
     }
 
-    // ---------------------------------------------------------------- 스타일 헬퍼
+    // ---------------------------------------------------------------- 상태/글루 갱신
 
-    private fun containerBackground(expanded: Boolean): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpf(if (expanded) 20f else 24f)
-        setColor(Color.parseColor("#E60D0D10"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
-    }
-
-    private fun applyContainerShape(expanded: Boolean) {
-        if (containerExpanded == expanded) return
-        containerExpanded = expanded
-        val view = root ?: return
-        view.background = containerBackground(expanded)
-    }
-
-    private fun makeSubtitleLine(
-        color: Int,
-        sizeSp: Float,
-        maxLines: Int,
-        maxWidthPx: Int,
-        lineSpacingMult: Float = 1f
-    ): TextView = TextView(context).apply {
-        setTextColor(color)
-        textSize = sizeSp
-        this.maxLines = maxLines
-        ellipsize = TextUtils.TruncateAt.END
-        maxWidth = maxWidthPx
-        setLineSpacing(0f, lineSpacingMult)
-        visibility = View.GONE
-    }
-
-    // ---------------------------------------------------------------- 상태/자막 갱신
-
+    /**
+     * 서비스 상태가 바뀔 때마다 호출: 엣지 글로우의 모드(IDLE/ACTIVE)를 갱신한다.
+     *  - AI가 말하거나(말하는 중) 툴/클릭을 실행 중(실행 중: …) → ACTIVE (선명하고 빠른 펄스)
+     *  - 그 외(대기/듣는 중/연결 중/음소거) → IDLE (부드럽고 은은한 호흡)
+     */
     fun updateStatus(text: String, colorHex: String) {
-        mainHandler.post {
-            statusText?.text = text
-            val color = try {
-                Color.parseColor(colorHex)
-            } catch (_: Throwable) {
-                Color.parseColor(COLOR_GRAY)
-            }
-            val pulsing = colorHex != COLOR_GRAY && colorHex != COLOR_RED
-            statusDot?.setStatusColor(color, pulsing)
-        }
+        val active = isActiveStatus(text)
+        mainHandler.post { edgeGlow?.setActive(active) }
     }
 
-    /** 대화 턴 목록이 바뀔 때마다 호출: 최신 턴(+직전 턴)을 자막 박스에 반영한다. */
-    fun updateTranscript(turns: List<DialogTurn>) {
-        turnsSnapshot = turns
-        mainHandler.post { renderSubtitles() }
-    }
+    private fun isActiveStatus(text: String): Boolean =
+        text.contains("말하는") || text.startsWith("실행 중")
 
-    private fun renderSubtitles() {
-        val box = subtitleContainer ?: return
-        val toggle = subtitleToggle
-        toggle?.update(
-            glyph = GLYPH_CHEVRON,
-            tint = if (subtitlesCollapsed) Color.parseColor("#A1A1AA") else Color.parseColor("#F4F4F5"),
-            circleBg = if (subtitlesCollapsed) 0 else Color.parseColor("#26FFFFFF"),
-            rotated = !subtitlesCollapsed
-        )
-
-        val current = turnsSnapshot.lastOrNull()
-        val previous = turnsSnapshot.dropLast(1).lastOrNull()
-
-        val curUser = current?.userText?.trim().orEmpty()
-        val curAgent = current?.agentText?.trim().orEmpty()
-        val prevUser = previous?.userText?.trim().orEmpty()
-        val prevAgent = previous?.agentText?.trim().orEmpty()
-
-        val showPrev = !subtitlesCollapsed && (prevUser.isNotEmpty() || prevAgent.isNotEmpty())
-        val showCur = !subtitlesCollapsed && (curUser.isNotEmpty() || curAgent.isNotEmpty())
-
-        prevUserLine?.apply {
-            text = if (showPrev && prevUser.isNotEmpty()) "나 · ${tailTrim(prevUser, 80)}" else ""
-            visibility = if (showPrev && prevUser.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-        prevAgentLine?.apply {
-            text = if (showPrev && prevAgent.isNotEmpty()) "Sky · ${tailTrim(prevAgent, 80)}" else ""
-            visibility = if (showPrev && prevAgent.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-        userLine?.apply {
-            text = if (showCur && curUser.isNotEmpty()) "나 · ${tailTrim(curUser, 140)}" else ""
-            visibility = if (showCur && curUser.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-        agentLine?.apply {
-            text = if (showCur && curAgent.isNotEmpty()) "Sky · ${tailTrim(curAgent, 260)}" else ""
-            visibility = if (showCur && curAgent.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-
-        val anyVisible = showPrev || showCur
-        subtitleDivider?.visibility = if (anyVisible) View.VISIBLE else View.GONE
-        applyContainerShape(expanded = anyVisible)
-        if (anyVisible) {
-            if (!subtitleVisible) {
-                subtitleVisible = true
-                box.visibility = View.VISIBLE
-                box.alpha = 0f
-                box.translationY = dpf(4f)
-                box.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(180)
-                    .setInterpolator(DecelerateInterpolator(1.6f))
-                    .start()
-            } else {
-                box.visibility = View.VISIBLE
-            }
-        } else {
-            subtitleVisible = false
-            box.animate().cancel()
-            box.alpha = 1f
-            box.translationY = 0f
-            box.visibility = View.GONE
-        }
-    }
-
-    /** 자막이 길어지면 최신 부분이 보이도록 뒤쪽 maxChars만 남긴다. */
-    private fun tailTrim(text: String, maxChars: Int): String {
-        return if (text.length <= maxChars) text else "…" + text.takeLast(maxChars)
+    fun setGlowActive(active: Boolean) {
+        mainHandler.post { edgeGlow?.setActive(active) }
     }
 
     fun setMuted(value: Boolean) {
         muted = value
-        mainHandler.post { updateMuteIcon() }
-    }
-
-    private fun updateMuteIcon() {
-        val btn = muteButton ?: return
-        btn.update(
-            glyph = if (muted) GLYPH_MIC_OFF else GLYPH_MIC,
-            tint = Color.parseColor(if (muted) "#EF4444" else "#F4F4F5"),
-            circleBg = if (muted) Color.parseColor("#26FFFFFF") else 0,
-            rotated = false
-        )
     }
 
     /**
-     * 제스처 직전/중에 오버레이가 터치를 가로채지 않도록 FLAG_NOT_TOUCHABLE을 토글한다.
-     * 화면에는 그대로 보이면서 터치만 아래 앱으로 통과된다.
+     * v1.0.3: 모든 오버레이 창(글로우·자막·커서)이 FLAG_NOT_TOUCHABLE 이므로 터치를 항상 통과한다.
+     * SkyAccessibilityService의 제스처 전/후 호출과의 호환을 위해 남겨 둔다.
      */
     fun setTouchThrough(enabled: Boolean) {
-        touchThrough = enabled
-        mainHandler.post {
-            val view = root ?: return@post
-            val lp = params ?: return@post
-            val newFlags = if (enabled) {
-                lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-            } else {
-                lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            }
-            if (newFlags != lp.flags) {
-                lp.flags = newFlags
-                try {
-                    wm.updateViewLayout(view, lp)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "updateViewLayout(touchThrough=$enabled) failed", t)
-                }
-            }
-        }
+        // no-op
     }
 
     fun hide() {
         mainHandler.post {
+            sessionShown = false
+            mainHandler.removeCallbacks(hideCheckRunnable)
+            subtitleVisible = false
+            lastSpeechActivityAt = 0L
             removeCursorOverlayLocked()
-            val view = root ?: return@post
-            root = null
-            statusDot = null
-            statusText = null
-            muteButton = null
-            subtitleToggle = null
-            subtitleDivider = null
-            subtitleContainer = null
-            prevUserLine = null
-            prevAgentLine = null
+            removeEdgeGlowLocked()
+            val view = subtitleRoot
+            subtitleRoot = null
+            subtitleParams = null
             userLine = null
             agentLine = null
-            params = null
-            turnsSnapshot = emptyList()
-            containerExpanded = false
-            touchThrough = false
-            subtitlesCollapsed = false
-            subtitleVisible = false
-            try {
-                view.animate().cancel()
-                wm.removeView(view)
-            } catch (_: Throwable) {
+            if (view != null) {
+                try {
+                    view.animate().cancel()
+                    wm.removeView(view)
+                } catch (_: Throwable) {
+                }
             }
+            muted = false
         }
     }
 
@@ -576,223 +482,13 @@ class OverlayController(
 
     private fun dpf(value: Float): Float = value * density
 
-    // ---------------------------------------------------------------- 상태 점 (16dp 컨테이너 + 3.5dp 점 + 은은한 펄스 링)
-
-    private inner class StatusDotView(context: Context) : View(context) {
-
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private var color: Int = Color.parseColor("#71717A")
-        private var pulsing: Boolean = false
-        private var pulse: Float = 0f
-        private var ringAnimator: ValueAnimator? = null
-
-        fun setStatusColor(newColor: Int, pulsing: Boolean) {
-            color = newColor
-            this.pulsing = pulsing
-            updateRing()
-            invalidate()
-        }
-
-        private fun updateRing() {
-            if (pulsing) {
-                if (ringAnimator == null) {
-                    ringAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 1800L
-                        repeatCount = ValueAnimator.INFINITE
-                        repeatMode = ValueAnimator.RESTART
-                        interpolator = PathInterpolator(0f, 0f, 0.2f, 1f) // LinearOutSlowIn
-                        addUpdateListener {
-                            pulse = it.animatedValue as Float
-                            invalidate()
-                        }
-                        start()
-                    }
-                }
-            } else {
-                try {
-                    ringAnimator?.cancel()
-                } catch (_: Throwable) {
-                }
-                ringAnimator = null
-                pulse = 0f
-            }
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val r = 3.5f * density
-            if (pulsing) {
-                val grow = 1f + pulse * 1.2f
-                val ringRadius = r * grow
-                ringPaint.color = color
-                ringPaint.alpha = ((1f - pulse) * 0.45f * 255f).toInt().coerceIn(0, 255)
-                ringPaint.strokeWidth = 1.2f * density
-                canvas.drawCircle(cx, cy, ringRadius, ringPaint)
-            }
-            dotPaint.color = color
-            dotPaint.alpha = 255
-            canvas.drawCircle(cx, cy, r, dotPaint)
-        }
-
-        override fun onDetachedFromWindow() {
-            try {
-                ringAnimator?.cancel()
-            } catch (_: Throwable) {
-            }
-            ringAnimator = null
-            super.onDetachedFromWindow()
-        }
-    }
-
-    // ---------------------------------------------------------------- 원형 칩 버튼 (미니멀 벡터 글리프)
-
-    /**
-     * 40dp 터치 영역의 원형 아이콘 버튼. 시각 원은 지름 32dp(반지름 16dp)이고,
-     * 가운데에 18dp 크기의 미니멀 글리프(셰브론/마이크/마이크 끔/중지)를 그린다.
-     */
-    private inner class OverlayChipButton(context: Context) : View(context) {
-
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        private val path = Path()
-
-        private var glyph: Int = GLYPH_MIC
-        private var tint: Int = Color.parseColor("#F4F4F5")
-        private var circleBg: Int = 0
-        private var rotated: Boolean = false
-
-        init {
-            isClickable = true
-            isFocusable = true
-            setWillNotDraw(false)
-            setOnTouchListener { v, event ->
-                when (event.action) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.animate().cancel()
-                        v.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80).start()
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.animate().cancel()
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(160)
-                            .setInterpolator(DecelerateInterpolator(1.6f)).start()
-                    }
-                }
-                false
-            }
-        }
-
-        fun update(glyph: Int, tint: Int, circleBg: Int, rotated: Boolean = false) {
-            this.glyph = glyph
-            this.tint = tint
-            this.circleBg = circleBg
-            this.rotated = rotated
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val cx = width / 2f
-            val cy = height / 2f
-            val circleR = 16f * density
-
-            if (circleBg != 0) {
-                fillPaint.color = circleBg
-                canvas.drawCircle(cx, cy, circleR, fillPaint)
-            }
-
-            val u = 18f * density
-            val left = cx - u / 2f
-            val top = cy - u / 2f
-            val sw = u * 0.10f
-            strokePaint.color = tint
-            strokePaint.strokeWidth = sw
-
-            canvas.save()
-            if (rotated) canvas.rotate(180f, cx, cy)
-
-            when (glyph) {
-                GLYPH_CHEVRON -> {
-                    path.reset()
-                    path.moveTo(left + u * 0.28f, top + u * 0.40f)
-                    path.lineTo(left + u * 0.50f, top + u * 0.62f)
-                    path.lineTo(left + u * 0.72f, top + u * 0.40f)
-                    canvas.drawPath(path, strokePaint)
-                }
-                GLYPH_STOP -> {
-                    fillPaint.color = tint
-                    canvas.drawRoundRect(
-                        left + u * 0.27f,
-                        top + u * 0.27f,
-                        left + u * 0.73f,
-                        top + u * 0.73f,
-                        u * 0.10f,
-                        u * 0.10f,
-                        fillPaint
-                    )
-                }
-                GLYPH_MIC, GLYPH_MIC_OFF -> {
-                    fillPaint.color = tint
-                    // 캡슐 (마이크 몸통)
-                    canvas.drawRoundRect(
-                        left + u * 0.36f,
-                        top + u * 0.12f,
-                        left + u * 0.64f,
-                        top + u * 0.56f,
-                        u * 0.14f,
-                        u * 0.14f,
-                        fillPaint
-                    )
-                    // 수음 아치
-                    canvas.drawArc(
-                        left + u * 0.26f,
-                        top + u * 0.28f,
-                        left + u * 0.74f,
-                        top + u * 0.64f,
-                        0f,
-                        180f,
-                        false,
-                        strokePaint
-                    )
-                    // 줄기 + 받침
-                    canvas.drawLine(
-                        left + u * 0.50f, top + u * 0.64f,
-                        left + u * 0.50f, top + u * 0.84f,
-                        strokePaint
-                    )
-                    canvas.drawLine(
-                        left + u * 0.36f, top + u * 0.86f,
-                        left + u * 0.64f, top + u * 0.86f,
-                        strokePaint
-                    )
-                    if (glyph == GLYPH_MIC_OFF) {
-                        strokePaint.strokeWidth = sw * 1.15f
-                        canvas.drawLine(
-                            left + u * 0.18f, top + u * 0.18f,
-                            left + u * 0.82f, top + u * 0.82f,
-                            strokePaint
-                        )
-                    }
-                }
-            }
-            canvas.restore()
-        }
-    }
-
     companion object {
         private const val TAG = "SkyOverlay"
-        private const val COLOR_GRAY = "#71717A"
-        private const val COLOR_RED = "#EF4444"
 
-        private const val GLYPH_CHEVRON = 1
-        private const val GLYPH_MIC = 2
-        private const val GLYPH_MIC_OFF = 3
-        private const val GLYPH_STOP = 4
+        /** 마지막 자막/발화 종료 후 자막 버블이 사라지기까지의 유예 시간 */
+        private const val SUBTITLE_LINGER_MS = 2000L
+        private const val PLAYBACK_POLL_MS = 200L
+        private const val SUBTITLE_FADE_IN_MS = 180L
+        private const val SUBTITLE_FADE_OUT_MS = 300L
     }
 }
