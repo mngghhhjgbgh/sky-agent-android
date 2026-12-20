@@ -16,6 +16,7 @@ import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.app.ServiceCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
@@ -118,6 +119,17 @@ class SkyForegroundService : Service() {
 
                 ACTION_TOGGLE_MUTE -> {
                     toggleMute()
+                    return START_NOT_STICKY
+                }
+
+                // v1.0.6: 마이크를 못 쓸 때 채팅(텍스트)으로도 말을 전달한다. (알림 RemoteInput 포함)
+                ACTION_SEND_TEXT -> {
+                    val text = extractSendText(intent)
+                    if (running && text.isNotBlank()) {
+                        sendUserText(text)
+                    } else if (!running) {
+                        stopSelf()
+                    }
                     return START_NOT_STICKY
                 }
 
@@ -619,6 +631,41 @@ class SkyForegroundService : Service() {
         overlay.playSwipe(x1, y1, x2, y2, durationMs)
     }
 
+    /**
+     * v1.0.6: 채팅(텍스트)으로 사용자 명령을 보낸다. Gemini Live API 의 clientContent 로 전송하고
+     * 자막(오버레이 + AgentState)에도 사용자 말로 잠깐 표시한다. 마이크가 음소거되어 있어도 동작한다.
+     */
+    fun sendUserText(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty() || !running) return false
+        try {
+            AgentState.appendUserText(t)
+            overlay.updateTranscript(AgentState.turns.value)
+        } catch (_: Throwable) {
+        }
+        return try {
+            val ok = liveClient?.sendTextMessage(t) ?: false
+            if (!ok) updateStatus("연결 대기 중… (채팅 메시지 대기)", COLOR_YELLOW)
+            ok
+        } catch (t2: Throwable) {
+            Log.w(TAG, "sendUserText failed", t2)
+            false
+        }
+    }
+
+    /** ACTION_SEND_TEXT 인텐트에서 텍스트를 꺼낸다. (직접 extra 또는 알림 RemoteInput 결과) */
+    private fun extractSendText(intent: Intent?): String {
+        if (intent == null) return ""
+        val direct = intent.getStringExtra(EXTRA_TEXT).orEmpty()
+        if (direct.isNotBlank()) return direct
+        return try {
+            val results = RemoteInput.getResultsFromIntent(intent) ?: return ""
+            results.getCharSequence(KEY_REPLY_TEXT)?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     fun toggleMute() {
         if (!running) return
         val newMuted = !AgentState.muted.value
@@ -778,7 +825,7 @@ class SkyForegroundService : Service() {
             return buildSimpleNotification(subStatus)
         }
 
-        return NotificationCompat.Builder(this, SkyAgentApp.NOTIF_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, SkyAgentApp.NOTIF_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Sky Agent")
             .setContentText(subStatus)
@@ -789,7 +836,36 @@ class SkyForegroundService : Service() {
             .setSilent(true)
             .setContentIntent(pendingIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .build()
+
+        // v1.0.6: 알림창에서도 바로 텍스트로 말을 보낼 수 있는 RemoteInput 앤션.
+        // 커스텀 RemoteViews 알림에는 액션이 표시되지 않을 수 있으므로 실패해도 알림 생성에는 영향을 주지 않게 따로 감싼다.
+        try {
+            val replyIntent = Intent(this, SkyForegroundService::class.java)
+                .setAction(ACTION_SEND_TEXT)
+            val mutableFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val replyPendingIntent = PendingIntent.getService(
+                this,
+                REQ_REPLY,
+                replyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag
+            )
+            val remoteInput = RemoteInput.Builder(KEY_REPLY_TEXT)
+                .setLabel("메시지 보내기…")
+                .build()
+            val replyAction = NotificationCompat.Action.Builder(
+                R.drawable.ic_notification,
+                "메시지 보내기",
+                replyPendingIntent
+            )
+                .addRemoteInput(remoteInput)
+                .setAllowGeneratedReplies(false)
+                .build()
+            builder.addAction(replyAction)
+        } catch (t: Throwable) {
+            Log.w(TAG, "reply action add failed", t)
+        }
+
+        return builder.build()
     }
 
     /** 커스텀 RemoteViews 없이 플랫폼 기본 템플릿만 쓰는 최소 안전 알림. */
@@ -827,12 +903,16 @@ class SkyForegroundService : Service() {
         const val ACTION_START = "com.skyagent.app.action.START"
         const val ACTION_STOP = "com.skyagent.app.action.STOP"
         const val ACTION_TOGGLE_MUTE = "com.skyagent.app.action.TOGGLE_MUTE"
+        const val ACTION_SEND_TEXT = "com.skyagent.app.action.SEND_TEXT"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
+        const val EXTRA_TEXT = "text"
+        const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 5
         private const val REQ_MUTE = 11
         private const val REQ_STOP = 12
+        private const val REQ_REPLY = 13
 
         private const val COLOR_GREEN = "#10B981"
         private const val COLOR_YELLOW = "#F59E0B"

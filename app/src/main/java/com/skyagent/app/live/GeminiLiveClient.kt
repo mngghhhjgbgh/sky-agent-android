@@ -167,6 +167,27 @@ class GeminiLiveClient(private val listener: Listener) {
         sendRaw(msg.toString())
     }
 
+    /**
+     * v1.0.6: 마이크를 쓰지 못하는 상황에서 채팅(텍스트)으로 사용자 턴을 보낸다.
+     * Gemini Live API 의 clientContent 로 user turn 을 넣고 turnComplete=true 로 응답을 요청한다.
+     *  {"clientContent":{"turns":[{"role":"user","parts":[{"text":"..."}]}],"turnComplete":true}}
+     */
+    fun sendTextMessage(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (!isReady()) return false
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", t)))
+        val msg = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put("turns", JSONArray().put(turn))
+                .put("turnComplete", true)
+        )
+        return sendRaw(msg.toString())
+    }
+
     /** toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다. */
     fun sendToolResponse(id: String, name: String, response: JSONObject) {
         if (!isReady()) {

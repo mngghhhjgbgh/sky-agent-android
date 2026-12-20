@@ -152,6 +152,8 @@ fun MainScreen() {
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var modelId by remember { mutableStateOf(settings.modelId) }
     var message by remember { mutableStateOf("") }
+    // v1.0.6: 말을 못 하는 상황을 대비해 채팅으로도 명령을 보낼 수 있는 입력창
+    var chatText by remember { mutableStateOf("") }
     var showGuide by remember { mutableStateOf(false) }
 
     var micGranted by remember { mutableStateOf(false) }
@@ -411,6 +413,65 @@ fun MainScreen() {
                             }
                         }
                     }
+
+                    // v1.0.6: 채팅 입력창 + 전송 — 말을 못 하거나 마이크를 끈 상태에서도 글자로 AI에게 시킬 수 있다.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = chatText,
+                            onValueChange = { chatText = it },
+                            placeholder = {
+                                Text("메시지 입력…", color = TextTertiary, fontSize = 13.sp)
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = skyTextFieldColors(),
+                            modifier = Modifier.weight(1f)
+                        )
+                        PressScale { interactionSource ->
+                            Button(
+                                onClick = {
+                                    val t = chatText.trim()
+                                    if (t.isNotEmpty()) {
+                                        val svc = SkyForegroundService.instance
+                                        val ok = if (svc != null) {
+                                            svc.sendUserText(t)
+                                        } else {
+                                            try {
+                                                context.startService(
+                                                    Intent(context, SkyForegroundService::class.java)
+                                                        .setAction(SkyForegroundService.ACTION_SEND_TEXT)
+                                                        .putExtra(SkyForegroundService.EXTRA_TEXT, t)
+                                                )
+                                                true
+                                            } catch (_: Throwable) {
+                                                false
+                                            }
+                                        }
+                                        if (ok) {
+                                            chatText = ""
+                                            message = ""
+                                        } else {
+                                            message = "메시지를 보내지 못했어요. 연결 상태를 확인해 주세요."
+                                        }
+                                    }
+                                },
+                                interactionSource = interactionSource,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentLive,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.height(52.dp)
+                            ) {
+                                Text("보내기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
                 }
             }
             }
@@ -636,6 +697,7 @@ fun MainScreen() {
                             "화면 하단에는 현재 사용 중인 AI(Gemini / ChatGPT / Claude) 배지가 항상 표시되고, " +
                             "AI 사용 중에도 화면 터치는 그대로 동작합니다. " +
                             "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
+                            "말을 못 하는 상황에서는 실행 중인 이 화면의 채팅 입력창(‘메시지 입력…’)에 글자를 써서 보내거나 알림창의 답장으로도 AI에게 말할 수 있어요. " +
                             "화면 중앙의 마우스 커서가 탭·스와이프 위치로 미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
                             "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
                             "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
