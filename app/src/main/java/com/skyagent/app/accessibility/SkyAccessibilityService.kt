@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -658,8 +659,10 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     private suspend fun submitInput(target: AccessibilityNodeInfo): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // AccessibilityAction.ACTION_IME_ENTER (API 30+) — imeOptions=actionSearch/Go/Done 입력창에 엔터/검색을 보낸다.
+            val imeEnterActionId = AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
             val ok = try {
-                target.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+                target.performAction(imeEnterActionId)
             } catch (_: Throwable) {
                 false
             }
@@ -671,7 +674,7 @@ class SkyAccessibilityService : AccessibilityService() {
             }
             if (focused != null) {
                 val ok2 = try {
-                    focused.performAction(AccessibilityNodeInfo.ACTION_IME_ENTER)
+                    focused.performAction(imeEnterActionId)
                 } catch (_: Throwable) {
                     false
                 }
@@ -682,9 +685,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val labels = listOf("검색", "search", "확인", "enter", "go", "이동", "완료")
         for (root in collectWindowRoots()) {
             val hit = findClickableByLabels(root, labels, 0) ?: continue
-            val label = hit.text?.toString()?.takeIf { it.isNotBlank() }
-                ?: hit.contentDescription?.toString().takeIf { it.isNotBlank() }
-                ?: "버튼"
+            val rawLabel = hit.text?.toString() ?: hit.contentDescription?.toString() ?: "버튼"
+            val label = rawLabel.trim().ifBlank { "버튼" }
             val clicked = try {
                 hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             } catch (_: Throwable) {
