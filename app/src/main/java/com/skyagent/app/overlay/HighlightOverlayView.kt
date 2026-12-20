@@ -110,7 +110,9 @@ class HighlightOverlayView(context: Context) : View(context) {
         setMeasuredDimension(wPx, hPx)
         regionLeft = ((wPx - regionW) / 2f).coerceAtLeast(0f)
         regionTop = labelBlock + pad
-        if (regionTop + regionH > hPx) regionTop = (hPx - regionH).coerceAtLeast(0f)
+        if (regionTop + regionH > hPx) {
+            regionTop = (hPx - regionH).toFloat().coerceAtLeast(0f)
+        }
         rebuildShader()
     }
 
