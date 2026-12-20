@@ -7,15 +7,16 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.util.Log
 import kotlin.concurrent.thread
-import kotlin.math.sqrt
 
 /**
  * AudioRecord(16kHz, MONO, PCM 16-bit)로 마이크를 읽어 20ms 조각으로 콜백한다.
- * 간단한 RMS 기반 음성 활동 감지 값을 함께 알려 로컬 barge-in에 쓴다.
+ *
+ * v1.0.1: 모델이 말하는 중에도 마이크 스트림을 계속 열어 두고 사용자의 말을 함께 듣는다.
+ *  - 로컬 RMS 기반 강제 중단(barge-in) 로직은 제거했다.
+ *  - 스피커 에코가 사용자 말로 오인되지 않도록 VOICE_COMMUNICATION 입력 소스 + AcousticEchoCanceler를 우선 사용한다.
  */
 class AudioStreamer(
-    private val onAudioChunk: (ByteArray) -> Unit,
-    private val onVoiceActivity: (Boolean) -> Unit
+    private val onAudioChunk: (ByteArray) -> Unit
 ) {
 
     @Volatile
@@ -43,7 +44,10 @@ class AudioStreamer(
         val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 4)
 
         var created: AudioRecord? = null
+        // VOICE_COMMUNICATION: 스피커 에코·주변 소음 억제 DSP가 기본 적용되는 입력 소스.
+        // 지원하지 않는 기기에서는 VOICE_RECOGNITION → MIC 순으로 폴백한다.
         val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC
         )
@@ -58,6 +62,7 @@ class AudioStreamer(
                 )
                 if (r.state == AudioRecord.STATE_INITIALIZED) {
                     created = r
+                    Log.i(TAG, "AudioRecord initialized (source=$source)")
                     break
                 } else {
                     r.release()
@@ -68,7 +73,8 @@ class AudioStreamer(
         }
         val rec = created ?: return false
 
-        // 스피커로 나가는 모델 음성이 마이크로 되돌아오는 것을 줄여 로컬 barge-in 오작동을 줄인다.
+        // 스피커로 나가는 모델 음성이 마이크로 되돌아오는 것을 줄여, 모델이 말하는 중에도
+        // 사용자 목소리가 에코에 묻히지 않게 한다.
         tryEnableAec(rec)
 
         record = rec
@@ -93,7 +99,10 @@ class AudioStreamer(
                 if (canceller != null) {
                     canceller.enabled = true
                     aec = canceller
+                    Log.i(TAG, "AcousticEchoCanceler enabled")
                 }
+            } else {
+                Log.i(TAG, "AcousticEchoCanceler not available on this device")
             }
         } catch (t: Throwable) {
             Log.w(TAG, "AEC unavailable", t)
@@ -102,8 +111,6 @@ class AudioStreamer(
 
     private fun loop(rec: AudioRecord) {
         val chunk = ByteArray(FRAME_BYTES)
-        var voicedFrames = 0
-        var lastActive = false
         while (running) {
             val n = try {
                 rec.read(chunk, 0, chunk.size)
@@ -112,38 +119,12 @@ class AudioStreamer(
                 break
             }
             if (n <= 0) continue
-
-            val samples = n / 2
-            var sum = 0.0
-            for (i in 0 until samples) {
-                val lo = chunk[i * 2].toInt() and 0xFF
-                val hi = chunk[i * 2 + 1].toInt()
-                val s = (hi shl 8) or lo
-                sum += s.toDouble() * s.toDouble()
-            }
-            val rms = if (samples > 0) sqrt(sum / samples) else 0.0
-            if (rms > VOICE_RMS_THRESHOLD) voicedFrames++ else voicedFrames = maxOf(0, voicedFrames - 1)
-            val active = voicedFrames >= BARGE_IN_FRAMES
-            if (active != lastActive) {
-                lastActive = active
-                try {
-                    onVoiceActivity(active)
-                } catch (_: Throwable) {
-                }
-            }
-
             if (!muted) {
                 val out = if (n == chunk.size) chunk.copyOf() else chunk.copyOf(n)
                 try {
                     onAudioChunk(out)
                 } catch (_: Throwable) {
                 }
-            }
-        }
-        if (lastActive) {
-            try {
-                onVoiceActivity(false)
-            } catch (_: Throwable) {
             }
         }
     }
@@ -178,7 +159,5 @@ class AudioStreamer(
         const val SAMPLE_RATE = 16000
         const val FRAME_SAMPLES = 320 // 20 ms
         const val FRAME_BYTES = FRAME_SAMPLES * 2
-        private const val VOICE_RMS_THRESHOLD = 7000.0
-        private const val BARGE_IN_FRAMES = 5 // 100 ms 연속
     }
 }

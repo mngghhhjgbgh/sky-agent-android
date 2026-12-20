@@ -104,8 +104,7 @@ fun MainScreen() {
     val running by AgentState.running.collectAsState()
     val muted by AgentState.muted.collectAsState()
     val status by AgentState.status.collectAsState()
-    val lastUser by AgentState.lastUserText.collectAsState()
-    val lastAgent by AgentState.lastAgentText.collectAsState()
+    val turns by AgentState.turns.collectAsState()
     val toolLog by AgentState.toolLog.collectAsState()
 
     val micLauncher = rememberLauncherForActivityResult(
@@ -205,11 +204,27 @@ fun MainScreen() {
                         color = Color(0xFFE2E8F0)
                     )
                 }
-                if (lastUser.isNotBlank()) {
-                    Text("나: $lastUser", fontSize = 13.sp, color = Color(0xFF93C5FD))
-                }
-                if (lastAgent.isNotBlank()) {
-                    Text("에이전트: $lastAgent", fontSize = 13.sp, color = Color(0xFFE2E8F0))
+                if (turns.isNotEmpty()) {
+                    Text("실시간 자막 / 대화", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF0B1220), RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        turns.takeLast(6).forEachIndexed { index, turn ->
+                            if (index > 0) {
+                                HorizontalDivider(color = Color(0xFF1F2937))
+                            }
+                            if (turn.userText.isNotBlank()) {
+                                Text("🙋 나: ${turn.userText.trim()}", fontSize = 13.sp, color = Color(0xFF93C5FD))
+                            }
+                            if (turn.agentText.isNotBlank()) {
+                                Text("🤖 AI: ${turn.agentText.trim()}", fontSize = 13.sp, color = Color(0xFFE2E8F0))
+                            }
+                        }
+                    }
                 }
                 if (toolLog.isNotEmpty()) {
                     Text("최근 도구", fontSize = 12.sp, color = Color(0xFF94A3B8))
@@ -388,8 +403,10 @@ fun MainScreen() {
 
         Text(
             "사용법: API 키 저장 → ① 마이크 허용 → ② 오버레이 켜기 → ③ 접근성 서비스 켜기 → 시작 → 화면 공유 허용. " +
-                "실행 중에는 플로팅 바에서 음소거(🎤)와 즉시 중지(⏹)를 할 수 있고, 말을 끊으면(barge-in) 에이전트가 바로 멈춰요. " +
-                "이어폰을 쓰면 에코 없이 barge-in이 가장 잘 동작해요.",
+                "실행 중에는 플로팅 자막 박스(기본 화면 아래쪽, 드래그로 이동)에서 내 말과 AI 답변을 실시간으로 볼 수 있고, " +
+                "음소거(🎤), 자막 접기(자막▾), 즉시 중지(⏹)를 할 수 있어요. " +
+                "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고 이어가며, 내 말은 다음 턴에 자연스럽게 이어받아요. " +
+                "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
             fontSize = 12.sp,
             color = Color(0xFF94A3B8)
         )

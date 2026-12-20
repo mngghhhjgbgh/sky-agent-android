@@ -52,7 +52,8 @@ object LiveProtocol {
         )
         setup.put("systemInstruction", systemInstruction)
 
-        // 자동 VAD(서버 측): 사용자가 말을 시작하면 모델 응답을 즉시 끊는 barge-in 기본 동작.
+        // 자동 VAD(서버 측): 사용자 발화의 시작/끝을 감지해 자막·턴 경계를 만든다.
+        // activityHandling=NO_INTERRUPTION이므로 모델 발화를 끊지는 않는다.
         val vad = JSONObject()
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
@@ -62,7 +63,9 @@ object LiveProtocol {
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
-        realtimeInputConfig.put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
+        // 모델이 말하는 중에 사용자가 말해도 모델 발화를 중단하지 않는다(NO_INTERRUPTION).
+        // 사용자 입력은 함께 받아 다음 턴에 자연스럽게 이어간다.
+        realtimeInputConfig.put("activityHandling", "NO_INTERRUPTION")
         setup.put("realtimeInputConfig", realtimeInputConfig)
 
         val tools = JSONArray().put(JSONObject().put("functionDeclarations", functionDeclarations()))
@@ -79,25 +82,35 @@ object LiveProtocol {
         - 화면에서 무엇을 해야 할지 파악되면 말로만 설명하지 말고 곧바로 도구(function)를 호출해 직접 조작한다.
         - 답변은 한국어로 한다. 도구 이름·영문 용어는 필요할 때만 쓴다.
 
+        [대화 흐름]
+        - 네가 말하는 도중에 사용자가 말을 걸어도 말을 중간에 끊지 말고 하던 말을 끝까지 이어 간다.
+        - 사용자가 말하는 내용도 함께 듣고 있다가, 지금 말이 끝난 뒤 다음 턴에서 그 내용을 자연스럽게 이어받아 대답하거나 실행한다.
+
         [도구]
         - open_app(app_name, package_name): 앱 열기. app_name은 "카카오톡", "설정", "유튜브" 같은 앱 이름.
-        - tap(x, y): 실제 화면 픽셀 좌표를 탭.
-        - tap_text(text, index): 화면에 보이는 글자/설명이 text와 일치하거나 포함된 버튼·항목을 찾아 탭.
-        - swipe(x1, y1, x2, y2, duration_ms): 스와이프. 위로 밀면 아래로 스크롤된다.
+        - tap(x, y): 0~1000 정규화 좌표를 탭.
+        - tap_text(text, index): 화면에 보이는 글자(text) 또는 내용 설명(contentDescription)이 일치/포함된 버튼·항목을 찾아 탭. 실패하면 자동으로 중심 좌표 탭으로 폴백한다.
+        - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다.
         - input_text(text): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
-        - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·좌표)를 JSON으로 읽는다.
+        - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·centerNorm)를 JSON으로 읽는다.
 
-        [좌표 규칙]
-        - 네가 보는 화면 이미지는 실제 화면(가로 ${screenWidth}px, 세로 ${screenHeight}px)을 가로 최대 720px로 축소한 것이다.
-        - 이미지에서 찾은 위치가 이미지 기준 (u, v) 픽셀이면, 실제 좌표는 x = u × ${screenWidth} ÷ 이미지가로, y = v × ${screenHeight} ÷ 이미지세로 로 환산해 tap/swipe에 넘긴다.
-        - 화면에 글자가 보이면 tap_text를 먼저 시도하고, 잘 안 되면 get_ui_tree로 노드 목록과 좌표를 확인해 tap을 쓴다.
+        [좌표 규칙 — 반드시 지켜라]
+        - tap과 swipe의 모든 x, y 좌표는 실제 화면 픽셀도, 네가 보는 이미지의 픽셀도 아닌 0~1000 정규화 좌표다.
+          · x: 화면 왼쪽 끝 = 0, 화면 오른쪽 끝 = 1000
+          · y: 화면 위쪽 끝 = 0, 화면 아래쪽 끝 = 1000
+        - 네가 보는 화면 이미지는 실제 화면(가로 ${screenWidth}px × 세로 ${screenHeight}px)을 가로 최대 720px로 축소한 것이다. 이미지 픽셀 수(예: 720×1600)나 실제 기기 픽셀(예: ${screenWidth}, ${screenHeight})을 좌표로 넣지 마라.
+        - 이미지에서 찾은 위치가 이미지 가로의 a%, 세로의 b% 지점이면 x = a×10, y = b×10을 보낸다. 예: 화면 정중앙 = (500, 500), 왼쪽 위 끝 = (0, 0), 오른쪽 아래 끝 = (1000, 1000).
+        - get_ui_tree가 돌려주는 각 노드의 centerNorm [x, y]은 그대로 tap(x, y)에 넣을 수 있는 0~1000 정규화 좌표다.
+        - 화면에 글자가 보이면 tap_text를 먼저 시도하고, 실패하거나 찾지 못하면 get_ui_tree로 centerNorm을 확인해 tap을 쓴다.
+
+        [오버레이]
+        - 화면 가장자리(기본 아래쪽)에 떠 있는 반투명한 Sky Agent 자막·상태 박스(상태 점, 🎤/🔇, 자막▾, ⏹, '나:' / 'AI:' 자막)는 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
 
         [안전과 실행 규칙]
         - 결제, 송금, 삭제, 전송, 로그인처럼 되돌리기 어렵거나 사용자에게 비용이 드는 동작은 실행 전에 반드시 한 문장으로 확인을 받는다.
-        - 도구 결과가 status "error"이면 화면을 다시 보고 다른 방법을 시도한다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
-        - 도구 결과(status, message, 기타 필드)를 읽고 다음 행동을 정한다. 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다.
-        - 사용자가 말을 끊으면(barge-in) 즉시 말을 멈추고 새 요청을 듣는다.
+        - 도구 결과(status, message, reason, retryable, x, y, centerNorm 등)를 읽고 다음 행동을 정한다. status가 "error"이면 reason을 확인해 화면을 다시 보고 다른 방법을 시도한다. tap 실패 시 get_ui_tree로 centerNorm을 확인하거나 tap_text를 써 본다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
+        - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다.
     """.trimIndent()
 
     private fun str(description: String): JSONObject = JSONObject()
@@ -148,10 +161,10 @@ object LiveProtocol {
         list.put(
             func(
                 name = "tap",
-                description = "실제 화면 픽셀 좌표 (x, y)를 탭해요.",
+                description = "0~1000 정규화 좌표 (x, y)를 탭해요. x=0은 화면 왼쪽 끝, x=1000은 오른쪽 끝, y=0은 위쪽 끝, y=1000은 아래쪽 끝입니다. 이미지 픽셀이나 실제 기기 픽셀(예: 1080, 2400)을 넣지 마세요. 화면 정중앙은 (500, 500)입니다. 좌표는 코드에서 실제 화면 해상도로 변환·범위 보정됩니다.",
                 properties = JSONObject()
-                    .put("x", int("실제 화면 기준 x 픽셀 좌표"))
-                    .put("y", int("실제 화면 기준 y 픽셀 좌표")),
+                    .put("x", int("0~1000 정규화 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝, 500=가운데)"))
+                    .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝, 500=가운데)")),
                 required = listOf("x", "y")
             )
         )
@@ -159,7 +172,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "tap_text",
-                description = "화면에서 text가 포함된 버튼·항목을 찾아 탭해요. 여러 개면 index(0부터)로 고릅니다. 기본 0.",
+                description = "화면에서 text 또는 내용 설명(contentDescription)이 일치하거나 포함된 버튼·항목을 찾아 탭해요. 먼저 클릭 가능한 노드/부모에 ACTION_CLICK을 시도하고, 실패하면 노드 중심 좌표에 60ms 탭 제스처로 자동 폴백합니다. 여러 개면 index(0부터)로 고릅니다. 기본 0. 실패 시 결과의 reason·candidates(centerNorm 포함)를 보고 재시도하세요.",
                 properties = JSONObject()
                     .put("text", str("화면에서 찾을 글자 또는 내용 설명"))
                     .put("index", int("일치하는 항목이 여러 개일 때 고르는 순번(기본 0)")),
@@ -170,12 +183,12 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "화면을 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다.",
+                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다. 좌표는 이미지·기기 픽셀이 아니라 0~1000 정규화 좌표입니다.",
                 properties = JSONObject()
-                    .put("x1", int("시작 x 좌표"))
-                    .put("y1", int("시작 y 좌표"))
-                    .put("x2", int("끝 x 좌표"))
-                    .put("y2", int("끝 y 좌표"))
+                    .put("x1", int("시작 x의 0~1000 정규화 좌표"))
+                    .put("y1", int("시작 y의 0~1000 정규화 좌표"))
+                    .put("x2", int("끝 x의 0~1000 정규화 좌표"))
+                    .put("y2", int("끝 y의 0~1000 정규화 좌표"))
                     .put("duration_ms", int("스와이프 시간(밀리초). 기본 300")),
                 required = listOf("x1", "y1", "x2", "y2")
             )
@@ -208,7 +221,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_ui_tree",
-                description = "현재 화면의 UI 노드(텍스트, 설명, 버튼 여부, 좌표)를 JSON으로 읽어요.",
+                description = "현재 화면의 UI 노드(텍스트, 설명, 버튼 여부, bounds, center)를 JSON으로 읽어요. 각 노드의 centerNorm [x, y]은 0~1000 정규화 좌표이며 tap(x, y)에 그대로 넣을 수 있어요.",
                 properties = JSONObject()
                     .put("max_nodes", int("최대 노드 수. 기본 60"))
             )

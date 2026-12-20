@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Gemini Live가 보내는 24kHz 16-bit mono PCM을 실시간으로 재생한다.
- * flush()가 호출되면 대기 큐와 AudioTrack 버퍼를 즉시 비워 barge-in을 처리한다.
+ * flush()는 서버 interrupted:true 또는 세션 종료 시에만 호출되며, 대기 큐와 AudioTrack 버퍼를 비운다.
  */
 class AudioPlayer {
 
@@ -122,7 +122,11 @@ class AudioPlayer {
         }
     }
 
-    /** barge-in: 대기 중인 오디오와 재생 버퍼를 즉시 비운다. (pause → flush → play) */
+    /**
+     * 서버가 interrupted:true를 보내거나 세션을 종료할 때만 호출한다.
+     * (v1.0.1: 로컬 마이크 음성 감지로는 이 함수를 호출하지 않는다 — 모델 발화 중에도 계속 재생/듣기)
+     * 대기 중인 오디오와 재생 버퍼를 즉시 비운다. (pause → flush → play)
+     */
     fun flush() {
         generation++
         queue.clear()

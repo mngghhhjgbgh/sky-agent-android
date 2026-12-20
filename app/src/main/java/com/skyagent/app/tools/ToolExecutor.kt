@@ -8,12 +8,15 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Live API toolCall을 백그라운드 코루틴에서 즉시 실행하고 결과를 toolResponse 콜백으로 돌려준다.
- * 여러 functionCall이 오면 각각 별도 코루틴으로 병렬 실행되며, toolCallCancellation으로 취소할 수 있다.
+ * Live API toolCall을 백그라운드 코루틴에서 실행하고 결과를 toolResponse 콜백으로 돌려준다.
+ * v1.0.1: 도구 실행을 Mutex로 직렬화해, 동시에 dispatchGesture가 나가 서로를 취소(onCancelled)하는 문제를 막는다.
+ * toolCallCancellation이 오면 대기/실행 중인 작업을 취소한다.
  */
 class ToolExecutor(
     private val onToolResult: (id: String, name: String, response: JSONObject) -> Unit,
@@ -23,15 +26,16 @@ class ToolExecutor(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<String, Job>()
+    private val actionMutex = Mutex()
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {
         val job = scope.launch {
             onToolStarted(name)
             val response = try {
-                execute(name, args)
+                actionMutex.withLock { execute(name, args) }
             } catch (t: Throwable) {
                 Log.w(TAG, "tool $name failed", t)
-                error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}")
+                error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
             }
             onToolFinished(name, response.optString("status", "?") + " · " + response.optString("message", ""))
             onToolResult(id, name, response)
@@ -51,9 +55,12 @@ class ToolExecutor(
         scope.cancel()
     }
 
-    private fun execute(name: String, args: JSONObject): JSONObject {
+    private suspend fun execute(name: String, args: JSONObject): JSONObject {
         val service = SkyAccessibilityService.instance
-            ?: return error("접근성 서비스가 꺼져 있어요. 설정 > 접근성에서 'Sky Agent 화면 제어'를 켜 주세요")
+            ?: return error(
+                "접근성 서비스가 꺼져 있어요. 설정 > 접근성에서 'Sky Agent 화면 제어'를 켜 주세요",
+                retryable = true
+            )
 
         return when (name) {
             "open_app" -> service.openApp(
@@ -62,48 +69,46 @@ class ToolExecutor(
             )
 
             "tap" -> {
-                val x = args.optDouble("x", Double.NaN).toFloat()
-                val y = args.optDouble("y", Double.NaN).toFloat()
-                if (x.isNaN() || y.isNaN()) {
-                    error("tap에는 x, y 좌표가 필요해요")
-                } else if (service.tap(x, y)) {
-                    ok("(${x.toInt()}, ${y.toInt()})를 탭했어요")
-                        .put("x", x.toInt())
-                        .put("y", y.toInt())
+                val nx = args.optDouble("x", Double.NaN)
+                val ny = args.optDouble("y", Double.NaN)
+                if (nx.isNaN() || ny.isNaN()) {
+                    error("tap에는 x, y(0~1000 정규화 좌표)가 필요해요. 예: 화면 정중앙은 x=500, y=500", retryable = true)
                 } else {
-                    error("탭 제스처가 취소됐어요")
+                    // 0~1000 정규화 좌표 → 서비스에서 실제 화면 픽셀로 변환·clamp 후 탭
+                    service.tapNormalized(nx.toFloat(), ny.toFloat())
                 }
             }
 
             "tap_text" -> {
                 val text = args.optString("text", "")
-                if (text.isBlank()) error("tap_text에는 text가 필요해요")
+                if (text.isBlank()) error("tap_text에는 text가 필요해요", retryable = false)
                 else service.tapText(text, args.optInt("index", 0))
             }
 
             "swipe" -> {
-                val x1 = args.optDouble("x1", Double.NaN).toFloat()
-                val y1 = args.optDouble("y1", Double.NaN).toFloat()
-                val x2 = args.optDouble("x2", Double.NaN).toFloat()
-                val y2 = args.optDouble("y2", Double.NaN).toFloat()
+                val x1 = args.optDouble("x1", Double.NaN)
+                val y1 = args.optDouble("y1", Double.NaN)
+                val x2 = args.optDouble("x2", Double.NaN)
+                val y2 = args.optDouble("y2", Double.NaN)
                 if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
-                    error("swipe에는 x1, y1, x2, y2 좌표가 필요해요")
-                } else if (service.swipe(x1, y1, x2, y2, args.optLong("duration_ms", 300L))) {
-                    ok("(${x1.toInt()}, ${y1.toInt()}) → (${x2.toInt()}, ${y2.toInt()}) 스와이프했어요")
+                    error("swipe에는 x1, y1, x2, y2(0~1000 정규화 좌표)가 필요해요", retryable = true)
                 } else {
-                    error("스와이프 제스처가 취소됐어요")
+                    service.swipeNormalized(
+                        x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(),
+                        args.optLong("duration_ms", 300L)
+                    )
                 }
             }
 
             "input_text" -> service.inputText(args.optString("text", ""))
 
-            "press_back" -> if (service.performBack()) ok("뒤로 갔어요") else error("뒤로 가기에 실패했어요")
+            "press_back" -> if (service.performBack()) ok("뒤로 갔어요") else error("뒤로 가기에 실패했어요", retryable = true)
 
-            "press_home" -> if (service.performHome()) ok("홈으로 이동했어요") else error("홈 이동에 실패했어요")
+            "press_home" -> if (service.performHome()) ok("홈으로 이동했어요") else error("홈 이동에 실패했어요", retryable = true)
 
             "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 60))
 
-            else -> error("알 수 없는 도구예요: $name")
+            else -> error("알 수 없는 도구예요: $name", retryable = false)
         }
     }
 
@@ -112,10 +117,15 @@ class ToolExecutor(
         .put("retryable", false)
         .put("message", message)
 
-    private fun error(message: String): JSONObject = JSONObject()
+    private fun error(message: String, retryable: Boolean = false): JSONObject = JSONObject()
         .put("status", "error")
-        .put("retryable", false)
+        .put("retryable", retryable)
         .put("message", message)
+        .put(
+            "hint",
+            if (retryable) "get_ui_tree로 화면의 텍스트와 centerNorm(0~1000 정규화 좌표)을 확인한 뒤 tap_text 또는 tap(x, y)으로 다시 시도하세요."
+            else "화면 상태를 확인한 뒤 다시 시도하세요."
+        )
 
     companion object {
         private const val TAG = "SkyToolExecutor"

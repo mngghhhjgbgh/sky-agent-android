@@ -35,7 +35,8 @@ import org.json.JSONObject
 /**
  * 세션 전체를 소유하는 포그라운드 서비스.
  *  - MediaProjection 화면 캡처(1 FPS JPEG)
- *  - AudioRecord 16kHz PCM 송신 / AudioTrack 24kHz PCM 재생 + barge-in
+ *  - AudioRecord 16kHz PCM 송신(모델 발화 중에도 계속) / AudioTrack 24kHz PCM 재생
+ *  - 서버 interrupted:true일 때만 재생 비움 (activityHandling=NO_INTERRUPTION)
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
  *  - 플로팅 오버레이 상태/음소거/중지
@@ -60,8 +61,6 @@ class SkyForegroundService : Service() {
 
     @Volatile
     private var reconnectAttempts: Int = 0
-    private var userTranscriptBuffer = StringBuilder()
-    private var agentTranscriptBuffer = StringBuilder()
     private var speakingNotified = false
     private var currentToolName: String? = null
 
@@ -159,6 +158,7 @@ class SkyForegroundService : Service() {
         AgentState.muted.value = false
         AgentState.resetTranscript()
         overlay.show()
+        overlay.updateTranscript(emptyList())
         overlay.setMuted(false)
 
         // 2) MediaProjection
@@ -202,17 +202,10 @@ class SkyForegroundService : Service() {
         }
 
         // 4) 마이크 입력 (16kHz PCM)
+        //    v1.0.1: 모델이 말하는 중에도 마이크 스트림을 계속 열어 두고 사용자의 말을 함께 듣는다.
+        //    로컬 RMS 기반 강제 중단(barge-in)은 하지 않는다(activityHandling=NO_INTERRUPTION).
         val streamer = AudioStreamer(
-            onAudioChunk = { chunk -> liveClient?.sendAudio(chunk) },
-            onVoiceActivity = { active ->
-                // 로컬 barge-in 보조: 모델이 말하는 중에 사용자 목소리가 크게 들어오면 즉시 재생 중단.
-                // (서버의 interrupted 이벤트가 오면 onInterrupted()에서도 같은 처리를 한다.)
-                if (active && !AgentState.muted.value && player.isSpeaking()) {
-                    player.flush()
-                    speakingNotified = false
-                    updateStatus("듣는 중", COLOR_GREEN)
-                }
-            }
+            onAudioChunk = { chunk -> liveClient?.sendAudio(chunk) }
         )
         audioStreamer = streamer
         if (!streamer.start()) {
@@ -295,7 +288,8 @@ class SkyForegroundService : Service() {
 
             override fun onInterrupted() {
                 if (!isCurrent()) return
-                // barge-in: 대기 큐 비우고 AudioTrack pause → flush → play
+                // 서버가 명시적으로 interrupted:true를 보낸 경우에만 재생을 비운다.
+                // 로컬 마이크 음성 감지로는 끊지 않는다(NO_INTERRUPTION).
                 audioPlayer?.flush()
                 speakingNotified = false
                 updateStatus("듣는 중", COLOR_GREEN)
@@ -304,21 +298,22 @@ class SkyForegroundService : Service() {
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
-                userTranscriptBuffer = StringBuilder()
-                agentTranscriptBuffer = StringBuilder()
+                // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다. 마지막 대화는 화면에 유지된다.
+                AgentState.closeTurn()
+                overlay.updateTranscript(AgentState.turns.value)
                 if (currentToolName == null) updateStatus("듣는 중", COLOR_GREEN)
             }
 
             override fun onInputTranscription(text: String) {
                 if (!isCurrent()) return
-                userTranscriptBuffer.append(text)
-                AgentState.lastUserText.value = userTranscriptBuffer.toString().trim()
+                AgentState.appendUserText(text)
+                overlay.updateTranscript(AgentState.turns.value)
             }
 
             override fun onOutputTranscription(text: String) {
                 if (!isCurrent()) return
-                agentTranscriptBuffer.append(text)
-                AgentState.lastAgentText.value = agentTranscriptBuffer.toString().trim()
+                AgentState.appendAgentText(text)
+                overlay.updateTranscript(AgentState.turns.value)
             }
 
             override fun onToolCall(id: String, name: String, args: JSONObject) {
@@ -367,6 +362,14 @@ class SkyForegroundService : Service() {
     }
 
     // ---------------------------------------------------------------- 조작
+
+    /**
+     * 제스처(탭·스와이프) 실행 중 오버레이가 터치를 가로채지 않도록 터치 통과를 토글한다.
+     * SkyAccessibilityService.dispatchPath에서 제스처 직전/직후에 호출된다.
+     */
+    fun setOverlayTouchThrough(enabled: Boolean) {
+        overlay.setTouchThrough(enabled)
+    }
 
     fun toggleMute() {
         if (!running) return
@@ -425,6 +428,7 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
 
+        overlay.updateTranscript(emptyList())
         overlay.hide()
         AgentState.running.value = false
         AgentState.muted.value = false

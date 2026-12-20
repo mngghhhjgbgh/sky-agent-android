@@ -6,25 +6,45 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
+import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.skyagent.app.AgentState
+import com.skyagent.app.service.SkyForegroundService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.math.roundToInt
 
 /**
  * Live API의 도구 호출(open_app, tap, tap_text, swipe, input_text, press_back, press_home, get_ui_tree)을
  * 실제 안드로이드 조작으로 실행하는 AccessibilityService.
+ *
+ * 좌표계 규칙 (v1.0.1):
+ *  - 모델에게는 항상 0~1000 정규화 좌표를 요구한다. (x: 왼쪽 0 → 오른쪽 1000, y: 위 0 → 아래 1000)
+ *  - 실제 화면 픽셀로 변환할 때 (size - 1) 기준으로 환산하고 [0, width-1] / [0, height-1]로 clamp 한다.
+ *  - get_ui_tree가 돌려주는 centerNorm도 같은 0~1000 정규화 좌표다.
+ *
+ * 제스처 안정화:
+ *  - 모든 제스처는 Mutex로 직렬화해 동시 dispatch로 인한 onCancelled를 막는다.
+ *  - dispatchGesture 결과를 GestureResultCallback(onCompleted/onCancelled) + 타임아웃으로 정확히 기다린다.
+ *  - 제스처 직전/중에는 오버레이를 FLAG_NOT_TOUCHABLE로 전환해 오버레이가 터치를 가로채지 않게 한다.
  */
 class SkyAccessibilityService : AccessibilityService() {
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val gestureMutex = Mutex()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -52,169 +72,519 @@ class SkyAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    // ---------------------------------------------------------------- 화면 크기 · 좌표 변환
+
+    /** 실제 화면 해상도(px). ScreenCapturer의 캡처 크기와 같은 기준(디스플레이 전체)을 사용한다. */
+    fun screenSize(): Pair<Int, Int> {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val display = getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    val displayContext = createDisplayContext(display)
+                    val bounds = displayContext
+                        .getSystemService(WindowManager::class.java)
+                        .currentWindowMetrics
+                        .bounds
+                    if (bounds.width() > 0 && bounds.height() > 0) {
+                        return bounds.width() to bounds.height()
+                    }
+                }
+            }
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        } catch (t: Throwable) {
+            Log.w(TAG, "screenSize fallback", t)
+            val dm = resources.displayMetrics
+            dm.widthPixels to dm.heightPixels
+        }
+    }
+
+    /** 0~1000 정규화 좌표 → 실제 화면 픽셀 [0, size-1]. */
+    private fun normToPx(normalized: Float, size: Int): Int {
+        if (size <= 0) return 0
+        if (size == 1) return 0
+        val v = normalized.coerceIn(0f, 1000f) / 1000f
+        return (v * (size - 1)).roundToInt().coerceIn(0, size - 1)
+    }
+
+    /** 실제 화면 픽셀 → 0~1000 정규화 좌표. */
+    private fun pxToNorm(pixel: Float, size: Int): Int {
+        if (size <= 1) return 0
+        val v = (pixel / (size - 1) * 1000f).roundToInt()
+        return v.coerceIn(0, 1000)
+    }
+
     // ---------------------------------------------------------------- 전역 동작
 
     fun performBack(): Boolean = performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
 
     fun performHome(): Boolean = performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
 
-    // ---------------------------------------------------------------- 제스처
+    // ---------------------------------------------------------------- 제스처 (정규화 좌표)
 
-    fun tap(x: Float, y: Float, durationMs: Long = 60L): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        return dispatchPath(path, durationMs)
-    }
+    data class GestureOutcome(val ok: Boolean, val reason: String)
 
-    fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long = 300L): Boolean {
-        val path = Path().apply {
-            moveTo(x1, y1)
-            lineTo(x2, y2)
+    /**
+     * 0~1000 정규화 좌표 (nx, ny)를 실제 화면 픽셀로 변환해 탭한다.
+     * 결과 JSON에는 실제 픽셀 좌표(x, y)와 사용한 정규화 좌표(normalizedX/Y), 실패 시 원인(reason)이 담긴다.
+     */
+    suspend fun tapNormalized(nx: Float, ny: Float, durationMs: Long = DEFAULT_TAP_MS): JSONObject {
+        val (w, h) = screenSize()
+        val wasClamped = nx < 0f || nx > 1000f || ny < 0f || ny > 1000f
+        val cx = nx.coerceIn(0f, 1000f)
+        val cy = ny.coerceIn(0f, 1000f)
+        val x = normToPx(cx, w)
+        val y = normToPx(cy, h)
+        val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
+        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val outcome = dispatchPath(path, duration)
+        if (!outcome.ok) {
+            return errorJson(
+                "탭 실패: ${outcome.reason}. 요청 정규화 좌표 (${cx.roundToInt()}, ${cy.roundToInt()}) → 화면 픽셀 ($x, $y, ${w}×${h}). " +
+                    "get_ui_tree로 노드의 centerNorm을 확인한 뒤 tap_text 또는 tap으로 다시 시도해 주세요.",
+                retryable = true
+            )
+                .put("reason", outcome.reason)
+                .put("requestedX", cx.roundToInt())
+                .put("requestedY", cy.roundToInt())
+                .put("x", x)
+                .put("y", y)
+                .put("screenWidth", w)
+                .put("screenHeight", h)
         }
-        return dispatchPath(path, durationMs.coerceIn(50L, 5000L))
+        val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
+        val r = okJson("화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${cx.roundToInt()}, ${cy.roundToInt()})$clampedNote.")
+        r.put("x", x)
+        r.put("y", y)
+        r.put("normalizedX", cx.roundToInt())
+        r.put("normalizedY", cy.roundToInt())
+        r.put("screenWidth", w)
+        r.put("screenHeight", h)
+        r.put("durationMs", duration)
+        r.put("clamped", wasClamped)
+        return r
     }
 
-    private fun dispatchPath(path: Path, durationMs: Long): Boolean {
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs.coerceAtLeast(1L)))
-            .build()
-        val latch = CountDownLatch(1)
-        var ok = false
-        val posted = mainHandler.post {
-            try {
-                val accepted = dispatchGesture(
-                    gesture,
-                    object : AccessibilityService.GestureResultCallback() {
-                        override fun onCompleted(gestureDescription: GestureDescription?) {
-                            ok = true
-                            latch.countDown()
-                        }
+    /** 0~1000 정규화 좌표로 스와이프한다. */
+    suspend fun swipeNormalized(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 300L
+    ): JSONObject {
+        val (w, h) = screenSize()
+        val wasClamped = x1 < 0f || x1 > 1000f || y1 < 0f || y1 > 1000f ||
+            x2 < 0f || x2 > 1000f || y2 < 0f || y2 > 1000f
+        val nx1 = x1.coerceIn(0f, 1000f)
+        val ny1 = y1.coerceIn(0f, 1000f)
+        val nx2 = x2.coerceIn(0f, 1000f)
+        val ny2 = y2.coerceIn(0f, 1000f)
+        val sx = normToPx(nx1, w)
+        val sy = normToPx(ny1, h)
+        val ex = normToPx(nx2, w)
+        val ey = normToPx(ny2, h)
+        val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_SWIPE_MS)
+        val path = Path().apply {
+            moveTo(sx.toFloat(), sy.toFloat())
+            lineTo(ex.toFloat(), ey.toFloat())
+        }
+        val outcome = dispatchPath(path, duration)
+        if (!outcome.ok) {
+            return errorJson(
+                "스와이프 실패: ${outcome.reason}. 요청 정규화 좌표 (${nx1.roundToInt()}, ${ny1.roundToInt()})→(${nx2.roundToInt()}, ${ny2.roundToInt()}) " +
+                    "→ 화면 픽셀 ($sx, $sy)→($ex, $ey, ${w}×${h}). 화면 상태를 확인한 뒤 다시 시도해 주세요.",
+                retryable = true
+            )
+                .put("reason", outcome.reason)
+                .put("startX", sx).put("startY", sy)
+                .put("endX", ex).put("endY", ey)
+                .put("screenWidth", w).put("screenHeight", h)
+        }
+        val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 보정했어요)" else ""
+        val r = okJson("화면 픽셀 ($sx, $sy)→($ex, $ey)를 ${duration}ms 스와이프했어요$clampedNote.")
+        r.put("startX", sx).put("startY", sy)
+        r.put("endX", ex).put("endY", ey)
+        r.put("normalizedStartX", nx1.roundToInt()).put("normalizedStartY", ny1.roundToInt())
+        r.put("normalizedEndX", nx2.roundToInt()).put("normalizedEndY", ny2.roundToInt())
+        r.put("screenWidth", w).put("screenHeight", h)
+        r.put("durationMs", duration)
+        r.put("clamped", wasClamped)
+        return r
+    }
 
-                        override fun onCancelled(gestureDescription: GestureDescription?) {
-                            ok = false
-                            latch.countDown()
-                        }
-                    },
-                    null
-                )
-                if (!accepted) {
-                    ok = false
-                    latch.countDown()
+    /** 실제 픽셀 좌표를 [0, size-1]로 clamp해 탭 제스처를 보낸다. */
+    private suspend fun tapPx(x: Float, y: Float, durationMs: Long): GestureOutcome {
+        val (w, h) = screenSize()
+        val cx = x.coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+        val cy = y.coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+        val path = Path().apply { moveTo(cx, cy) }
+        return dispatchPath(path, durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS))
+    }
+
+    /**
+     * 경로 그대로 GestureDescription을 만들어 dispatchGesture하고 onCompleted/onCancelled를 기다린다.
+     * - 제스처를 Mutex로 직렬화해 동시 dispatch로 인한 취소를 방지.
+     * - 실행 중 오버레이는 FLAG_NOT_TOUCHABLE(터치 통과) 상태.
+     */
+    private suspend fun dispatchPath(path: Path, durationMs: Long): GestureOutcome {
+        val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
+        return gestureMutex.withLock {
+            SkyForegroundService.instance?.setOverlayTouchThrough(true)
+            val outcome = try {
+                val result = withContext(Dispatchers.Main.immediate) {
+                    dispatchGestureAndAwait(path, strokeMs)
                 }
-            } catch (t: Throwable) {
-                Log.w(TAG, "dispatchGesture failed", t)
-                ok = false
-                latch.countDown()
+                if (result.ok) {
+                    // 제스처 완료 후 UI가 반영될 짧은 여유
+                    delay(ACTION_SETTLE_MS)
+                }
+                result
+            } finally {
+                SkyForegroundService.instance?.setOverlayTouchThrough(false)
+            }
+            outcome
+        }
+    }
+
+    private suspend fun dispatchGestureAndAwait(path: Path, strokeMs: Long): GestureOutcome {
+        val gesture = try {
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, strokeMs))
+                .build()
+        } catch (t: Throwable) {
+            Log.w(TAG, "GestureDescription build failed", t)
+            return GestureOutcome(false, "제스처 생성 실패: ${t.message ?: t.javaClass.simpleName}")
+        }
+
+        val timeoutMs = strokeMs + CALLBACK_TIMEOUT_MS
+        val result: GestureOutcome? = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<GestureOutcome> { cont ->
+                val callback = object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) cont.resume(GestureOutcome(true, "onCompleted"))
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (cont.isActive) {
+                            cont.resume(
+                                GestureOutcome(
+                                    false,
+                                    "시스템이 제스처를 취소했어요(onCancelled). 화면이 잠겼거나 다른 제스처·시스템 동작이 진행 중일 수 있어요"
+                                )
+                            )
+                        }
+                    }
+                }
+                val accepted = try {
+                    dispatchGesture(gesture, callback, null)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "dispatchGesture threw", t)
+                    if (cont.isActive) {
+                        cont.resume(GestureOutcome(false, "dispatchGesture 예외: ${t.message ?: t.javaClass.simpleName}"))
+                    }
+                    false
+                }
+                if (!accepted && cont.isActive) {
+                    cont.resume(
+                        GestureOutcome(
+                            false,
+                            "dispatchGesture가 요청을 거부했어요(접근성 서비스가 활성 상태가 아니거나 다른 제스처 실행 중)"
+                        )
+                    )
+                }
             }
         }
-        if (!posted) return false
-        try {
-            latch.await(durationMs + 1500L, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
-        }
-        return ok
+        return result ?: GestureOutcome(
+            false,
+            "제스처 완료 콜백 시간 초과(${timeoutMs}ms). 화면 전환이나 애니메이션 중일 수 있어요"
+        )
     }
 
     // ---------------------------------------------------------------- tap_text
 
-    fun tapText(text: String, index: Int): JSONObject {
-        val root = rootInActiveWindow ?: return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.")
-        val matches = mutableListOf<AccessibilityNodeInfo>()
-        collectMatches(root, text, matches, 0, MAX_SCAN_NODES)
+    private data class NodeMatch(
+        val node: AccessibilityNodeInfo,
+        val rect: Rect,
+        val score: Int,
+        val clickableAncestor: Boolean,
+        val label: String
+    )
+
+    /**
+     * text 뿐 아니라 contentDescription까지 검색해 일치/포함 노드를 찾고,
+     * 1) visibleToUser인 노드 또는 클릭 가능한 부모까지 타고 올라가 ACTION_CLICK 시도
+     * 2) 실패하거나 클릭 가능한 부모가 없으면 boundsInScreen 중심 좌표에 dispatchGesture(60ms) 폴백
+     */
+    suspend fun tapText(query: String, index: Int): JSONObject {
+        val q = query.trim()
+        if (q.isEmpty()) return errorJson("tap_text에는 text가 필요해요", retryable = false)
+
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) {
+            return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.", retryable = true)
+        }
+
+        val (w, h) = screenSize()
+        val screenRect = Rect(0, 0, w, h)
+        val matches = mutableListOf<NodeMatch>()
+        val counter = intArrayOf(0)
+
+        // 1차: visibleToUser 노드만
+        for (root in roots) {
+            collectMatches(root, q, matches, 0, counter, screenRect, requireVisible = true)
+            if (matches.size >= MAX_MATCHES) break
+        }
+        // 2차: 화면에 보이는 노드가 없으면 visible 필터 없이 한 번 더 (일부 앱의 접근성 플래그 오류 대비)
+        if (matches.isEmpty()) {
+            counter[0] = 0
+            for (root in roots) {
+                collectMatches(root, q, matches, 0, counter, screenRect, requireVisible = false)
+                if (matches.size >= MAX_MATCHES) break
+            }
+        }
 
         if (matches.isEmpty()) {
-            return errorJson("화면에서 '$text' 글자를 찾지 못했어요")
+            return errorJson(
+                "화면에서 '$q' 글자/내용 설명을 찾지 못했어요. get_ui_tree로 현재 화면의 텍스트와 centerNorm을 확인한 뒤 다시 시도해 주세요.",
+                retryable = true
+            ).put("query", q)
         }
 
-        val target = matches.getOrNull(index.coerceAtLeast(0)) ?: matches.first()
+        val sorted = matches.sortedWith(
+            compareByDescending<NodeMatch> { it.score }
+                .thenByDescending { it.clickableAncestor }
+                .thenBy { it.rect.width().toLong() * it.rect.height().toLong() }
+                .thenBy { it.rect.top }
+                .thenBy { it.rect.left }
+        )
+        val idx = index.coerceAtLeast(0)
+        val target = sorted.getOrNull(idx) ?: sorted.first()
+        val effectiveIdx = if (sorted.getOrNull(idx) != null) idx else 0
+        val rect = target.rect
+        val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+        val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
 
-        // 1) 클릭 가능한 노드 또는 가까운 클릭 가능 조상을 찾아 ACTION_CLICK
-        var clickable: AccessibilityNodeInfo? = target
-        var depth = 0
-        while (clickable != null && depth < 6) {
-            if (clickable.isClickable && clickable.isEnabled) break
-            clickable = try {
-                clickable.parent
-            } catch (_: Throwable) {
-                null
+        // 1) ACTION_CLICK: target 또는 클릭 가능한 부모를 타고 올라가 시도
+        var method = ""
+        var actionReason = ""
+        val clickable = findClickableSelfOrAncestor(target.node)
+        if (clickable != null) {
+            val clicked = try {
+                clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (t: Throwable) {
+                Log.w(TAG, "ACTION_CLICK threw", t)
+                false
             }
-            depth++
+            if (clicked) {
+                method = "ACTION_CLICK"
+            } else {
+                actionReason = "클릭 가능한 노드에 ACTION_CLICK이 false를 반환"
+            }
+        } else {
+            actionReason = "클릭 가능한 노드/부모를 찾지 못함"
         }
 
-        var clicked = false
-        if (clickable != null && clickable.isClickable) {
-            try {
-                clicked = clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } catch (_: Throwable) {
+        // 2) 실패 시 boundsInScreen 중심 좌표에 60ms 탭 제스처 폴백
+        var gestureReason = ""
+        if (method.isEmpty()) {
+            val outcome = tapPx(centerX, centerY, DEFAULT_TAP_MS)
+            if (outcome.ok) {
+                method = "GESTURE_FALLBACK"
+            } else {
+                gestureReason = outcome.reason
+                return errorJson(
+                    "'$q' 항목을 탭하지 못했어요. ACTION_CLICK 실패($actionReason), 중심 좌표 탭(${centerX.roundToInt()}, ${centerY.roundToInt()})도 실패($gestureReason). " +
+                        "get_ui_tree로 노드의 centerNorm을 확인한 뒤 tap_text 또는 tap(x, y)으로 다시 시도해 주세요.",
+                    retryable = true
+                )
+                    .put("query", q)
+                    .put("matched", sorted.size)
+                    .put("index", effectiveIdx)
+                    .put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+                    .put("x", centerX.roundToInt())
+                    .put("y", centerY.roundToInt())
+                    .put("centerNorm", JSONArray().put(pxToNorm(centerX, w)).put(pxToNorm(centerY, h)))
+                    .put("actionClickResult", actionReason)
+                    .put("reason", gestureReason)
             }
         }
 
-        // 2) 실패하면 노드의 화면 좌표 중앙을 제스처로 탭
-        if (!clicked) {
-            val rect = Rect()
-            target.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) {
-                clicked = tap(rect.exactCenterX(), rect.exactCenterY(), 60L)
-            }
+        if (method == "ACTION_CLICK") {
+            delay(ACTION_SETTLE_MS)
         }
 
-        if (!clicked) {
-            return errorJson("'$text' 항목을 눌렀지만 동작이 반영되지 않았어요")
-        }
-        val rect = Rect()
-        target.getBoundsInScreen(rect)
-        val response = okJson("'$text' 항목을 눌렀어요")
-        response.put("matched", matches.size)
-        response.put("index", index.coerceAtLeast(0))
+        val response = okJson("'$q' 항목을 눌렀어요 (방식: $method, ${sorted.size}개 중 ${effectiveIdx}번)")
+        response.put("method", method)
+        response.put("matched", sorted.size)
+        response.put("index", effectiveIdx)
         response.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+        response.put("x", centerX.roundToInt())
+        response.put("y", centerY.roundToInt())
+        response.put("centerNorm", JSONArray().put(pxToNorm(centerX, w)).put(pxToNorm(centerY, h)))
+        response.put("screenWidth", w)
+        response.put("screenHeight", h)
+        target.node.text?.toString()?.let { if (it.isNotBlank()) response.put("nodeText", it.take(120)) }
+        target.node.contentDescription?.toString()?.let { if (it.isNotBlank()) response.put("nodeDesc", it.take(120)) }
+        if (actionReason.isNotEmpty()) response.put("actionClickNote", actionReason)
+        if (gestureReason.isNotEmpty()) response.put("gestureNote", gestureReason)
+
+        // 모델이 다른 후보를 고르거나 좌표를 보정할 수 있게 상위 후보 몇 개를 돌려준다.
+        val candidates = JSONArray()
+        val maxCandidates = minOf(sorted.size, 5)
+        for (i in 0 until maxCandidates) {
+            val m = sorted[i]
+            val o = JSONObject()
+            o.put("index", i)
+            if (m.label.isNotBlank()) o.put("label", m.label.take(80))
+            o.put("score", m.score)
+            o.put("clickable", m.clickableAncestor)
+            o.put("bounds", JSONArray().put(m.rect.left).put(m.rect.top).put(m.rect.right).put(m.rect.bottom))
+            o.put(
+                "centerNorm",
+                JSONArray().put(pxToNorm(m.rect.exactCenterX(), w)).put(pxToNorm(m.rect.exactCenterY(), h))
+            )
+            candidates.put(o)
+        }
+        response.put("candidates", candidates)
         return response
+    }
+
+    private fun collectWindowRoots(): List<AccessibilityNodeInfo> {
+        val roots = mutableListOf<AccessibilityNodeInfo>()
+        try {
+            rootInActiveWindow?.let { roots.add(it) }
+        } catch (_: Throwable) {
+        }
+        try {
+            val wins = windows
+            if (wins != null) {
+                for (win in wins) {
+                    val root = try {
+                        win.root
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    if (roots.none { it == root }) roots.add(root)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return roots
+    }
+
+    private fun matchScore(node: AccessibilityNodeInfo, query: String): Int {
+        val text = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        fun scoreOf(s: String): Int = when {
+            s.isEmpty() -> 0
+            s.equals(query, ignoreCase = true) -> 100
+            s.startsWith(query, ignoreCase = true) -> 80
+            s.contains(query, ignoreCase = true) -> 60
+            else -> 0
+        }
+        return maxOf(scoreOf(text), scoreOf(desc))
     }
 
     private fun collectMatches(
         node: AccessibilityNodeInfo?,
         query: String,
-        out: MutableList<AccessibilityNodeInfo>,
+        out: MutableList<NodeMatch>,
         depth: Int,
-        limit: Int
+        counter: IntArray,
+        screenRect: Rect,
+        requireVisible: Boolean
     ) {
-        if (node == null || out.size >= limit || depth > 40) return
-        val label = buildString {
-            node.text?.toString()?.let { append(it) }
-            val desc = node.contentDescription?.toString()
-            if (!desc.isNullOrEmpty()) {
-                if (isNotEmpty()) append(' ')
-                append(desc)
+        if (node == null || depth > 40 || out.size >= MAX_MATCHES || counter[0] >= MAX_SCAN_NODES) return
+        counter[0]++
+
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Throwable) {
+            true
+        }
+        if (!requireVisible || visible) {
+            val score = matchScore(node, query)
+            if (score > 0) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                val onScreen = rect.width() > 0 && rect.height() > 0 && Rect.intersects(rect, screenRect)
+                if (onScreen) {
+                    val label = node.text?.toString()?.trim().orEmpty().ifEmpty {
+                        node.contentDescription?.toString()?.trim().orEmpty()
+                    }
+                    out.add(
+                        NodeMatch(
+                            node = node,
+                            rect = rect,
+                            score = score,
+                            clickableAncestor = findClickableSelfOrAncestor(node) != null,
+                            label = label
+                        )
+                    )
+                }
             }
         }
-        if (label.isNotEmpty() && label.contains(query, ignoreCase = true)) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            if (rect.width() > 0 && rect.height() > 0) out.add(node)
-        }
+
         val count = node.childCount
         for (i in 0 until count) {
-            if (out.size >= limit) break
+            if (out.size >= MAX_MATCHES || counter[0] >= MAX_SCAN_NODES) break
             val child = try {
                 node.getChild(i)
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectMatches(child, query, out, depth + 1, limit)
+            collectMatches(child, query, out, depth + 1, counter, screenRect, requireVisible)
         }
+    }
+
+    /** 자신 또는 부모(최대 8단계) 중 clickable && enabled && visibleToUser 노드를 찾는다. */
+    private fun findClickableSelfOrAncestor(node: AccessibilityNodeInfo?, maxDepth: Int = 8): AccessibilityNodeInfo? {
+        var current = node
+        var depth = 0
+        while (current != null && depth <= maxDepth) {
+            val clickable = try {
+                current.isClickable && current.isEnabled && current.isVisibleToUser
+            } catch (_: Throwable) {
+                false
+            }
+            if (clickable) return current
+            current = try {
+                current.parent
+            } catch (_: Throwable) {
+                null
+            }
+            depth++
+        }
+        return null
     }
 
     // ---------------------------------------------------------------- input_text
 
     fun inputText(text: String): JSONObject {
-        val root = rootInActiveWindow ?: return errorJson("활성 화면을 읽을 수 없어요")
-        val focused = try {
-            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        } catch (_: Throwable) {
-            null
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
+        var editable: AccessibilityNodeInfo? = null
+        for (root in roots) {
+            val focused = try {
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            } catch (_: Throwable) {
+                null
+            }
+            if (focused != null && focused.isEditable) {
+                editable = focused
+                break
+            }
+            val first = findFirstEditable(root, 0)
+            if (first != null) {
+                editable = first
+                break
+            }
         }
-        val editable = when {
-            focused != null && focused.isEditable -> focused
-            else -> findFirstEditable(root, 0) ?: focused
-        } ?: return errorJson("입력창을 찾지 못했어요. 먼저 입력창을 tap으로 눌러 포커스를 주세요")
+        val target = editable ?: return errorJson(
+            "입력창을 찾지 못했어요. 먼저 입력창을 tap_text 또는 tap으로 눌러 포커스를 주세요",
+            retryable = true
+        )
 
         val args = Bundle().apply {
             putCharSequence(
@@ -223,7 +593,7 @@ class SkyAccessibilityService : AccessibilityService() {
             )
         }
         val ok = try {
-            editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
         } catch (t: Throwable) {
             Log.w(TAG, "ACTION_SET_TEXT failed", t)
             false
@@ -231,13 +601,13 @@ class SkyAccessibilityService : AccessibilityService() {
         return if (ok) {
             okJson("입력창에 글자를 넣었어요").put("text", text)
         } else {
-            errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 주세요")
+            errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 포커스를 준 뒤 다시 시도해 주세요", retryable = true)
         }
     }
 
     private fun findFirstEditable(node: AccessibilityNodeInfo?, depth: Int): AccessibilityNodeInfo? {
         if (node == null || depth > 30) return null
-        if (node.isEditable) return node
+        if (node.isEditable && node.isVisibleToUser) return node
         for (i in 0 until node.childCount) {
             val child = try {
                 node.getChild(i)
@@ -253,13 +623,37 @@ class SkyAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------- get_ui_tree
 
     fun getUiTree(maxNodes: Int): JSONObject {
-        val root = rootInActiveWindow ?: return errorJson("활성 화면을 읽을 수 없어요")
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
+        val (w, h) = screenSize()
+        val limit = maxNodes.coerceIn(5, 200)
         val nodes = JSONArray()
         val counter = intArrayOf(0)
-        collectTree(root, nodes, counter, maxNodes.coerceIn(5, 200), 0)
-        val response = okJson("UI 트리를 읽었어요")
-        response.put("package", root.packageName?.toString() ?: "")
+
+        for (root in roots) {
+            collectTree(root, nodes, counter, limit, 0, w, h, onlyVisible = true)
+            if (counter[0] >= limit) break
+        }
+        if (nodes.length() == 0) {
+            counter[0] = 0
+            for (root in roots) {
+                collectTree(root, nodes, counter, limit, 0, w, h, onlyVisible = false)
+                if (counter[0] >= limit) break
+            }
+        }
+        if (nodes.length() == 0) return errorJson("화면에서 읽을 수 있는 UI 노드를 찾지 못했어요", retryable = true)
+
+        val activePkg = try {
+            rootInActiveWindow?.packageName?.toString() ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val response = okJson("UI 트리를 읽었어요. centerNorm [x, y]은 0~1000 정규화 좌표로 tap(x, y)에 그대로 넣을 수 있어요.")
+        response.put("package", activePkg)
+        response.put("screenWidth", w)
+        response.put("screenHeight", h)
         response.put("nodeCount", nodes.length())
+        response.put("coordinateSystem", "normalized_0_1000")
         response.put("nodes", nodes)
         return response
     }
@@ -269,32 +663,51 @@ class SkyAccessibilityService : AccessibilityService() {
         out: JSONArray,
         counter: IntArray,
         maxNodes: Int,
-        depth: Int
+        depth: Int,
+        screenW: Int,
+        screenH: Int,
+        onlyVisible: Boolean
     ) {
         if (node == null || counter[0] >= maxNodes || depth > 30) return
-        val text = node.text?.toString()?.trim().orEmpty()
-        val desc = node.contentDescription?.toString()?.trim().orEmpty()
-        val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
-        val className = node.className?.toString()?.substringAfterLast('.') ?: ""
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Throwable) {
+            true
+        }
+        if (!onlyVisible || visible) {
+            val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
+            val className = node.className?.toString()?.substringAfterLast('.') ?: ""
 
-        val interesting = text.isNotEmpty() || desc.isNotEmpty() ||
-            node.isClickable || node.isEditable || node.isScrollable
-        if (interesting) {
-            val rect = Rect()
-            node.getBoundsInScreen(rect)
-            val o = JSONObject()
-            o.put("index", counter[0])
-            if (text.isNotEmpty()) o.put("text", text.take(120))
-            if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(120))
-            if (viewId.isNotEmpty()) o.put("id", viewId)
-            if (className.isNotEmpty()) o.put("class", className)
-            o.put("clickable", node.isClickable)
-            if (node.isEditable) o.put("editable", true)
-            if (node.isScrollable) o.put("scrollable", true)
-            o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
-            o.put("center", JSONArray().put(rect.centerX()).put(rect.centerY()))
-            out.put(o)
-            counter[0]++
+            val interesting = text.isNotEmpty() || desc.isNotEmpty() ||
+                node.isClickable || node.isEditable || node.isScrollable
+            if (interesting) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 0 && rect.height() > 0) {
+                    val o = JSONObject()
+                    o.put("index", counter[0])
+                    if (text.isNotEmpty()) o.put("text", text.take(120))
+                    if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(120))
+                    if (viewId.isNotEmpty()) o.put("id", viewId)
+                    if (className.isNotEmpty()) o.put("class", className)
+                    o.put("clickable", node.isClickable)
+                    if (node.isEditable) o.put("editable", true)
+                    if (node.isScrollable) o.put("scrollable", true)
+                    o.put("visible", visible)
+                    o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+                    o.put("center", JSONArray().put(rect.centerX()).put(rect.centerY()))
+                    o.put(
+                        "centerNorm",
+                        JSONArray()
+                            .put(pxToNorm(rect.exactCenterX(), screenW))
+                            .put(pxToNorm(rect.exactCenterY(), screenH))
+                    )
+                    out.put(o)
+                    counter[0]++
+                }
+            }
         }
 
         val count = node.childCount
@@ -305,7 +718,7 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectTree(child, out, counter, maxNodes, depth + 1)
+            collectTree(child, out, counter, maxNodes, depth + 1, screenW, screenH, onlyVisible)
         }
     }
 
@@ -361,9 +774,12 @@ class SkyAccessibilityService : AccessibilityService() {
             }
         }
 
-        val pkg = resolved ?: return errorJson("'${appName.ifBlank { packageName }}' 앱을 찾지 못했어요. 앱 이름을 정확히 말하거나 get_ui_tree로 화면을 확인해 주세요")
+        val pkg = resolved ?: return errorJson(
+            "'${appName.ifBlank { packageName }}' 앱을 찾지 못했어요. 앱 이름을 정확히 말하거나 get_ui_tree로 화면을 확인해 주세요",
+            retryable = false
+        )
         val launch = pm.getLaunchIntentForPackage(pkg)
-            ?: return errorJson("'$label' 앱의 실행 화면을 찾지 못했어요")
+            ?: return errorJson("'$label' 앱의 실행 화면을 찾지 못했어요", retryable = false)
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             startActivity(launch)
@@ -371,13 +787,22 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("package", pkg)
                 .put("app", label)
         } catch (t: Throwable) {
-            errorJson("앱 실행 실패: ${t.message ?: "알 수 없는 오류"}")
+            errorJson("앱 실행 실패: ${t.message ?: "알 수 없는 오류"}", retryable = true)
         }
     }
 
     companion object {
         private const val TAG = "SkyAccessibility"
-        private const val MAX_SCAN_NODES = 400
+        private const val MAX_SCAN_NODES = 600
+        private const val MAX_MATCHES = 60
+
+        const val DEFAULT_TAP_MS = 60L
+        private const val MIN_STROKE_MS = 20L
+        private const val MAX_TAP_MS = 250L
+        private const val MAX_SWIPE_MS = 4000L
+        private const val MAX_STROKE_MS = 10_000L
+        private const val CALLBACK_TIMEOUT_MS = 1500L
+        private const val ACTION_SETTLE_MS = 120L
 
         @Volatile
         var instance: SkyAccessibilityService? = null
@@ -388,9 +813,9 @@ class SkyAccessibilityService : AccessibilityService() {
             .put("retryable", false)
             .put("message", message)
 
-        fun errorJson(message: String): JSONObject = JSONObject()
+        fun errorJson(message: String, retryable: Boolean = false): JSONObject = JSONObject()
             .put("status", "error")
-            .put("retryable", false)
+            .put("retryable", retryable)
             .put("message", message)
     }
 }

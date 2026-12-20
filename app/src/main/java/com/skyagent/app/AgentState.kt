@@ -3,16 +3,96 @@ package com.skyagent.app
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
- * 서비스(세션)와 Compose UI가 상태를 공유하는 전역 홀더.
+ * 한 번의 대화 턴(내 말 + 에이전트 답변).
+ * 같은 턴 동안 도착하는 자막 조각은 userText / agentText에 이어 붙고,
+ * 새 턴이 시작되면 새 DialogTurn이 추가된다.
+ */
+data class DialogTurn(
+    val id: Long,
+    val userText: String = "",
+    val agentText: String = ""
+)
+
+/**
+ * 서비스(세션)와 Compose UI · 오버레이가 상태를 공유하는 전역 홀더.
+ *
+ * 자막 규칙:
+ *  - 같은 턴에서 오는 inputTranscription / outputTranscription 조각은 그대로 이어 붙인다.
+ *  - turnComplete로 턴이 닫히면 다음 조각은 새 턴을 만든다. (단, 툴 호출 뒤 이어지는
+ *    에이전트 답변처럼 '내 말만 있고 답변이 비어 있는' 직전 턴은 짧은 시간 안에 이어 붙인다.)
+ *  - 최근 MAX_TURNS개 턴을 유지해 메인 화면에 구분해 보여 주고, 오버레이는 최신 턴을 보여 준다.
  */
 object AgentState {
     val running = MutableStateFlow(false)
     val muted = MutableStateFlow(false)
     val status = MutableStateFlow("대기 중")
-    val lastUserText = MutableStateFlow("")
-    val lastAgentText = MutableStateFlow("")
+    val turns = MutableStateFlow<List<DialogTurn>>(emptyList())
     val toolLog = MutableStateFlow<List<String>>(emptyList())
     val accessibilityConnected = MutableStateFlow(false)
+
+    private const val MAX_TURNS = 8
+    private const val TURN_MERGE_WINDOW_MS = 45_000L
+
+    private var nextTurnId: Long = 1L
+    private var currentTurnClosed: Boolean = false
+    private var lastUpdatedAt: Long = 0L
+
+    /** 내 말(inputTranscription) 조각을 현재 턴에 이어 붙인다. 닫힌 턴이면 새 턴을 연다. */
+    @Synchronized
+    fun appendUserText(delta: String) {
+        if (delta.isEmpty()) return
+        val list = turns.value.toMutableList()
+        val last = list.lastOrNull()
+        if (last == null || currentTurnClosed) {
+            list.add(DialogTurn(id = nextTurnId++, userText = delta.trimStart()))
+            currentTurnClosed = false
+        } else {
+            list[list.lastIndex] = last.copy(userText = last.userText + delta)
+        }
+        lastUpdatedAt = System.currentTimeMillis()
+        turns.value = list.takeLast(MAX_TURNS)
+    }
+
+    /** 제미나이 답변(outputTranscription) 조각을 현재 턴에 이어 붙인다. */
+    @Synchronized
+    fun appendAgentText(delta: String) {
+        if (delta.isEmpty()) return
+        val list = turns.value.toMutableList()
+        val last = list.lastOrNull()
+        val now = System.currentTimeMillis()
+        if (last == null) {
+            list.add(DialogTurn(id = nextTurnId++, agentText = delta.trimStart()))
+            currentTurnClosed = false
+        } else if (currentTurnClosed) {
+            val continueEmptyAnswer = last.userText.isNotEmpty() &&
+                last.agentText.isEmpty() &&
+                now - lastUpdatedAt <= TURN_MERGE_WINDOW_MS
+            if (continueEmptyAnswer) {
+                // 툴 호출로 턴이 닫힌 뒤 돌아온 답변은 같은 턴에 이어 붙인다.
+                list[list.lastIndex] = last.copy(agentText = delta.trimStart())
+                currentTurnClosed = false
+            } else {
+                list.add(DialogTurn(id = nextTurnId++, agentText = delta.trimStart()))
+                currentTurnClosed = false
+            }
+        } else {
+            list[list.lastIndex] = last.copy(agentText = last.agentText + delta)
+        }
+        lastUpdatedAt = now
+        turns.value = list.takeLast(MAX_TURNS)
+    }
+
+    /** turnComplete 수신: 현재 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다. 표시 내용은 유지. */
+    @Synchronized
+    fun closeTurn() {
+        if (turns.value.isNotEmpty()) currentTurnClosed = true
+    }
+
+    fun currentTurn(): DialogTurn? = turns.value.lastOrNull()
+
+    fun currentUserText(): String = currentTurn()?.userText.orEmpty()
+
+    fun currentAgentText(): String = currentTurn()?.agentText.orEmpty()
 
     fun addToolLog(line: String) {
         val current = toolLog.value
@@ -20,9 +100,12 @@ object AgentState {
         toolLog.value = next
     }
 
+    @Synchronized
     fun resetTranscript() {
-        lastUserText.value = ""
-        lastAgentText.value = ""
+        turns.value = emptyList()
         toolLog.value = emptyList()
+        nextTurnId = 1L
+        currentTurnClosed = false
+        lastUpdatedAt = 0L
     }
 }

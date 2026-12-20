@@ -3,15 +3,22 @@
 Gemini Live API(BidiGenerateContent WebSocket) 기반의 실시간 화면 공유 · 양방향 음성 · 안드로이드 제어 어시스턴트 앱.
 Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew assembleDebug`로 APK를 빌드합니다.
 
+## v1.0.1 변경 사항
+
+- **실시간 자막 강화**: 내 말(`inputTranscription`)과 제미나이 답변(`outputTranscription`)을 같은 턴은 자연스럽게 이어 붙이고, 새 턴은 구분한다. 플로팅 오버레이의 자막 박스(직전 턴 흐리게 + 현재 턴)와 메인 앱의 대화 목록 양쪽에 표시된다.
+- **클릭 실패 원인 보완**: ① 좌표계를 0~1000 정규화 좌표로 통일(프롬프트·도구 설명·`get_ui_tree.centerNorm` 모두 동일 기준, 코드에서 실제 해상도로 변환 후 `[0, width-1]`/`[0, height-1]` clamp) ② `tap_text`가 text + contentDescription을 검색하고 `visibleToUser` 확인 후 clickable 노드/부모 `ACTION_CLICK` → 실패 시 중심 좌표 60ms 탭 제스처 폴백 ③ `dispatchGesture` 콜백 대기(`onCompleted`/`onCancelled`/타임아웃)와 실패 원인 반환, 제스처 Mutex 직렬화 ④ 오버레이를 화면 아래쪽 안전 구역에 두고 제스처 중 `FLAG_NOT_TOUCHABLE` 터치 통과.
+- **말 끊김 제거**: `activityHandling = NO_INTERRUPTION`, 로컬 RMS 강제 중단 제거, `VOICE_COMMUNICATION` + `AcousticEchoCanceler`로 모델 발화 중에도 마이크 유지.
+
 ## 기능
 
 | 기능 | 구현 위치 | 설명 |
 | --- | --- | --- |
 | 설정/보안 | `settings/SecureSettings.kt` | 앱 안에서 Gemini API 키·모델 ID 입력, `EncryptedSharedPreferences`(AES-256)로 저장. 기본 모델 `gemini-live-1` |
-| 실시간 음성 (양방향 + barge-in) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt` | `AudioRecord` 16kHz MONO PCM 16-bit 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` 24kHz PCM 재생. 서버 `interrupted` 수신 또는 로컬 음성 감지 시 `pause()→flush()→play()`로 즉시 재생 중단 |
+| 실시간 음성 (비중단 대화) | `audio/AudioStreamer.kt`, `audio/AudioPlayer.kt` | `AudioRecord` 16kHz MONO PCM 16-bit 20ms 청크 스트리밍 → `realtimeInput.audio` / `AudioTrack` 24kHz PCM 재생. `VOICE_COMMUNICATION` 입력 소스 + `AcousticEchoCanceler` 사용, 모델 발화 중에도 마이크는 계속 열려 있음. `activityHandling: NO_INTERRUPTION`으로 모델 말을 끊지 않고 사용자 말을 다음 턴에 이어받음(서버 `interrupted:true`일 때만 재생 비움) |
+| 실시간 자막 | `AgentState.kt`, `OverlayController.kt`, `MainActivity.kt` | `inputTranscription`(내 말) · `outputTranscription`(AI 답변)을 같은 턴은 이어 붙이고 `turnComplete`마다 새 턴으로 구분. 플로팅 오버레이(하단 자막 박스, 직전 턴 + 현재 턴)와 메인 앱 대화 목록에 실시간 표시 |
 | 실시간 화면 공유 | `capture/ScreenCapturer.kt` | `MediaProjection` + Foreground Service로 1 FPS, 가로 최대 720px JPEG(q60) → `realtimeInput.video` |
-| 안드로이드 제어 + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행. `toolCall` 수신 즉시 백그라운드 코루틴에서 실행(병렬/비동기) 후 `toolResponse` 전송, `toolCallCancellation` 시 취소 |
-| 플로팅 오버레이 | `overlay/OverlayController.kt` | `SYSTEM_ALERT_WINDOW` 오버레이로 다른 앱 위에서 상태 표시, 마이크 음소거(🎤/🔇), 즉시 중지(⏹) |
+| 안드로이드 제어 + Function Calling | `accessibility/SkyAccessibilityService.kt`, `tools/ToolExecutor.kt` | `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행. `tap`/`swipe` 좌표는 **0~1000 정규화 좌표**로 통일하고 실제 화면 해상도로 변환·clamp. `tap_text`는 text+contentDescription 검색 → `visibleToUser` 확인 → clickable 노드/부모 `ACTION_CLICK` → 실패 시 중심 좌표 60ms 탭 제스처 폴백. `GestureResultCallback` 완료/취소/타임아웃을 정확히 반환하고 제스처를 Mutex로 직렬화. 오버레이는 제스처 중 `FLAG_NOT_TOUCHABLE`로 터치 통과 |
+| 플로팅 오버레이 | `overlay/OverlayController.kt` | `SYSTEM_ALERT_WINDOW` 오버레이(초기 위치 화면 아래쪽 안전 구역, 드래그 가능)로 다른 앱 위에서 상태·실시간 자막 표시, 자막 접기(자막▾), 마이크 음소거(🎤/🔇), 즉시 중지(⏹) |
 | 권한 온보딩 UI | `MainActivity.kt` (Compose) | API 키 저장 → 마이크 → 오버레이 → 접근성 서비스 → 화면 공유(시작 버튼에서 동의)를 한 화면에서 순서대로 켜고 시작 |
 
 ## 사용법 (권한 허용 순서)
@@ -25,7 +32,7 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
    - 상단 플로팅 바: 상태 점, 🎤 음소거 토글, ⏹ 즉시 중지.
    - 실행 중 다시 앱에 들어오면 `중지` / `음소거` 버튼과 최근 대화·도구 로그를 볼 수 있습니다.
 
-> 팁: 폰 스피커와 마이크가 서로를 듣기 때문에, 이어폰(유선/블루투스)을 쓰면 에코 없이 barge-in이 가장 깔끔하게 동작합니다. 앱은 `AcousticEchoCanceler`와 로컬 RMS 감지를 보조로 씁니다.
+> 팁: 폰 스피커와 마이크가 서로를 들을 수 있으므로 이어폰(유선/블루투스)을 쓰면 인식이 더 정확합니다. 앱은 `VOICE_COMMUNICATION` 입력 소스와 `AcousticEchoCanceler`로 에코를 줄입니다.
 
 ## Gemini Live API 규격 (2026-12 기준, 공식 문서 + Gemini 에이전트 교차 확인)
 
@@ -49,7 +56,7 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
           "prefixPaddingMs": 200,
           "silenceDurationMs": 450
         },
-        "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+        "activityHandling": "NO_INTERRUPTION"
       },
       "tools": [{ "functionDeclarations": [ /* open_app, tap, tap_text, swipe, input_text, press_back, press_home, get_ui_tree */ ] }]
     }
@@ -66,7 +73,8 @@ Kotlin + Jetpack Compose로 작성했으며, GitHub Actions에서 `./gradlew ass
   { "toolResponse": { "functionResponses": [{ "id": "call_1", "name": "tap", "response": { "status": "ok", "retryable": false, "message": "..." } }] } }
   ```
 - 서버 응답: `setupComplete`, `serverContent`(`modelTurn.parts[].inlineData` 24kHz PCM, `outputTranscription`, `inputTranscription`, `interrupted`, `turnComplete`), `toolCall.functionCalls[{id,name,args}]`, `toolCallCancellation.ids`, `goAway.timeLeft`
-- barge-in: `serverContent.interrupted == true` → 대기 PCM 큐 비우기 + `AudioTrack.pause() → flush() → play()`
+- `activityHandling: NO_INTERRUPTION`: 모델이 말하는 중 사용자가 말해도 모델 발화를 끊지 않고 계속 재생하며, 사용자 발화는 함께 받아 다음 턴에 이어감
+- 서버가 `serverContent.interrupted == true`를 보낸 경우에만 대기 PCM 큐 비우기 + `AudioTrack.pause() → flush() → play()` (로컬 마이크 RMS 감지로는 끊지 않음)
 
 ## 프로젝트 구조
 
@@ -79,7 +87,7 @@ app/src/main/java/com/skyagent/app/
   live/LiveProtocol.kt            setup/도구 선언 JSON 규격
   live/GeminiLiveClient.kt        OkHttp WebSocket 클라이언트
   audio/AudioStreamer.kt          16kHz 마이크 스트리밍 + 로컬 VAD
-  audio/AudioPlayer.kt            24kHz 재생 + barge-in flush
+  audio/AudioPlayer.kt            24kHz 재생 (서버 interrupted 시에만 flush)
   capture/ScreenCapturer.kt       MediaProjection 1 FPS JPEG
   accessibility/SkyAccessibilityService.kt  제스처/노드/앱 실행
   tools/ToolExecutor.kt           toolCall → 백그라운드 실행 → toolResponse
