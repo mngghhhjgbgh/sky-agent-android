@@ -38,7 +38,10 @@ import kotlin.math.roundToInt
  * 제스처 안정화:
  *  - 모든 제스처는 Mutex로 직렬화해 동시 dispatch로 인한 onCancelled를 막는다.
  *  - dispatchGesture 결과를 GestureResultCallback(onCompleted/onCancelled) + 타임아웃으로 정확히 기다린다.
- *  - 제스처 직전/중에는 오버레이를 FLAG_NOT_TOUCHABLE로 전환해 오버레이가 터치를 가로채지 않게 한다.
+ *  - dispatchGesture는 합성 터치 스트로크를 주입만 할 뿐 사용자의 실제 터치 입력을 잡거나 잠그지 않는다.
+ *    (사용자가 그 사이 화면을 터치하면 시스템이 합성 제스처를 onCancelled로 취소하고 사용자 터치는 그대로 처리된다.)
+ *  - v1.0.5: 모든 오버레이 창이 FLAG_NOT_TOUCHABLE + alpha 0.75f라 제스처 전/후에도 오버레이가 터치를 가로채지 않는다.
+ *    탭 스트로크도 기본 50ms로 짧게 유지해 제스처 시간을 최소화한다.
  */
 class SkyAccessibilityService : AccessibilityService() {
 
@@ -233,12 +236,14 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /**
      * 경로 그대로 GestureDescription을 만들어 dispatchGesture하고 onCompleted/onCancelled를 기다린다.
-     * - 제스처를 Mutex로 직렬화해 동시 dispatch로 인한 취소를 방지.
-     * - 실행 중 오버레이는 FLAG_NOT_TOUCHABLE(터치 통과) 상태.
+     * - 제스처를 Mutex로 직렬화해 AI 제스처끼리 동시 dispatch로 인한 취소를 방지한다. (사용자 터치와는 별개)
+     * - 사용자 터치를 막지 않는다: 오버레이는 항상 FLAG_NOT_TOUCHABLE + alpha 0.75f 이고,
+     *   setOverlayTouchThrough는 호환용 no-op이다.
      */
     private suspend fun dispatchPath(path: Path, durationMs: Long): GestureOutcome {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
         return gestureMutex.withLock {
+            // 호환용(모든 오버레이 창이 이미 항상 터치 통과 상태라 실제로 바꾸는 것은 없다).
             SkyForegroundService.instance?.setOverlayTouchThrough(true)
             val outcome = try {
                 val result = withContext(Dispatchers.Main.immediate) {
@@ -824,15 +829,16 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_SCAN_NODES = 600
         private const val MAX_MATCHES = 60
 
-        const val DEFAULT_TAP_MS = 60L
+        // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
+        const val DEFAULT_TAP_MS = 50L
         private const val CURSOR_TAP_MOVE_MS = 220L
         private const val CURSOR_SWIPE_PREP_MS = 150L
         private const val MIN_STROKE_MS = 20L
-        private const val MAX_TAP_MS = 250L
+        private const val MAX_TAP_MS = 200L
         private const val MAX_SWIPE_MS = 4000L
         private const val MAX_STROKE_MS = 10_000L
         private const val CALLBACK_TIMEOUT_MS = 1500L
-        private const val ACTION_SETTLE_MS = 120L
+        private const val ACTION_SETTLE_MS = 100L
 
         @Volatile
         var instance: SkyAccessibilityService? = null

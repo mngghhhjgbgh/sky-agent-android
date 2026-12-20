@@ -42,6 +42,8 @@ import org.json.JSONObject
  *  - Gemini Live API WebSocket 세션
  *  - toolCall → AccessibilityService 실행 → toolResponse
  *  - v1.0.3 오버레이: 상시 플로팅 헤더 바는 제거하고 화면 가장자리 엣지 글로우 + 발화 중에만 뜨는 자막 버블 + 상시 커서만 표시
+ *  - v1.0.5: 모든 오버레이 창 alpha 0.75f + FLAG_NOT_TOUCHABLE 로 AI 사용 중에도 사용자 터치 항상 통과,
+ *    화면 하단 중앙에 현재 사용 중인 AI 배지(Gemini/ChatGPT/Claude가 사용 중) 상시 표시
  *  - 음소거/중지 제어: 커스텀 RemoteViews 포그라운드 알림의 칩 버튼과 메인 앱 화면에서 제공
  */
 class SkyForegroundService : Service() {
@@ -91,7 +93,9 @@ class SkyForegroundService : Service() {
         super.onCreate()
         overlay = OverlayController(
             context = this,
-            isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null }
+            isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null },
+            // v1.0.5: 하단 AI 배지 문구(Gemini/ChatGPT/Claude가 사용 중)를 현재 모델 ID로 판별한다.
+            modelNameProvider = { modelId }
         )
     }
 

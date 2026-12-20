@@ -27,7 +27,8 @@ import kotlin.math.sin
  *  - startSwipe(x1,y1,x2,y2,ms): 시작점 터치 다운 이펙트 → 끝점까지 실제 드래그하며 궤적 선/꼬리 표시 →
  *    끝점에서 놓기 리플 + 바운스.
  *
- * 이 뷰가 들어 있는 창은 FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE 이므로 터치를 가로채지 않는다.
+ * 이 뷰가 들어 있는 창은 FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL 이고
+ * 창 alpha 0.75f(Android 12+ untrusted touch blocking 임계값 0.8 미만)이므로 터치를 가로채지 않는다.
  */
 class ClickCursorView(context: Context) : View(context) {
 

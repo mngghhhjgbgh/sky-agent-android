@@ -13,7 +13,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
 - **양방향 음성 대화** — 마이크 입력은 `VOICE_RECOGNITION`(실패 시 `MIC`)으로 열어 16 kHz 모노 16-bit little-endian PCM 20 ms 프레임으로 스트리밍하고, 답변은 `USAGE_MEDIA` 24 kHz PCM으로 재생합니다. 통화 모드(`MODE_IN_COMMUNICATION`)를 쓰지 않아 시스템에 "전화 중" 표시가 뜨지 않습니다. 모델이 말하는 동안 사용자가 한 말은 로컬에 버퍼링했다가 앞뒤 무음 패딩과 실시간 페이싱으로 이어 보내므로, 모델의 발화를 끊지 않으면서(`activityHandling: NO_INTERRUPTION`) 사용자 말도 다음 턴에 그대로 전달됩니다. 서버가 `interrupted: true`를 보낸 경우에만 재생 큐를 비웁니다.
 - **화면 제어 (Function Calling)** — `AccessibilityService`로 `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree` 도구를 실행합니다. `tap`·`swipe` 좌표는 0~1000 정규화 좌표로 통일해 실제 화면 해상도로 변환하고, `tap_text`는 text와 contentDescription을 검색해 clickable 노드의 `ACTION_CLICK`을 실행한 뒤 실패하면 중심 좌표 탭 제스처로 폴백합니다. 제스처는 Mutex로 직렬화하며 완료·취소·타임아웃 결과를 모델에 반환합니다.
 - **실시간 자막** — 내 말(`inputTranscription`)과 AI 답변(`outputTranscription`)을 같은 턴은 자연스럽게 이어 붙이고 `turnComplete`마다 새 턴으로 구분합니다. 버튼·헤더 없는 옵시디언 반투명 자막 버블이 평소에는 숨겨져 있다가 발화가 들어오면 페이드 인되고, 턴이 끝나 재생이 완료된 뒤(또는 마지막 자막 수신 후) 약 2.0초가 지나면 자동으로 페이드 아웃됩니다. 다시 말하면 타이머를 취소하고 즉시 다시 표시합니다.
-- **엣지 글로우 · 상시 커서** — 화면 네 변(둥근 코너 대응)이 스카이블루 `#3B82F6` → 시안 `#38BDF8` 그라디언트로 빛나는 터치 통과 오버레이가 세션 동안 표시됩니다. 대기/듣는 중에는 약 3.6초 주기로 은은하게 호흡하고, AI가 말하거나 도구·클릭을 실행 중일 때는 약 1.05초 주기로 더 선명하고 빠르게 맥동하며, 커서 이동·탭·스와이프 순간에는 짧게 번쩍입니다. 화면 중앙 부근에는 터치를 막지 않는 마우스 커서가 상시 떠 있어, `tap`·`tap_text` 때 목표 지점까지 약 220 ms 이징으로 이동한 뒤 클릭 바운스와 원형 리플을 보여 주고, `swipe` 때는 시작점에서 끝점까지 궤적을 그립니다.
+- **엣지 글로우 · 상시 커서 · 하단 AI 배지** — 화면 네 변(둥근 코너 대응)이 스카이블루 `#3B82F6` → 시안 `#38BDF8` 그라디언트로 빛나는 오버레이가 세션 동안 표시됩니다. 모든 오버레이 창은 `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`에 창 `alpha` 0.75f(Android 12+ untrusted touch blocking 임계값 0.8 미만)로 설정되어, AI가 말하거나 조작하는 중에도 사용자의 터치는 항상 아래 앱으로 그대로 전달됩니다. 대기/듣는 중에는 약 3.6초 주기로 은은하게 호흡하고, AI가 말하거나 도구·클릭을 실행 중일 때는 약 1.05초 주기로 더 선명하고 빠르게 맥동하며, 커서 이동·탭·스와이프 순간에는 짧게 번쩍입니다. 화면 중앙 부근에는 터치를 막지 않는 마우스 커서가 상시 떠 있어, `tap`·`tap_text` 때 목표 지점까지 약 220 ms 이징으로 이동한 뒤 클릭 바운스와 원형 리플을 보여 주고, `swipe` 때는 시작점에서 끝점까지 궤적을 그립니다. 세션 동안 화면 하단 중앙(내비게이션 바 위)에는 현재 사용 중인 AI를 알려 주는 옵시디언 캡슐 배지(`Gemini가 사용 중` / 모델 ID에 `gpt`·`openai`·`chatgpt`가 있으면 `ChatGPT가 사용 중`, `claude`·`anthropic`이 있으면 `Claude가 사용 중`)가 상시 표시되며, 자막 버블은 배지와 겹치지 않는 위치(위쪽)에 나타납니다.
 - **알림 컨트롤** — 앱 UI와 통일된 커스텀 `RemoteViews` 포그라운드 알림에 상태 점·`Sky Agent` 타이틀·현재 상태 문구와 `마이크 끄기`/`마이크 켜기`·`중지` 칩 버튼이 있어, 다른 앱을 쓰는 중에도 알림창에서 바로 음소거와 중지를 제어할 수 있습니다. 음소거 상태가 바뀌면 라벨·색·상태 문구가 즉시 갱신됩니다.
 - **화면 구성** — Neutral Obsidian 다크 테마(배경 `#09090B`, 카드 `#121215`, 뮤티드 블루 `#3B82F6` 액센트)에 이모지 대신 직접 그린 미니멀 벡터 글리프와 바운스 없는 절제된 모션을 사용합니다. 메인 화면은 API 키·모델 ID 설정, 권한 온보딩(마이크 → 오버레이 → 접근성 → 화면 공유), 상태 표시, 실행 중 음소거/중지 버튼으로 구성되며 대화 기록·도구 기록 같은 로그는 표시하지 않습니다.
 - **안정성** — 시작 경로와 오버레이·엣지 글로우 동작을 예외로부터 보호하고, 커스텀 알림을 표시할 수 없으면 기본 알림으로 자동 폴백합니다. 치명적 예외가 발생하면 마지막 오류를 `filesDir/last_crash.txt`와 앱의 "최근 오류" 카드에 남기며, 세션이 정상 연결되면 지웁니다.
@@ -37,7 +37,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
 - `RECORD_AUDIO` — 마이크 입력(알림 권한과 함께 런타임에 요청).
 - `POST_NOTIFICATIONS` — 포그라운드 서비스 알림.
 - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_MICROPHONE` — 실행 중 화면 캡처와 마이크 사용.
-- `SYSTEM_ALERT_WINDOW` — 플로팅 오버레이(엣지 글로우·자막 버블·커서). 설정 화면에서 허용.
+- `SYSTEM_ALERT_WINDOW` — 플로팅 오버레이(엣지 글로우·자막 버블·커서·하단 AI 배지). 설정 화면에서 허용.
 - `QUERY_ALL_PACKAGES` — `open_app` 도구가 설치된 앱을 찾을 때 사용.
 - **접근성 서비스** — 설정 → 접근성에서 `Sky Agent 화면 제어`를 켜야 탭·제스처를 실행할 수 있음.
 - **화면 공유** — 시작할 때 시스템 MediaProjection 동의 팝업을 승인.
@@ -68,7 +68,7 @@ app/src/main/java/com/skyagent/app/
   capture/ScreenMetrics.kt        전체 화면·캡처 크기·회전 계산
   accessibility/SkyAccessibilityService.kt  제스처/노드/앱 실행
   tools/ToolExecutor.kt           toolCall → 백그라운드 실행 → toolResponse
-  overlay/OverlayController.kt    엣지 글로우/발화 자막 버블/커서 오버레이 관리
+  overlay/OverlayController.kt    엣지 글로우/발화 자막 버블/커서/하단 AI 배지 오버레이 관리
   overlay/EdgeGlowView.kt         화면 테두리 엣지 글로우
   overlay/ClickCursorView.kt      상시 커서 + 탭/스와이프 모션
   service/SkyForegroundService.kt 세션 오케스트레이션(FGS) + 커스텀 RemoteViews 알림
@@ -94,7 +94,7 @@ app/src/main/res/layout/notification_sky_agent.xml  커스텀 알림 레이아�
 - **Full-duplex voice** — microphone audio is opened with `VOICE_RECOGNITION` (falling back to `MIC`) and streamed as 16 kHz mono 16-bit little-endian PCM in 20 ms frames; replies play through `AudioTrack` with `USAGE_MEDIA` at 24 kHz. The app never switches to call mode (`MODE_IN_COMMUNICATION`), so the system does not show a "phone call in progress" state. While the model is speaking, the user's speech is gated and buffered locally, then replayed with silence padding and real-time pacing, so the model is not interrupted (`activityHandling: NO_INTERRUPTION`) and the user's turn is still delivered. Playback is flushed only when the server sends `interrupted: true`.
 - **Phone control (Function Calling)** — an `AccessibilityService` executes `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, and `get_ui_tree`. `tap`/`swipe` use normalized 0–1000 coordinates converted to screen pixels; `tap_text` searches text and contentDescription, invokes `ACTION_CLICK` on the clickable node, and falls back to a gesture tap at the center. Gestures are serialized with a mutex and report completion, cancellation, or timeout back to the model.
 - **Live subtitles** — `inputTranscription` (you) and `outputTranscription` (Sky) are joined within a turn and split on `turnComplete`. A button-less obsidian translucent subtitle bubble stays hidden until speech arrives, fades in, and fades out automatically about 2.0 s after the turn completes and playback finishes (or after the last subtitle). New speech cancels the timer and shows it immediately.
-- **Edge glow + always-on cursor** — a touch-through overlay makes the four screen edges (with rounded-corner support) glow in sky-blue `#3B82F6` → cyan `#38BDF8` for the duration of a session. It breathes softly (~3.6 s) while idle/listening, pulses brighter and faster (~1.05 s) while the AI speaks or a tool/click is executing, and flashes briefly on cursor moves, taps, and swipes. A persistent mouse cursor floats near the screen center without blocking touches: it glides to each target in about 220 ms with easing, bounces with ripples on tap, and drags along swipes with a trail.
+- **Edge glow + always-on cursor + bottom AI badge** — a touch-through overlay makes the four screen edges (with rounded-corner support) glow in sky-blue `#3B82F6` → cyan `#38BDF8` for the duration of a session. Every overlay window uses `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` with window `alpha` 0.75f (below Android 12+'s untrusted touch blocking threshold of 0.8), so the user's touches always reach the app underneath while the AI is speaking or acting. It breathes softly (~3.6 s) while idle/listening, pulses brighter and faster (~1.05 s) while the AI speaks or a tool/click is executing, and flashes briefly on cursor moves, taps, and swipes. A persistent mouse cursor floats near the screen center without blocking touches: it glides to each target in about 220 ms with easing, bounces with ripples on tap, and drags along swipes with a trail. For the whole session an obsidian capsule badge at the bottom center (above the navigation bar) shows the AI in use — `Gemini가 사용 중`, or `ChatGPT가 사용 중` when the model ID contains `gpt`/`openai`/`chatgpt`, `Claude가 사용 중` when it contains `claude`/`anthropic` — and the subtitle bubble appears above it without overlapping.
 - **Notification controls** — a custom `RemoteViews` foreground notification in the same style as the app shows a status dot, `Sky Agent` title, live status text, and `마이크 끄기`/`마이크 켜기` (mute/unmute) and `중지` (stop) chips, so you can mute or stop straight from the notification shade while using another app. Labels, accent color, and status text update immediately on every mute change.
 - **Look and feel** — a Neutral Obsidian dark theme (`#09090B` background, `#121215` cards, single muted-blue `#3B82F6` accent), minimal custom-drawn vector glyphs instead of emoji, and calm no-bounce motion. The main screen holds API key and model ID settings, guided permission onboarding (mic → overlay → accessibility → screen sharing), status, and mute/stop controls while running; it does not show conversation or tool logs.
 - **Robustness** — startup, overlay, and edge-glow paths are guarded against exceptions, and the notification falls back to a plain one if the custom layout cannot be shown. A fatal exception is recorded in `filesDir/last_crash.txt` and the app's "최근 오류" (recent error) card, and cleared once a session connects normally.
@@ -118,7 +118,7 @@ app/src/main/res/layout/notification_sky_agent.xml  커스텀 알림 레이아�
 - `RECORD_AUDIO` — microphone input (requested at runtime together with notifications).
 - `POST_NOTIFICATIONS` — foreground service notification.
 - `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `FOREGROUND_SERVICE_MICROPHONE` — screen capture and microphone while running.
-- `SYSTEM_ALERT_WINDOW` — floating overlay (edge glow, subtitle bubble, cursor), granted from the overlay settings screen.
+- `SYSTEM_ALERT_WINDOW` — floating overlay (edge glow, subtitle bubble, cursor, bottom AI badge), granted from the overlay settings screen.
 - `QUERY_ALL_PACKAGES` — find installed apps for `open_app`.
 - **Accessibility service** — enable `Sky Agent 화면 제어` in Settings → Accessibility to perform taps and gestures.
 - **Screen sharing** — approve the system MediaProjection dialog when pressing Start.
@@ -149,7 +149,7 @@ app/src/main/java/com/skyagent/app/
   capture/ScreenMetrics.kt        Full-display / capture size and rotation math
   accessibility/SkyAccessibilityService.kt  Gestures, nodes, app launch
   tools/ToolExecutor.kt           toolCall → background execution → toolResponse
-  overlay/OverlayController.kt    Edge glow / subtitle bubble / cursor overlay manager
+  overlay/OverlayController.kt    Edge glow / subtitle bubble / cursor / bottom AI badge overlay manager
   overlay/EdgeGlowView.kt         Screen-edge glow
   overlay/ClickCursorView.kt      Always-on cursor + tap/swipe motion
   service/SkyForegroundService.kt Session orchestration (FGS) + custom RemoteViews notification

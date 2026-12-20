@@ -22,7 +22,7 @@ import kotlin.math.max
  * DroidPod 스타일 엣지 글로우 오버레이 (v1.0.3).
  *
  *  - 화면 전체를 덮는 터치 불가 오버레이(FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE |
- *    FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS)로, 화면 네 변의 끝부분(둥근 코너 포함)이
+ *    FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS, 창 alpha 0.75f)로, 화면 네 변의 끝부분(둥근 코너 포함)이
  *    스카이블루(#3B82F6) ~ 시안(#38BDF8) 그라디언트로 은은하게 숨 쉬듯 빛난다.
  *  - IDLE(대기/듣는 중): 느린 호흡(약 3.6초 주기)으로 부드럽고 은은하게.
  *  - ACTIVE(AI가 말하거나 툴/클릭을 실행 중): 더 선명하고 빠른 펄스(약 1.05초 주기).
