@@ -51,6 +51,9 @@ import org.json.JSONObject
  *  - v1.0.6: 전체 화면 오버레이 창 제거(테두리 14dp 스트립 4개 + 64dp 커서 창 + 소형 자막/배지) +
  *    접근성 서비스 연결 시 TYPE_ACCESSIBILITY_OVERLAY 신뢰 창 사용 → 합산 불투명도 0.8 초과로 인한
  *    터치 먹통·삼성 "최적화되어 있지 않습니다" 경고 원천 차단, 엣지 글로우는 View.alpha 하드웨어 애니메이션만 사용
+ *  - v1.0.7: 엣지 글로우에 모서리 호 창 4개를 추가해 둥근 화면 모서리에서도 잘리지 않게 하고,
+ *    알림을 DecoratedCustomViewStyle 로 감싸 알림창에서도 '💬 메시지 보내기' RemoteInput 채팅 입력이 되게 함,
+ *    highlight_screen 도구 — 화면의 특정 버튼·위치를 누르지 않고 빛나는 링/박스(+라벨)로 표시
  *  - 음소거/중지 제어: 커스텀 RemoteViews 포그라운드 알림의 칩 버튼과 메인 앱 화면에서 제공
  */
 class SkyForegroundService : Service() {
@@ -124,11 +127,14 @@ class SkyForegroundService : Service() {
                 }
 
                 // v1.0.6: 마이크를 못 쓸 때 채팅(텍스트)으로도 말을 전달한다. (알림 RemoteInput 포함)
+                // v1.0.7: RemoteInput 답장 처리 뒤 알림을 다시 notify 해 시스템의 '전송 중' 상태를 해제하고
+                //         알림 내용(상태 문구·칩)을 정상 유지한다.
                 ACTION_SEND_TEXT -> {
                     val text = extractSendText(intent)
-                    if (running && text.isNotBlank()) {
-                        sendUserText(text)
-                    } else if (!running) {
+                    if (running) {
+                        if (text.isNotBlank()) sendUserText(text)
+                        refreshNotification()
+                    } else {
                         stopSelf()
                     }
                     return START_NOT_STICKY
@@ -621,6 +627,31 @@ class SkyForegroundService : Service() {
     }
 
     /**
+     * v1.0.7: "화면에 표시해 줘" 요청(highlight_screen 도구) — 화면의 특정 버튼·위치·항목을
+     * 누르지 않고 빛나는 링/라운드 박스(+선택적 라벨)로 표시한다. 터치를 가로막지 않는 오버레이 창이다.
+     */
+    fun showHighlight(
+        xNorm: Float,
+        yNorm: Float,
+        widthNorm: Float?,
+        heightNorm: Float?,
+        shape: String,
+        label: String,
+        durationMs: Long
+    ): Boolean {
+        if (!running) return false
+        overlay.showHighlight(xNorm, yNorm, widthNorm, heightNorm, shape, label, durationMs)
+        return true
+    }
+
+    /** v1.0.7: 표시 중인 하이라이트를 모두 지운다. (clear_highlights 도구) */
+    fun clearHighlights(): Boolean {
+        if (!running) return false
+        overlay.clearHighlights()
+        return true
+    }
+
+    /**
      * v1.0.6: 채팅(텍스트)으로 사용자 명령을 보낸다. Gemini Live API 의 clientContent 로 전송하고
      * 자막(오버레이 + AgentState)에도 사용자 말로 잠깐 표시한다. 마이크가 음소거되어 있어도 동작한다.
      */
@@ -738,10 +769,16 @@ class SkyForegroundService : Service() {
     private fun updateStatus(text: String, colorHex: String) {
         AgentState.status.value = text
         overlay.updateStatus(text, colorHex)
+        refreshNotification()
+    }
+
+    /** 현재 상태로 알림을 즉시 다시 그린다. (RemoteInput 답장 처리 후 알림 갱신에도 쓴다) */
+    private fun refreshNotification() {
         try {
             val nm = getSystemService(NotificationManager::class.java)
-            nm?.notify(SkyAgentApp.NOTIF_ID, buildNotification(text))
-        } catch (_: Throwable) {
+            nm?.notify(SkyAgentApp.NOTIF_ID, buildNotification(AgentState.status.value))
+        } catch (t: Throwable) {
+            Log.w(TAG, "notification refresh failed", t)
         }
     }
 
@@ -817,6 +854,10 @@ class SkyForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("Sky Agent")
             .setContentText(subStatus)
+            // v1.0.7: DecoratedCustomViewStyle 을 써야 시스템 표준 알림 틀(헤더 + 커스텀 영역 + 액션 영역) 안에
+            // 커스텀 RemoteViews 와 addAction() 으로 붙인 RemoteInput 액션이 함께 표시된다.
+            // (setCustomContentView 만 단독으로 쓰면 SystemUI 가 RemoteInput 액션을 표시하지 않았다)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(rv)
             .setCustomBigContentView(rv)
             .setOngoing(true)
@@ -825,8 +866,10 @@ class SkyForegroundService : Service() {
             .setContentIntent(pendingIntent)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
-        // v1.0.6: 알림창에서도 바로 텍스트로 말을 보낼 수 있는 RemoteInput 앤션.
-        // 커스텀 RemoteViews 알림에는 액션이 표시되지 않을 수 있으므로 실패해도 알림 생성에는 영향을 주지 않게 따로 감싼다.
+        // v1.0.6/v1.0.7: 알림창에서도 바로 텍스트로 말을 보낼 수 있는 RemoteInput 답장 액션.
+        // 알림을 펼치면 커스텀 카드 아래 시스템 표준 액션 영역에 '💬 메시지 보내기' 버튼이 나타나고,
+        // 누르면 인라인 입력창 → 전송 시 ACTION_SEND_TEXT 로 서비스에 전달된다.
+        // 실패해도 알림 생성에는 영향을 주지 않게 따로 감싼다.
         try {
             val replyIntent = Intent(this, SkyForegroundService::class.java)
                 .setAction(ACTION_SEND_TEXT)
@@ -842,11 +885,12 @@ class SkyForegroundService : Service() {
                 .build()
             val replyAction = NotificationCompat.Action.Builder(
                 R.drawable.ic_notification,
-                "메시지 보내기",
+                "💬 메시지 보내기",
                 replyPendingIntent
             )
                 .addRemoteInput(remoteInput)
                 .setAllowGeneratedReplies(false)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
                 .build()
             builder.addAction(replyAction)
         } catch (t: Throwable) {

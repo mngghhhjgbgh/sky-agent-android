@@ -1,11 +1,13 @@
 package com.skyagent.app.overlay
 
+import android.animation.ValueAnimator
 import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -13,9 +15,12 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
+import android.view.RoundedCorner
 import android.view.View
 import android.view.WindowManager
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
@@ -23,10 +28,25 @@ import android.widget.TextView
 import com.skyagent.app.DialogTurn
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.6).
+ * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.7).
+ *
+ * v1.0.7 모서리 글로우 잘림 해결:
+ *  - 원인 1(시스템 바/컷아웃 클리핑): 모든 오버레이 창 LayoutParams 에
+ *    FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS 와 layoutInDisplayCutoutMode
+ *    (API 30+ ALWAYS, API 28~29 SHORT_EDGES)를 설정해 상단 펀치홀·상태바·하단 내비게이션 바 끝까지
+ *    창이 잘리지 않게 했다.
+ *  - 원인 2(둥근 모서리 곡률 미대응): 직선 스트립 4개만으로는 화면의 둥근 모서리에서 글로우 끝이
+ *    잘려 보였다. 이제 모서리마다 실제 화면 모서리 반지름(API 31+ Display.getRoundedCorner, 실패 시 32dp)
+ *    크기의 정사각 코너 창(CornerGlowView) 4개를 두고 90도 호를 그린다.
+ *    직선 스트립은 양 끝을 코너 크기만큼 줄여 코너 창과 1px도 겹치지 않고 정확히 이어 붙이며,
+ *    그라디언트는 화면 한 변 전체 기준으로 계산해 코너 호 양 끝의 색까지 스트립과 일치한다.
+ *    숨쉬기/번쩍임 애니메이션은 컨트롤러의 단일 ValueAnimator 가 8개 글로우 뷰(스트립 4 + 코너 4)에
+ *    같은 View.alpha 값을 동시에 적용해 한 바퀴가 균일하게 빛난다.
  *
  * v1.0.6 터치 먹통·"최적화되어 있지 않습니다" 경고 근본 해결:
  *  - 원인: Android 12+ InputDispatcher 는 터치 지점 위에 겹친 같은 UID 의 TYPE_APPLICATION_OVERLAY 창들의
@@ -75,9 +95,18 @@ class OverlayController(
     private var subtitleVisible: Boolean = false
     private var lastSpeechActivityAt: Long = 0L
 
-    // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창
+    // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.7)
     private val edgeGlowViews = ArrayList<EdgeGlowView>(4)
     private val edgeGlowParams = ArrayList<WindowManager.LayoutParams>(4)
+    private val cornerGlowViews = ArrayList<CornerGlowView>(4)
+    private val cornerGlowParams = ArrayList<WindowManager.LayoutParams>(4)
+
+    // ---- 엣지 글로우 알파 애니메이션: 8개 뷰가 함께 숨쉬도록 컨트롤러의 단일 ValueAnimator 가 구동 (v1.0.7)
+    private var glowBreath: Float = 0.5f
+    private var glowFlash: Float = 0f
+    private var glowBreathAnimator: ValueAnimator? = null
+    private var glowFlashAnimator: ValueAnimator? = null
+    private var glowAnimatorActive: Boolean = false
 
     // ---- 커서: 64dp × 64dp 소형 창
     private var cursorView: ClickCursorView? = null
@@ -89,6 +118,11 @@ class OverlayController(
     // ---- 하단 AI 사용 중 배지
     private var badgeRoot: LinearLayout? = null
     private var badgeLabel: TextView? = null
+
+    // ---- 화면 하이라이트 표시 (v1.0.7): 강조 영역 + 글로우 여백 + 라벨 크기만큼의 작은 창 하나
+    private var highlightView: HighlightOverlayView? = null
+    private var highlightParams: WindowManager.LayoutParams? = null
+    private var highlightTimeout: Runnable? = null
 
     private var muted: Boolean = false
 
@@ -225,15 +259,23 @@ class OverlayController(
 
     private fun addAllOverlaysLocked() {
         addEdgeGlowLocked()
+        ensureGlowAnimatorLocked()
+        applyGlowAlphaLocked()
         addCursorOverlayLocked()
         addSubtitleWindowLocked()
         addAiBadgeLocked()
-        for (v in edgeGlowViews) v.setActive(lastStatusActive)
     }
 
     private fun removeAllOverlaysLocked() {
         mainHandler.removeCallbacks(hideCheckRunnable)
         subtitleVisible = false
+        glowBreathAnimator?.cancel()
+        glowBreathAnimator = null
+        glowFlashAnimator?.cancel()
+        glowFlashAnimator = null
+        glowAnimatorActive = false
+        glowFlash = 0f
+        glowBreath = 0.5f
         for (v in edgeGlowViews) {
             try {
                 hostWm.removeView(v)
@@ -242,6 +284,15 @@ class OverlayController(
         }
         edgeGlowViews.clear()
         edgeGlowParams.clear()
+        for (v in cornerGlowViews) {
+            try {
+                hostWm.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+        cornerGlowViews.clear()
+        cornerGlowParams.clear()
+        clearHighlightLocked()
 
         val cv = cursorView
         cursorView = null
@@ -278,7 +329,13 @@ class OverlayController(
         }
     }
 
-    /** 모든 오버레이 창의 공통 LayoutParams: 터치 불가·포커스 불가·alpha 0.75. */
+    /**
+     * 모든 오버레이 창의 공통 LayoutParams: 터치 불가·포커스 불가·alpha 0.75.
+     * v1.0.7: 상단 펀치홀/컷아웃·상태바·하단 내비게이션 바 끝까지 창이 잘리지 않도록
+     * FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS 와 layoutInDisplayCutoutMode 를 설정한다.
+     *  - API 30+: LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS (모든 변의 컷아웃 영역까지 확장 허용)
+     *  - API 28~29: LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES (세로 모드 상·하단 펀치홀 영역 허용)
+     */
     private fun baseLp(w: Int, h: Int, winTitle: String): WindowManager.LayoutParams =
         WindowManager.LayoutParams(
             w,
@@ -287,7 +344,8 @@ class OverlayController(
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -295,7 +353,10 @@ class OverlayController(
             y = 0
             alpha = OVERLAY_WINDOW_ALPHA
             title = winTitle
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -586,10 +647,10 @@ class OverlayController(
         }
     }
 
-    // ---------------------------------------------------------------- 엣지 글로우 (4개 얇은 스트립 창)
+    // ---------------------------------------------------------------- 엣지 글로우 (스트립 4개 + 코너 호 4개 = 8개 창)
 
     private fun addEdgeGlowLocked() {
-        if (edgeGlowViews.isNotEmpty()) return
+        if (edgeGlowViews.isNotEmpty() || cornerGlowViews.isNotEmpty()) return
         val t = dp(GLOW_THICKNESS_DP).coerceAtLeast(1)
         val edges = listOf(
             EdgeGlowView.Edge.TOP,
@@ -602,8 +663,8 @@ class OverlayController(
                 val v = EdgeGlowView(hostContext, edge)
                 val horizontal = edge == EdgeGlowView.Edge.TOP || edge == EdgeGlowView.Edge.BOTTOM
                 val lp = baseLp(
-                    if (horizontal) WindowManager.LayoutParams.MATCH_PARENT else t,
-                    if (horizontal) t else WindowManager.LayoutParams.MATCH_PARENT,
+                    if (horizontal) 1 else t,
+                    if (horizontal) t else 1,
                     "SkyAgentEdgeGlow_${edge.name}"
                 )
                 hostWm.addView(v, lp)
@@ -613,49 +674,328 @@ class OverlayController(
                 Log.w(TAG, "edge glow($edge) add failed", th)
             }
         }
+        val corners = listOf(
+            CornerGlowView.Corner.TOP_LEFT,
+            CornerGlowView.Corner.TOP_RIGHT,
+            CornerGlowView.Corner.BOTTOM_LEFT,
+            CornerGlowView.Corner.BOTTOM_RIGHT
+        )
+        for (corner in corners) {
+            try {
+                val v = CornerGlowView(hostContext, corner)
+                val lp = baseLp(1, 1, "SkyAgentEdgeGlow_${corner.name}")
+                hostWm.addView(v, lp)
+                cornerGlowViews.add(v)
+                cornerGlowParams.add(lp)
+            } catch (th: Throwable) {
+                Log.w(TAG, "edge glow($corner) add failed", th)
+            }
+        }
         updateStripLayoutLocked()
     }
 
     /**
-     * 4개 스트립 창을 현재 화면 크기(회전 반영)에 맞춰 배치한다.
-     * 서로 겹치지 않게: 상·하는 전체 폭(두께 t), 좌·우는 위아래 t 를 뺀 높이로 배치한다.
+     * 화면 모서리의 실제 둥근 반지름(px)을 구한다. (API 31+ Display.getRoundedCorner)
+     * 구하지 못하거나 둥글지 않은 화면이면 기본값 32dp 를 쓰고, 안전 범위(최소 28dp ~ 화면 짧은 변의 1/4)로 제한한다.
+     */
+    private fun resolveCornerSizePx(screenW: Int, screenH: Int): Int {
+        val minSide = min(screenW, screenH).coerceAtLeast(1)
+        val minPx = dp(MIN_CORNER_RADIUS_DP).toFloat()
+        val maxPx = (minSide / 4f).coerceAtLeast(minPx)
+        var radius = 0f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    val positions = intArrayOf(
+                        RoundedCorner.POSITION_TOP_LEFT,
+                        RoundedCorner.POSITION_TOP_RIGHT,
+                        RoundedCorner.POSITION_BOTTOM_LEFT,
+                        RoundedCorner.POSITION_BOTTOM_RIGHT
+                    )
+                    for (p in positions) {
+                        val rc = display.getRoundedCorner(p)
+                        if (rc != null && rc.radius > radius) radius = rc.radius.toFloat()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val base = if (radius > 0f) radius else dpf(DEFAULT_CORNER_RADIUS_DP.toFloat())
+        return base.coerceIn(minPx, maxPx).roundToInt().coerceAtLeast(1)
+    }
+
+    /**
+     * 8개 글로우 창(직선 스트립 4 + 코너 호 4)을 현재 화면 크기(회전 반영)에 맞춰 배치한다.
+     *  - 코너 창: 화면 모서리의 둥근 반지름(최소 28dp) 크기의 정사각형(c × c)을 각 모서리에 붙인다.
+     *  - 상·하 스트립: 좌우로 c 씩 줄인 폭(w - 2c), 두께 t.  좌·우 스트립: 위아래로 c 씩 줄인 높이(h - 2c), 두께 t.
+     *    → 코너 창 사각형과 스트립 창 사각형은 경계만 맞닿고 1px도 겹치지 않는다.
+     *  - 스트립 그라디언트는 화면 한 변 전체 길이 기준으로 잡아, 줄어든 스트립 양 끝 색이
+     *    코너 호 양 끝 접점 색과 정확히 같게 한다.
      */
     private fun updateStripLayoutLocked() {
-        if (edgeGlowViews.isEmpty()) return
+        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
         val (w, h) = ScreenMetrics.displaySize(appContext)
         if (w <= 0 || h <= 0) return
         val t = dp(GLOW_THICKNESS_DP).coerceAtLeast(1)
-        val sideH = (h - t * 2).coerceAtLeast(1)
+        val c = resolveCornerSizePx(w, h)
+        val hStripW = (w - c * 2).coerceAtLeast(1)
+        val vStripH = (h - c * 2).coerceAtLeast(1)
+
         for (i in edgeGlowViews.indices) {
             val v = edgeGlowViews[i]
             val lp = edgeGlowParams.getOrNull(i) ?: continue
-            when (i) {
-                0 -> { // TOP
-                    lp.x = 0; lp.y = 0; lp.width = w; lp.height = t
-                }
-                1 -> { // BOTTOM
-                    lp.x = 0; lp.y = (h - t).coerceAtLeast(0); lp.width = w; lp.height = t
-                }
-                2 -> { // LEFT
-                    lp.x = 0; lp.y = t; lp.width = t; lp.height = sideH
-                }
-                else -> { // RIGHT
-                    lp.x = (w - t).coerceAtLeast(0); lp.y = t; lp.width = t; lp.height = sideH
-                }
-            }
             try {
+                when (v.edge) {
+                    EdgeGlowView.Edge.TOP -> {
+                        v.setGradientSpan(w, c)
+                        lp.x = c; lp.y = 0; lp.width = hStripW; lp.height = t
+                    }
+                    EdgeGlowView.Edge.BOTTOM -> {
+                        v.setGradientSpan(w, c)
+                        lp.x = c; lp.y = (h - t).coerceAtLeast(0); lp.width = hStripW; lp.height = t
+                    }
+                    EdgeGlowView.Edge.LEFT -> {
+                        v.setGradientSpan(h, c)
+                        lp.x = 0; lp.y = c; lp.width = t; lp.height = vStripH
+                    }
+                    EdgeGlowView.Edge.RIGHT -> {
+                        v.setGradientSpan(h, c)
+                        lp.x = (w - t).coerceAtLeast(0); lp.y = c; lp.width = t; lp.height = vStripH
+                    }
+                }
                 hostWm.updateViewLayout(v, lp)
+            } catch (th: Throwable) {
+                Log.w(TAG, "edge glow strip layout failed", th)
+            }
+        }
+
+        // 화면 한 변 전체 기준 그라디언트에서 각 접점의 색:
+        //  - 가로 스트립 왼쪽 끝(화면 x=c) / 오른쪽 끝(x=w-c)
+        //  - 세로 스트립 위쪽 끝(화면 y=c) / 아래쪽 끝(y=h-c)
+        val colorHorizontalStart = GlowPalette.colorAt(c.toFloat() / w.toFloat())
+        val colorHorizontalEnd = GlowPalette.colorAt((w - c).toFloat() / w.toFloat())
+        val colorVerticalStart = GlowPalette.colorAt(c.toFloat() / h.toFloat())
+        val colorVerticalEnd = GlowPalette.colorAt((h - c).toFloat() / h.toFloat())
+
+        for (i in cornerGlowViews.indices) {
+            val v = cornerGlowViews[i]
+            val lp = cornerGlowParams.getOrNull(i) ?: continue
+            try {
+                v.setBandThickness(t.toFloat())
+                when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> {
+                        lp.x = 0; lp.y = 0
+                        v.setCornerColors(colorVerticalStart, colorHorizontalStart)
+                    }
+                    CornerGlowView.Corner.TOP_RIGHT -> {
+                        lp.x = (w - c).coerceAtLeast(0); lp.y = 0
+                        v.setCornerColors(colorHorizontalEnd, colorVerticalStart)
+                    }
+                    CornerGlowView.Corner.BOTTOM_LEFT -> {
+                        lp.x = 0; lp.y = (h - c).coerceAtLeast(0)
+                        v.setCornerColors(colorHorizontalStart, colorVerticalEnd)
+                    }
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> {
+                        lp.x = (w - c).coerceAtLeast(0); lp.y = (h - c).coerceAtLeast(0)
+                        v.setCornerColors(colorVerticalEnd, colorHorizontalEnd)
+                    }
+                }
+                lp.width = c
+                lp.height = c
+                hostWm.updateViewLayout(v, lp)
+            } catch (th: Throwable) {
+                Log.w(TAG, "edge glow corner layout failed", th)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 글로우 알파 애니메이션 (8개 뷰 동기화)
+
+    /**
+     * 숨쉬기: IDLE 3.6초 / ACTIVE 1.05초 주기. 컨트롤러의 ValueAnimator 하나가 0..1 값을 만들고
+     * [applyGlowAlphaLocked] 가 스트립 4개 + 코너 4개 뷰의 View.alpha 에 같은 값을 동시에 쓴다.
+     */
+    private fun ensureGlowAnimatorLocked() {
+        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
+        val active = lastStatusActive
+        if (glowBreathAnimator != null && glowAnimatorActive == active) return
+        glowBreathAnimator?.cancel()
+        val a = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (active) ACTIVE_PERIOD_MS else IDLE_PERIOD_MS
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener {
+                glowBreath = it.animatedValue as Float
+                applyGlowAlphaLocked()
+            }
+        }
+        glowAnimatorActive = active
+        glowBreathAnimator = a
+        a.start()
+    }
+
+    private fun applyGlowAlphaLocked() {
+        val active = lastStatusActive
+        val lo = if (active) 0.66f else 0.46f
+        val hi = if (active) 1.0f else 0.80f
+        val value = (lo + (hi - lo) * glowBreath + glowFlash * 0.22f).coerceIn(0f, 1f)
+        for (v in edgeGlowViews) {
+            try {
+                v.setGlowAlpha(value)
+            } catch (_: Throwable) {
+            }
+        }
+        for (v in cornerGlowViews) {
+            try {
+                v.setGlowAlpha(value)
             } catch (_: Throwable) {
             }
         }
     }
 
+    /** 툴 실행·클릭·스와이프 순간 8개 글로우 뷰가 함께 짧게 더 밝게 번쩍인다. (View.alpha 속성만 갱신) */
     private fun pulseGlowLocked(strength: Float) {
-        for (v in edgeGlowViews) {
+        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
+        glowFlashAnimator?.cancel()
+        val start = max(glowFlash, strength.coerceIn(0f, 1f))
+        val a = ValueAnimator.ofFloat(start, 0f).apply {
+            duration = PULSE_MS
+            interpolator = DecelerateInterpolator(1.4f)
+            addUpdateListener {
+                glowFlash = it.animatedValue as Float
+                applyGlowAlphaLocked()
+            }
+        }
+        glowFlashAnimator = a
+        a.start()
+    }
+
+    // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.7)
+
+    /**
+     * "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 링/라운드 박스로 표시한다.
+     *  - 전체 화면 창이 아니라 [강조 영역 + 글로우 여백 + 선택적 라벨] 크기만큼의 작은 오버레이 창 하나만 띄운다.
+     *    (터치 통과: baseLp → TYPE_ACCESSIBILITY_OVERLAY 우선 / TYPE_APPLICATION_OVERLAY + FLAG_NOT_TOUCHABLE 등 + alpha 0.75)
+     *  - 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표(전체 화면 기준).
+     *  - 새 하이라이트를 표시하면 기존 하이라이트는 즉시 정리되고,
+     *    [durationMs] (300ms~15000ms) 뒤 자동으로 페이드 아웃하며 제거된다.
+     */
+    fun showHighlight(
+        xNorm: Float,
+        yNorm: Float,
+        widthNorm: Float?,
+        heightNorm: Float?,
+        shape: String,
+        label: String,
+        durationMs: Long
+    ) {
+        postSafe {
+            if (!sessionShown) return@postSafe
+            clearHighlightLocked()
             try {
-                v.pulse(strength)
+                val (sw, sh) = ScreenMetrics.displaySize(appContext)
+                if (sw <= 0 || sh <= 0) return@postSafe
+                val shapeEnum = when (shape.trim().lowercase()) {
+                    "box", "rect", "rectangle", "square" -> HighlightOverlayView.Shape.BOX
+                    else -> HighlightOverlayView.Shape.CIRCLE
+                }
+                val regionW: Int
+                val regionH: Int
+                if (shapeEnum == HighlightOverlayView.Shape.CIRCLE) {
+                    val dNorm = widthNorm ?: heightNorm ?: DEFAULT_CIRCLE_SIZE_NORM
+                    val d = (dNorm / 1000f * sw).roundToInt().coerceIn(dp(40), min(sw, sh))
+                    regionW = d
+                    regionH = d
+                } else {
+                    val wNorm = widthNorm ?: DEFAULT_BOX_WIDTH_NORM
+                    val hNorm = heightNorm ?: DEFAULT_BOX_HEIGHT_NORM
+                    regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(dp(48), sw)
+                    regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(dp(36), sh)
+                }
+                val cx = (xNorm.coerceIn(0f, 1000f) / 1000f * sw).roundToInt()
+                val cy = (yNorm.coerceIn(0f, 1000f) / 1000f * sh).roundToInt()
+                val regionLeftPx = (cx - regionW / 2).coerceIn(0, (sw - regionW).coerceAtLeast(0))
+                val regionTopPx = (cy - regionH / 2).coerceIn(0, (sh - regionH).coerceAtLeast(0))
+
+                val view = HighlightOverlayView(hostContext)
+                view.configure(shapeEnum, regionW, regionH, label)
+                val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                view.measure(unspec, unspec)
+                val vw = view.measuredWidth.coerceAtLeast(1)
+                val vh = view.measuredHeight.coerceAtLeast(1)
+                val winX = (regionLeftPx - view.regionOffsetX).coerceIn(0, (sw - vw).coerceAtLeast(0))
+                val winY = (regionTopPx - view.regionOffsetY).coerceIn(0, (sh - vh).coerceAtLeast(0))
+                val lp = baseLp(vw, vh, "SkyAgentHighlight").apply {
+                    x = winX
+                    y = winY
+                }
+                hostWm.addView(view, lp)
+                highlightView = view
+                highlightParams = lp
+                val runnable = Runnable {
+                    try {
+                        fadeOutHighlightLocked()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "highlight fade out failed", t)
+                    }
+                }
+                highlightTimeout = runnable
+                mainHandler.postDelayed(runnable, durationMs.coerceIn(300L, HIGHLIGHT_MAX_MS))
+            } catch (t: Throwable) {
+                Log.w(TAG, "highlight overlay add failed", t)
+            }
+        }
+    }
+
+    /** 표시 중인 하이라이트를 즉시 지운다. (clear_highlights 도구·세션 종료 시) */
+    fun clearHighlights() {
+        postSafe {
+            try {
+                clearHighlightLocked()
+            } catch (t: Throwable) {
+                Log.w(TAG, "clear highlight failed", t)
+            }
+        }
+    }
+
+    private fun clearHighlightLocked() {
+        highlightTimeout?.let { mainHandler.removeCallbacks(it) }
+        highlightTimeout = null
+        val v = highlightView
+        highlightView = null
+        highlightParams = null
+        if (v != null) {
+            try {
+                v.stopPulse()
+                v.animate().cancel()
+                hostWm.removeView(v)
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun fadeOutHighlightLocked() {
+        highlightTimeout = null
+        val v = highlightView ?: return
+        try {
+            v.stopPulse()
+            v.animate().cancel()
+            v.animate()
+                .alpha(0f)
+                .setDuration(HIGHLIGHT_FADE_OUT_MS)
+                .setInterpolator(AccelerateInterpolator(1.2f))
+                .withEndAction {
+                    try {
+                        if (highlightView === v) clearHighlightLocked()
+                    } catch (_: Throwable) {
+                    }
+                }
+                .start()
+        } catch (_: Throwable) {
+            clearHighlightLocked()
         }
     }
 
@@ -745,17 +1085,14 @@ class OverlayController(
 
     /**
      * 서비스 상태가 바뀔 때마다 호출: 엣지 글로우의 모드(IDLE/ACTIVE)를 갱신한다.
+     * active 가 바뀌면 단일 ValueAnimator 의 주기를 바꾸고, 8개 글로우 뷰에 같은 알파를 다시 적용한다.
      */
     fun updateStatus(text: String, colorHex: String) {
         val active = isActiveStatus(text)
         lastStatusActive = active
         postSafe {
-            for (v in edgeGlowViews) {
-                try {
-                    v.setActive(active)
-                } catch (_: Throwable) {
-                }
-            }
+            ensureGlowAnimatorLocked()
+            applyGlowAlphaLocked()
         }
     }
 
@@ -765,12 +1102,8 @@ class OverlayController(
     fun setGlowActive(active: Boolean) {
         lastStatusActive = active
         postSafe {
-            for (v in edgeGlowViews) {
-                try {
-                    v.setActive(active)
-                } catch (_: Throwable) {
-                }
-            }
+            ensureGlowAnimatorLocked()
+            applyGlowAlphaLocked()
         }
     }
 
@@ -809,6 +1142,26 @@ class OverlayController(
 
         /** 엣지 글로우 스트립 두께(dp) — 화면 끝 12~16dp 띠만 덮는다. */
         private const val GLOW_THICKNESS_DP = 14
+
+        /** 화면 모서리 반지름을 구하지 못했거나 둥글지 않을 때 쓰는 기본 코너 크기(dp). */
+        private const val DEFAULT_CORNER_RADIUS_DP = 32
+
+        /** 코너 호가 글로우 두께(14dp)보다 충분히 커지도록 보장하는 최소 코너 크기(dp). */
+        private const val MIN_CORNER_RADIUS_DP = 28
+
+        /** 글로우 숨쉬기 주기: 대기/듣는 중 / AI 말하기·도구 실행 중 */
+        private const val IDLE_PERIOD_MS = 3600L
+        private const val ACTIVE_PERIOD_MS = 1050L
+        private const val PULSE_MS = 680L
+
+        /** highlight_screen 기본 크기(0~1000 정규화): 원 지름 / 박스 가로·세로 */
+        private const val DEFAULT_CIRCLE_SIZE_NORM = 140f
+        private const val DEFAULT_BOX_WIDTH_NORM = 400f
+        private const val DEFAULT_BOX_HEIGHT_NORM = 140f
+
+        /** 하이라이트 표시 유지 최대 시간(ms)과 자동 페이드 아웃 시간 */
+        private const val HIGHLIGHT_MAX_MS = 15000L
+        private const val HIGHLIGHT_FADE_OUT_MS = 260L
 
         /** 마지막 자막/발화 종료 후 자막 버블이 사라지기까지의 유예 시간 */
         private const val SUBTITLE_LINGER_MS = 2000L

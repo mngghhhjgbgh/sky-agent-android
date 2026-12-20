@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v1.0.7: DecoratedCustomViewStyle 알림의 커스텀 영역 글자 색(다크 테마). -->
+<resources>
+    <color name="notif_title">#F4F4F5</color>
+    <color name="notif_status">#A1A1AA</color>
+</resources>

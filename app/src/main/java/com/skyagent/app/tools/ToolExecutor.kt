@@ -2,6 +2,7 @@ package com.skyagent.app.tools
 
 import android.util.Log
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +71,20 @@ class ToolExecutor(
     }
 
     private suspend fun execute(name: String, args: JSONObject): JSONObject {
+        // v1.0.7: 화면 하이라이트 표시는 오버레이 창만 쓰므로 접근성 서비스가 없어도 동작한다.
+        when (name) {
+            "highlight_screen", "highlight", "show_highlight" -> return handleHighlight(args)
+            "clear_highlights", "clear_highlight" -> {
+                val cleared = try {
+                    SkyForegroundService.instance?.clearHighlights() ?: false
+                } catch (_: Throwable) {
+                    false
+                }
+                return if (cleared) ok("화면에 표시 중인 하이라이트를 모두 지웠어요")
+                else error("하이라이트를 지울 수 없어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
+            }
+        }
+
         val service = SkyAccessibilityService.instance
             ?: return error(
                 "접근성 서비스가 꺼져 있어요. 설정 > 접근성에서 'Sky Agent 화면 제어'를 켜 주세요",
@@ -137,6 +152,49 @@ class ToolExecutor(
         }
     }
 
+    /**
+     * v1.0.7: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 링/라운드 박스(+라벨)로 표시한다.
+     * 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표. duration_ms 후 자동 사라짐(기본 5초, 최대 15초).
+     */
+    private fun handleHighlight(args: JSONObject): JSONObject {
+        val svc = SkyForegroundService.instance
+            ?: return error("세션이 실행 중이 아니어서 화면에 표시할 수 없어요", retryable = false)
+        val nx = args.optDouble("x", Double.NaN)
+        val ny = args.optDouble("y", Double.NaN)
+        if (nx.isNaN() || ny.isNaN()) {
+            return error(
+                "highlight_screen에는 x, y(0~1000 정규화 좌표)가 필요해요. 예: 화면 정중앙은 x=500, y=500",
+                retryable = true
+            )
+        }
+        val widthNorm = args.optDouble("width", Double.NaN).takeIf { !it.isNaN() }?.toFloat()?.coerceIn(20f, 1000f)
+        val heightNorm = args.optDouble("height", Double.NaN).takeIf { !it.isNaN() }?.toFloat()?.coerceIn(20f, 1000f)
+        val shape = args.optString("shape", "circle").trim().lowercase().ifBlank { "circle" }
+        val label = args.optString("label", "").trim().take(24)
+        val durationMs = args.optLong("duration_ms", 5000L).coerceIn(300L, 15000L)
+        val x = nx.toFloat().coerceIn(0f, 1000f)
+        val y = ny.toFloat().coerceIn(0f, 1000f)
+        val shown = try {
+            svc.showHighlight(x, y, widthNorm, heightNorm, shape, label, durationMs)
+        } catch (t: Throwable) {
+            Log.w(TAG, "showHighlight failed", t)
+            false
+        }
+        if (!shown) {
+            return error("화면에 표시하지 못했어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
+        }
+        return ok(
+            "화면 ($nx, $ny) 위치에 ${shape} 하이라이트를 ${durationMs}ms 동안 표시했어요. " +
+                "새 highlight_screen을 호출하면 이전 표시는 자동으로 지워집니다."
+        )
+            .put("x", x.toInt())
+            .put("y", y.toInt())
+            .put("shape", if (shape == "box" || shape == "rect" || shape == "rectangle") "box" else "circle")
+            .put("label", label)
+            .put("duration_ms", durationMs)
+            .put("hint", "사라질 때까지 기다리지 말고 바로 사용자에게 어디를 표시했는지 짧게 말해 주세요. 더 표시할 곳이 있으면 highlight_screen을 다시 호출하세요.")
+    }
+
     /** 도구별로 화면 전환·반영을 기다리는 시간(ms). */
     private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
         "open_app" -> 1200L
@@ -183,6 +241,7 @@ class ToolExecutor(
             }
             // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소(상위 14개)를 toolResponse에 함께 넣어
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
+            // (get_screen_elements·get_ui_tree 는 자기 결과를 그대로 돌려주므로 중복으로 붙이지 않는다)
             if (name != "get_screen_elements" && name != "get_ui_tree") {
                 try {
                     val elements = SkyAccessibilityService.instance?.uiElementsArray(14)
