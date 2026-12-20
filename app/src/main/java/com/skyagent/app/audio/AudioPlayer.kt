@@ -66,8 +66,8 @@ class AudioPlayer {
         running = true
         try {
             t.play()
-        } catch (t: Throwable) {
-            Log.e(TAG, "AudioTrack play failed", t)
+        } catch (e: Throwable) {
+            Log.e(TAG, "AudioTrack play failed", e)
             running = false
             t.release()
             track = null
