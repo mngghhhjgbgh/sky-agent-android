@@ -178,11 +178,21 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    /** v1.1.3: 알림의 '화면 공유 허용'으로 열리면 MainScreen이 화면 공유 동의 창을 띄우게 한다. */
+    /**
+     * v1.1.3: 알림의 '화면 공유 허용'으로 열리면 MainScreen이 화면 공유 동의 창을 띄우게 한다.
+     * v1.1.4: 웨이크 워드로 열리면 자동 시작 여부·첫 명령·웨이크 워드 여부를 함께 보관한다.
+     */
     private fun handleIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_REQUEST_SCREEN_SHARE, false) == true) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_REQUEST_SCREEN_SHARE, false)) {
             intent.removeExtra(EXTRA_REQUEST_SCREEN_SHARE)
-            AgentState.screenShareRequestTick.value = AgentState.screenShareRequestTick.value + 1
+            val autoStart = intent.getBooleanExtra(EXTRA_AUTO_START_AFTER_SHARE, false)
+            val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
+            val fromWake = intent.getBooleanExtra(EXTRA_WAKE_WORD, false)
+            intent.removeExtra(EXTRA_AUTO_START_AFTER_SHARE)
+            intent.removeExtra(EXTRA_INITIAL_TEXT)
+            intent.removeExtra(EXTRA_WAKE_WORD)
+            AgentState.requestScreenShare(autoStart, initialText, fromWake)
         }
     }
 
@@ -195,6 +205,12 @@ class MainActivity : ComponentActivity() {
     companion object {
         /** v1.1.3: 알림의 '화면 공유 허용' 액션이 MainActivity에 전달하는 extra */
         const val EXTRA_REQUEST_SCREEN_SHARE = "request_screen_share"
+        /** v1.1.4: 화면 공유 동의를 받은 즉시 세션을 자동 시작한다(웨이크 워드 경로) */
+        const val EXTRA_AUTO_START_AFTER_SHARE = "auto_start_after_share"
+        /** v1.1.4: 이름 뒤에 이어 말한 첫 명령 */
+        const val EXTRA_INITIAL_TEXT = "initial_text"
+        /** v1.1.4: 웨이크 워드로 시작된 요청인지 */
+        const val EXTRA_WAKE_WORD = "wake_word"
     }
 }
 
@@ -245,6 +261,8 @@ fun MainScreen() {
     val wakeWordListening by AgentState.wakeWordListening.collectAsState()
     val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
     val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
+    // v1.1.4: 같은 화면 공유 요청 tick으로 동의 창을 중복으로 띄우지 않는다.
+    var handledShareTick by remember { mutableStateOf(0) }
 
     // v1.1.0: 상단 세그먼트 탭 — '에이전트' 창과 '로컬 모델'(다운로드 관리) 창을 완전히 분리한다.
     var activeTab by remember { mutableStateOf(TAB_AGENT) }
@@ -293,6 +311,15 @@ fun MainScreen() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
+        // v1.1.4: 화면 공유 동의 결과가 오면 웨이크 워드 폴백 알림은 정리한다.
+        WakeWordService.cancelConsentNotification(context)
+        // v1.1.4: 웨이크 워드로 요청된 화면 공유 동의인지 확인하고 값은 한 번만 쓴다.
+        val autoStart = AgentState.autoStartAfterShare
+        val initialText = AgentState.pendingInitialText
+        val fromWakeWord = AgentState.pendingFromWakeWord
+        AgentState.autoStartAfterShare = false
+        AgentState.pendingInitialText = ""
+        AgentState.pendingFromWakeWord = false
         if (result.resultCode == Activity.RESULT_OK && data != null) {
             // v1.1.3: 아직 쓰지 않은 화면 공유 동의를 보관해 둔다(웨이크 워드 시작 시 활용).
             PendingProjectionHolder.offer(result.resultCode, data)
@@ -300,6 +327,9 @@ fun MainScreen() {
             if (runningSvc != null && runningSvc.isSessionRunning) {
                 // v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션에 화면 공유를 덧붙인다.
                 val attached = runningSvc.attachMediaProjection(result.resultCode, data)
+                if (attached && autoStart && initialText.isNotBlank()) {
+                    runningSvc.sendUserText(initialText)
+                }
                 message = if (attached) {
                     "화면 공유를 연결했어요."
                 } else {
@@ -310,9 +340,19 @@ fun MainScreen() {
                     .setAction(SkyForegroundService.ACTION_START)
                     .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, result.resultCode)
                     .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, data)
+                if (initialText.isNotBlank()) {
+                    intent.putExtra(SkyForegroundService.EXTRA_INITIAL_TEXT, initialText)
+                }
+                if (fromWakeWord) {
+                    intent.putExtra(SkyForegroundService.EXTRA_WAKE_WORD, true)
+                }
                 try {
                     ContextCompat.startForegroundService(context, intent)
-                    message = "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요."
+                    message = if (autoStart && initialText.isNotBlank()) {
+                        "화면 공유로 시작했어요: \"${initialText.take(30)}\""
+                    } else {
+                        "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요."
+                    }
                 } catch (t: Throwable) {
                     message = "시작 실패: ${t.message ?: ""}"
                 }
@@ -367,9 +407,14 @@ fun MainScreen() {
     val runtimePermissionsGranted = micGranted && notifGranted
     val allPermissionsGranted = runtimePermissionsGranted && overlayGranted && accessibilityOn
 
-    // v1.1.3: 알림의 '화면 공유 허용'을 눌러 앱이 열리면 화면 공유 동의 창을 바로 띄운다.
+    // v1.1.4: 알림의 '화면 공유 허용'이나 웨이크 워드 요청으로 앱이 열리면 화면 공유 동의 창을 바로 띄운다.
     LaunchedEffect(screenShareRequestTick, permissionsChecked, allPermissionsGranted) {
-        if (screenShareRequestTick > 0 && permissionsChecked && allPermissionsGranted) {
+        if (screenShareRequestTick > 0 &&
+            screenShareRequestTick != handledShareTick &&
+            permissionsChecked &&
+            (allPermissionsGranted || AgentState.autoStartAfterShare)
+        ) {
+            handledShareTick = screenShareRequestTick
             requestProjectionConsent()
         }
     }

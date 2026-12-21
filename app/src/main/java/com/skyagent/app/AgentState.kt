@@ -45,6 +45,25 @@ object AgentState {
     /** v1.1.3: 알림의 '화면 공유 허용'을 눌러 MainActivity에 화면 공유 동의 요청이 들어오면 증가한다. */
     val screenShareRequestTick = MutableStateFlow(0)
 
+    /** v1.1.4: 웨이크 워드로 화면 공유 동의 창을 띄울 때 — 동의 즉시 자동 시작 여부·첫 명령·웨이크 워드 여부 */
+    @Volatile
+    var autoStartAfterShare: Boolean = false
+
+    @Volatile
+    var pendingInitialText: String = ""
+
+    @Volatile
+    var pendingFromWakeWord: Boolean = false
+
+    /** v1.1.4: MainActivity에 화면 공유 동의 요청을 보관하고 tick을 올린다. */
+    @Synchronized
+    fun requestScreenShare(autoStart: Boolean, initialText: String, fromWakeWord: Boolean) {
+        autoStartAfterShare = autoStart
+        pendingInitialText = initialText.trim()
+        pendingFromWakeWord = fromWakeWord
+        screenShareRequestTick.value = screenShareRequestTick.value + 1
+    }
+
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
         t.printStackTrace(java.io.PrintWriter(sw))

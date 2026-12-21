@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -34,11 +35,13 @@ import java.io.File
  *  - 경량 포그라운드 서비스(foregroundServiceType="microphone", IMPORTANCE_LOW + 무음 알림)로 조용히 대기한다.
  *  - SpeechRecognizer(ko-KR, EXTRA_PARTIAL_RESULTS=true)로 부분/전체 인식 결과를 받아
  *    설정한 이름(예: "스카이", "구름아")과 조사(야/아/이/님/이야…)를 WakeWordMatcher로 매칭한다.
- *  - 이름이 인식되면 즉시 마이크를 놓고(recognizer 해제) SkyForegroundService를 자동 시작한다.
+ *  - 이름이 인식되면 즉시 마이크를 놓고(recognizer 해제) 에이전트를 시작한다.
  *      · 아직 소비하지 않은 화면 공유(MediaProjection) 동의 결과가 있으면 화면 캡처까지 함께 시작하고,
- *      · 없으면 접근성 UI 요소 + 음성 기반 모드(화면 캡처 없음)로 즉시 시작한다.
- *        (실행 중 앱/알림의 '화면 공유 허용'으로 언제든 캡처를 덧붙일 수 있다)
- *  - 이름 뒤에 남은 말(예: "스카이, 카메라 열어")은 에이전트의 첫 명령으로 이어서 전달한다.
+ *      · 없으면 v1.1.4부터 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 바로 띄운다.
+ *        동의하면 즉시 화면 공유 + 음성/로컬 LLM 풀 기능으로 시작하고, 취소하면 다시 호출 대기로 돌아간다.
+ *        (SYSTEM_ALERT_WINDOW가 없어 백그라운드 Activity 시작이 막힐 수 있으면 고우선순위
+ *         fullScreenIntent 알림으로 폴백한다 — 탭하면 같은 동의 창이 뜬다)
+ *  - 이름 뒤에 남은 말(예: "스카이, 카메라 열어")은 에이전트의 첫 명령으로 이어서 전달된다.
  *  - 에이전트가 중지되면 SkyForegroundService가 wakeWordEnabled를 확인해 이 서비스를 다시 시작한다.
  */
 class WakeWordService : Service() {
@@ -406,18 +409,19 @@ class WakeWordService : Service() {
         }
 
         // ① 아직 소비하지 않은 화면 공유 동의가 살아 있으면 화면 캡처까지 함께 시작한다.
-        // ② 없으면 화면 캡처 없이(음성 + 접근성 UI) 바로 시작한다.
+        // ② 없으면 v1.1.4: 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 띄운다.
+        //    동의하면 그 즉시 화면 공유 + 음성/로컬 LLM 풀 기능으로 시작한다.
         val pending = PendingProjectionHolder.peek()
-        val base = Intent(this, SkyForegroundService::class.java)
+        if (pending == null) {
+            launchScreenShareConsent(match.remainder)
+            return
+        }
+        val intent = Intent(this, SkyForegroundService::class.java)
+            .setAction(SkyForegroundService.ACTION_START)
             .putExtra(SkyForegroundService.EXTRA_WAKE_WORD, true)
             .putExtra(SkyForegroundService.EXTRA_INITIAL_TEXT, match.remainder)
-        val intent = if (pending != null) {
-            base.setAction(SkyForegroundService.ACTION_START)
-                .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, pending.first)
-                .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, pending.second)
-        } else {
-            base.setAction(SkyForegroundService.ACTION_START_VOICE)
-        }
+            .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, pending.first)
+            .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, pending.second)
         try {
             ContextCompat.startForegroundService(this, intent)
         } catch (t: Throwable) {
@@ -428,6 +432,84 @@ class WakeWordService : Service() {
         // 에이전트가 시작되면 이 대기 서비스는 마이크를 비켜 주고 내려간다.
         // (에이전트가 중지되면 SkyForegroundService가 wakeWordEnabled를 확인해 다시 띄운다)
         stopSelf()
+    }
+
+    /**
+     * v1.1.4: 화면 공유 동의를 먼저 받기 위해 MainActivity를 띄운다.
+     *  - SYSTEM_ALERT_WINDOW가 있으면 백그라운드에서도 startActivity가 허용되므로 바로 동의 창을 띄운다.
+     *  - 권한이 없거나 startActivity가 실패하면 조용히 실패하는 대신 고우선순위 알림
+     *    (fullScreenIntent / 탭 시 동의 창)으로 폴백한다.
+     */
+    private fun launchScreenShareConsent(initialText: String) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(MainActivity.EXTRA_REQUEST_SCREEN_SHARE, true)
+            putExtra(MainActivity.EXTRA_AUTO_START_AFTER_SHARE, true)
+            putExtra(MainActivity.EXTRA_WAKE_WORD, true)
+            if (initialText.isNotBlank()) {
+                putExtra(MainActivity.EXTRA_INITIAL_TEXT, initialText)
+            }
+        }
+        val overlayAllowed = try {
+            Settings.canDrawOverlays(this)
+        } catch (_: Throwable) {
+            false
+        }
+        var launched = false
+        if (overlayAllowed) {
+            try {
+                startActivity(openIntent)
+                launched = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "background startActivity for screen-share consent failed", t)
+            }
+        } else {
+            Log.i(TAG, "overlay permission missing — using high-priority consent notification")
+        }
+        if (!launched) {
+            showConsentNotification(openIntent)
+        }
+        // 대기 서비스는 내려가고, 동의를 취소하면 MainActivity가 wakeWordEnabled를 보고 다시 띄운다.
+        stopSelf()
+    }
+
+    /** v1.1.4: 백그라운드 Activity 시작이 막힌 경우 — 고우선순위 알림으로 화면 공유 동의 창을 띄운다. */
+    private fun showConsentNotification(openIntent: Intent) {
+        try {
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            if (nm.getNotificationChannel(CONSENT_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    CONSENT_CHANNEL_ID,
+                    "Sky Agent 화면 공유 시작",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "호출 이름을 부르면 화면 공유 동의 창을 띄우는 알림"
+                    setShowBadge(true)
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(channel)
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val openPI = PendingIntent.getActivity(this, REQ_CONSENT, openIntent, flags)
+            val notif = NotificationCompat.Builder(this, CONSENT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("Sky Agent 시작")
+                .setContentText("화면 공유를 허용하면 바로 시작해요")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(openPI)
+                .setFullScreenIntent(openPI, true)
+                .build()
+            nm.notify(CONSENT_NOTIF_ID, notif)
+        } catch (t: Throwable) {
+            Log.w(TAG, "consent notification failed", t)
+        }
     }
 
     /** 시작하지 못했음을 조용히 알리고 잠시 뒤 다시 듣기로 돌아간다. */
@@ -467,10 +549,13 @@ class WakeWordService : Service() {
 
         const val ACTION_STOP = "com.skyagent.app.action.WAKE_STOP"
         private const val CHANNEL_ID = "sky_agent_wake_channel"
+        private const val CONSENT_CHANNEL_ID = "sky_agent_wake_consent_channel"
         private const val NOTIF_ID = 1002
         private const val ALERT_ID = 1003
+        private const val CONSENT_NOTIF_ID = 1004
         private const val REQ_OPEN = 21
         private const val REQ_STOP = 22
+        private const val REQ_CONSENT = 23
         private const val LISTEN_WATCHDOG_MS = 12_000L
 
         /** 설정에서 호출 이름 대기를 켤 때 호출한다. (마이크 권한이 없으면 시작하지 않는다) */
@@ -497,6 +582,15 @@ class WakeWordService : Service() {
         fun stop(context: Context) {
             try {
                 context.stopService(Intent(context, WakeWordService::class.java))
+            } catch (_: Throwable) {
+            }
+        }
+
+        /** v1.1.4: 화면 공유 동의 폴백 알림을 닫는다. */
+        fun cancelConsentNotification(context: Context) {
+            try {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm?.cancel(CONSENT_NOTIF_ID)
             } catch (_: Throwable) {
             }
         }
