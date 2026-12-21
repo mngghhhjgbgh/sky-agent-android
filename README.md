@@ -86,7 +86,7 @@ cd sky-agent-android
 ./gradlew assembleDebug
 ```
 
-Requires JDK 17 and Android SDK 34 (Kotlin 2.4.0, AGP 8.5.2, Gradle 8.7). CI builds the APK on every push with GitHub Actions. Debug builds are signed with the fixed key `app/skyagent-debug.p12` (alias `skyagent`), so new builds install over older ones.
+Requires JDK 17 and Android SDK 35 (Kotlin 2.4.0, AGP 8.6.1, Gradle 8.7). CI builds the APK on every push with GitHub Actions. Debug builds are signed with the fixed key `app/skyagent-debug.p12` (alias `skyagent`), so new builds install over older ones.
 
 ## License
 
@@ -184,7 +184,7 @@ cd sky-agent-android
 ./gradlew assembleDebug
 ```
 
-JDK 17과 Android SDK 34가 필요합니다(Kotlin 2.4.0 · AGP 8.5.2 · Gradle 8.7). GitHub Actions에서 푸시할 때마다 APK를 빌드합니다. 디버그 빌드는 고정 키 `app/skyagent-debug.p12`(별칭 `skyagent`)로 서명되어 이전 버전 위에 덮어쓰기 설치가 됩니다.
+JDK 17과 Android SDK 35가 필요합니다(Kotlin 2.4.0 · AGP 8.6.1 · Gradle 8.7). GitHub Actions에서 푸시할 때마다 APK를 빌드합니다. 디버그 빌드는 고정 키 `app/skyagent-debug.p12`(별칭 `skyagent`)로 서명되어 이전 버전 위에 덮어쓰기 설치가 됩니다.
 
 ## 라이선스
 

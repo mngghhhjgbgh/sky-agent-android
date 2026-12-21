@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.skyagent.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.skyagent.app"
