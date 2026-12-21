@@ -178,7 +178,7 @@ class LocalLlmEngine(context: Context) {
                     // v1.1.5: 네이티브 크래시 진단용 breadcrumb — 로드 성공 시 삭제한다.
                     writeBreadcrumb("모델 로드 시작 · ${file.name} · $bName · maxTokens=$mt")
                     try {
-                        created = create(modelPath, mt, backendObj)
+                        created = create(modelPath, mt, backendObj, vision)
                         usedBackend = bName
                         usedTokens = mt
                         if (mt < requestedMax) {
@@ -223,12 +223,13 @@ class LocalLlmEngine(context: Context) {
         }
     }
 
-    private fun create(modelPath: String, maxTokens: Int, backend: Backend): Engine {
+    private fun create(modelPath: String, maxTokens: Int, backend: Backend, vision: Boolean): Engine {
         val config = EngineConfig(
             modelPath = modelPath,
             backend = backend,
-            // v1.1.6: 비전 인코더는 CPU 로 고정한다(일부 기기 GPU 비전 경로 실패 방지, 텍스트 전용 모델에서는 무시됨).
-            visionBackend = Backend.CPU(),
+            // v1.1.6: 비전 모델일 때만 visionBackend 를 지정한다(CPU 고정 — GPU 비전 경로 실패 방지).
+            // 텍스트 전용 모델에 지정하면 대화 생성이 실패하므로 null 로 둔다.
+            visionBackend = if (vision) Backend.CPU() else null,
             maxNumTokens = maxTokens,
             cacheDir = appContext.cacheDir.path
         )

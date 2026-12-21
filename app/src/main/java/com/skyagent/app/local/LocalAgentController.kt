@@ -2169,14 +2169,14 @@ class LocalAgentController(
         return try {
             val svc = SkyForegroundService.instance ?: return null
             val jpeg = svc.latestScreenJpeg() ?: return null
-            downscaleJpeg(jpeg, LOCAL_VISION_SHORT_SIDE, LOCAL_VISION_JPEG_QUALITY)
+            downscaleScreenImage(jpeg, LOCAL_VISION_SHORT_SIDE)
         } catch (t: Throwable) {
             Log.w(TAG, "captureVisionJpeg failed", t)
             null
         }
     }
 
-    private fun downscaleJpeg(jpeg: ByteArray, maxShortSide: Int, quality: Int): ByteArray? {
+    private fun downscaleScreenImage(jpeg: ByteArray, maxShortSide: Int): ByteArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
         val sw = bounds.outWidth
@@ -2199,7 +2199,8 @@ class LocalAgentController(
         }
         return try {
             val bos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality, bos)
+            // v1.1.6: Gemma 4 비전 입력은 PNG 가 안정적이다(JPEG 는 기기에 따라 디코딩 실패 사례).
+            scaled.compress(Bitmap.CompressFormat.PNG, 100, bos)
             bos.toByteArray()
         } finally {
             try {
@@ -2254,9 +2255,8 @@ class LocalAgentController(
         /** v1.1.6: 네이티브 도구 호출 후 폴백(JSON/표현식)으로 이어 가는 최대 스텝. */
         private const val MAX_FALLBACK_STEPS = 3
 
-        /** v1.1.6: 비전 모델에 넘기는 화면 이미지(짧은 변 px, JPEG 품질). 토큰·시간을 아끼려 저해상도. */
+        /** v1.1.6: 비전 모델에 넘기는 화면 이미지(짧은 변 px). 한 장 ≈ 260 비전 토큰(토큰·시간을 아끼려 저해상도). */
         private const val LOCAL_VISION_SHORT_SIDE = 512
-        private const val LOCAL_VISION_JPEG_QUALITY = 60
 
         private const val WATCHDOG_FAILURE_CODE = -10
         private const val NO_SERVICE_FAILURE_CODE = -11
