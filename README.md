@@ -22,13 +22,14 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## Features
 
-- **Real-time voice** — talk naturally and interrupt anytime with Gemini Live, or use Android speech recognition with Korean TTS in local mode.
+- **Real-time voice** — talk naturally and interrupt anytime with Gemini Live. In local mode, voice input uses Android speech recognition and answers are shown as text only (subtitles + notification/status) — no TTS.
 - **Wake word** — open the ⚙ settings button at the top right, type the name you want to call Sky (for example `스카이`, `구름아` — several names separated by commas are allowed, and particles like 야/아/이/님 are matched automatically), and turn on *이름 부르면 바로 시작*. A lightweight background service listens quietly; say the name and Sky opens the screen-sharing consent dialog right away (if a phone blocks background launches, a high-priority notification opens it instead). Allow it and Sky starts immediately with screen capture + voice/local LLM — whatever you say right after the name is sent as your first command. If you cancel, it returns to waiting automatically.
 - **Persistent memory** — Sky remembers what you asked it to do (last 30 tasks) and the facts you tell it to keep (up to 40 long-term memories) in a local JSON file. Recent tasks and preferences are loaded into the conversation automatically on every new session, the AI can save or forget things itself (`remember_memory` / `forget_memory`), and you can manage everything from **⚙ → 저장된 기억 보기** (add, delete one by one, or clear all).
 - **Smooth tab transitions** — the **에이전트 | 로컬 모델** tabs slide and cross-fade smoothly when you switch.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
 - **On-device LLM (LiteRT-LM 0.21.0)** — runs Google Gemma models in `.litertlm` format on the official LiteRT-LM engine (`litertlm-android:0.21.0`), with a built-in model downloader, live loading status, header `min_runtime_version` checking before load (blocks a model that needs a newer runtime instead of crashing), CPU (default) / GPU backends with automatic CPU fallback, load breadcrumb + `getHistoricalProcessExitReasons()` native-crash diagnostics shown in **최근 오류**, and one-tap model deletion.
+- **Local mode that actually gets things done (v1.1.6)** — one persistent LiteRT-LM `Conversation` per session keeps the system prompt, tool declarations, earlier turns and the KV cache (4,096-token context, with automatic fallback to 2,048/1,024 and automatic compaction when context fills); thinking tokens are disabled and `<|channel>thought…<channel|>` markup, special tokens and code fences are stripped; Gemma 4 gets **native tool calling** (`@ToolSet`/`@Tool`/`@ToolParam` → `tool()` with automatic tool calling: `open_app`, `tap_text`, `tap`, `input_text`, `swipe`, `back`, `home`, `wait`, `highlight_screen`, `remember_memory`, `forget_memory`), runs up to 8 steps with the fresh `ui_elements` screen list returned after every action, and can see the screen — a 512 px PNG capture is attached to the first message of each request for multimodal models (text-only models stay text-only); models without native tool calling (Gemma 3 1B) use a compact JSON prompt with a tolerant parser (JSON in code fences, bare keys, single quotes, Gemma call syntax, call expressions, keywords). Answers appear as subtitles kept 4–8 s by length and as `답변 · …` in the status card/notification, and the next voice or chat input is accepted right away.
 - **Local voice that recovers** — local mode explicitly targets the best available `RecognitionService` (system default → Google TTS → Google app → Android System Intelligence → third-party → Samsung trampoline), rotates to the next candidate on `ERROR_CLIENT` / `ERROR_AUDIO` / `ERROR_LANGUAGE_*`, shows the connected service and last error code, retries after permission errors instead of stopping, synchronizes the voice-activity probe before listening, and re-creates the recognizer after each turn so every sentence is recognized.
 - **Slow-network resilience** — the app streams a JPEG frame only when the screen actually changed (at least one heartbeat frame every 5 s, and always right after a tool runs), detects WebSocket queue back-pressure or send failures and automatically drops to a savings profile (**540 px · JPEG quality 45 · 2.2 s interval**), then returns to the normal profile when the link recovers. The ⚙ settings dialog has a **느린 인터넷 절약 모드** toggle to stay in low-bandwidth mode; OkHttp uses generous timeouts (25 s connect, 20 s ping) and reconnects automatically with a short backoff and an on-screen notice.
 - **Overlays** — edge glow, cursor, subtitles, bottom AI badge and glowing highlights that never block your touch.
@@ -57,7 +58,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 │                                        └─ Overlays           │
 │  Voice + Tool calls ◄─────────────────┘        │            │
 │                                                ▼            │
-│   AudioPlayer / TTS   SkyAccessibilityService (tap, swipe,  │
+│   AudioPlayer         SkyAccessibilityService (tap, swipe,  │
 │   Overlays (edge glow, cursor, subtitles, highlights)       │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -120,13 +121,14 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 주요 기능
 
-- **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다. 음성 인식이 연결되지 않으면 채팅·알림 입력으로 바로 이어집니다.
+- **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있습니다. 로컬 모드에서는 Android 음성 인식으로 말하고 답은 **글(자막·알림·상태)로만** 보여 줍니다(TTS 없음). 음성 인식이 연결되지 않으면 채팅·알림 입력으로 바로 이어집니다.
 - **호출 이름(웨이크 워드)** — 상단 오른쪽 ⚙ 설정에서 호출 이름(기본 `스카이`, `구름아`처럼 쉼표로 여러 개, 야·아·이·님 조사 자동 매칭)을 정하고 *이름 부르면 바로 시작*을 켜면, 경량 백그라운드 서비스가 조용히 듣고 있다가 이름을 부를 때 화면 공유 동의 창을 바로 띄웁니다(백그라운드 실행이 막힌 기기에서는 고우선순위 알림으로 대신 띄움). 동의를 누르면 즉시 화면 공유 + 음성/로컬 LLM 풀 기능으로 시작되고, 이름 뒤에 이어 말한 내용은 첫 명령으로 전달됩니다. 취소하면 자동으로 다시 대기합니다.
 - **영구 메모리** — 시킨 일(최근 30건)과 사용자의 취향·중요 정보(장기 기억 최대 40건)를 폰 안 JSON 파일에 저장해, 앱을 껐다 켜도 새 세션에서 자동으로 기억합니다. AI가 대화 중 직접 저장·삭제(`remember_memory` / `forget_memory`)할 수 있고, ⚙ 설정 → **저장된 기억 보기**에서 직접 추가·개별 삭제·전체 비우기를 할 수 있어요.
 - **부드러운 탭 전환** — **에이전트 | 로컬 모델** 탭을 바꿀 때 선택 표시가 미끄러지고 본문이 슬라이드·페이드로 자연스럽게 전환됩니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.
 - **온디바이스 LLM (LiteRT-LM 0.21.0)** — 공식 LiteRT-LM 엔진(`litertlm-android:0.21.0`)으로 Google Gemma `.litertlm` 모델을 실행합니다. 내장 모델 다운로더, 로딩 진행 상태 표시, 로드 전 `.litertlm` 헤더의 `min_runtime_version` 검사(내장 0.21.0보다 높으면 크래시 전에 차단·안내), CPU(기본)/GPU 백엔드와 CPU 자동 폴백, 로드 breadcrumb + `getHistoricalProcessExitReasons()` 기반 네이티브 크래시 진단(**최근 오류** 카드 표시), 모델 삭제를 지원합니다.
+- **로컬 모드 대폭 개선 (v1.1.6)** — 세션 동안 하나의 LiteRT-LM `Conversation`을 유지해 시스템 프롬프트·도구 선언·이전 대화·KV 캐시를 살리고(컨텍스트 **4,096토큰**, 초기화 실패 시 2,048→1,024 자동 하향, 문맥이 차면 자동 압축), 추론(thinking) 토큰을 끄고 `<|channel>thought…<channel|>`·특수 토큰·코드 펜스를 자막에서 걷어 냅니다. Gemma 4는 **네이티브 도구 호출**(`@ToolSet`/`@Tool`/`@ToolParam` → `tool()` + automaticToolCalling: `open_app`, `tap_text`, `tap`, `input_text`, `swipe`, `back`, `home`, `wait`, `highlight_screen`, `remember_memory`, `forget_memory`)로 최대 8단계까지 이어 가고, 도구가 실행될 때마다 **최신 `ui_elements` 화면 목록**을 결과에 붙여 모델에 돌려줍니다. 멀티모달 모델(Gemma 4)에는 요청 첫 메시지에 **512px 화면 캡처(PNG)**를 함께 넘겨 실제 화면을 보고 판단하게 하며(텍스트 전용 모델은 이미지 없이 동작), 네이티브 도구 호출이 없는 모델(Gemma 3 1B)은 간결한 JSON 프롬프트와 관대한 파서(코드블록 JSON, 따옴표 없는 키, 작은따옴표, Gemma 호출 형식, 함수식, 키워드)로 동작합니다. 답변은 글자 수에 비례해 4~8초 유지되는 자막과 상태/알림의 `답변 · …` 글로만 보여 주고, 답이 뜨자마자 다음 음성·채팅 입력을 받습니다.
 - **로컬 음성 인식 자동 폴백** — 로컬 모드에서 사용 가능한 `RecognitionService`를 우선순위(시스템 기본 → Google TTS → Google 앱 → Android System Intelligence → 제3자 → 삼성 트램폴린)로 열거해 명시 지정하고, `ERROR_CLIENT`·`ERROR_AUDIO`·`ERROR_LANGUAGE_*`가 나오면 같은 후보를 반복하지 않고 다음 후보로 자동 전환합니다. `ERROR_INSUFFICIENT_PERMISSIONS(9)`는 재시도로 이어지고, 현재 인식 서비스명과 마지막 오류 코드를 화면에 표시하며, `VoiceActivityProbe`를 동기화 해제한 뒤 280ms 여유를 두고 듣고, 결과를 받은 뒤에는 인식기를 재생성해 매 문장을 인식합니다.
 - **느린 인터넷 대응** — 화면이 거의 바뀌지 않으면 프레임 전송을 건너뛰고(최소 5초마다 heartbeat, 도구 실행 직후에는 즉시 전송), WebSocket 전송 큐 적체나 전송 실패를 감지하면 자동으로 절약 모드(**540px · JPEG 품질 45 · 2.2초 간격**)로 낮추었다가 회선이 회복되면 원래 화질로 돌아갑니다. ⚙ 설정 창의 **느린 인터넷 절약 모드** 토글을 켜면 항상 저대역폭으로 보냅니다. OkHttp 타임아웃도 넉넉하게(연결 25초 · ping 20초) 조정하고, 일시 단절 시 짧은 백오프로 자동 재연결하며 자막으로 안내합니다.
 - **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지, 빛나는 하이라이트. 터치를 막지 않습니다.
@@ -155,7 +157,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 │                                        └─ 오버레이           │
 │  음성 + 도구 호출 ◄────────────────────┘        │            │
 │                                                ▼            │
-│   AudioPlayer / TTS   SkyAccessibilityService (탭·스와이프) │
+│   AudioPlayer         SkyAccessibilityService (탭·스와이프) │
 │   오버레이 (엣지 글로우, 커서, 자막, 하이라이트)            │
 └─────────────────────────────────────────────────────────────┘
 ```

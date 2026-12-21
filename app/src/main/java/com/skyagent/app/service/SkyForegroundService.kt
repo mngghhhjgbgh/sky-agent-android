@@ -753,7 +753,8 @@ class SkyForegroundService : Service() {
     /**
      * v1.1.0: API 키 없이 도는 로컬 모드 세션을 시작한다. (v1.1.1: 온디바이스 로컬 LLM 전용)
      *  - 로컬 LLM(온디바이스) : LiteRT-LM(litertlm-android 0.21.0)으로 .litertlm 모델을 로드해 폰 안에서 추론
-     * 음성 입력은 SpeechRecognizer(부분 인식 포함), 출력은 TextToSpeech, 화면 조작은 기존 접근성 도구 경로를 쓴다.
+     * 음성 입력은 SpeechRecognizer(부분 인식 포함), 출력은 TTS 없이 자막·알림·상태 글로만 보여 주며,
+     * 화면 조작은 기존 접근성 도구 경로를 쓴다. (v1.1.6)
      */
     private fun startLocalSession() {
         val settings = SecureSettings(this)

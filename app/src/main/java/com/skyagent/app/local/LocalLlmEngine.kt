@@ -667,7 +667,7 @@ class LocalLlmEngine(context: Context) {
         const val DEFAULT_TURN_TIMEOUT_MS = 180_000L
 
         /** v1.1.6: 취소된 대화의 JNI 콜백 정리를 기다리는 최대 시간. */
-        private const val CALLBACK_GATE_TIMEOUT_MS = 2_000L
+        private const val CALLBACK_GATE_TIMEOUT_MS = 5_000L
 
         /** v1.1.6: 취소·오류로 내려 둔 대화를 닫기까지의 유예 시간(네이티브 콜백이 완전히 빠져나갈 때까지). */
         private const val RETIRED_CLOSE_DELAY_MS = 20_000L
