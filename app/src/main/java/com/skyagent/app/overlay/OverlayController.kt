@@ -228,6 +228,26 @@ class OverlayController(
         }
     }
 
+    /** v1.1.10: 자막창을 배지/입력창 바로 위(10dp)로 실시간 따라 올리기 위한 짧은 추적 루프 상태 */
+    private var subtitleFollowUntil: Long = 0L
+    private var subtitleFollowPosted: Boolean = false
+    private var cachedScreenW: Int = 0
+    private var cachedScreenH: Int = 0
+    private val subtitleFollowRunnable = Runnable {
+        subtitleFollowPosted = false
+        try {
+            syncSubtitlePositionLocked()
+        } catch (t: Throwable) {
+            Log.w(TAG, "subtitle follow failed", t)
+        }
+        if (sessionShown && SystemClock.uptimeMillis() < subtitleFollowUntil &&
+            subtitleRoot != null && badgeRoot != null
+        ) {
+            subtitleFollowPosted = true
+            mainHandler.postDelayed(subtitleFollowRunnable, SUBTITLE_FOLLOW_STEP_MS)
+        }
+    }
+
     /** v1.1.7: AI 제스처 실행 중 true — 배지·채팅 입력창에 FLAG_NOT_TOUCHABLE 을 걸어 뒤쪽 앱으로 터치를 통과시킨다. */
     @Volatile
     private var aiGesturePassThrough: Boolean = false
@@ -254,6 +274,9 @@ class OverlayController(
     private val configCallbacks = object : ComponentCallbacks {
         override fun onConfigurationChanged(newConfig: Configuration) {
             postSafe {
+                // v1.1.10: 회전 등 화면 크기 변경 시 캐시된 디스플레이 크기 무효화
+                cachedScreenW = 0
+                cachedScreenH = 0
                 if (!sessionShown) return@postSafe
                 updateStripLayoutLocked()
             }
@@ -335,6 +358,9 @@ class OverlayController(
         postSafe {
             if (sessionShown) return@postSafe
             resolveHostLocked()
+            // v1.1.10: 새 세션 시작 시 화면 크기 캐시 초기화
+            cachedScreenW = 0
+            cachedScreenH = 0
             val trusted = hostType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
             if (!trusted && !canDraw()) {
                 Log.w(TAG, "Overlay permission not granted")
@@ -432,6 +458,11 @@ class OverlayController(
             } catch (_: Throwable) {
             }
         }
+
+        // v1.1.10: 자막 위치 연동(팔로우) 콜백 정리
+        mainHandler.removeCallbacks(subtitleFollowRunnable)
+        subtitleFollowPosted = false
+        subtitleFollowUntil = 0L
 
         val sub = subtitleRoot
         subtitleRoot = null
@@ -612,10 +643,21 @@ class OverlayController(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 "SkyAgentSubtitle"
             ).apply {
-                // 화면 하단(내비게이션 바 위) 안전 구역. 하단 AI 배지(bottomMargin 28dp)와 겹치지 않게 80dp 위.
+                // v1.1.10: 배지가 배치되기 전 초기값. 이후 syncSubtitlePositionLocked() 가
+                // 하단 배지/입력창의 실제 화면 상단 바로 위(10dp)로 subtitleLp.y 를 실시간 동기한다.
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
                 y = dp(SUBTITLE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
+            }
+
+            // v1.1.10: 자막 높이가 바뀌면(줄 수 변화) 상단 상태바 클램프를 다시 계산해 재배치한다.
+            container.addOnLayoutChangeListener { _, l, top, r, b, ol, ot, or_, ob ->
+                if ((r - l) != (or_ - ol) || (b - top) != (ob - ot)) {
+                    try {
+                        syncSubtitlePositionLocked()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
 
             hostWm.addView(container, lp)
@@ -699,6 +741,9 @@ class OverlayController(
                 }
             }
 
+            // v1.1.10: 자막이 새로 뜰 때도 하단 배지/입력창 바로 위(10dp)에 맞춘다.
+            syncSubtitlePositionLocked()
+
             showSubtitleLocked()
             lastSpeechActivityAt = SystemClock.uptimeMillis()
             scheduleHideCheck(SUBTITLE_LINGER_MS)
@@ -719,6 +764,8 @@ class OverlayController(
 
     private fun showSubtitleLocked() {
         val v = subtitleRoot ?: return
+        // v1.1.10: 자막이 나타나는 순간에도 배지/입력창 상단 바로 위로 맞춘 뒤 페이드 인한다.
+        syncSubtitlePositionLocked()
         val wasVisible = subtitleVisible
         v.animate().cancel()
         subtitleVisible = true
@@ -1124,6 +1171,8 @@ class OverlayController(
             root.requestApplyInsets()
         } catch (_: Throwable) {
         }
+        // v1.1.10: 펼침 애니메이션과 뒤이은 키보드 상승 동안 자막이 배지 상단을 따라간다.
+        scheduleSubtitleFollowLocked()
         scheduleBadgePlacementCheckLocked(BADGE_CHECK_DELAY_MS)
         animateBadgeExpansion(expand = true)
     }
@@ -1162,6 +1211,8 @@ class OverlayController(
             hostWm.updateViewLayout(root, lp)
         } catch (_: Throwable) {
         }
+        // v1.1.10: 접히는 동안에도 자막이 배지 상단을 따라 내려온다.
+        scheduleSubtitleFollowLocked()
         animateBadgeExpansion(expand = false)
     }
 
@@ -1280,6 +1331,9 @@ class OverlayController(
         bar.scaleX = 1f
         bar.scaleY = barScale
         bar.visibility = if (barT <= 0.001f) View.INVISIBLE else View.VISIBLE
+
+        // v1.1.10: 배지/입력창이 펼쳐지거나 접히는 매 프레임, 자막도 그 상단 바로 위(10dp)로 함께 움직인다.
+        syncSubtitlePositionLocked()
     }
 
     // ---------------------------------------------------------------- v1.1.9 키보드(IME) 위로 입력창 올리기
@@ -1358,6 +1412,9 @@ class OverlayController(
 
     /** 인셋·전역 레이아웃이 바뀔 때마다 호출. 펼친 상태에서만 키보드 위 자리를 다시 계산한다. */
     private fun onBadgeInsetsOrLayoutChangedLocked(root: View) {
+        // v1.1.10: 접힘/펼침과 무관하게 배지 레이아웃이 바뀌면 자막을 배지 바로 위로 다시 맞춘다.
+        syncSubtitlePositionLocked()
+        scheduleSubtitleFollowLocked()
         if (!chatExpanded) return
         val lp = badgeParams ?: return
         if (badgeAnimator != null) return
@@ -1392,14 +1449,21 @@ class OverlayController(
      *  - fit 이 모자란 기기는 부족분(delta)만큼만 lp.y 를 보정한다(과하게 올라가 있으면 내린다).
      */
     private fun verifyBadgePlacementLocked() {
-        if (!chatExpanded) return
+        if (!chatExpanded) {
+            syncSubtitlePositionLocked()
+            return
+        }
         val root = badgeRoot ?: return
         val lp = badgeParams ?: return
         if (badgeAnimator != null) {
+            syncSubtitlePositionLocked()
             scheduleBadgePlacementCheckLocked(BADGE_CHECK_DELAY_MS)
             return
         }
-        if (badgeCheckCount >= BADGE_CHECK_MAX_ATTEMPTS) return
+        if (badgeCheckCount >= BADGE_CHECK_MAX_ATTEMPTS) {
+            syncSubtitlePositionLocked()
+            return
+        }
         badgeCheckCount++
         val (_, screenH) = ScreenMetrics.displaySize(appContext)
         val thresh = systemBarBottomInsetPx() + dp(IME_FALLBACK_THRESHOLD_DP)
@@ -1416,6 +1480,8 @@ class OverlayController(
             } catch (_: Throwable) {
             }
             scheduleBadgePlacementCheckLocked(BADGE_CHECK_DELAY_MS)
+            // v1.1.10: 배지가 키보드 위로 옮겨진 뒤 자막도 같은 프레임 변화를 따라가게 한다.
+            scheduleSubtitleFollowLocked()
             return
         }
         val loc = IntArray(2)
@@ -1428,7 +1494,11 @@ class OverlayController(
         val actualBottom = loc[1] + viewH
         val desiredBottom = visibleBottom - gap
         val delta = actualBottom - desiredBottom
-        if (abs(delta) <= dp(2)) return
+        if (abs(delta) <= dp(2)) {
+            // v1.1.10: 배지 위치가 안정적이어도 자막은 배지 상단 기준으로 다시 맞춘다.
+            syncSubtitlePositionLocked()
+            return
+        }
         val newY = (lp.y + delta).coerceAtLeast(gap)
         if (newY != lp.y) {
             lp.y = newY
@@ -1438,6 +1508,103 @@ class OverlayController(
             } catch (_: Throwable) {
             }
             scheduleBadgePlacementCheckLocked(BADGE_CHECK_DELAY_MS)
+            scheduleSubtitleFollowLocked()
+        }
+    }
+
+    // ---------------------------------------------------------------- v1.1.10 자막창 동반 상승 (배지/입력창 바로 위 10dp)
+
+    /**
+     * v1.1.10: 자막창(SkyAgentSubtitle)을 하단 배지/입력창(badgeRoot)의 실제 화면 상단 바로 위
+     * **10dp** 에 항상 오도록 실시간 동기한다.
+     *
+     *  - 자막 창은 baseLp() 그대로 FLAG_LAYOUT_NO_LIMITS + fit 인셋 0 이라 `Gravity.BOTTOM` 의
+     *    `subtitleLp.y` 가 **디스플레이 전체 하단(화면 맨 아래)** 기준이다.
+     *  - 배지 창은 접힌 동안 같은 전체 화면 기준이지만, 펼쳐진 동안에는 fit 인셋(내비게이션 바·IME)이
+     *    적용돼 WindowManager 가 프레임을 키보드 위로 올리고(필요 시 verifyBadgePlacementLocked 가
+     *    lp.y 를 보정), 펼침 애니메이션 동안에는 창 높이도 매 프레임 바뀐다.
+     *  - 그래서 두 창이 어떤 경로로 움직이든(펼침 애니메이션·키보드 상승·수동 보정) 차이가 나지 않도록
+     *    `badgeRoot.getLocationOnScreen()` 으로 배지 창의 **실제 화면 상단 위치**를 읽어
+     *    `subtitleLp.y = (화면 높이 - badgeTopOnScreen) + 10dp` 로 맞춘다.
+     *    (배지 창의 마지막 레이아웃 하단 + 현재 적용 중인 높이로 상단을 예측해, 높이 애니메이션
+     *     프레임에서도 한 프레임 늦지 않게 따라간다.)
+     *  - 자막이 상태바 위로 넘치지 않도록 `maxY` 클램프도 건다.
+     */
+    /**
+     * v1.1.10: 전체 디스플레이 크기(px). 자막 추적이 매 프레임 불러도 부담이 없도록 캐시하고
+     * 화면 회전 등 구성 변경 시 무효화한다.
+     */
+    private fun screenSizeCachedLocked(): Pair<Int, Int> {
+        if (cachedScreenW > 0 && cachedScreenH > 0) return cachedScreenW to cachedScreenH
+        val (w, h) = ScreenMetrics.displaySize(appContext)
+        if (w > 0 && h > 0) {
+            cachedScreenW = w
+            cachedScreenH = h
+        }
+        return w to h
+    }
+
+    private fun syncSubtitlePositionLocked() {
+        val sub = subtitleRoot ?: return
+        val subLp = subtitleParams ?: return
+        val badge = badgeRoot ?: return
+        val badgeLp = badgeParams ?: return
+        val (_, screenH) = screenSizeCachedLocked()
+        if (screenH <= 0) return
+        val gap = dp(SUBTITLE_BADGE_GAP_DP)
+        val badgeTop = badgeTopOnScreenLocked(badge, badgeLp, screenH)
+        if (badgeTop <= 0) return
+        val desiredY = screenH - badgeTop + gap
+        val statusTop = systemBarTopInsetPx()
+        val subH = when {
+            sub.height > 0 -> sub.height
+            sub.measuredHeight > 0 -> sub.measuredHeight
+            else -> 0
+        }.coerceAtLeast(0)
+        // 자막 상단(화면 y = screenH - subtitleLp.y - subH)이 상태바 아래에 머물도록 y 상한을 건다.
+        val maxY = (screenH - statusTop - dp(SUBTITLE_TOP_MARGIN_DP) - subH).coerceAtLeast(0)
+        val y = desiredY.coerceIn(0, maxY)
+        if (subLp.y != y) {
+            subLp.y = y
+            try {
+                hostWm.updateViewLayout(sub, subLp)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * v1.1.10: 배지 창의 실제 화면 상단 좌표(px).
+     *  - 1순위: `getLocationOnScreen()` 의 배치된 위치. 창 하단(고정) + 현재 적용 중인 높이(lp.height 가
+     *    애니메이션으로 바뀐 직후면 그 값)를 빼서 다음 레이아웃의 상단을 한 프레임 앞서 계산한다.
+     *  - 폴백: 아직 배치 전이거나 위치를 못 읽으면 창 프레임 기준(접힘=전체 화면, 펼침=가리지 않은 하단)으로 계산.
+     */
+    private fun badgeTopOnScreenLocked(badge: View, badgeLp: WindowManager.LayoutParams, screenH: Int): Int {
+        val badgeH = if (badgeLp.height > 0) badgeLp.height else badge.height
+        if (badgeH <= 0) return 0
+        if (badge.height > 0) {
+            try {
+                val loc = IntArray(2)
+                badge.getLocationOnScreen(loc)
+                if (loc[1] > 0 && loc[1] < screenH) {
+                    val bottomOnScreen = loc[1] + badge.height
+                    val predictedTop = bottomOnScreen - badgeH
+                    return if (predictedTop > 0) predictedTop else loc[1]
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        val frameBottom = if (chatExpanded) badgeVisibleBottomPxLocked(badge) else screenH
+        return frameBottom - badgeLp.y - badgeH
+    }
+
+    /** v1.1.10: 키보드·배지 애니메이션이 움직이는 동안 짧게 ~16ms 간격으로 자막 위치를 따라 붙인다. */
+    private fun scheduleSubtitleFollowLocked(windowMs: Long = SUBTITLE_FOLLOW_WINDOW_MS) {
+        val until = SystemClock.uptimeMillis() + windowMs
+        if (until > subtitleFollowUntil) subtitleFollowUntil = until
+        if (!subtitleFollowPosted) {
+            subtitleFollowPosted = true
+            mainHandler.postDelayed(subtitleFollowRunnable, SUBTITLE_FOLLOW_STEP_MS)
         }
     }
 
@@ -2551,8 +2718,16 @@ class OverlayController(
          */
         private const val OVERLAY_WINDOW_ALPHA = 0.75f
 
-        /** 자막 버블 bottomMargin(dp) — 하단 AI 배지(28dp, 높이 약 27dp)와 겹치지 않게 그 위에 배치. */
+        /** 자막 버블 bottomMargin(dp) — v1.1.10 이후로는 배지 배치 전 초기 좌표로만 쓰는 폴백. */
         private const val SUBTITLE_BOTTOM_MARGIN_DP = 80
+
+        /** v1.1.10: 자막창과 하단 배지/입력창 사이 간격(dp), 상태바와 자막 상단 사이 최소 여백(dp). */
+        private const val SUBTITLE_BADGE_GAP_DP = 10
+        private const val SUBTITLE_TOP_MARGIN_DP = 8
+
+        /** v1.1.10: 배지·키보드가 움직이는 동안 자막 위치를 따라 붙이는 시간(ms)과 간격(ms). */
+        private const val SUBTITLE_FOLLOW_WINDOW_MS = 900L
+        private const val SUBTITLE_FOLLOW_STEP_MS = 16L
 
         /** 하단 AI 배지 bottomMargin(dp) — 내비게이션 바 위. */
         private const val BADGE_BOTTOM_MARGIN_DP = 28
