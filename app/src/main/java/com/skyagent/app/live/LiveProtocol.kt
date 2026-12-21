@@ -45,7 +45,10 @@ object LiveProtocol {
         /** v1.2.0: contextWindowCompression(slidingWindow) 포함 여부 — setup 거부 시 서비스가 끄고 재연결한다. */
         includeContextWindowCompression: Boolean = true,
         /** v1.2.0: 이전 세션 재개 핸들 — 비어 있으면 빈 sessionResumption {} 로 재개를 활성화한다. */
-        resumptionHandle: String = ""
+        resumptionHandle: String = "",
+        /** v1.2.3: 음성 인식 튜닝(언어 힌트 languageCodes + 고유 명사 customVocabulary) 포함 여부.
+         *  setup 이 거부하면 서비스가 이 필드를 끄고 한 번 더 연결한다. */
+        includeRecognitionTuning: Boolean = true
     ): JSONObject {
         val setup = JSONObject()
 
@@ -68,7 +71,28 @@ object LiveProtocol {
         setup.put("generationConfig", generationConfig)
 
         // 음성 자막(디버그/표시용)
-        setup.put("inputAudioTranscription", JSONObject())
+        // v1.2.3: 입력 자막(음성 인식) 정확도 향상 — 공식 Live API AudioTranscriptionConfig 필드만 넣는다.
+        //  - languageCodes: 앱 표시 언어에 맞춘 BCP-47 힌트. 자동 감지 대신 한국어("ko-KR") / 영어("en-US")로
+        //    명시적으로 편향해 짧은 한국어 발화·영어 섞인 문장의 오인식을 줄인다.
+        //  - customVocabulary: 앱 이름·명령어 같은 고유 명사를 편향한다. 공식 문서상 gemini-live-1 과
+        //    gemini-4-live 가 지원하므로 그 모델에만 보낸다(다른 모델은 거부할 수 있음).
+        //  - mode 는 생략(기본 VERBATIM). SMART 는 세션 누적 전문을 다시 보내 우리 append 자막과 충돌한다.
+        val inputTranscription = JSONObject()
+        if (includeRecognitionTuning) {
+            inputTranscription.put(
+                "languageCodes",
+                JSONArray().put(if (english) "en-US" else "ko-KR")
+            )
+            if (supportsCustomVocabulary(modelId)) {
+                inputTranscription.put(
+                    "customVocabulary",
+                    JSONArray().apply {
+                        (if (english) ENGLISH_SPEECH_VOCABULARY else KOREAN_SPEECH_VOCABULARY).forEach { put(it) }
+                    }
+                )
+            }
+        }
+        setup.put("inputAudioTranscription", inputTranscription)
         setup.put("outputAudioTranscription", JSONObject())
 
         val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight, english)
@@ -93,9 +117,14 @@ object LiveProtocol {
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
         vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-        vad.put("prefixPaddingMs", 300)
-        // v1.1.2 속도: 발화 종료 판정을 500ms → 400ms 로 줄여 명령 후 응답 시작이 빨라지게 한다.
-        vad.put("silenceDurationMs", 400)
+        // v1.2.3: 공식 문서의 보조 설명대로 prefixPaddingMs 는 VAD 가 발화를 감지하기 전까지의
+        // "되짚어 포함" 구간이다. 300ms → 500ms 로 늘려 늦게 시작하는 첫 음절(된소리·ㅅ/ㅎ 계열)이
+        // 잘리지 않게 한다.
+        vad.put("prefixPaddingMs", 500)
+        // v1.2.3: 공식 권장 silenceDurationMs 는 500~800ms(서버 기본 약 800ms). 400ms 는 한국어의
+        // 자연스러운 호흡·어절 경계에서 발화를 끊어 문장이 조각나 인식률과 문맥 이해가 떨어졌다.
+        // 650ms 로 늘려 한 문장을 통째로 받는다 (응답 지연은 +250ms 수준).
+        vad.put("silenceDurationMs", 650)
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
@@ -143,6 +172,38 @@ object LiveProtocol {
             else -> null
         }
     }
+
+    /**
+     * v1.2.3: inputAudioTranscription.customVocabulary 는 공식 문서상 gemini-live-1 · gemini-4-live 가
+     * 지원한다("input audio transcription with speech biasing on gemini-live-1 and gemini-4-live").
+     * 그 밖의 모델·프리뷰는 이 필드를 거부할 수 있으므로 보내지 않는다.
+     */
+    private fun supportsCustomVocabulary(modelId: String): Boolean {
+        val id = modelId.trim().lowercase().removePrefix("models/")
+        return id.startsWith("gemini-live-1") || id.startsWith("gemini-4-live")
+    }
+
+    /**
+     * v1.2.3: 한국어 음성 인식 편향용 어휘 — 사용자가 자주 말하는 앱 이름·조작어만 넣는다.
+     * (개인정보 없음. 공식 권장 최대 100개 이하, 일반적인 앱 이름 수준)
+     */
+    private val KOREAN_SPEECH_VOCABULARY: List<String> = listOf(
+        "스카이", "스카이 에이전트", "제미나이", "카카오톡", "카톡", "유튜브", "유튜브 뮤직",
+        "네이버", "네이버 지도", "네이버 페이", "쿠팡", "당근", "당근마켓", "인스타그램", "인스타",
+        "디스코드", "크롬", "지메일", "캘린더", "설정", "갤러리", "카메라", "계산기", "시계",
+        "메시지", "전화", "연락처", "플레이스토어", "지마켓", "번개장터", "듀오링고", "티켓링크",
+        "CGV", "메가박스", "롯데시네마", "배달의민족", "배민", "스와이프", "스크롤", "탭", "입력",
+        "검색", "뒤로 가기", "홈", "하이라이트", "캡처", "자막", "음소거", "열어 줘", "검색해 줘",
+        "보여 줘", "그려 줘"
+    )
+
+    /** v1.2.3: 영어 모드 음성 인식 편향용 어휘 (일반 앱 이름 수준, 개인정보 없음). */
+    private val ENGLISH_SPEECH_VOCABULARY: List<String> = listOf(
+        "Sky Agent", "Gemini", "KakaoTalk", "YouTube", "YouTube Music", "Naver", "Naver Map",
+        "Coupang", "Instagram", "Discord", "Chrome", "Gmail", "Calendar", "Settings", "Gallery",
+        "Camera", "Calculator", "Clock", "Messages", "Phone", "Contacts", "Play Store",
+        "Duolingo", "highlight", "capture", "swipe", "scroll", "subtitle", "mute"
+    )
 
     /**
      * v1.1.11: 앱 표시 언어 설정에 맞는 시스템 프롬프트를 만든다.
@@ -194,6 +255,7 @@ object LiveProtocol {
 
         [도구]
         - open_app(app_name, package_name): 앱 열기. app_name은 "카카오톡", "설정", "유튜브" 같은 앱 이름.
+          · 비슷한 이름의 앱이 여러 개거나 정확 일치가 아니면 앱은 열리지 않고 ambiguous=true와 candidates[app, package] 목록이 돌아온다. 이때는 화면 맥락·사용자 말에 맞는 후보를 골라 open_app(package_name=...)로 바로 열고, 확실하지 않으면 후보 이름을 짧게 물어본다. 이름이 비슷한 다른 앱을 임의로 대신 열지 마라.
         - tap(x, y): 0~1000 정규화 좌표를 탭.
         - tap_text(text, index): 화면에 보이는 글자(text) 또는 내용 설명(contentDescription)이 일치/포함된 버튼·항목을 찾아 탭. 실패하면 자동으로 중심 좌표 탭으로 폴백한다.
         - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다. 화면 스크롤이나 두 점 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선 그리기에는 쓰지 말고 draw_path/draw_shape를 써라.
@@ -310,6 +372,7 @@ object LiveProtocol {
 
         [Tools]
         - open_app(app_name, package_name): Open an app. app_name is the app name shown on screen (any language, e.g. "Settings", "YouTube", "KakaoTalk").
+          · If several apps have similar names or nothing matches exactly, nothing is opened and the result returns ambiguous=true with candidates[app, package]. Then pick the candidate that matches the user's words and the current screen and call open_app(package_name=...) right away; if unsure, ask the user which one they meant. Never open a differently named app instead.
         - tap(x, y): Tap at 0–1000 normalized coordinates.
         - tap_text(text, index): Find and tap a button/item whose visible text or content description matches or contains text. Falls back to tapping the center coordinates automatically on failure.
         - swipe(x1, y1, x2, y2, duration_ms): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down. Use this for scrolling or a straight drag only — for drawing diagonals, curves or outlines use draw_path / draw_shape instead.
@@ -452,7 +515,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "open_app",
-                description = "Open an installed Android app. Pass the app name shown on screen as app_name (any language), or the package name as package_name. Either one is enough.",
+                description = "Open an installed Android app. Pass the app name shown on screen as app_name (any language), or the package name as package_name. Either one is enough. Only an exact match opens immediately; when several similar names exist, nothing opens and ambiguous=true with candidates[app, package] is returned.",
                 properties = JSONObject()
                     .put("app_name", str("App name, e.g. KakaoTalk, Settings, YouTube, Chrome"))
                     .put("package_name", str("Android package name, e.g. com.kakao.talk, com.android.settings")),
@@ -634,7 +697,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "open_app",
-                description = "설치된 안드로이드 앱을 열어요. app_name에는 화면에 보이는 앱 이름(한국어 가능), package_name에는 패키지명을 넘기세요. 둘 중 하나만 있으면 됩니다.",
+                description = "설치된 안드로이드 앱을 열어요. app_name에는 화면에 보이는 앱 이름(한국어 가능), package_name에는 패키지명을 넘기세요. 둘 중 하나만 있으면 됩니다. 정확히 일치하는 앱만 바로 열리고, 이름이 비슷한 후보가 여러 개면 ambiguous=true와 candidates[app, package]를 돌려줍니다.",
                 properties = JSONObject()
                     .put("app_name", str("앱 이름. 예: 카카오톡, 설정, 유튜브, 크롬"))
                     .put("package_name", str("안드로이드 패키지명. 예: com.kakao.talk, com.android.settings")),

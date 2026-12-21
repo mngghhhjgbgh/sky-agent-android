@@ -13,8 +13,15 @@ import android.os.Process
  *  - 런처 인텐트(ACTION_MAIN + CATEGORY_LAUNCHER) · LauncherApps · getInstalledApplications 를 모두 합쳐
  *    설치된 앱 목록을 만든다.
  *  - 라벨·패키지명의 공백·대소문자·문장부호 차이, 한국어/영어 대표 별칭(카카오톡/KakaoTalk,
- *    유튜브/YouTube, 인스타그램/Instagram, 네이버/Naver, 디스코드/Discord, 크롬/Chrome 등)을 고려한다.
- *  - 정확히 못 찾아도 비슷한 앱 후보를 돌려줘 모델이 바로 열 수 있게 한다.
+ *    유튜브/YouTube, 인스타그램/Instagram, 디스코드/Discord, 크롬/Chrome 등)을 고려한다.
+ *
+ * v1.2.3: 비슷한 이름의 다른 앱을 잘못 여는 문제 수정 — 자동 실행은 "확실한 일치"만.
+ *  - 즉시 실행: 정규화 라벨 정확 일치 / 패키지명 정확 일치 / 대표 별칭 정확 일치(같은 별칭 묶음의
+ *    정확한 이름끼리만 — 부분 포함·문자열 포함은 별칭으로 치지 않는다).
+ *  - 엄격한 오타 허용: 정규화 길이 5자 이상이고 편집거리 1 이하인 앱이 전체에서 딱 하나일 때만.
+ *  - 그 밖의 부분 일치(prefix/contains/토큰/패키지 조각)는 자동 실행하지 않고 [MatchResult.best]=null,
+ *    [MatchResult.ambiguous]=true, [MatchResult.candidates] 목록으로 모델에 돌려줘 화면 맥락에 맞는
+ *    앱을 다시 고르게 한다. (예: "네이버" → "네이버 지도"/"네이버 페이"를 임의로 열지 않는다)
  */
 object AppLaunchMatcher {
 
@@ -24,13 +31,46 @@ object AppLaunchMatcher {
         val activityName: String? = null
     )
 
+    enum class MatchKind {
+        /** 정규화 라벨이 정확히 같다. */
+        EXACT_LABEL,
+        /** 패키지명이 정확히 같다. */
+        EXACT_PACKAGE,
+        /** 대표 별칭 묶음이 정확히 같다 (예: 카톡 ↔ 카카오톡, 네이버 ↔ NAVER). */
+        EXACT_ALIAS,
+        /** 길이 5자 이상·편집거리 1 이하 오타가 전체에서 유일하게 일치. */
+        UNIQUE_FUZZY,
+        /** 후보가 여러 개로 비슷하거나 확실하지 않아 자동 실행하지 않음. */
+        AMBIGUOUS,
+        /** 정확 일치는 아니고 비슷한 후보만 있음. */
+        PARTIAL,
+        NONE
+    }
+
     data class MatchResult(
+        /** 자동으로 열어도 확실한 앱. 확실하지 않으면 null. */
         val best: AppEntry?,
         val score: Int,
-        val candidates: List<AppEntry>
+        /** 관련도 순 후보 목록 (최대 8개). */
+        val candidates: List<AppEntry>,
+        /** 자동 실행하지 않은 이유가 "후보가 여러 개/불확실"인지. */
+        val ambiguous: Boolean = false,
+        val kind: MatchKind = MatchKind.NONE
     )
 
-    private const val MIN_MATCH_SCORE = 50
+    private const val SCORE_EXACT = 100
+    private const val SCORE_EXACT_ALIAS = 92
+    private const val SCORE_STRICT_FUZZY = 70
+    private const val SCORE_PARTIAL_PREFIX = 60
+    private const val SCORE_PARTIAL_SEGMENT = 56
+    private const val SCORE_PARTIAL_CONTAINS = 55
+    private const val SCORE_PARTIAL_TOKENS = 54
+    private const val SCORE_PARTIAL_PACKAGE = 50
+    private const val SCORE_PARTIAL_SEGMENT_PART = 45
+    private const val SCORE_PARTIAL_FUZZY = 42
+
+    /** 엄격한 오타 자동 실행에 필요한 최소 정규화 길이. */
+    private const val STRICT_FUZZY_MIN_LEN = 5
 
     /** 한국어/영어 대표 앱 별칭 — 같은 묶음의 이름은 서로 같은 앱으로 본다. (정규화된 소문자·공백 없음) */
     private val ALIAS_GROUPS: List<List<String>> = listOf(
@@ -112,6 +152,14 @@ object AppLaunchMatcher {
         listOf("예스24", "yes24"),
         listOf("알라딘", "aladin"),
         listOf("교보문고", "kyobobook")
+    )
+
+    private data class ScoredApp(
+        val app: AppEntry,
+        val score: Int,
+        val exact: Boolean,
+        val strictFuzzy: Boolean,
+        val kind: MatchKind
     )
 
     /** 소문자로 만들고 공백·문장부호를 제거해 비교하기 쉬운 형태로 만든다. */
@@ -204,26 +252,78 @@ object AppLaunchMatcher {
         return byPkg.values.toList()
     }
 
-    /** query 와 가장 잘 맞는 앱과 후보 목록을 돌려준다. */
+    /** 패키지명이 정확히 같은 앱 한 건을 돌려준다. (대소문자·문장부호 정규화까지 허용) */
+    fun findExactByPackage(packageName: String, apps: List<AppEntry>): AppEntry? {
+        val raw = packageName.trim()
+        if (raw.isEmpty()) return null
+        val norm = normalize(raw)
+        return apps.firstOrNull { it.packageName.equals(raw, ignoreCase = true) }
+            ?: apps.firstOrNull { norm.isNotEmpty() && normalize(it.packageName) == norm }
+    }
+
+    /** 패키지명 조각으로 후보 목록만 찾는다. (자동 실행에는 쓰지 않는다) */
+    fun findByPackageFragment(packageName: String, apps: List<AppEntry>): List<AppEntry> {
+        val raw = packageName.trim().lowercase()
+        val norm = normalize(packageName)
+        if (raw.isEmpty() || raw.length < 3) return emptyList()
+        return apps.filter {
+            val p = it.packageName.lowercase()
+            p.contains(raw) || (norm.length >= 3 && normalize(it.packageName).contains(norm))
+        }
+    }
+
+    /**
+     * query 와 가장 잘 맞는 앱과 후보 목록을 돌려준다.
+     * v1.2.3: best 는 "확실한 일치"(라벨/패키지/대표 별칭 정확 일치, 또는 길이 5자 이상 편집거리 1 이하가 유일)일
+     * 때만 채워진다. 애매하면 best=null, ambiguous=true, candidates 목록으로 알려 준다.
+     */
     fun findBest(query: String, apps: List<AppEntry>): MatchResult {
         val rawLower = query.trim().lowercase()
         val qNorm = normalize(query)
-        if (qNorm.isEmpty()) return MatchResult(null, 0, emptyList())
-        val qTokens = rawLower.split(Regex("\\s+")).map { normalize(it) }.filter { it.isNotEmpty() }
-        val qAliasIds = aliasIdsForQuery(qNorm)
-
-        val scored = ArrayList<Pair<AppEntry, Int>>()
-        for (app in apps) {
-            val score = scoreApp(rawLower, qNorm, qTokens, qAliasIds, app)
-            if (score > 0) scored.add(app to score)
+        if (qNorm.isEmpty() || apps.isEmpty()) {
+            return MatchResult(null, 0, emptyList(), false, MatchKind.NONE)
         }
-        val top = scored.sortedWith(
-            compareByDescending<Pair<AppEntry, Int>> { it.second }
-                .thenBy { kotlin.math.abs(normalize(it.first.label).length - qNorm.length) }
-                .thenBy { it.first.label.lowercase() }
-        ).take(8)
-        val best = top.firstOrNull()?.takeIf { it.second >= MIN_MATCH_SCORE }?.first
-        return MatchResult(best, top.firstOrNull()?.second ?: 0, top.map { it.first })
+        val qTokens = rawLower.split(Regex("\\s+")).map { normalize(it) }.filter { it.isNotEmpty() }
+        val qAliasIds = exactAliasGroupIds(qNorm)
+
+        val scored = ArrayList<ScoredApp>(apps.size)
+        for (app in apps) {
+            val s = scoreApp(rawLower, qNorm, qTokens, qAliasIds, app)
+            if (s.score > 0) scored.add(s)
+        }
+        if (scored.isEmpty()) {
+            return MatchResult(null, 0, emptyList(), false, MatchKind.NONE)
+        }
+
+        val sorted = scored.sortedWith(
+            compareByDescending<ScoredApp> { it.score }
+                .thenBy { kotlin.math.abs(normalize(it.app.label).length - qNorm.length) }
+                .thenBy { it.app.label.lowercase() }
+        )
+        val orderedApps = sorted.map { it.app }.take(8)
+
+        // 1) 정확 일치(라벨·패키지·대표 별칭)만 즉시 실행 후보. 동점이면 하나를 고르지 않는다.
+        val exactHits = sorted.filter { it.exact }
+        if (exactHits.isNotEmpty()) {
+            val topExactScore = exactHits.maxOf { it.score }
+            val winners = exactHits.filter { it.score == topExactScore }
+            if (winners.size == 1) {
+                return MatchResult(winners[0].app, topExactScore, orderedApps, false, winners[0].kind)
+            }
+            return MatchResult(null, topExactScore, orderedApps, true, MatchKind.AMBIGUOUS)
+        }
+
+        // 2) 엄격한 오타 허용: 정규화 길이 5자 이상 · 편집거리 1 이하가 전체에서 유일할 때만 실행.
+        val fuzzyHits = sorted.filter { it.strictFuzzy }
+        if (fuzzyHits.size == 1) {
+            return MatchResult(fuzzyHits[0].app, fuzzyHits[0].score, orderedApps, false, MatchKind.UNIQUE_FUZZY)
+        }
+        if (fuzzyHits.size > 1) {
+            return MatchResult(null, fuzzyHits[0].score, orderedApps, true, MatchKind.AMBIGUOUS)
+        }
+
+        // 3) 그 밖의 부분 일치·짧은 오타는 자동 실행하지 않고 후보 목록만 제시한다.
+        return MatchResult(null, sorted[0].score, orderedApps, true, MatchKind.PARTIAL)
     }
 
     /** 앱 실행 인텐트를 만든다. getLaunchIntentForPackage 가 없으면 런처 활동으로 직접 만든다. */
@@ -241,37 +341,28 @@ object AppLaunchMatcher {
         }
     }
 
-    private fun aliasIdsForQuery(qNorm: String): Set<Int> {
+    /** query 가 어떤 별칭 묶음의 "정확히 같은" 별칭일 때만 그 묶음 번호를 돌려준다. (부분 포함 불인정) */
+    private fun exactAliasGroupIds(qNorm: String): Set<Int> {
         if (qNorm.length < 2) return emptySet()
         val ids = HashSet<Int>()
         for ((idx, group) in ALIAS_GROUPS.withIndex()) {
-            val hit = group.any { alias ->
-                alias.length >= 2 && (
-                    qNorm == alias ||
-                        qNorm.contains(alias) ||
-                        (qNorm.length >= 2 && alias.contains(qNorm))
-                    )
-            }
-            if (hit) ids.add(idx)
+            if (group.any { alias -> alias == qNorm }) ids.add(idx)
         }
         return ids
     }
 
-    private fun aliasIdsForApp(
-        labelNorm: String,
-        pkgCompact: String,
-        segments: List<String>
-    ): Set<Int> {
-        val keys = ArrayList<String>(segments.size + 2)
-        if (labelNorm.isNotEmpty()) keys.add(labelNorm)
-        if (pkgCompact.isNotEmpty()) keys.add(pkgCompact)
-        for (s in segments) if (s.isNotEmpty()) keys.add(s)
+    /** 앱의 라벨·패키지명이 어떤 별칭 묶음의 별칭과 "정확히 같은" 묶음 번호를 돌려준다.
+     *  패키지 조각(예: com.google.* 의 'google')은 보지 않는다 — 벤더 조각 하나로 같은 회사의
+     *  다른 앱들(YouTube·Gmail·Maps…)이 모두 "구글" 일치가 되는 오매칭을 막기 위해서다. */
+    private fun exactAliasGroupIdsForApp(labelNorm: String, pkgCompact: String): Set<Int> {
         val ids = HashSet<Int>()
         for ((idx, group) in ALIAS_GROUPS.withIndex()) {
-            val hit = group.any { alias ->
-                alias.length >= 2 && keys.any { k -> k == alias || k.contains(alias) }
+            if (group.any { alias ->
+                    alias.length >= 2 && (alias == labelNorm || alias == pkgCompact)
+                }
+            ) {
+                ids.add(idx)
             }
-            if (hit) ids.add(idx)
         }
         return ids
     }
@@ -282,59 +373,93 @@ object AppLaunchMatcher {
         qTokens: List<String>,
         qAliasIds: Set<Int>,
         app: AppEntry
-    ): Int {
+    ): ScoredApp {
         val labelRaw = app.label.trim()
         val labelLower = labelRaw.lowercase()
         val labelNorm = normalize(labelRaw)
         val pkgLower = app.packageName.trim().lowercase()
         val pkgCompact = normalize(app.packageName)
         val segments = pkgLower.split('.').filter { it.isNotBlank() }
+
+        // 1) 정확 일치 — 라벨 / 패키지명 / 대표 별칭
+        if (rawLower.isNotEmpty() && (labelLower == rawLower || (labelNorm.isNotEmpty() && qNorm == labelNorm))) {
+            return ScoredApp(app, SCORE_EXACT, true, false, MatchKind.EXACT_LABEL)
+        }
+        if (rawLower.isNotEmpty() && (pkgLower == rawLower || (pkgCompact.isNotEmpty() && qNorm == pkgCompact))) {
+            return ScoredApp(app, SCORE_EXACT, true, false, MatchKind.EXACT_PACKAGE)
+        }
+        val appAliasGroups = exactAliasGroupIdsForApp(labelNorm, pkgCompact)
+        if (qAliasIds.isNotEmpty() && appAliasGroups.any { it in qAliasIds }) {
+            return ScoredApp(app, SCORE_EXACT_ALIAS, true, false, MatchKind.EXACT_ALIAS)
+        }
+
+        // 2) 부분 일치 — 후보 목록용 점수일 뿐 자동 실행에는 쓰지 않는다.
         var score = 0
-
-        if (rawLower.isNotEmpty() && (labelLower == rawLower || pkgLower == rawLower)) {
-            score = maxOf(score, 100)
-        }
-        if (labelNorm.isNotEmpty() && qNorm == labelNorm) score = maxOf(score, 100)
-        if (pkgCompact.isNotEmpty() && qNorm == pkgCompact) score = maxOf(score, 96)
-
         if (labelNorm.isNotEmpty()) {
-            if (minOf(qNorm.length, labelNorm.length) >= 2 &&
-                (qNorm.startsWith(labelNorm) || labelNorm.startsWith(qNorm))
-            ) {
-                score = maxOf(score, 88)
+            val shorter = minOf(qNorm.length, labelNorm.length)
+            if (shorter >= 2 && (labelNorm.startsWith(qNorm) || qNorm.startsWith(labelNorm))) {
+                score = maxOf(score, SCORE_PARTIAL_PREFIX)
             }
-            if (labelNorm.contains(qNorm) || (qNorm.contains(labelNorm) && labelNorm.length >= 2)) {
-                score = maxOf(score, 82)
+            if (labelNorm.length >= 2 && (labelNorm.contains(qNorm) || (qNorm.contains(labelNorm) && labelNorm.length >= 2))) {
+                score = maxOf(score, SCORE_PARTIAL_CONTAINS)
             }
         }
-        if (segments.any { it == qNorm }) score = maxOf(score, 86)
+        if (qNorm.length >= 2 && segments.any { it == qNorm }) score = maxOf(score, SCORE_PARTIAL_SEGMENT)
         if (qTokens.isNotEmpty() && qTokens.all { tok ->
                 labelLower.contains(tok) || pkgLower.contains(tok) ||
                     labelNorm.contains(tok) || pkgCompact.contains(tok)
             }
         ) {
-            score = maxOf(score, 80)
+            score = maxOf(score, SCORE_PARTIAL_TOKENS)
         }
         if (qNorm.length >= 3 && (pkgCompact.contains(qNorm) || pkgLower.contains(rawLower))) {
-            score = maxOf(score, 72)
-        }
-        val appAliasIds = aliasIdsForApp(labelNorm, pkgCompact, segments)
-        if (qAliasIds.isNotEmpty() && appAliasIds.any { it in qAliasIds }) {
-            score = maxOf(score, 74)
+            score = maxOf(score, SCORE_PARTIAL_PACKAGE)
         }
         if (qNorm.length >= 3) {
             for (seg in segments) {
                 if (seg.length >= 3 && (seg.contains(qNorm) || qNorm.contains(seg))) {
-                    score = maxOf(score, 64)
+                    score = maxOf(score, SCORE_PARTIAL_SEGMENT_PART)
                 }
             }
         }
+
+        // 3) 오타 — 후보로는 넓게(길이/4), 자동 실행은 길이 5자 이상·편집거리 1 이하일 때만(유일성은 findBest에서).
+        var strictFuzzy = false
         if (qNorm.length >= 3 && labelNorm.length >= 3) {
             val d = editDistance(qNorm, labelNorm)
             val limit = maxOf(1, minOf(qNorm.length, labelNorm.length) / 4)
-            if (d <= limit) score = maxOf(score, 58)
+            if (d <= limit) score = maxOf(score, SCORE_PARTIAL_FUZZY)
+            if (qNorm.length >= STRICT_FUZZY_MIN_LEN && labelNorm.length >= STRICT_FUZZY_MIN_LEN && d <= 1) {
+                strictFuzzy = true
+                score = maxOf(score, SCORE_STRICT_FUZZY)
+            }
         }
-        return score
+
+        // 2.5~3.5) 대표 별칭과의 부분 일치·오타 — 라벨이 영문이어도 한국어 별칭의 오타
+        //          (예: "유루브" → 유튜브/YouTube, "인스타그람" → 인스타그램/Instagram)를 후보나 엄격 오타로 잡는다.
+        for (idx in appAliasGroups) {
+            for (alias in ALIAS_GROUPS[idx]) {
+                if (alias.length < 2 || alias == qNorm) continue
+                val shorter = minOf(qNorm.length, alias.length)
+                if (shorter >= 2 && (alias.startsWith(qNorm) || qNorm.startsWith(alias))) {
+                    score = maxOf(score, SCORE_PARTIAL_PREFIX)
+                }
+                if (qNorm.contains(alias)) {
+                    score = maxOf(score, SCORE_PARTIAL_CONTAINS)
+                }
+                if (shorter >= 3) {
+                    val d = editDistance(qNorm, alias)
+                    val limit = maxOf(1, shorter / 4)
+                    if (d <= limit) score = maxOf(score, SCORE_PARTIAL_FUZZY)
+                    if (qNorm.length >= STRICT_FUZZY_MIN_LEN && alias.length >= STRICT_FUZZY_MIN_LEN && d <= 1) {
+                        strictFuzzy = true
+                        score = maxOf(score, SCORE_STRICT_FUZZY)
+                    }
+                }
+            }
+        }
+
+        return ScoredApp(app, score, false, strictFuzzy, if (score > 0) MatchKind.PARTIAL else MatchKind.NONE)
     }
 
     private fun editDistance(a: String, b: String): Int {

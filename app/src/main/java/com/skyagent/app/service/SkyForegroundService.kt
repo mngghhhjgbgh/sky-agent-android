@@ -134,6 +134,11 @@ class SkyForegroundService : Service() {
     private var compressionFallbackTried: Boolean = false
     @Volatile
     private var resumptionFallbackTried: Boolean = false
+    /** v1.2.3: inputAudioTranscription 튜닝(언어 힌트·고유 명사 어휘) 포함 여부 — setup 거부 시 한 번 끄고 재연결한다. */
+    @Volatile
+    private var recognitionTuningEnabled: Boolean = true
+    @Volatile
+    private var recognitionFallbackTried: Boolean = false
     /** 이번 연결 시도가 저장된 재개 핸들을 싣고 시작됐는지 */
     @Volatile
     private var connectingWithHandle: Boolean = false
@@ -310,6 +315,9 @@ class SkyForegroundService : Service() {
         contextCompressionEnabled = true
         compressionFallbackTried = false
         resumptionFallbackTried = false
+        // v1.2.3: 음성 인식 튜닝 기본 켜짐
+        recognitionTuningEnabled = true
+        recognitionFallbackTried = false
         connectingWithHandle = false
         liveSocketOpened = false
         pendingFreshSessionNotice = false
@@ -685,7 +693,8 @@ class SkyForegroundService : Service() {
                 includeThinkingConfig = includeThinking,
                 memorySection = currentMemorySection(),
                 includeContextWindowCompression = contextCompressionEnabled,
-                resumptionHandle = resumptionHandle
+                resumptionHandle = resumptionHandle,
+                includeRecognitionTuning = recognitionTuningEnabled
             )
         } catch (t: Throwable) {
             Log.w(TAG, "rebuild setupMessage failed", t)
@@ -795,6 +804,7 @@ class SkyForegroundService : Service() {
                 // (압축이 거부됐으면 contextCompressionEnabled=false 가 유지되므로 다시 시도하지 않는다)
                 compressionFallbackTried = false
                 resumptionFallbackTried = false
+                recognitionFallbackTried = false
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
@@ -1024,11 +1034,21 @@ class SkyForegroundService : Service() {
             rebuildSetupMessage()
             return true
         }
+        // v1.2.3: 음성 인식 튜닝(languageCodes/customVocabulary)이 거부되면 기본 inputAudioTranscription {} 로 재연결.
+        //          (재개 핸들보다 먼저 시도해 — 핸들은 살린 채로 다시 연결한다)
+        if (recognitionTuningEnabled && !recognitionFallbackTried) {
+            recognitionFallbackTried = true
+            recognitionTuningEnabled = false
+            Log.i(TAG, "setup rejected — retrying with plain inputAudioTranscription (code=$code reason=${reason.take(160)})")
+            AgentState.addToolLog(L.t("음성 인식 설정 미지원 · 기본 설정으로 재연결", "Recognition hints unsupported — reconnecting with defaults"))
+            rebuildSetupMessage()
+            return true
+        }
         if (connectingWithHandle && !resumptionFallbackTried) {
             resumptionFallbackTried = true
             resumptionHandle = ""
             pendingFreshSessionNotice = true
-            // 압축 문제가 아니라 핸들 문제였으므로, 압축은 다시 켜고 새 세션으로 연결한다.
+            // 압축·인식 튜닝 문제가 아니라 핸들 문제였으므로, 압축은 다시 켜고 새 세션으로 연결한다.
             if (compressionFallbackTried) contextCompressionEnabled = true
             Log.i(TAG, "setup rejected with resumption handle — clearing handle and starting a new session")
             AgentState.addToolLog(L.t("재개 토큰이 만료되어 새 세션으로 연결합니다", "Resume token expired — connecting a new session"))
@@ -1069,7 +1089,8 @@ class SkyForegroundService : Service() {
                 includeThinkingConfig = false,
                 memorySection = currentMemorySection(),
                 includeContextWindowCompression = contextCompressionEnabled,
-                resumptionHandle = resumptionHandle
+                resumptionHandle = resumptionHandle,
+                includeRecognitionTuning = recognitionTuningEnabled
             )
             true
         } catch (t: Throwable) {
@@ -1235,6 +1256,9 @@ class SkyForegroundService : Service() {
         resumptionHandle = ""
         connectingWithHandle = false
         resumptionFallbackTried = false
+        // v1.2.3: 모델이 바뀌면 새 모델이 음성 인식 튜닝을 지원할 수 있으므로 다시 시도한다.
+        recognitionTuningEnabled = true
+        recognitionFallbackTried = false
         pendingFreshSessionNotice = false
 
         rebuildSetupMessage(includeThinking = true)

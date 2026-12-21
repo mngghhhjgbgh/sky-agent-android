@@ -24,12 +24,13 @@
 
 > 🎥 **A 15-second demo recording is coming soon.** It will show: open Sky Agent and tap Start → ask it to do something → watch it tap, type and scroll on a real phone.
 
-## What's new in v1.2.2
+## What's new in v1.2.3
 
-- **Free-hand drawing on screen** — new `draw_path` and `draw_shape` tools draw diagonals, smooth curves, zigzags and closed outlines through any number of points, plus circles, rectangles, triangles, diamonds, polygons, stars and hearts that fit the target box exactly.
-- **Multi-stroke outlines** — send several strokes in one call (e.g. a cat face outline, ears, eyes and whiskers); each stroke is drawn one after another with spacing and speed made for drawing apps.
-- **Pixel-exact coordinates on every device** — full-display pixel-center mapping (status bar, navigation bar and cutout included), Android 14+ single-app capture detection and correction, refresh-rate aware stroke timing (60/90/120 Hz) and 100 ms-sampling compensation on Android 8–10.
-- **Sharper screen capture** — JPEG quality raised from 75 to 85 for cleaner edges when tracing outlines.
+- **More accurate speech recognition** — the Live session now hints the recognizer with your app language (Korean or English) and biases it toward everyday app names and voice commands; it also waits through natural pauses (500 ms prefix padding, 650 ms silence) so Korean sentences are no longer split mid-phrase and their first syllable is kept.
+- **Cleaner microphone input** — raw 16 kHz voice-recognition capture without the redundant noise suppressor Android forbids on this input (it clipped Korean consonants and word endings), plus a larger capture buffer so frames are never dropped.
+- **Smarter echo gate with pre-roll** — while Sky is speaking, mic audio is held in a 300 ms pre-roll ring buffer instead of being zeroed: a barge-in keeps its first syllable, hysteresis keeps the rest of the sentence, and an echo-level-tracking threshold stops Sky's own voice from being heard as yours. The post-playback cooldown is now 250 ms.
+- **Subtitle fixes** — decomposed Hangul is composed (NFC) so jamo never show up broken, and spacing between Korean and English chunks is corrected.
+- **`open_app` no longer opens a similarly named app** — only an exact label, package name or alias match opens immediately (or one unambiguous typo of 5+ characters). When several apps have similar names (e.g. "Kakao" → KakaoTalk / KakaoMap / Kakao T / KakaoPay) or nothing matches exactly, nothing is opened: the tool returns `ambiguous: true` with a `candidates` list (label + package) so Sky picks the right one from context or asks you.
 
 ## Why Sky Agent?
 
@@ -42,7 +43,8 @@
 
 ## Features
 
-- **Real-time voice** — natural conversation with the Gemini Live API; interrupt anytime.
+- **Real-time voice** — natural conversation with the Gemini Live API; interrupt anytime. Recognition is language-hinted (Korean/English) and biased toward app names and voice commands.
+- **Accurate app launching** — `open_app` opens exact matches only and lists candidates instead of guessing when several apps have similar names.
 - **Live screen awareness** — Sky reads the current screen so its actions match what you actually see.
 - **Phone control** — open apps, tap, type, scroll, swipe, go back or home, in any app.
 - **Drawing** — ask Sky to sketch diagonals, curves, outlines or shapes (star, heart, circle, …) and it draws them on screen at the position and size you asked for.
@@ -149,12 +151,13 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 > 🎥 **15초 데모 영상이 곧 올라옵니다.** **시작하기**를 누르고 말로 요청 → 실제 폰에서 탭·입력·스크롤하는 모습을 보여 줍니다.
 
-## v1.2.2 변경 사항
+## v1.2.3 변경 사항
 
-- **화면 자유 그리기** — 새 `draw_path`·`draw_shape` 도구로 대각선, 부드러운 곡선, 지그재그, 닫힌 윤곽선을 여러 점으로 자유롭게 그리고, 원·사각형·삼각형·마름모·다각형·별·하트를 대상 박스에 딱 맞게 그립니다.
-- **여러 획 윤곽선** — 고양이 얼굴(테두리·귀·눈·수염)처럼 여러 획이 필요한 그림을 한 번에 보내면 그림 앱에 맞는 간격과 속도로 획을 하나씩 그립니다.
-- **모든 기기에서 1px 좌표 정밀도** — 상태바·내비게이션바·펀치홀까지 포함한 전체 화면 픽셀 기준 좌표(픽셀 중심 보정), Android 14+ '앱 하나만 공유' 감지·보정, 주사율(60/90/120Hz)에 맞춘 획 속도, Android 8~10의 100ms 샘플링 보정까지 적용했습니다.
-- **화면 캡처 선명도 향상** — JPEG 품질을 75 → 85로 올려 얇은 선과 윤곽선 끝이 더 또렷합니다.
+- **음성 인식 정확도 향상** — Live 세션이 앱 언어(한국어/영어)를 인식기에 힌트하고 자주 쓰는 앱 이름·명령어 어휘로 편향합니다. VAD도 500ms 프리패딩·650ms 무음 대기로 늘려 한국어 문장이 중간에 끊기지 않고 첫 음절부터 온전히 잡히게 했습니다.
+- **깨끗한 마이크 입력** — VOICE_RECOGNITION 입력에 Android가 금지하는(한국어 자음·말끝을 깎던) 중복 NoiseSuppressor를 제거하고, 캡처 버퍼를 넉넉히(320ms) 잡아 프레임 유실을 막았습니다.
+- **프리롤이 있는 스마트 에코 게이트** — Sky가 말하는 동안 마이크를 0으로 채우는 대신 300ms 프리롤 링버퍼에 보관해, 끼어들 때 첫 음절이 잘리지 않습니다. 히스테리시스로 말끝을 유지하고, 에코 피크를 따라가는 적응형 임계값으로 Sky의 목소리가 사용자 음성으로 인식(자체 전사)되지 않게 했습니다. 재생 후 잔향 쿨다운은 250ms로 늘렸습니다.
+- **자막 보정** — 자모가 풀린(NFD) 한글을 완성형(NFC)으로 합치고, 한글↔영문 조각 사이 공백을 바로잡았습니다.
+- **`open_app`이 비슷한 이름의 다른 앱을 잘못 열지 않음** — 라벨·패키지명·대표 별칭이 정확히 일치하거나, 5자 이상 오타가 전체에서 유일할 때만 바로 엽니다. "카카오"처럼 비슷한 이름이 여럿이거나 정확 일치가 없으면 아무것도 열지 않고 `ambiguous: true`와 후보 목록(`candidates`: 앱 이름 + 패키지)을 돌려줘, AI가 화면 맥락에서 고르거나 사용자에게 확인하게 합니다.
 
 ## 왜 Sky Agent인가요?
 
@@ -167,7 +170,8 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 ## 주요 기능
 
-- **실시간 음성** — Gemini Live API로 자연스럽게 대화하고 언제든 끼어들 수 있습니다.
+- **실시간 음성** — Gemini Live API로 자연스럽게 대화하고 언제든 끼어들 수 있습니다. 앱 언어(한국어/영어) 힌트와 앱 이름·명령어 어휘 편향으로 인식이 더 정확합니다.
+- **정확한 앱 열기** — `open_app`은 확실한 일치만 바로 열고, 비슷한 이름이 여럿이면 임의로 고르지 않고 후보를 제시합니다.
 - **실시간 화면 인식** — 지금 화면을 읽고 그에 맞게 동작합니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다.
 - **그리기** — 대각선·곡선·윤곽선이나 별·하트·원 같은 도형을 화면에 원하는 위치와 크기로 그려 줍니다.

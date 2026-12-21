@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 36
-        versionName = "1.2.2"
+        versionCode = 37
+        versionName = "1.2.3"
     }
 
     // v1.0.1(재빌드): 고정 디버그 서명 키스토어.
@@ -76,6 +76,11 @@ android {
     buildFeatures {
         compose = true
     }
+
+    // v1.2.3: AppLaunchMatcher 등 순수 Kotlin 로직 단위 테스트 (JVM)
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 // Kotlin 2.4.0 — kotlinOptions 대신 최신 compilerOptions DSL 을 쓴다.
@@ -97,4 +102,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // v1.1.7: 온디바이스 로컬 모델(LiteRT-LM) 기능과 의존성을 임시 삭제했다.
     //         (로컬 모델 오류로 인한 임시 삭제 — 순수 Gemini Live API 구성만 남긴다)
+
+    // v1.2.3: 단위 테스트 (AppLaunchMatcherTest)
+    testImplementation("junit:junit:4.13.2")
 }

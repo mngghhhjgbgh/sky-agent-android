@@ -5,7 +5,6 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import kotlin.concurrent.thread
 
@@ -18,8 +17,16 @@ import kotlin.concurrent.thread
  *    통화 경로의 협대역 뭉개짐·과도한 통화용 노이즈 억제가 사라져 한국어 인식이 깨끗해진다.
  *  - v1.1.1: AudioRecord.audioSessionId 에 하드웨어 AcousticEchoCanceler 와 NoiseSuppressor 를
  *    명시적으로 붙이고 enabled=true 로 켜, 폰 스피커 소리가 마이크로 되돌아오는 에코를 줄인다. (전화 UI 없이)
+ *  - v1.2.3: NoiseSuppressor 를 더 이상 붙이지 않는다. Android CDD/AOSP 는 VOICE_RECOGNITION 입력에
+ *    대해 노이즈 억제·AGC 를 기본으로 켜지 말라고 요구한다(음성 인식용 입력은 원음 그대로가 정확).
+ *    VOICE_RECOGNITION 에 NS 효과를 덧붙이면 기기에 따라 조용히 무시되거나 이중 처리되어
+ *    한국어 파찰음·마찰음(ㅅ·ㅈ·ㅊ·ㅋ·ㅌ·ㅍ·ㅎ)과 말끝의 작은 음절이 깎여 인식률을 떨어뜨린다.
+ *    서버(Gemini Live)가 자체 잡음 처리를 하므로 원음에 가까운 16kHz PCM 을 보낸다.
+ *    AcousticEchoCanceler 는 계속 시도하되(일부 기기는 VOICE_RECOGNITION 에서도 적용), 실제 적용 여부는
+ *    기기마다 달라 소프트웨어 에코 게이트(FullDuplexAudioRouter/EchoGate)가 항상 함께 동작한다.
  *  - read()가 부분만 돌려줘도 항상 640바이트(20ms) 단위로 맞춰 내보내 VAD 타이밍을 일정하게 유지한다.
  *  - v1.0.7: 모델 발화 중에도 마이크 프레임을 게이팅·버퍼링 없이 그대로 실시간 전송한다.
+ *  - v1.2.3: 버퍼를 320ms(FRAME_BYTES×16)로 넉넉히 잡아 GC·스케줄링 지연 중에도 PCM 이 유실(오버런)되지 않게 한다.
  *  - 전송 포맷: 16000Hz, mono, 16-bit little-endian PCM.
  */
 class AudioStreamer(
@@ -40,7 +47,6 @@ class AudioStreamer(
     private var record: AudioRecord? = null
     private var worker: Thread? = null
     private var aec: AcousticEchoCanceler? = null
-    private var noiseSuppressor: NoiseSuppressor? = null
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
@@ -54,7 +60,8 @@ class AudioStreamer(
             Log.e(TAG, "Invalid min buffer size: $minBuf")
             return false
         }
-        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 8)
+        // v1.2.3: 최소 320ms 버퍼 — 프레임 단위(20ms)로 읽으므로 지연은 그대로이고 오버런만 줄어든다.
+        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 16)
 
         var created: AudioRecord? = null
         // VOICE_RECOGNITION: 통화 경로가 아닌 음성 인식 최적화 입력(통화 대역폭 제한 없음).
@@ -127,20 +134,9 @@ class AudioStreamer(
             Log.w(TAG, "AEC setup failed", t)
             aecEnabled = false
         }
-        try {
-            if (NoiseSuppressor.isAvailable()) {
-                val suppressor = NoiseSuppressor.create(sessionId)
-                if (suppressor != null) {
-                    suppressor.enabled = true
-                    noiseSuppressor = suppressor
-                    Log.i(TAG, "NoiseSuppressor enabled=${suppressor.enabled}")
-                }
-            } else {
-                Log.i(TAG, "NoiseSuppressor not available on this device")
-            }
-        } catch (t: Throwable) {
-            Log.w(TAG, "NoiseSuppressor setup failed", t)
-        }
+        // v1.2.3: NoiseSuppressor 는 붙이지 않는다 (CDD/AOSP: VOICE_RECOGNITION 에서 NS/AGC 금지 —
+        // 마찰음·파찰음·말끝 음절이 깎여 한국어 인식률을 떨어뜨리고, 기기에 따라 이중 처리된다).
+        // AGC 도 켜지 않는다 — 서버가 레벨을 정규화하므로 작은 소리를 억지로 키우면 잡음까지 커진다.
     }
 
     private fun loop(rec: AudioRecord) {
@@ -195,12 +191,6 @@ class AudioStreamer(
         }
         aec = null
         aecEnabled = false
-        try {
-            noiseSuppressor?.enabled = false
-            noiseSuppressor?.release()
-        } catch (_: Throwable) {
-        }
-        noiseSuppressor = null
     }
 
     companion object {

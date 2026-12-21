@@ -1752,61 +1752,77 @@ class SkyAccessibilityService : AccessibilityService() {
             emptyList()
         }
 
-        // 1) 패키지명이 주어졌으면 정확/부분 일치하는 설치 앱을 먼저 찾는다.
+        val appArg = appName.trim()
         val pkgArg = packageName.trim()
+
+        // 1) 패키지명이 정확히 일치할 때만 패키지명으로 바로 연다.
+        //    v1.2.3: 부분 일치(contains)로 비슷한 패키지를 임의로 열던 동작을 제거했다.
         if (pkgArg.isNotEmpty()) {
-            val wantLower = pkgArg.lowercase()
-            val wantNorm = AppLaunchMatcher.normalize(pkgArg)
-            val byPkg = entries.firstOrNull { it.packageName.equals(wantLower, ignoreCase = true) }
-                ?: entries.firstOrNull {
-                    val p = it.packageName.lowercase()
-                    p.contains(wantLower) ||
-                        (wantNorm.isNotEmpty() && AppLaunchMatcher.normalize(it.packageName).contains(wantNorm))
-                }
-            if (byPkg != null) return launchApp(pm, byPkg)
+            val exact = AppLaunchMatcher.findExactByPackage(pkgArg, entries)
+            if (exact != null) return launchApp(pm, exact, AppLaunchMatcher.MatchKind.EXACT_PACKAGE)
         }
 
-        // 2) 앱 이름(한국어/영어/별칭/부분 일치/오타)으로 유연하게 찾는다.
-        val query = appName.ifBlank { packageName }.trim()
+        // 2) 앱 이름으로 찾는다. v1.2.3: 정확 일치(라벨·패키지·대표 별칭) 또는
+        //    길이 5자 이상 편집거리 1 이하의 유일한 오타만 즉시 실행한다.
+        val query = appArg.ifBlank { pkgArg }
         if (query.isEmpty()) {
             return errorJson("열 앱 이름(app_name)이나 패키지명(package_name)이 필요해요", retryable = false)
         }
         val result = AppLaunchMatcher.findBest(query, entries)
         val best = result.best
-        if (best != null) return launchApp(pm, best)
+        if (best != null) return launchApp(pm, best, result.kind)
 
-        // 3) 못 찾았으면 비슷한 설치 앱 후보를 돌려줘 모델이 바로 다시 열 수 있게 한다.
+        // 3) 바로 열지 않고 후보 목록을 돌려준다 — AI가 화면 맥락/사용자 확인으로 정확히 고르게 한다.
+        val merged = LinkedHashMap<String, AppLaunchMatcher.AppEntry>()
+        for (c in result.candidates) merged.putIfAbsent(c.packageName, c)
+        if (pkgArg.isNotEmpty()) {
+            for (c in AppLaunchMatcher.findByPackageFragment(pkgArg, entries)) merged.putIfAbsent(c.packageName, c)
+        }
+        val candidateList = merged.values.take(6)
         val candidatesJson = JSONArray()
-        for (c in result.candidates.take(6)) {
+        for (c in candidateList) {
             candidatesJson.put(
                 JSONObject()
                     .put("app", c.label)
                     .put("package", c.packageName)
             )
         }
-        val message = if (result.candidates.isEmpty()) {
-            "'$query' 앱을 찾지 못했어요. 설치된 앱이 없거나 접근할 수 없어요."
+        if (candidateList.isEmpty()) {
+            return errorJson("'$query' 앱을 찾지 못했어요. 설치된 앱이 없거나 접근할 수 없어요.", retryable = false)
+                .put("ambiguous", false)
+                .put("candidates", candidatesJson)
+        }
+        val multiple = candidateList.size > 1
+        val message = if (multiple) {
+            "'$query' 이름만으로는 앱을 확실히 고르기 어려워요. 비슷한 이름의 앱이 ${candidateList.size}개 있어 하나를 임의로 열지 않았어요. 후보 중에서 고르세요."
         } else {
-            "'$query' 앱을 정확히 찾지 못했어요. 비슷한 앱 후보를 확인해 보세요."
+            "'$query'와 정확히 일치하는 앱이 없어요. 비슷한 앱 후보 1개를 확인하세요."
         }
         return errorJson(message, retryable = false)
+            .put("ambiguous", true)
             .put("candidates", candidatesJson)
             .put(
                 "hint",
-                "candidates의 package 값을 open_app(package_name=...)에 넣으면 바로 열 수 있어요. 사용자가 말한 앱과 같은 것을 고르고, 확실하지 않으면 사용자에게 확인하세요."
+                "candidates의 package 값을 open_app(package_name=...)에 넣으면 바로 열 수 있어요. 사용자의 말과 지금 화면 맥락에서 맞는 앱을 고르세요. 확실하지 않으면 후보를 짧게 물어보고, 이름만 비슷한 다른 앱을 임의로 열지 마세요."
             )
     }
 
     /** 매칭된 앱을 실제로 실행한다. */
-    private fun launchApp(pm: PackageManager, app: AppLaunchMatcher.AppEntry): JSONObject {
+    private fun launchApp(
+        pm: PackageManager,
+        app: AppLaunchMatcher.AppEntry,
+        kind: AppLaunchMatcher.MatchKind? = null
+    ): JSONObject {
         val launch = AppLaunchMatcher.buildLaunchIntent(pm, app)
             ?: return errorJson("'${app.label}' 앱의 실행 화면을 찾지 못했어요", retryable = false)
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             startActivity(launch)
-            okJson("'${app.label}' 앱을 열었어요")
+            val out = okJson("'${app.label}' 앱을 열었어요")
                 .put("package", app.packageName)
                 .put("app", app.label)
+            if (kind != null) out.put("match", kind.name.lowercase())
+            out
         } catch (t: Throwable) {
             errorJson("앱 실행 실패: ${t.message ?: "알 수 없는 오류"}", retryable = true)
         }

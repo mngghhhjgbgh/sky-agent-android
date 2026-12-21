@@ -1,11 +1,16 @@
 package com.skyagent.app
 
+import java.text.Normalizer
+
 /**
  * v1.1.7: 자막(나 · Sky 말)에 그대로 나오면 안 되는 조각을 걸러 낸다.
  *  - Gemini Live 가 간혹 섞어 보내는 `<noise>`, `<|...|>` 제어 토큰
  *  - NUL·BEL 등 제어문자, 제로폭/양방향 제어문자, BOM, 깨진 유니코드(짝 없는 서로게이트)
  *  - 불완전한 마크다운 강조 기호(`**`, `__`, `` ` `` 등)
  *  - 자막 한 줄 안에서 보기 좋게 줄바꿈·연속 공백을 정리
+ *
+ * v1.2.3: 자모가 분리된(NFD) 한글을 완성형(NFC)으로 합쳐 자막에 받침·모음이 따로 깨져 보이지 않게 한다.
+ * (예: "ㅎㅏㄴ" → "한") 정상 한국어·영어 단어는 그대로 통과한다.
  */
 object TranscriptSanitizer {
 
@@ -19,6 +24,8 @@ object TranscriptSanitizer {
     fun cleanDelta(raw: String): String {
         if (raw.isEmpty()) return ""
         var s = fixSurrogates(raw)
+        // v1.2.3: 자모가 풀린(NFD) 한글을 완성형(NFC)으로 합친다.
+        s = toNfc(s)
         s = ANGLE_TAG_RE.replace(s, "")
         s = CONTROL_RE.replace(s, "")
         s = INVISIBLE_RE.replace(s, "")
@@ -35,6 +42,17 @@ object TranscriptSanitizer {
         var s = cleanDelta(raw)
         s = s.replace(Regex("\\s+"), " ").trim()
         return s
+    }
+
+    /** v1.2.3: 자모가 분리된 한글(NFD)을 완성형(NFC)으로 합친다. 이미 NFC 면 그대로 돌려준다. */
+    fun toNfc(input: String): String {
+        if (input.isEmpty()) return input
+        return try {
+            if (Normalizer.isNormalized(input, Normalizer.Form.NFC)) input
+            else Normalizer.normalize(input, Normalizer.Form.NFC)
+        } catch (_: Throwable) {
+            input
+        }
     }
 
     /** 짝 없는(깨진) UTF-16 서로게이트를 제거한다. */
@@ -82,17 +100,29 @@ object TranscriptSanitizer {
     }
 
     /**
-     * 조각을 기존 누적 텍스트 끝에 이어 붙일 때, 영문/숫자 조각 사이에 공백이 빠져 있으면 하나 넣는다.
-     * (예: "hello" + "world" → "hello world", 한국어 조각은 그대로 이어 붙인다)
+     * 조각을 기존 누적 텍스트 끝에 이어 붙일 때, 공백이 빠진 경계면 공백을 하나 넣는다.
+     *  - 영문/숫자 조각끼리: "hello" + "world" → "hello world"
+     *  - 한글 ↔ 영문자 경계: "유튜브" + "Music" → "유튜브 Music"
+     *  - 한글 조각끼리·한글과 숫자는 붙여 쓴다: "카카오" + "톡" → "카카오톡", "3" + "개" → "3개"
      */
     fun joinDelta(existing: String, delta: String): String {
         if (delta.isEmpty()) return existing
         if (existing.isEmpty()) return delta
+        if (existing.endsWith(" ") || delta.startsWith(" ")) return existing + delta
         val last = existing.last()
         val first = delta.first()
-        val needSpace = (last.isLetterOrDigit() && last.code < 0x80) &&
-            (first.isLetterOrDigit() && first.code < 0x80) &&
-            !existing.endsWith(" ") && !delta.startsWith(" ")
+        if (last.isWhitespace() || first.isWhitespace()) return existing + delta
+        val lastAsciiAlnum = last.isLetterOrDigit() && last.code < 0x80
+        val firstAsciiAlnum = first.isLetterOrDigit() && first.code < 0x80
+        val lastAsciiLetter = last.isLetter() && last.code < 0x80
+        val firstAsciiLetter = first.isLetter() && first.code < 0x80
+        val lastHangul = isHangulSyllable(last)
+        val firstHangul = isHangulSyllable(first)
+        val needSpace = (lastAsciiAlnum && firstAsciiAlnum) ||
+            (lastHangul && firstAsciiLetter) ||
+            (lastAsciiLetter && firstHangul)
         return if (needSpace) "$existing $delta" else existing + delta
     }
+
+    private fun isHangulSyllable(c: Char): Boolean = c in '\uAC00'..'\uD7A3'
 }
