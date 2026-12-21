@@ -62,7 +62,7 @@ class LocalLlmEngine(context: Context) {
     fun loadedBackend(): String = synchronized(this) { loadedBackend }
 
     /** 로드가 완료되어 바로 추론할 수 있는지. */
-    fun isReady(): Boolean = synchronized(this) { engine?.isInitialized == true }
+    fun isReady(): Boolean = synchronized(this) { engine?.isInitialized() == true }
 
     /** 마지막 로드에서 GPU→CPU 폴백 등 부가 안내 문구가 있으면 돌려준다. */
     fun loadNote(): String = synchronized(this) { lastLoadNote }
@@ -333,7 +333,7 @@ class LocalLlmEngine(context: Context) {
     }
 
     private fun requireEngine(): Engine = synchronized(this@LocalLlmEngine) { engine }
-        ?.takeIf { it.isInitialized }
+        ?.takeIf { it.isInitialized() }
         ?: throw IllegalStateException("로컬 모델이 아직 로드되지 않았어요")
 
     @Synchronized
