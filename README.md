@@ -14,21 +14,20 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## Why Sky Agent?
 
-- **It acts while you're still talking.** Say "카메라 틀어서 사진 한 장 찍고 인스타로 보내줘" and the camera opens the moment "카메라 틀어서" is recognized — no waiting for the sentence to end.
+- **It acts while you're still talking.** Say "Open the camera and take a photo, then send it on Instagram" — the camera starts opening the moment "Open the camera" is recognized, before you finish the sentence.
 - **It finishes the job.** Multi-step requests (open app → search → pick → save) are carried out step by step against the live screen.
-- **Cloud or fully local.** Gemini Live for full-duplex voice + screen streaming, or an on-device model with no API key and no internet.
-- **It stays out of your way.** Touch-through overlays, no "phone call" mode, and speaker sound is kept out of the microphone.
-- **It shows you where.** Ask "어디 있어?" and Sky highlights the button on your screen instead of tapping it.
+- **Cloud or fully local.** Gemini Live for real-time voice and screen streaming, or an on-device model with no API key and no internet.
+- **It stays out of your way.** Touch-through overlays, no phone-call mode.
+- **It shows you where.** Ask "Where is it?" and Sky highlights the button on your screen instead of tapping it.
 
 ## Features
 
-- **Real-time voice** — Gemini Live (`BidiGenerateContent` WebSocket) with barge-in, or Android `SpeechRecognizer` + Korean `TextToSpeech` in local mode.
-- **Speculative early execution** — partial transcription (Gemini `inputTranscription` / `SpeechRecognizer.onPartialResults`) is parsed as you speak; finished clauses like "카메라 틀어서", "인스타 열어", "뒤로 가", "위로 올려", "검색창 눌러", "사진 찍어" run immediately, and the result is passed to the model so it only continues the remaining steps.
-- **Live screen awareness** — 1 FPS screen frames streamed to Gemini plus Accessibility UI elements with 0–1000 normalized coordinates.
-- **Phone control** — `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree`, `get_screen_elements`, `highlight_screen`, `clear_highlights`, `wait`.
-- **On-device LLM** — MediaPipe LLM Inference (`tasks-genai 0.10.35`) with `.task` / `.litertlm` models, a built-in model downloader and CPU/GPU backends.
-- **Overlays** — fluid edge glow, cursor, subtitles, bottom AI badge and glowing highlights, created as trusted `TYPE_ACCESSIBILITY_OVERLAY` windows so touches always pass through.
-- **Echo-safe audio** — hardware `AcousticEchoCanceler` + `NoiseSuppressor`, a software echo gate while the AI speaks (400 ms tail) and a 400 ms TTS cooldown before listening.
+- **Real-time voice** — talk naturally and interrupt anytime with Gemini Live, or use Android speech recognition with Korean TTS in local mode.
+- **Speculative early execution** — while you're still speaking, completed commands like "Open the camera", "Open Instagram", "Go back", "Scroll up", "Tap the search bar" or "Take a photo" run immediately, and Sky continues with the rest of your sentence.
+- **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
+- **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
+- **On-device LLM** — MediaPipe LLM Inference with `.task` / `.litertlm` models, a built-in model downloader and CPU/GPU backends.
+- **Overlays** — edge glow, cursor, subtitles, bottom AI badge and glowing highlights that never block your touch.
 
 ## Quick Start
 
@@ -46,7 +45,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 ```
 ┌─────────────────────── Android phone ───────────────────────┐
 │  MediaProjection (screen, 1 FPS JPEG) ─┐                    │
-│  Microphone (16 kHz PCM, AEC + NS)  ───┤                    │
+│  Microphone (16 kHz PCM)            ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
 │   (or) Local LLM   ◄─ MediaPipe ──►   ├─ Speculative runner │
@@ -114,18 +113,17 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 - **말이 끝나기 전에 먼저 움직입니다.** "카메라 틀어서 사진 한 장 찍고 인스타로 보내줘"라고 하면 "카메라 틀어서"가 인식되는 순간 카메라가 바로 열립니다.
 - **끝까지 해냅니다.** 앱 열기 → 검색 → 선택 → 저장 같은 여러 단계 요청을 현재 화면을 보며 이어서 실행합니다.
 - **클라우드든, 완전 로컬이든.** Gemini Live의 양방향 음성·화면 스트리밍을 쓰거나, API 키·인터넷 없이 폰 안의 모델로 돌릴 수 있습니다.
-- **사용자를 방해하지 않습니다.** 터치는 항상 통과되고, 통화 모드도 없으며, 스피커 소리가 마이크로 되돌아가지 않게 막습니다.
+- **사용자를 방해하지 않습니다.** 터치는 항상 통과되고, 통화 모드도 없습니다.
 - **어디 있는지 보여 줍니다.** "어디 있어?"라고 물으면 누르지 않고 화면에 빛나는 표시로 알려 줍니다.
 
 ## 주요 기능
 
-- **실시간 음성** — Gemini Live(`BidiGenerateContent` WebSocket)와 끼어들기(바지인), 로컬 모드에서는 Android `SpeechRecognizer` + 한국어 `TextToSpeech`.
-- **말 끝나기 전 선제 실행** — 말하는 도중의 부분 인식(Gemini `inputTranscription` / `SpeechRecognizer.onPartialResults`)에서 "카메라 틀어서", "인스타 열어", "뒤로 가", "위로 올려", "검색창 눌러", "사진 찍어" 같은 절이 완성되면 즉시 실행하고, 결과를 모델에 전달해 남은 단계만 잇게 합니다.
-- **실시간 화면 인식** — 1 FPS 화면 프레임을 Gemini로 전송하고, 접근성 UI 요소의 0~1000 정규화 좌표를 함께 사용합니다.
-- **폰 제어** — `open_app`, `tap`, `tap_text`, `swipe`, `input_text`, `press_back`, `press_home`, `get_ui_tree`, `get_screen_elements`, `highlight_screen`, `clear_highlights`, `wait`.
-- **온디바이스 LLM** — MediaPipe LLM Inference(`tasks-genai 0.10.35`)로 `.task` / `.litertlm` 모델을 실행하고, 내장 모델 다운로더와 CPU/GPU 백엔드를 제공합니다.
-- **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지, 빛나는 하이라이트. 모두 신뢰 창(`TYPE_ACCESSIBILITY_OVERLAY`)이라 터치를 막지 않습니다.
-- **에코 차단 오디오** — 하드웨어 `AcousticEchoCanceler` + `NoiseSuppressor`, AI 발화 중·종료 후 400 ms 소프트웨어 에코 게이트, TTS 종료 후 400 ms 쿨다운.
+- **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다.
+- **말 끝나기 전 선제 실행** — 말하는 도중에도 "카메라 틀어서", "인스타 열어", "뒤로 가", "위로 올려", "검색창 눌러", "사진 찍어" 같은 명령이 인식되면 즉시 실행하고, 남은 문장은 이어서 처리합니다.
+- **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
+- **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다.
+- **온디바이스 LLM** — MediaPipe LLM Inference로 `.task` / `.litertlm` 모델을 실행하고, 내장 모델 다운로더와 CPU/GPU 백엔드를 제공합니다.
+- **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지, 빛나는 하이라이트. 터치를 막지 않습니다.
 
 ## 빠른 시작
 
@@ -143,7 +141,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 ```
 ┌─────────────────────── 안드로이드 폰 ───────────────────────┐
 │  MediaProjection (화면, 1 FPS JPEG) ──┐                    │
-│  마이크 (16 kHz PCM, AEC + NS)      ───┤                    │
+│  마이크 (16 kHz PCM)                ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
 │   (또는) 로컬 LLM  ◄─ MediaPipe ──►   ├─ 선제 실행 엔진    │
