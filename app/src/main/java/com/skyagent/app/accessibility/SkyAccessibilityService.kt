@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.skyagent.app.AgentState
@@ -63,6 +64,10 @@ class SkyAccessibilityService : AccessibilityService() {
             SkyForegroundService.instance?.onOverlayHostChanged()
         } catch (_: Throwable) {
         }
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // v1.2.1: 가드레일 판정 제거 — 접근성 이벤트는 따로 처리하지 않는다.
     }
 
     override fun onInterrupt() {

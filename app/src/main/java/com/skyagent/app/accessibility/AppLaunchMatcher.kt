@@ -164,7 +164,7 @@ object AppLaunchMatcher {
             if (launcherApps != null) {
                 val activities = launcherApps.getActivityList(null, Process.myUserHandle())
                 for (info in activities) {
-                    val pkg = info.packageName.orEmpty()
+                    val pkg = info.componentName.packageName.orEmpty()
                     if (pkg.isEmpty()) continue
                     val label = try {
                         info.label?.toString()?.trim().orEmpty()
