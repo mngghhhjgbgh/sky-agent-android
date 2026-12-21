@@ -77,10 +77,14 @@
   footer{border-top:1px solid var(--line);padding:34px 0 44px;color:var(--muted);font-size:14px}
   footer .wrap{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
   footer a:hover{color:#fff}
-  [data-lang]{display:none}
-  html[data-active="en"] [data-lang="en"]{display:block}
-  html[data-active="ko"] [data-lang="ko"]{display:block}
-  .inline{display:inline !important}
+  [data-lang]{display:none !important}
+  html[data-active="en"] [data-lang="en"]{display:block !important}
+  html[data-active="ko"] [data-lang="ko"]{display:block !important}
+  html[data-active="en"] [data-lang="en"].inline{display:inline !important}
+  html[data-active="ko"] [data-lang="ko"].inline{display:inline !important}
+  .chips .chip[data-lang]{display:inline-block !important}
+  html[data-active="en"] .chips .chip[data-lang="ko"],
+  html[data-active="ko"] .chips .chip[data-lang="en"]{display:none !important}
 </style>
 </head>
 <body>
