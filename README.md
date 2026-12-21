@@ -15,7 +15,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 ## Why Sky Agent?
 
 - **It acts while you're still talking.** Say "Open the camera and take a photo, then send it on Instagram" — the camera starts opening the moment "Open the camera" is recognized, before you finish the sentence.
-- **It finishes the job.** Multi-step requests (open app → search → pick → save) are carried out step by step against the live screen.
+- **It finishes the job.** Multi-step requests (open app → search → pick → save) are carried out step by step against the live screen — quickly: tools run back-to-back with minimal waiting and the lowest-latency thinking mode, and the fresh screen is sent the moment an action lands.
 - **Cloud or fully local.** Gemini Live for real-time voice and screen streaming, or an on-device model with no API key and no internet.
 - **It stays out of your way.** Touch-through overlays, no phone-call mode.
 - **It shows you where.** Ask "Where is it?" and Sky highlights the button on your screen instead of tapping it.
@@ -26,7 +26,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 - **Speculative early execution** — while you're still speaking, completed commands like "Open the camera", "Open Instagram", "Go back", "Scroll up", "Tap the search bar" or "Take a photo" run immediately, and Sky continues with the rest of your sentence.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
-- **On-device LLM** — MediaPipe LLM Inference with `.task` / `.litertlm` models, a built-in model downloader and CPU/GPU backends.
+- **On-device LLM** — MediaPipe LLM Inference with `.task` / `.litertlm` models, a built-in model downloader, live loading status, CPU (default) / GPU backends with automatic CPU fallback, and one-tap model deletion. You can also type commands in chat or from the notification at any time.
 - **Overlays** — edge glow, cursor, subtitles, bottom AI badge and glowing highlights that never block your touch.
 
 ## Quick Start
@@ -118,11 +118,11 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 주요 기능
 
-- **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다.
+- **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다. 음성 인식이 연결되지 않으면 채팅·알림 입력으로 바로 이어집니다.
 - **말 끝나기 전 선제 실행** — 말하는 도중에도 "카메라 틀어서", "인스타 열어", "뒤로 가", "위로 올려", "검색창 눌러", "사진 찍어" 같은 명령이 인식되면 즉시 실행하고, 남은 문장은 이어서 처리합니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
-- **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다.
-- **온디바이스 LLM** — MediaPipe LLM Inference로 `.task` / `.litertlm` 모델을 실행하고, 내장 모델 다운로더와 CPU/GPU 백엔드를 제공합니다.
+- **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.
+- **온디바이스 LLM** — MediaPipe LLM Inference로 `.task` / `.litertlm` 모델을 실행합니다. 내장 모델 다운로더, 로딩 진행 상태 표시, CPU(기본)/GPU 백엔드와 CPU 자동 폴백, 모델 삭제를 지원합니다.
 - **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지, 빛나는 하이라이트. 터치를 막지 않습니다.
 
 ## 빠른 시작
@@ -131,7 +131,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 2. **권한 4종 허용** — 처음 실행하면 마이크·알림 → *다른 앱 위에 표시* → *Sky Agent 화면 제어* 접근성 서비스 순서로 안내합니다.
 3. **두뇌 고르기**
    - **Gemini Live (API)** — Gemini API 키를 붙여넣고 모델을 고릅니다(`gemini-live-1` 권장).
-   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 모델을 내려받고(Qwen2.5 0.5B `.task` 권장) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다.
+   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 모델을 내려받고(Qwen2.5 0.5B `.task` 권장) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
 
 > 팁: 유선 또는 블루투스 이어폰을 쓰면 음성 인식이 더 깨끗합니다.
