@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.2.1"
+        versionCode = 36
+        versionName = "1.2.2"
     }
 
     // v1.0.1(재빌드): 고정 디버그 서명 키스토어.

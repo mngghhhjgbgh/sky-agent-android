@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.os.SystemClock
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -79,6 +80,9 @@ class ClickCursorView(context: Context) : View(context) {
     private var swipeDirX: Float = 0f
     private var swipeDirY: Float = 0f
 
+    /** v1.2.2: 자유 곡선(Path) 추적 애니메이터 */
+    private var pathAnimator: ValueAnimator? = null
+
     private class Ripple(
         val startMs: Long,
         val durationMs: Long,
@@ -101,6 +105,7 @@ class ClickCursorView(context: Context) : View(context) {
      * 이동은 창 위치(lp.x / lp.y)만 바꾼다.
      */
     fun moveTo(targetX: Float, targetY: Float, durationMs: Long, onArrived: (() -> Unit)? = null) {
+        cancelPathTrace()
         cancelMove()
         if (!positioned) {
             positioned = true
@@ -152,6 +157,7 @@ class ClickCursorView(context: Context) : View(context) {
 
     /** 클릭 순간의 이펙트: 커서가 톡 눌리는 바운스 + 원형 리플 2겹. */
     fun pulseTap(x: Float, y: Float) {
+        cancelPathTrace()
         cancelMove()
         positioned = true
         placeTip(x, y)
@@ -193,6 +199,7 @@ class ClickCursorView(context: Context) : View(context) {
         durationMs: Long,
         onFinished: (() -> Unit)? = null
     ) {
+        cancelPathTrace()
         cancelSwipe()
         cancelMove()
         positioned = true
@@ -246,8 +253,89 @@ class ClickCursorView(context: Context) : View(context) {
         invalidate()
     }
 
+    /**
+     * v1.2.2: 자유 곡선(Path, 화면 픽셀 좌표)을 따라 커서 창이 durationMs 동안 이동한다.
+     * draw_path / draw_shape 의 각 획에 사용한다. 획 진행 방향으로 꼬리 점을 그리고 도착점에서 리플+바운스.
+     */
+    fun startPathTrace(path: Path, durationMs: Long, onFinished: (() -> Unit)? = null) {
+        cancelPathTrace()
+        cancelSwipe()
+        cancelMove()
+        val measure = PathMeasure(path, false)
+        val len = measure.length
+        positioned = true
+        val pos = FloatArray(2)
+        val tan = FloatArray(2)
+        var finished = false
+        fun finish() {
+            if (!finished) {
+                finished = true
+                onFinished?.invoke()
+            }
+        }
+        if (len < 0.5f) {
+            measure.getPosTan(0f, pos, tan)
+            placeTip(pos[0], pos[1])
+            pulseTap(pos[0], pos[1])
+            finish()
+            return
+        }
+        measure.getPosTan(0f, pos, tan)
+        placeTip(pos[0], pos[1])
+        val mag0 = hypot(tan[0].toDouble(), tan[1].toDouble()).toFloat()
+        if (mag0 > 1e-3f) {
+            swipeDirX = tan[0] / mag0
+            swipeDirY = tan[1] / mag0
+        }
+        swiping = true
+        addRipple(RIPPLE_SWIPE_MS, startRadiusDp = 4.5f)
+        val dur = durationMs.coerceIn(80L, 30_000L)
+        val a = ValueAnimator.ofFloat(0f, 1f)
+        a.duration = dur
+        a.interpolator = swipeInterpolator
+        a.addUpdateListener {
+            val t = (it.animatedValue as Float).coerceIn(0f, 1f)
+            measure.getPosTan(len * t, pos, tan)
+            val mag = hypot(tan[0].toDouble(), tan[1].toDouble()).toFloat()
+            if (mag > 1e-3f) {
+                swipeDirX = tan[0] / mag
+                swipeDirY = tan[1] / mag
+            }
+            placeTip(pos[0], pos[1])
+            invalidate()
+        }
+        a.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (pathAnimator === animation) {
+                    pathAnimator = null
+                    swiping = false
+                    measure.getPosTan(len, pos, null)
+                    pulseTap(pos[0], pos[1])
+                    finish()
+                }
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                finish()
+            }
+        })
+        pathAnimator = a
+        a.start()
+        invalidate()
+    }
+
+    private fun cancelPathTrace() {
+        val a = pathAnimator
+        pathAnimator = null
+        try {
+            a?.cancel()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** 세션 종료/뷰 제거 시 모든 애니메이션과 이펙트를 정리한다. */
     fun clear() {
+        cancelPathTrace()
         cancelMove()
         cancelPulse()
         cancelSwipe()
@@ -266,6 +354,7 @@ class ClickCursorView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelPathTrace()
         cancelMove()
         cancelPulse()
         cancelSwipe()

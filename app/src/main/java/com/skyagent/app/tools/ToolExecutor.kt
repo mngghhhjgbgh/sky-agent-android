@@ -136,6 +136,11 @@ class ToolExecutor(
                 }
             }
 
+            // v1.2.2: 자유 그리기 — 대각선·자유 곡선·닫힌 윤곽선·다중 획(draw_path) / 도형 윤곽선(draw_shape)
+            "draw_path", "draw_paths", "draw", "free_draw", "draw_strokes" -> service.drawPathNormalized(args)
+
+            "draw_shape", "draw_shape_outline" -> service.drawShapeNormalized(args)
+
             "input_text", "type_text" -> service.inputText(
                 text = args.optString("text", ""),
                 submit = args.optBoolean("submit", false)
@@ -276,6 +281,7 @@ class ToolExecutor(
         "open_app" -> 550L
         "tap", "tap_text", "click_text", "press_back", "back", "press_home", "home" -> 200L
         "swipe" -> 280L
+        "draw_path", "draw_paths", "draw", "free_draw", "draw_strokes", "draw_shape", "draw_shape_outline" -> 150L
         "input_text", "type_text" -> if (args.optBoolean("submit", false)) 380L else 260L
         "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
         else -> 0L
@@ -318,6 +324,18 @@ class ToolExecutor(
                 "next_step_hint",
                 "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
             )
+            // v1.2.2: 현재 좌표 매핑(디스플레이·캡처 영역·원점)을 항상 최신 값으로 싣는다.
+            // 회전·해상도 변경·단일 앱 공유 감지 시에도 모델이 즉시 바른 좌표를 계산할 수 있다.
+            try {
+                val svc = SkyForegroundService.instance
+                if (svc != null) {
+                    val info = svc.coordinateInfoJson()
+                    info.keys().forEach { key ->
+                        if (key != "capture_warning" || !response.has(key)) response.put(key, info.opt(key))
+                    }
+                }
+            } catch (_: Throwable) {
+            }
             val fg = try {
                 SkyAccessibilityService.instance?.foregroundAppInfo()
             } catch (_: Throwable) {

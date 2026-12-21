@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
@@ -13,7 +14,9 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.skyagent.app.AgentState
+import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -26,6 +29,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.coroutines.resume
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -96,19 +100,57 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun screenSize(): Pair<Int, Int> = ScreenMetrics.displaySize(this)
 
-    /** 0~1000 정규화 좌표 → 실제 화면 픽셀 [0, size-1]. */
-    private fun normToPx(normalized: Float, size: Int): Int {
-        if (size <= 0) return 0
-        if (size == 1) return 0
-        val v = normalized.coerceIn(0f, 1000f) / 1000f
-        return (v * (size - 1)).roundToInt().coerceIn(0, size - 1)
-    }
+    /** v1.2.2: 현재 캡처 영역↔화면 픽셀 좌표 매핑 (전체 화면이면 origin 0,0 · region = 디스플레이 전체). */
+    private fun mapping(): CoordinateSpace.Mapping = CoordinateSpace.current(this)
 
-    /** 실제 화면 픽셀 → 0~1000 정규화 좌표. */
-    private fun pxToNorm(pixel: Float, size: Int): Int {
-        if (size <= 1) return 0
-        val v = (pixel / (size - 1) * 1000f).roundToInt()
-        return v.coerceIn(0, 1000)
+    /** v1.2.2: 0~1000 정규화 좌표 → 실제 화면 픽셀(Float, 픽셀 중심 보정·클램프 포함). */
+    private fun normToPxX(normalized: Float, m: CoordinateSpace.Mapping): Float = CoordinateSpace.pxX(normalized, m)
+    private fun normToPxY(normalized: Float, m: CoordinateSpace.Mapping): Float = CoordinateSpace.pxY(normalized, m)
+
+    /** v1.2.2: 실제 화면 픽셀 → 0~1000 정규화 좌표. */
+    private fun pxToNormX(pixel: Float, m: CoordinateSpace.Mapping): Int = CoordinateSpace.normX(pixel, m)
+    private fun pxToNormY(pixel: Float, m: CoordinateSpace.Mapping): Int = CoordinateSpace.normY(pixel, m)
+
+    private fun mappingJson(m: CoordinateSpace.Mapping): JSONObject = JSONObject()
+        .put("full_display", m.fullDisplay)
+        .put("origin_x", m.originX)
+        .put("origin_y", m.originY)
+        .put("region_w", m.regionW)
+        .put("region_h", m.regionH)
+        .put("reliable", m.reliable)
+
+    /**
+     * v1.2.2: Android 14+ '앱 하나만 공유'에서 캡처 영역(regionW×regionH)의 화면 원점을
+     * AccessibilityWindowInfo(TYPE_APPLICATION)의 boundsInScreen 으로 역추정한다.
+     *  - 크기가 ±2px 일치하는 앱 창이 정확히 하나일 때만 그 (left, top)을 돌려준다.
+     *  - 후보가 없거나 둘 이상(같은 크기 분할 창 등)이면 null — 호출부가 reliable=false 로 둔다.
+     */
+    fun findCapturedRegionOrigin(regionW: Int, regionH: Int): Pair<Int, Int>? {
+        if (regionW <= 0 || regionH <= 0) return null
+        val wins = try {
+            windows
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        var found: Pair<Int, Int>? = null
+        var matches = 0
+        for (w in wins) {
+            try {
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val root = w.root ?: continue
+                if (root.packageName?.toString() == packageName) continue
+                val rect = Rect()
+                w.getBoundsInScreen(rect)
+                val dw = kotlin.math.abs(rect.width() - regionW)
+                val dh = kotlin.math.abs(rect.height() - regionH)
+                if (dw <= 2 && dh <= 2) {
+                    matches++
+                    if (matches == 1) found = rect.left to rect.top
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return if (matches == 1) found else null
     }
 
     // ---------------------------------------------------------------- 전역 동작
@@ -150,13 +192,16 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     suspend fun tapNormalized(nx: Float, ny: Float, durationMs: Long = DEFAULT_TAP_MS): JSONObject {
         val (w, h) = screenSize()
+        val m = mapping()
         val wasClamped = nx < 0f || nx > 1000f || ny < 0f || ny > 1000f
         val cx = nx.coerceIn(0f, 1000f)
         val cy = ny.coerceIn(0f, 1000f)
-        val x = normToPx(cx, w)
-        val y = normToPx(cy, h)
+        val xf = normToPxX(cx, m)
+        val yf = normToPxY(cy, m)
+        val x = xf.roundToInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val y = yf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+        val path = Path().apply { moveTo(xf, yf) }
         // 1) 커서가 현재 위치에서 목표 지점까지 미끄러져 이동(≈220ms)한 뒤
         awaitCursorAt(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
         // 2) 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플 (커서는 그 자리에 남는다)
@@ -176,6 +221,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("y", y)
                 .put("screenWidth", w)
                 .put("screenHeight", h)
+                .put("captureRegion", mappingJson(m))
         }
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
         val r = okJson("화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${cx.roundToInt()}, ${cy.roundToInt()})$clampedNote.")
@@ -185,12 +231,13 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("normalizedY", cy.roundToInt())
         r.put("screenWidth", w)
         r.put("screenHeight", h)
+        r.put("captureRegion", mappingJson(m))
         r.put("durationMs", duration)
         r.put("clamped", wasClamped)
         return r
     }
 
-    /** 0~1000 정규화 좌표로 스와이프한다. */
+    /** 0~1000 정규화 좌표로 스와이프한다. (임의 각도·대각선 포함 — 그림은 draw_path 권장) */
     suspend fun swipeNormalized(
         x1: Float,
         y1: Float,
@@ -199,26 +246,31 @@ class SkyAccessibilityService : AccessibilityService() {
         durationMs: Long = 300L
     ): JSONObject {
         val (w, h) = screenSize()
+        val m = mapping()
         val wasClamped = x1 < 0f || x1 > 1000f || y1 < 0f || y1 > 1000f ||
             x2 < 0f || x2 > 1000f || y2 < 0f || y2 > 1000f
         val nx1 = x1.coerceIn(0f, 1000f)
         val ny1 = y1.coerceIn(0f, 1000f)
         val nx2 = x2.coerceIn(0f, 1000f)
         val ny2 = y2.coerceIn(0f, 1000f)
-        val sx = normToPx(nx1, w)
-        val sy = normToPx(ny1, h)
-        val ex = normToPx(nx2, w)
-        val ey = normToPx(ny2, h)
+        val sxf = normToPxX(nx1, m)
+        val syf = normToPxY(ny1, m)
+        val exf = normToPxX(nx2, m)
+        val eyf = normToPxY(ny2, m)
+        val sx = sxf.roundToInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val sy = syf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+        val ex = exf.roundToInt().coerceIn(0, (w - 1).coerceAtLeast(0))
+        val ey = eyf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_SWIPE_MS)
         val path = Path().apply {
-            moveTo(sx.toFloat(), sy.toFloat())
-            lineTo(ex.toFloat(), ey.toFloat())
+            moveTo(sxf, syf)
+            lineTo(exf, eyf)
         }
         // 1) 커서를 스와이프 시작점까지 이동(≈150ms)
         awaitCursorAt(sx.toFloat(), sy.toFloat(), CURSOR_SWIPE_PREP_MS)
         // 2) 시작점 터치 다운 → 끝점까지 실제 스와이프 시간에 맞춰 커서가 드래그(궤적 표시)
         SkyForegroundService.instance?.showSwipeEffect(
-            sx.toFloat(), sy.toFloat(), ex.toFloat(), ey.toFloat(), duration
+            sxf, syf, exf, eyf, duration
         )
         val outcome = dispatchPath(path, duration)
         if (!outcome.ok) {
@@ -231,6 +283,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("startX", sx).put("startY", sy)
                 .put("endX", ex).put("endY", ey)
                 .put("screenWidth", w).put("screenHeight", h)
+                .put("captureRegion", mappingJson(m))
         }
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 보정했어요)" else ""
         val r = okJson("화면 픽셀 ($sx, $sy)→($ex, $ey)를 ${duration}ms 스와이프했어요$clampedNote.")
@@ -239,9 +292,556 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("normalizedStartX", nx1.roundToInt()).put("normalizedStartY", ny1.roundToInt())
         r.put("normalizedEndX", nx2.roundToInt()).put("normalizedEndY", ny2.roundToInt())
         r.put("screenWidth", w).put("screenHeight", h)
+        r.put("captureRegion", mappingJson(m))
         r.put("durationMs", duration)
         r.put("clamped", wasClamped)
         return r
+    }
+
+    // ---------------------------------------------------------------- v1.2.2 자유 그리기 (draw_path · draw_shape)
+
+    private data class PreparedStroke(
+        val path: Path,
+        val durationMs: Long,
+        val pointCount: Int,
+        val lengthPx: Float,
+        val mode: String,
+        val closed: Boolean,
+        val boundsPx: FloatArray
+    )
+
+    private data class SequenceOutcome(
+        val ok: Boolean,
+        val completed: Int,
+        val failedIndex: Int,
+        val reason: String
+    )
+
+    private fun isApi30OrNewer(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    /**
+     * v1.2.2: draw_path — 0~1000 정규화 좌표의 여러 점을 잇는 자유 곡선·대각선·닫힌 윤곽선을 그린다.
+     *  - points: [x1,y1,x2,y2,...] (평평 배열 · [[x,y],...] 중첩 배열 · "x,y x,y" 문자열 모두 허용)
+     *  - strokes: ["x1,y1 x2,y2 ...", ...] 또는 [[[x,y],...],...] — 여러 획을 순서대로 하나씩 그린다.
+     *  - closed=true: 마지막 점을 첫 점과 이어 닫힌 윤곽선 (시작점 방향 4px 겹침으로 틈새 제거)
+     *  - smooth=true: 모든 점을 정확히 지나는 Centripetal Catmull-Rom cubicTo 곡선 / false: 직선 연결
+     *  - duration_ms: 생략 시 경로 길이(px)·기기 밀도·API 샘플링 주기에 비례해 자동 계산
+     *  - 각 획은 단일 contour Path → 1획=1 dispatchGesture, 획 사이 60ms 간격, 오버레이 터치 통과는 전체 1회 토글.
+     */
+    suspend fun drawPathNormalized(args: JSONObject): JSONObject {
+        val m = mapping()
+        val (dw, dh) = screenSize()
+        val closed = args.optBoolean("closed", false)
+        val smooth = args.optBoolean("smooth", false)
+        val requested = args.optLong("duration_ms", 0L).takeIf { it > 0L }
+
+        val normStrokes = ArrayList<List<DrawingEngine.Pt>>()
+        parsePointsArg(firstNonNullArg(args, "points", "path", "line"))?.let {
+            if (it.isNotEmpty()) normStrokes.add(it)
+        }
+        parseStrokesArg(args.opt("strokes"))?.forEach {
+            if (it.isNotEmpty()) normStrokes.add(it)
+        }
+        // swipe 형식(x1,y1,x2,y2)으로 보낸 경우도 2점 직선으로 허용
+        if (normStrokes.isEmpty()) {
+            val x1 = args.optDouble("x1", Double.NaN)
+            val y1 = args.optDouble("y1", Double.NaN)
+            val x2 = args.optDouble("x2", Double.NaN)
+            val y2 = args.optDouble("y2", Double.NaN)
+            if (!x1.isNaN() && !y1.isNaN() && !x2.isNaN() && !y2.isNaN()) {
+                normStrokes.add(
+                    listOf(
+                        DrawingEngine.Pt(x1.toFloat(), y1.toFloat()),
+                        DrawingEngine.Pt(x2.toFloat(), y2.toFloat())
+                    )
+                )
+            }
+        }
+        if (normStrokes.isEmpty()) {
+            return errorJson(
+                "draw_path에는 points([x1,y1,x2,y2,...] 0~1000 정규화 좌표) 또는 strokes(획 문자열 배열)가 필요해요. 예: points=[100,200,300,400,500,300]",
+                retryable = true
+            )
+        }
+        if (normStrokes.size > DrawingEngine.MAX_STROKES) {
+            return errorJson(
+                "한 번에 그릴 수 있는 획은 ${DrawingEngine.MAX_STROKES}개까지예요. 획을 줄여 다시 호출하세요",
+                retryable = false
+            )
+        }
+        if (normStrokes.all { it.size < 2 }) {
+            return errorJson(
+                "draw_path의 한 획에는 점이 2개 이상 필요해요. 점 하나만 찍으려면 tap을 쓰세요",
+                retryable = true
+            )
+        }
+
+        val prepared = ArrayList<PreparedStroke>()
+        val api30 = isApi30OrNewer()
+        val density = resources.displayMetrics.density
+        val maxX = (m.displayW - 1).toFloat().coerceAtLeast(0f)
+        val maxY = (m.displayH - 1).toFloat().coerceAtLeast(0f)
+
+        for (normPts in normStrokes) {
+            if (normPts.size < 2) continue
+            val pxPts = normPts.map {
+                DrawingEngine.Pt(normToPxX(it.x, m), normToPxY(it.y, m))
+            }
+            val clean = DrawingEngine.cleanPoints(pxPts)
+            val pts = if (clean.size >= 2) clean else listOf(pxPts[0], pxPts[pxPts.lastIndex])
+            val path = buildDrawPath(pts, closed, smooth, maxX, maxY)
+            val len = PathMeasure(path, false).length
+            if (len < 0.5f) continue
+            val mode = DrawingEngine.modeForStroke(pts.size, smooth)
+            val dur = requested?.let { DrawingEngine.clampDurationMs(it, api30) }
+                ?: DrawingEngine.autoDurationMs(len, density, mode, api30)
+            var minX = Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxXv = -Float.MAX_VALUE
+            var maxYv = -Float.MAX_VALUE
+            for (p in pts) {
+                if (p.x < minX) minX = p.x
+                if (p.x > maxXv) maxXv = p.x
+                if (p.y < minY) minY = p.y
+                if (p.y > maxYv) maxYv = p.y
+            }
+            prepared.add(
+                PreparedStroke(
+                    path = path,
+                    durationMs = dur,
+                    pointCount = pts.size,
+                    lengthPx = len,
+                    mode = mode.name.lowercase(),
+                    closed = closed,
+                    boundsPx = floatArrayOf(minX, minY, maxXv, maxYv)
+                )
+            )
+        }
+
+        if (prepared.isEmpty()) {
+            return errorJson(
+                "그릴 수 있는 경로가 없어요. points의 점들이 모두 같은 위치이거나 범위를 벗어났어요. 0~1000 정규화 좌표로 다시 보내 주세요",
+                retryable = true
+            )
+        }
+
+        val outcome = dispatchStrokeSequence(prepared)
+        if (!outcome.ok) {
+            return errorJson(
+                "그리기 실패: ${outcome.reason}. ${outcome.completed}/${prepared.size}획 완료 후 ${outcome.failedIndex + 1}번째 획에서 멈췄어요. 화면 상태를 확인하고 필요하면 나머지 획을 다시 draw_path로 그려 주세요.",
+                retryable = true
+            )
+                .put("failedStroke", outcome.failedIndex)
+                .put("completedStrokes", outcome.completed)
+                .put("totalStrokes", prepared.size)
+                .put("reason", outcome.reason)
+                .put("screenWidth", dw)
+                .put("screenHeight", dh)
+                .put("captureRegion", mappingJson(m))
+        }
+
+        val details = JSONArray()
+        var totalPoints = 0
+        var totalDuration = 0L
+        var totalLength = 0f
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxXv = -Float.MAX_VALUE
+        var maxYv = -Float.MAX_VALUE
+        for ((i, s) in prepared.withIndex()) {
+            val o = JSONObject()
+                .put("index", i)
+                .put("points", s.pointCount)
+                .put("lengthPx", s.lengthPx.roundToInt())
+                .put("durationMs", s.durationMs)
+                .put("mode", s.mode)
+                .put("closed", s.closed)
+                .put(
+                    "boundsPx",
+                    JSONArray().put(s.boundsPx[0].roundToInt()).put(s.boundsPx[1].roundToInt())
+                        .put(s.boundsPx[2].roundToInt()).put(s.boundsPx[3].roundToInt())
+                )
+            details.put(o)
+            totalPoints += s.pointCount
+            totalDuration += s.durationMs
+            totalLength += s.lengthPx
+            if (s.boundsPx[0] < minX) minX = s.boundsPx[0]
+            if (s.boundsPx[1] < minY) minY = s.boundsPx[1]
+            if (s.boundsPx[2] > maxXv) maxXv = s.boundsPx[2]
+            if (s.boundsPx[3] > maxYv) maxYv = s.boundsPx[3]
+        }
+        val (capW, capH) = try {
+            SkyForegroundService.instance?.currentCaptureSize() ?: (dw to dh)
+        } catch (_: Throwable) {
+            dw to dh
+        }
+        val r = okJson(
+            "화면에 ${prepared.size}획(점 ${totalPoints}개, 전체 ${totalDuration}ms)을 그렸어요. " +
+                "그린 영역은 화면 픽셀 (${minX.roundToInt()},${minY.roundToInt()})~(${maxXv.roundToInt()},${maxYv.roundToInt()}), " +
+                "정규화 (${pxToNormX(minX, m)},${pxToNormY(minY, m)})~(${pxToNormX(maxXv, m)},${pxToNormY(maxYv, m)})입니다. " +
+                "최신 화면 캡처를 보고 요청한 위치·크기와 맞는지 확인하세요."
+        )
+        r.put("strokes", prepared.size)
+        r.put("totalPoints", totalPoints)
+        r.put("totalLengthPx", totalLength.roundToInt())
+        r.put("totalDurationMs", totalDuration)
+        r.put("strokeDetails", details)
+        r.put(
+            "drawnBoundsPx",
+            JSONArray().put(minX.roundToInt()).put(minY.roundToInt())
+                .put(maxXv.roundToInt()).put(maxYv.roundToInt())
+        )
+        r.put(
+            "drawnBoundsNormalized",
+            JSONArray().put(pxToNormX(minX, m)).put(pxToNormY(minY, m))
+                .put(pxToNormX(maxXv, m)).put(pxToNormY(maxYv, m))
+        )
+        r.put("screenWidth", dw).put("screenHeight", dh)
+        r.put("captureWidth", capW).put("captureHeight", capH)
+        r.put("captureRegion", mappingJson(m))
+        return r
+    }
+
+    /**
+     * v1.2.2: draw_shape — 지정한 0~1000 정규화 박스(x,y=중심, width·height=박스 크기)에 도형 윤곽선을
+     * 화면 픽셀 기준으로 정확히 맞춰 그린다. (circle는 항상 픽셀 기준 진원 → 정규화 종횡비 왜곡 없음)
+     */
+    suspend fun drawShapeNormalized(args: JSONObject): JSONObject {
+        val m = mapping()
+        val (dw, dh) = screenSize()
+        val shapeRaw = args.optString("shape", args.optString("name", "circle"))
+        val nxD = args.optDouble("x", Double.NaN)
+        val nyD = args.optDouble("y", Double.NaN)
+        if (nxD.isNaN() || nyD.isNaN()) {
+            return errorJson(
+                "draw_shape에는 도형 중심 x, y(0~1000 정규화 좌표)가 필요해요. 예: 동그라미 중심이면 x=500, y=500",
+                retryable = true
+            )
+        }
+        val nx = nxD.toFloat().coerceIn(0f, 1000f)
+        val ny = nyD.toFloat().coerceIn(0f, 1000f)
+        val requestedW = args.optDouble("width", Double.NaN)
+            .takeIf { !it.isNaN() && it > 0.0 }?.toFloat()?.coerceIn(1f, 1000f)
+        val requestedH = args.optDouble("height", Double.NaN)
+            .takeIf { !it.isNaN() && it > 0.0 }?.toFloat()?.coerceIn(1f, 1000f)
+        val widthNorm = requestedW ?: 400f
+        val cx = normToPxX(nx, m)
+        val cy = normToPxY(ny, m)
+        val leftEdge = normToPxX((nx - widthNorm / 2f).coerceIn(0f, 1000f), m)
+        val rightEdge = normToPxX((nx + widthNorm / 2f).coerceIn(0f, 1000f), m)
+        val boxW = kotlin.math.abs(rightEdge - leftEdge).coerceAtLeast(2f)
+        val boxH = if (requestedH != null) {
+            val topEdge = normToPxY((ny - requestedH / 2f).coerceIn(0f, 1000f), m)
+            val bottomEdge = normToPxY((ny + requestedH / 2f).coerceIn(0f, 1000f), m)
+            kotlin.math.abs(bottomEdge - topEdge).coerceAtLeast(2f)
+        } else {
+            // height 생략: width와 '같은 픽셀 크기' → 정규화 종횡비와 무관하게 진원·정사각형
+            boxW
+        }
+        val left = cx - boxW / 2f
+        val right = cx + boxW / 2f
+        val top = cy - boxH / 2f
+        val bottom = cy + boxH / 2f
+        val rotation = args.optDouble("rotation", 0.0).toFloat().takeIf { it.isFinite() } ?: 0f
+        val sides = args.optInt("sides", 6)
+        val spikes = args.optInt("spikes", args.optInt("points", 5))
+        val innerRatio = args.optDouble("inner_ratio", 0.4).toFloat().takeIf { it.isFinite() } ?: 0.4f
+        val maxX = (m.displayW - 1).toFloat().coerceAtLeast(0f)
+        val maxY = (m.displayH - 1).toFloat().coerceAtLeast(0f)
+        val shape = DrawingEngine.shapeOutline(
+            shapeRaw, left, top, right, bottom, rotation, sides, spikes, innerRatio, maxX, maxY
+        )
+        if (shape.points.size < 2) {
+            return errorJson(
+                "도형을 만들지 못했어요. shape 이름(${shapeRaw})과 x, y, width, height를 확인하세요",
+                retryable = true
+            )
+        }
+        val path = buildDrawPath(shape.points, shape.closed, shape.smooth, maxX, maxY)
+        val len = PathMeasure(path, false).length
+        if (len < 0.5f) {
+            return errorJson("도형 크기가 너무 작아 그릴 수 없어요. width·height를 키워 주세요", retryable = true)
+        }
+        val api30 = isApi30OrNewer()
+        val density = resources.displayMetrics.density
+        val requested = args.optLong("duration_ms", 0L).takeIf { it > 0L }
+        val dur = requested?.let { DrawingEngine.clampDurationMs(it, api30) }
+            ?: DrawingEngine.autoDurationMs(len, density, shape.mode, api30)
+        var minX = Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxXv = -Float.MAX_VALUE
+        var maxYv = -Float.MAX_VALUE
+        for (p in shape.points) {
+            if (p.x < minX) minX = p.x
+            if (p.x > maxXv) maxXv = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxYv) maxYv = p.y
+        }
+        val prepared = listOf(
+            PreparedStroke(
+                path = path,
+                durationMs = dur,
+                pointCount = shape.points.size,
+                lengthPx = len,
+                mode = shape.mode.name.lowercase(),
+                closed = shape.closed,
+                boundsPx = floatArrayOf(minX, minY, maxXv, maxYv)
+            )
+        )
+        val outcome = dispatchStrokeSequence(prepared)
+        if (!outcome.ok) {
+            return errorJson(
+                "도형 그리기 실패: ${outcome.reason}. 화면 상태를 확인한 뒤 다시 시도해 주세요.",
+                retryable = true
+            )
+                .put("reason", outcome.reason)
+                .put("screenWidth", dw)
+                .put("screenHeight", dh)
+                .put("captureRegion", mappingJson(m))
+        }
+        val canonical = DrawingEngine.canonicalShape(shapeRaw)
+        val (capW, capH) = try {
+            SkyForegroundService.instance?.currentCaptureSize() ?: (dw to dh)
+        } catch (_: Throwable) {
+            dw to dh
+        }
+        val r = okJson(
+            "화면에 ${canonical} 도형 윤곽선을 ${dur}ms 동안 그렸어요. " +
+                "박스: 중심 픽셀 (${cx.roundToInt()}, ${cy.roundToInt()}), 크기 ${boxW.roundToInt()}×${boxH.roundToInt()}px " +
+                "(화면 픽셀 ${minX.roundToInt()},${minY.roundToInt()}~${maxXv.roundToInt()},${maxYv.roundToInt()}). " +
+                "최신 화면 캡처를 보고 요청한 위치·크기와 맞는지 확인하세요."
+        )
+        r.put("shape", canonical)
+        r.put("points", shape.points.size)
+        r.put("lengthPx", len.roundToInt())
+        r.put("durationMs", dur)
+        r.put("mode", shape.mode.name.lowercase())
+        r.put("closed", shape.closed)
+        r.put(
+            "boxPx",
+            JSONArray().put(left.roundToInt()).put(top.roundToInt())
+                .put(right.roundToInt()).put(bottom.roundToInt())
+        )
+        r.put(
+            "drawnBoundsPx",
+            JSONArray().put(minX.roundToInt()).put(minY.roundToInt())
+                .put(maxXv.roundToInt()).put(maxYv.roundToInt())
+        )
+        r.put(
+            "drawnBoundsNormalized",
+            JSONArray().put(pxToNormX(minX, m)).put(pxToNormY(minY, m))
+                .put(pxToNormX(maxXv, m)).put(pxToNormY(maxYv, m))
+        )
+        r.put("screenWidth", dw).put("screenHeight", dh)
+        r.put("captureWidth", capW).put("captureHeight", capH)
+        r.put("captureRegion", mappingJson(m))
+        return r
+    }
+
+    private fun firstNonNullArg(args: JSONObject, vararg keys: String): Any? {
+        for (k in keys) {
+            val v = args.opt(k) ?: continue
+            if (v == JSONObject.NULL) continue
+            if (v is String && v.isBlank()) continue
+            if (v is JSONArray && v.length() == 0) continue
+            return v
+        }
+        return null
+    }
+
+    private fun parsePointsArg(v: Any?): List<DrawingEngine.Pt>? = when (v) {
+        null, JSONObject.NULL -> null
+        is JSONArray -> parsePointArray(v)
+        is String -> DrawingEngine.parsePointString(v)
+        else -> null
+    }
+
+    /** [x,y,x,y,...] · [[x,y],...] · [{"x":..,"y":..},...] · ["x,y", ...] 모두 점 목록으로 변환 */
+    private fun parsePointArray(arr: JSONArray): List<DrawingEngine.Pt> {
+        if (arr.length() == 0) return emptyList()
+        val first = arr.opt(0)
+        val out = ArrayList<DrawingEngine.Pt>()
+        if (first is JSONArray) {
+            for (i in 0 until arr.length()) {
+                val pair = arr.optJSONArray(i) ?: continue
+                val x = pair.optDouble(0, Double.NaN)
+                val y = pair.optDouble(1, Double.NaN)
+                if (!x.isNaN() && !y.isNaN()) out.add(DrawingEngine.Pt(x.toFloat(), y.toFloat()))
+            }
+            return out
+        }
+        if (first is JSONObject) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val x = o.optDouble("x", Double.NaN)
+                val y = o.optDouble("y", Double.NaN)
+                if (!x.isNaN() && !y.isNaN()) out.add(DrawingEngine.Pt(x.toFloat(), y.toFloat()))
+            }
+            return out
+        }
+        if (first is String) {
+            for (i in 0 until arr.length()) {
+                val s = arr.optString(i, "")
+                out.addAll(DrawingEngine.parsePointString(s.replace(';', ' ')))
+            }
+            return out
+        }
+        val nums = ArrayList<Float>()
+        for (i in 0 until arr.length()) {
+            val d = arr.optDouble(i, Double.NaN)
+            if (!d.isNaN() && d.isFinite()) nums.add(d.toFloat())
+        }
+        var i = 0
+        while (i + 1 < nums.size) {
+            out.add(DrawingEngine.Pt(nums[i], nums[i + 1]))
+            i += 2
+        }
+        return out
+    }
+
+    /** strokes: ["x1,y1 x2,y2 ...", ...] · [[[x,y],...], ...] · [[x,y,x,y], ...] */
+    private fun parseStrokesArg(v: Any?): List<List<DrawingEngine.Pt>>? {
+        when (v) {
+            null, JSONObject.NULL -> return null
+            is String -> {
+                val parts = v.split(';', '|', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                val list = parts.map { DrawingEngine.parsePointString(it) }.filter { it.isNotEmpty() }
+                return if (list.isEmpty()) null else list
+            }
+            is JSONArray -> {
+                if (v.length() == 0) return null
+                val first = v.opt(0)
+                if (first is String) {
+                    val list = ArrayList<List<DrawingEngine.Pt>>()
+                    for (i in 0 until v.length()) {
+                        val s = v.optString(i, "")
+                        val pts = DrawingEngine.parsePointString(s.replace(';', ' '))
+                        if (pts.isNotEmpty()) list.add(pts)
+                    }
+                    return if (list.isEmpty()) null else list
+                }
+                if (first is JSONArray || first is JSONObject) {
+                    val list = ArrayList<List<DrawingEngine.Pt>>()
+                    for (i in 0 until v.length()) {
+                        val item = v.opt(i)
+                        val pts = parsePointsArg(item) ?: continue
+                        if (pts.isNotEmpty()) list.add(pts)
+                    }
+                    return if (list.isEmpty()) null else list
+                }
+                val pts = parsePointArray(v)
+                return if (pts.isEmpty()) null else listOf(pts)
+            }
+            is JSONObject -> {
+                val pts = parsePointsArg(v.opt("points")) ?: return null
+                return if (pts.isEmpty()) null else listOf(pts)
+            }
+            else -> return null
+        }
+    }
+
+    /**
+     * 화면 픽셀 점 목록 → 단일 contour Path.
+     *  - smooth=true & 3점 이상: Centripetal Catmull-Rom → cubicTo (모든 점을 정확히 지남)
+     *  - 그 외: lineTo 직선 연결
+     *  - closed: 마지막 점 → 첫 점으로 닫고, 시작점 방향으로 4px 겹쳐 이어 그려 틈새/꼬리 튐 방지
+     *  - 모든 좌표·제어점은 [0, maxX]×[0, maxY] 클램프 (AOSP: Path bounds 음수 금지)
+     */
+    private fun buildDrawPath(
+        points: List<DrawingEngine.Pt>,
+        closed: Boolean,
+        smooth: Boolean,
+        maxX: Float,
+        maxY: Float
+    ): Path {
+        val path = Path()
+        val pts = points.map {
+            DrawingEngine.Pt(it.x.coerceIn(0f, maxX), it.y.coerceIn(0f, maxY))
+        }
+        if (pts.isEmpty()) return path
+        path.moveTo(pts[0].x, pts[0].y)
+        if (pts.size == 1) {
+            path.lineTo((pts[0].x + 1f).coerceAtMost(maxX), pts[0].y)
+            return path
+        }
+        if (smooth && pts.size >= 3) {
+            val segs = DrawingEngine.catmullRomSegments(pts, closed, maxX, maxY)
+            if (segs.isNotEmpty()) {
+                for (seg in segs) {
+                    path.cubicTo(seg.c1.x, seg.c1.y, seg.c2.x, seg.c2.y, seg.end.x, seg.end.y)
+                }
+                if (closed) addClosedOverlap(path, pts, maxX, maxY)
+                return path
+            }
+        }
+        for (i in 1 until pts.size) path.lineTo(pts[i].x, pts[i].y)
+        if (closed) {
+            path.lineTo(pts[0].x, pts[0].y)
+            addClosedOverlap(path, pts, maxX, maxY)
+        }
+        return path
+    }
+
+    private fun addClosedOverlap(path: Path, pts: List<DrawingEngine.Pt>, maxX: Float, maxY: Float) {
+        if (pts.size < 2) return
+        val dx = pts[1].x - pts[0].x
+        val dy = pts[1].y - pts[0].y
+        val len = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (len < 0.5f) return
+        val ratio = (DrawingEngine.CLOSED_OVERLAP_PX / len).coerceAtMost(0.5f)
+        path.lineTo(
+            (pts[0].x + dx * ratio).coerceIn(0f, maxX),
+            (pts[0].y + dy * ratio).coerceIn(0f, maxY)
+        )
+    }
+
+    /**
+     * v1.2.2: 여러 획을 순서대로 하나씩 dispatchGesture 한다.
+     *  - 오버레이 터치 통과(FLAG_NOT_TOUCHABLE)는 전체 드로잉 전후 1회만 토글한다.
+     *  - 획 완료(onCompleted) 후 60ms 간격 — 너무 짧으면(20ms 미만) 일부 Android 14/15 기기에서 터치가 씹히고
+     *    그림 앱 Undo/레이어 커밋과 충돌할 수 있다. (제미나이 협업 + AOSP MotionEventInjector 대조)
+     *  - 획마다 별도 dispatchGesture(ACTION_DOWN→MOVE→ACTION_UP)를 쓴다. continueStroke 체이닝은 일부 기기에서
+     *    onCancelled/잉크 뭉침이 보고되어 쓰지 않는다.
+     */
+    private suspend fun dispatchStrokeSequence(strokes: List<PreparedStroke>): SequenceOutcome {
+        return gestureMutex.withLock {
+            SkyForegroundService.instance?.setAiGesturePassThrough(true)
+            var completed = 0
+            var failedIndex = -1
+            var reason = "onCompleted"
+            var ok = true
+            try {
+                for ((index, stroke) in strokes.withIndex()) {
+                    try {
+                        SkyForegroundService.instance?.showPathTrace(stroke.path, stroke.durationMs)
+                    } catch (_: Throwable) {
+                    }
+                    val result = withContext(Dispatchers.Main.immediate) {
+                        dispatchGestureAndAwait(stroke.path, stroke.durationMs)
+                    }
+                    if (!result.ok) {
+                        ok = false
+                        failedIndex = index
+                        reason = result.reason
+                        break
+                    }
+                    completed++
+                    if (index < strokes.lastIndex) {
+                        delay(STROKE_GAP_MS)
+                    }
+                }
+                if (ok) delay(ACTION_SETTLE_MS)
+                SequenceOutcome(ok, completed, failedIndex, reason)
+            } finally {
+                withContext(NonCancellable) {
+                    try {
+                        delay(GESTURE_PASS_THROUGH_HOLD_MS)
+                    } catch (_: Throwable) {
+                    }
+                }
+                SkyForegroundService.instance?.setAiGesturePassThrough(false)
+            }
+        }
     }
 
     /** 실제 픽셀 좌표를 [0, size-1]로 clamp해 탭 제스처를 보낸다. */
@@ -366,6 +966,7 @@ class SkyAccessibilityService : AccessibilityService() {
         }
 
         val (w, h) = screenSize()
+        val mp = mapping()
         val screenRect = Rect(0, 0, w, h)
         val matches = mutableListOf<NodeMatch>()
         val counter = intArrayOf(0)
@@ -448,7 +1049,7 @@ class SkyAccessibilityService : AccessibilityService() {
                     .put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
                     .put("x", centerX.roundToInt())
                     .put("y", centerY.roundToInt())
-                    .put("centerNorm", JSONArray().put(pxToNorm(centerX, w)).put(pxToNorm(centerY, h)))
+                    .put("centerNorm", JSONArray().put(pxToNormX(centerX, mp)).put(pxToNormY(centerY, mp)))
                     .put("actionClickResult", actionReason)
                     .put("reason", gestureReason)
             }
@@ -465,9 +1066,10 @@ class SkyAccessibilityService : AccessibilityService() {
         response.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
         response.put("x", centerX.roundToInt())
         response.put("y", centerY.roundToInt())
-        response.put("centerNorm", JSONArray().put(pxToNorm(centerX, w)).put(pxToNorm(centerY, h)))
+        response.put("centerNorm", JSONArray().put(pxToNormX(centerX, mp)).put(pxToNormY(centerY, mp)))
         response.put("screenWidth", w)
         response.put("screenHeight", h)
+        response.put("captureRegion", mappingJson(mp))
         target.node.text?.toString()?.let { if (it.isNotBlank()) response.put("nodeText", it.take(120)) }
         target.node.contentDescription?.toString()?.let { if (it.isNotBlank()) response.put("nodeDesc", it.take(120)) }
         if (actionReason.isNotEmpty()) response.put("actionClickNote", actionReason)
@@ -486,7 +1088,7 @@ class SkyAccessibilityService : AccessibilityService() {
             o.put("bounds", JSONArray().put(m.rect.left).put(m.rect.top).put(m.rect.right).put(m.rect.bottom))
             o.put(
                 "centerNorm",
-                JSONArray().put(pxToNorm(m.rect.exactCenterX(), w)).put(pxToNorm(m.rect.exactCenterY(), h))
+                JSONArray().put(pxToNormX(m.rect.exactCenterX(), mp)).put(pxToNormY(m.rect.exactCenterY(), mp))
             )
             candidates.put(o)
         }
@@ -848,15 +1450,16 @@ class SkyAccessibilityService : AccessibilityService() {
         val limit = maxElements.coerceIn(5, 40)
         val counter = intArrayOf(0)
         val centers = ArrayList<Pair<Int, Int>>()
+        val mp = mapping()
         for (root in roots) {
-            collectElements(root, elements, counter, limit, 0, w, h, centers, mode = 0)
+            collectElements(root, elements, counter, limit, 0, w, h, mp, centers, mode = 0)
             if (elements.length() >= limit) break
         }
         // 조작 가능한 요소가 적으면(예: 웹뷰·게임 등) 글자 있는 요소까지 채워 넣는다.
         if (elements.length() < minOf(8, limit)) {
             counter[0] = 0
             for (root in roots) {
-                collectElements(root, elements, counter, limit, 0, w, h, centers, mode = 1)
+                collectElements(root, elements, counter, limit, 0, w, h, mp, centers, mode = 1)
                 if (elements.length() >= limit) break
             }
         }
@@ -892,6 +1495,7 @@ class SkyAccessibilityService : AccessibilityService() {
         response.put("screenHeight", h)
         response.put("captureWidth", capW)
         response.put("captureHeight", capH)
+        response.put("captureRegion", mappingJson(mapping()))
         response.put("coordinateSystem", "normalized_0_1000")
         response.put("count", elements.length())
         response.put("ui_elements", elements)
@@ -906,6 +1510,7 @@ class SkyAccessibilityService : AccessibilityService() {
         depth: Int,
         screenW: Int,
         screenH: Int,
+        mp: CoordinateSpace.Mapping,
         centers: MutableList<Pair<Int, Int>>,
         mode: Int
     ) {
@@ -972,8 +1577,8 @@ class SkyAccessibilityService : AccessibilityService() {
                     }
                     if (!dup) {
                         centers.add(px to py)
-                        val nx = pxToNorm(cx, screenW)
-                        val ny = pxToNorm(cy, screenH)
+                        val nx = pxToNormX(cx, mp)
+                        val ny = pxToNormY(cy, mp)
                         val o = JSONObject()
                         o.put("i", out.length())
                         if (text.isNotEmpty()) o.put("text", text.take(80))
@@ -993,12 +1598,12 @@ class SkyAccessibilityService : AccessibilityService() {
                         // v1.0.10: 0~1000 정규화 바운딩 박스 크기(w·h)와 rect [l, t, r, b].
                         // 모델이 highlight_screen의 width·height에 그대로 넣어 대상 크기에 딱 맞게 표시할 수 있다.
                         // (x축은 화면 가로, y축은 화면 세로 기준으로 각각 정규화한다.)
-                        val lNorm = pxToNorm(rect.left.toFloat(), screenW)
-                        val tNorm = pxToNorm(rect.top.toFloat(), screenH)
-                        val rNorm = pxToNorm(rect.right.toFloat(), screenW)
-                        val bNorm = pxToNorm(rect.bottom.toFloat(), screenH)
-                        val wNorm = ((rect.width().toFloat() / screenW.coerceAtLeast(1)) * 1000f).roundToInt().coerceIn(1, 1000)
-                        val hNorm = ((rect.height().toFloat() / screenH.coerceAtLeast(1)) * 1000f).roundToInt().coerceIn(1, 1000)
+                        val lNorm = pxToNormX(rect.left.toFloat(), mp)
+                        val tNorm = pxToNormY(rect.top.toFloat(), mp)
+                        val rNorm = pxToNormX(rect.right.toFloat(), mp)
+                        val bNorm = pxToNormY(rect.bottom.toFloat(), mp)
+                        val wNorm = CoordinateSpace.normLenX(rect.width().toFloat(), mp)
+                        val hNorm = CoordinateSpace.normLenY(rect.height().toFloat(), mp)
                         o.put("w", wNorm)
                         o.put("h", hNorm)
                         o.put("rect", JSONArray().put(lNorm).put(tNorm).put(rNorm).put(bNorm))
@@ -1021,7 +1626,7 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectElements(child, out, counter, maxElements, depth + 1, screenW, screenH, centers, mode)
+            collectElements(child, out, counter, maxElements, depth + 1, screenW, screenH, mp, centers, mode)
         }
     }
 
@@ -1034,15 +1639,16 @@ class SkyAccessibilityService : AccessibilityService() {
         val limit = maxNodes.coerceIn(5, 200)
         val nodes = JSONArray()
         val counter = intArrayOf(0)
+        val mp = mapping()
 
         for (root in roots) {
-            collectTree(root, nodes, counter, limit, 0, w, h, onlyVisible = true)
+            collectTree(root, nodes, counter, limit, 0, w, h, mp, onlyVisible = true)
             if (counter[0] >= limit) break
         }
         if (nodes.length() == 0) {
             counter[0] = 0
             for (root in roots) {
-                collectTree(root, nodes, counter, limit, 0, w, h, onlyVisible = false)
+                collectTree(root, nodes, counter, limit, 0, w, h, mp, onlyVisible = false)
                 if (counter[0] >= limit) break
             }
         }
@@ -1064,6 +1670,7 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         response.put("captureWidth", capW)
         response.put("captureHeight", capH)
+        response.put("captureRegion", mappingJson(mp))
         response.put("nodeCount", nodes.length())
         response.put("coordinateSystem", "normalized_0_1000")
         response.put("nodes", nodes)
@@ -1078,6 +1685,7 @@ class SkyAccessibilityService : AccessibilityService() {
         depth: Int,
         screenW: Int,
         screenH: Int,
+        mp: CoordinateSpace.Mapping,
         onlyVisible: Boolean
     ) {
         if (node == null || counter[0] >= maxNodes || depth > 30) return
@@ -1113,8 +1721,8 @@ class SkyAccessibilityService : AccessibilityService() {
                     o.put(
                         "centerNorm",
                         JSONArray()
-                            .put(pxToNorm(rect.exactCenterX(), screenW))
-                            .put(pxToNorm(rect.exactCenterY(), screenH))
+                            .put(pxToNormX(rect.exactCenterX(), mp))
+                            .put(pxToNormY(rect.exactCenterY(), mp))
                     )
                     out.put(o)
                     counter[0]++
@@ -1130,7 +1738,7 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectTree(child, out, counter, maxNodes, depth + 1, screenW, screenH, onlyVisible)
+            collectTree(child, out, counter, maxNodes, depth + 1, screenW, screenH, mp, onlyVisible)
         }
     }
 
@@ -1222,6 +1830,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val ACTION_SETTLE_MS = 100L
         /** v1.1.7: AI 제스처 완료 뒤 터치 통과 상태 유지 시간 (100ms + 80ms = 180ms 뒤 복원) */
         private const val GESTURE_PASS_THROUGH_HOLD_MS = 80L
+        /** v1.2.2: 드로잉 여러 획 사이 간격(ms) — Android 14/15 터치 씹힘·그림 앱 Undo 충돌 방지 (50~80 권장) */
+        private const val STROKE_GAP_MS = 60L
 
         @Volatile
         var instance: SkyAccessibilityService? = null

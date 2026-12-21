@@ -56,6 +56,15 @@ class ScreenCapturer(
     @Volatile
     private var running: Boolean = false
 
+    /**
+     * v1.2.2: API 34+ MediaProjection.Callback.onCapturedContentResize 로 실제 캡처 영역 크기를 받았는지.
+     * 받은 뒤에는 매 프레임 ScreenMetrics.displaySize 폴링으로 되돌리지 않는다.
+     * (Android 14+ '앱 하나만 공유'에서 캡처 영역 크기와 전체 디스플레이 크기가 달라
+     *  폴링 리사이즈가 캡처 크기를 전체 화면으로 되돌려 레터박스/좌표 틀어짐을 만드는 것을 막는다.)
+     */
+    @Volatile
+    private var systemReportedContentSize: Boolean = false
+
     /** v1.0.5: 도구 실행 직후 즉시 1장 캡처를 기다리는 콜백들. 캡처 스레드에서 호출한다. */
     private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
 
@@ -144,13 +153,20 @@ class ScreenCapturer(
             Log.w(TAG, "requestResize ignored (not started): ${width}x${height}")
             return
         }
-        h.post { resizeInternal(width, height) }
+        h.post {
+            // v1.2.2: 시스템이 알려 준 실제 캡처 영역 크기(전체 화면 또는 단일 앱 창)를 우선 신뢰한다.
+            systemReportedContentSize = true
+            resizeInternal(width, height, fromSystem = true)
+        }
     }
 
-    private fun resizeInternal(width: Int, height: Int) {
+    private fun resizeInternal(width: Int, height: Int, fromSystem: Boolean = false) {
         if (!running) return
         if (width <= 0 || height <= 0) return
-        if (width == contentWidth && height == contentHeight && imageReader != null) return
+        if (width == contentWidth && height == contentHeight && imageReader != null) {
+            if (fromSystem) systemReportedContentSize = true
+            return
+        }
         Log.i(TAG, "Resize capture ${contentWidth}x${contentHeight} -> ${width}x${height} (dpi=$densityDpi)")
         try {
             val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
@@ -197,10 +213,13 @@ class ScreenCapturer(
     private fun captureOnce() {
         // 회전 등으로 전체 화면 크기가 바뀌면(Android 13 이하처럼 onCapturedContentResize 콜백이 없는 기기 포함)
         // VirtualDisplay와 ImageReader를 새 크기로 다시 맞춘다.
+        // v1.2.2: API 34+에서 onCapturedContentResize를 이미 받은 뒤에는(단일 앱 공유 포함) 폴링으로 덮어쓰지 않는다.
         try {
-            val (curW, curH) = screenSizeProvider()
-            if (curW > 0 && curH > 0 && (curW != contentWidth || curH != contentHeight)) {
-                resizeInternal(curW, curH)
+            if (!systemReportedContentSize) {
+                val (curW, curH) = screenSizeProvider()
+                if (curW > 0 && curH > 0 && (curW != contentWidth || curH != contentHeight)) {
+                    resizeInternal(curW, curH)
+                }
             }
         } catch (_: Throwable) {
         }
@@ -371,7 +390,9 @@ class ScreenCapturer(
          *  - VirtualDisplay·ImageReader·Bitmap 크기와 ScreenMetrics.displaySize(기기 전체 화면)는 1:1 로 같다.
          */
         const val DEFAULT_MAX_SHORT_SIDE = 1080
-        const val DEFAULT_JPEG_QUALITY = 75
+        // v1.2.2: JPEG 75 → 85 — 얇은 선·윤곽선 끝 좌표가 크로마 서브샘플링/양자화로 1~2px 번지는 것을 줄인다.
+        // (해상도는 그대로라 비전 토큰 수는 변하지 않는다.)
+        const val DEFAULT_JPEG_QUALITY = 85
 
         /**
          * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서

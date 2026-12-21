@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Path
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -26,7 +27,9 @@ import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.audio.AudioPlayer
 import com.skyagent.app.audio.AudioStreamer
+import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.FullDuplexAudioRouter
+import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.i18n.L
@@ -428,6 +431,15 @@ class SkyForegroundService : Service() {
         screenHeight = sh
         captureWidth = capW
         captureHeight = capH
+        // v1.2.2: 좌표 매핑 기준 초기화 — 전체 화면 공유(원점 0,0, 영역 = 디스플레이 전체)
+        CoordinateSpace.update(
+            CoordinateSpace.Mapping(
+                displayW = sw, displayH = sh,
+                originX = 0, originY = 0,
+                regionW = sw, regionH = sh,
+                fullDisplay = true, reliable = true
+            )
+        )
         // v1.2.0: setup 메시지에 contextWindowCompression(slidingWindow) + sessionResumption 포함
         rebuildSetupMessage()
         Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
@@ -609,14 +621,53 @@ class SkyForegroundService : Service() {
         }
     }
 
-    private fun handleContentSizeChanged(newScreenW: Int, newScreenH: Int, newCapW: Int, newCapH: Int) {
-        if (newScreenW <= 0 || newScreenH <= 0) return
-        if (newScreenW == screenWidth && newScreenH == screenHeight && newCapW == captureWidth && newCapH == captureHeight) return
-        screenWidth = newScreenW
-        screenHeight = newScreenH
+    /**
+     * v1.2.2: 캡처 영역(regionW×regionH)이 바뀌었을 때 좌표 매핑과 표시 크기를 갱신한다.
+     *  - region == 전체 디스플레이 크기(±2px)면 전체 화면 공유: origin=(0,0), 항상 정확.
+     *  - 다르면 Android 14+ '앱 하나만 공유'(또는 비정상 크롭): 공식 API로 원점을 알 수 없으므로
+     *    AccessibilityWindowInfo(TYPE_APPLICATION) 중 캡처 크기와 ±2px 일치하는 창이 정확히 하나일 때만
+     *    그 (left, top)을 원점으로 추정한다. 추정 불가면 reliable=false로 두고 모델에 경고를 전달한다.
+     */
+    private fun handleContentSizeChanged(regionW: Int, regionH: Int, newCapW: Int, newCapH: Int) {
+        if (regionW <= 0 || regionH <= 0) return
+        val (dw, dh) = ScreenMetrics.displaySize(this)
+        if (dw <= 0 || dh <= 0) return
+        val full = kotlin.math.abs(regionW - dw) <= 2 && kotlin.math.abs(regionH - dh) <= 2
+        var ox = 0
+        var oy = 0
+        var reliable = true
+        if (!full) {
+            val origin = try {
+                SkyAccessibilityService.instance?.findCapturedRegionOrigin(regionW, regionH)
+            } catch (_: Throwable) {
+                null
+            }
+            if (origin != null) {
+                ox = origin.first
+                oy = origin.second
+            } else {
+                reliable = false
+            }
+        }
+        val mappingChanged = !full || ox != 0 || oy != 0 || !reliable
+        val sizeChanged = dw != screenWidth || dh != screenHeight || newCapW != captureWidth || newCapH != captureHeight
+        CoordinateSpace.update(
+            CoordinateSpace.Mapping(
+                displayW = dw, displayH = dh,
+                originX = ox, originY = oy,
+                regionW = regionW, regionH = regionH,
+                fullDisplay = full, reliable = reliable
+            )
+        )
+        if (!sizeChanged && !mappingChanged) return
+        screenWidth = dw
+        screenHeight = dh
         captureWidth = newCapW
         captureHeight = newCapH
-        Log.i(TAG, "Content size changed: screen=${newScreenW}x${newScreenH} capture=${newCapW}x${newCapH}")
+        Log.i(
+            TAG,
+            "Content size changed: display=${dw}x${dh} region=${regionW}x${regionH} origin=($ox,$oy) full=$full reliable=$reliable capture=${newCapW}x${newCapH}"
+        )
         // 다음 재연결에 새 크기가 반영되도록 setup 메시지를 다시 만든다. (현재 세션은 유지)
         // v1.2.0: 세션 재개 핸들·컨텍스트 압축 설정도 함께 반영한다.
         rebuildSetupMessage()
@@ -639,6 +690,45 @@ class SkyForegroundService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "rebuild setupMessage failed", t)
         }
+    }
+
+    /**
+     * v1.2.2: 도구 결과·모델 프롬프트에 싣는 현재 좌표 매핑 정보.
+     *  - screenWidth/screenHeight: 전체 디스플레이(px, 상태바·내비바·컷아웃 포함)
+     *  - captureWidth/captureHeight: 지금 AI가 보는 JPEG 크기
+     *  - capture_region: 캡처 영역 원점·크기·전체 화면 여부·신뢰 여부
+     *  - capture_warning: 단일 앱 공유로 좌표가 어긋날 수 있을 때 주는 경고
+     */
+    fun coordinateInfoJson(): JSONObject {
+        val (dw, dh) = ScreenMetrics.displaySize(this)
+        val m = CoordinateSpace.current(this)
+        val (cw, ch) = currentCaptureSize()
+        val o = JSONObject()
+            .put("screenWidth", dw)
+            .put("screenHeight", dh)
+            .put("captureWidth", cw)
+            .put("captureHeight", ch)
+        val region = JSONObject()
+            .put("full_display", m.fullDisplay)
+            .put("origin_x", m.originX)
+            .put("origin_y", m.originY)
+            .put("region_w", m.regionW)
+            .put("region_h", m.regionH)
+            .put("reliable", m.reliable)
+        o.put("capture_region", region)
+        if (!m.fullDisplay) {
+            o.put(
+                "capture_warning",
+                if (m.reliable) {
+                    "지금 화면 공유는 '앱 하나만 공유'입니다. 캡처 영역(${m.regionW}×${m.regionH}, 원점 ${m.originX},${m.originY})에 맞춰 좌표를 보정하고 있습니다."
+                } else {
+                    "지금 화면 공유는 '앱 하나만 공유'이고 캡처 영역 원점을 알 수 없어 좌표가 어긋날 수 있습니다. 사용자에게 화면 공유를 '전체 화면'으로 다시 시작해 달라고 짧게 안내하세요."
+                }
+            )
+        } else if (!m.reliable) {
+            o.put("capture_warning", "캡처 영역 매핑을 확인하지 못해 좌표가 어긋날 수 있습니다.")
+        }
+        return o
     }
 
     /** AccessibilityService의 get_ui_tree 결과에 현재 캡처 크기를 싣기 위한 값. */
@@ -1323,6 +1413,11 @@ class SkyForegroundService : Service() {
         overlay.playSwipe(x1, y1, x2, y2, durationMs)
     }
 
+    /** v1.2.2: draw_path/draw_shape 실행 중 커서가 실제 곡선(Path)을 따라 이동하는 이펙트. */
+    fun showPathTrace(path: Path, durationMs: Long) {
+        overlay.playPathTrace(path, durationMs)
+    }
+
     /**
      * v1.0.8: "화면에 표시해 줘" 요청(highlight_screen 도구) — 화면의 특정 버튼·위치·항목을
      * 누르지 않고 빛나는 도형(circle·box·underline·dot)과 선택적 라벨로 표시한다.
@@ -1434,6 +1529,10 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         screenCapturer = null
+        try {
+            CoordinateSpace.clear()
+        } catch (_: Throwable) {
+        }
 
         try {
             audioRouter?.stop()

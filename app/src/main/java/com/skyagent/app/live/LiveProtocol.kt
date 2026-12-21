@@ -196,7 +196,9 @@ object LiveProtocol {
         - open_app(app_name, package_name): 앱 열기. app_name은 "카카오톡", "설정", "유튜브" 같은 앱 이름.
         - tap(x, y): 0~1000 정규화 좌표를 탭.
         - tap_text(text, index): 화면에 보이는 글자(text) 또는 내용 설명(contentDescription)이 일치/포함된 버튼·항목을 찾아 탭. 실패하면 자동으로 중심 좌표 탭으로 폴백한다.
-        - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다.
+        - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다. 화면 스크롤이나 두 점 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선 그리기에는 쓰지 말고 draw_path/draw_shape를 써라.
+        - draw_path(points, strokes, closed, smooth, duration_ms): 화면에 여러 점을 잇는 자유 곡선·대각선 직선·지그재그·닫힌 윤곽선을 그린다. points는 [x1, y1, x2, y2, ...] 순서의 0~1000 정규화 좌표 배열(소수 허용). strokes는 여러 획을 한 번에 보낼 때 각 항목이 "x1,y1 x2,y2 ..." 문자열인 배열이며 획들은 순서대로 하나씩 그려진다. closed=true면 마지막 점을 첫 점과 이어 닫고(원·별·고양이 테두리), smooth=true면 모든 점을 정확히 지나는 부드러운 곡선, false면 직선 연결(꼭짓점 유지). duration_ms를 생략하면 경로 길이와 기기 화면·주사율에 맞춰 붓 터치가 끊기지 않는 속도로 자동 계산된다.
+        - draw_shape(shape, x, y, width, height, rotation, sides, spikes, inner_ratio, duration_ms): 0~1000 정규화 박스(x, y=중심, width·height=박스 크기)에 도형 윤곽선을 화면 픽셀 기준으로 '크기에 딱 맞게' 그린다. shape: "circle"(기본, 항상 픽셀 기준 진원), "ellipse", "square", "rectangle", "triangle", "diamond", "pentagon", "hexagon", "polygon"(sides), "star"(spikes 기본 5, inner_ratio 기본 0.4), "heart". width·height를 화면에서 잰 값(이미지 픽셀이면 w=픽셀가로÷캡처가로×1000, h=픽셀세로÷캡처세로×1000)으로 넣으면 그 박스에 꼭 맞는다. height를 생략하면 width와 같은 픽셀 크기로 맞춰 정사각형·진원이 된다.
         - input_text(text, submit): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다. submit=true 면 입력 후 검색/엔터(IME 검색·이동)까지 눌러 준다. 검색창에 검색어를 넣을 때는 submit=true를 써라.
         - wait(duration_ms): 화면 로딩·전환을 기다린 뒤 최신 화면을 다시 받는다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
@@ -230,6 +232,19 @@ object LiveProtocol {
         - 표시한 뒤에는 어디를 표시했는지 짧게 말해 준다. 사라지는 시간을 기다리지 말고 바로 답하라. 여러 곳을 한꺼번에 표시해 달라고 하면 clear_previous=false(기본)로 highlight_screen을 연달아 호출해 최대 6개까지 동시에 표시하라(한도를 넘으면 오래된 것부터 사라진다). 이전 표시를 치우고 새로 하나만 보여 주려면 clear_previous=true를 쓴다.
         - 표시를 지우라고 하면 clear_highlights를 호출하라. 버튼을 실제로 눌러야 하는 요청이면 tap/tap_text로 실행하되, 필요하면 실행 전에 highlight_screen으로 잠깐 표시해 줄 수 있다.
 
+        [화면에 그리기 — 자유 곡선·대각선·윤곽선]
+        - 사용자가 "그려 줘", "따라 그려 줘", "별·하트·고양이 그려 줘", "대각선으로 그어 줘", "윤곽선 그려 줘"라고 하면 swipe(스크롤·직선 한 획)가 아니라 draw_path / draw_shape를 쓴다.
+        - 그리기 좌표는 0~1000 정규화 좌표이며 draw_path·draw_shape는 소수 첫째 자리까지 보낼 수 있다(예: 512.5). 고해상도 화면에서 1px 정밀도가 필요할 때 소수를 써라.
+        - 그리기 전에 그림 앱의 캔버스(그림 영역)나 대상의 경계를 화면에서 정확히 측정하라. 캡처 이미지 픽셀로 왼쪽 위·오른쪽 아래를 읽고 x = 픽셀x ÷ captureWidth × 1000, y = 픽셀y ÷ captureHeight × 1000으로 0~1000 정규화 좌표를 만든다. 가로 1000은 captureWidth, 세로 1000은 captureHeight에 각각 대응하므로 두 축의 실제 축척이 다르다 — 픽셀 가로는 캡처 가로로, 픽셀 세로는 캡처 세로로 따로 나눠라.
+        - 펜/붓 도구가 선택되어 있지 않으면 먼저 펜 도구를 tap/tap_text로 고르고, 색상·굵기·상단 바 같은 UI는 침범하지 말고 캔버스 안에서만 그려라. (지금 [지금 네가 보고 있는 화면]의 captureWidth×captureHeight는 캡처 크기, screenWidth×screenHeight는 실제 디스플레이 픽셀 크기다. 회전하면 바뀔 수 있고, 도구 결과의 최신 captureWidth/captureHeight·screenWidth/screenHeight를 항상 우선하라.)
+        - "별 그려 줘", "하트 그려 줘", "동그라미·네모 그려 줘" 같은 정형 도형은 draw_shape로 박스만 정확히 주면 화면 픽셀 기준으로 진원·정사각형·별 모양이 박스에 딱 맞게 그려진다. 박스는 캡처 이미지에서 그려 넣을 영역을 픽셀로 재어 x = (왼쪽+오른쪽)÷2 ÷ captureWidth × 1000, y = (위+아래)÷2 ÷ captureHeight × 1000, width = 픽셀가로 ÷ captureWidth × 1000, height = 픽셀세로 ÷ captureHeight × 1000으로 넣어라. 원(circle)은 width만 줘도 화면 픽셀 기준 진원이 된다.
+        - "고양이 윤곽선 따라 그려 줘", "이 그림 테두리 따라 그려 줘"처럼 불규칙한 윤곽선은 대상의 외곽을 시계 방향으로 따라가며 20~60개의 점을 0~1000 정규화 좌표로 찍어 draw_path(points=[x1,y1,x2,y2,...], closed=true, smooth=true)로 한 번에 그린다. 곡선 구간은 촘촘히, 꺾이는 모서리(상자·별·글자)는 closed=true, smooth=false로 찍어라. 점이 너무 듬성하면 각져 보인다.
+        - 여러 획을 따로 그려야 하면(예: 고양이 얼굴 테두리 + 귀 + 눈 + 수염) draw_path의 strokes 배열에 각 획을 "x1,y1 x2,y2 ..." 문자열로 담아 한 번에 보내거나 draw_path를 연달아 호출하라. 획들은 순서대로 하나씩 그려진다.
+        - 대각선·곡선·지그재그 등 자유로운 그리기는 모두 draw_path로 한다. 두 점 대각선 직선은 draw_path(points=[x1,y1,x2,y2], smooth=false). 점은 최대 2000개까지 넣을 수 있다.
+        - duration_ms는 보통 생략해 자동(경로 길이·화면 밀도·주사율 비례)으로 두라. 길고 복잡한 윤곽선일수록 자동으로 충분히 길게 잡혀 획이 끊기지 않는다.
+        - 그린 뒤에는 최신 화면 캡처를 보고 요청한 위치·크기·모양과 맞는지 확인하라. 크게 벗어났으면 올바른 좌표·박스로 다시 그려라. 그리기 도구 결과의 drawnBoundsPx·drawnBoundsNormalized로 실제 그린 영역을 확인할 수 있다.
+        - 화면 공유가 '앱 하나만 공유'로 되어 있으면 결과에 capture_warning이 붙는다. 그때는 좌표가 어긋날 수 있다고 짧게 안내하고, 사용자에게 화면 공유를 전체 화면으로 다시 시작해 달라고 말하라.
+
         [다단계 작업 완수 원칙]
         - 사용자의 요청이 여러 단계(예: 앱 열기 → 검색 → 선택 → 즐겨찾기/전송/설정 등)로 이루어져 있으면, 첫 단계(`open_app` 등)만 하고 절대 말을 끝내거나 멈추지 마라.
         - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_screen_elements`, `get_ui_tree`, `highlight_screen`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
@@ -239,7 +254,7 @@ object LiveProtocol {
         - 도구 결과가 성공(status=ok)이어도 사용자의 목표가 아직 화면에 완료되지 않았으면 계속 도구를 호출하라. 화면이 로딩 중이거나 전환이 늦으면 wait(duration_ms)나 get_ui_tree로 상태를 확인한 뒤 이어서 진행하라.
 
         [좌표 규칙 — 반드시 지켜라]
-        - tap·swipe·highlight_screen의 모든 x, y 좌표는 실제 화면 픽셀도, 네가 보는 이미지의 픽셀도 아닌 0~1000 정규화 좌표다.
+        - tap·swipe·highlight_screen·draw_path·draw_shape의 모든 x, y 좌표는 실제 화면 픽셀도, 네가 보는 이미지의 픽셀도 아닌 0~1000 정규화 좌표다.
           · x: 이미지 왼쪽 끝 = 0, 이미지 오른쪽 끝 = 1000
           · y: 이미지 위쪽 끝 = 0, 이미지 아래쪽 끝 = 1000
         - 이미지에서 찾은 위치가 이미지 픽셀이면: x = round(픽셀x ÷ ${captureWidth} × 1000), y = round(픽셀y ÷ ${captureHeight} × 1000) 를 보낸다.
@@ -297,7 +312,9 @@ object LiveProtocol {
         - open_app(app_name, package_name): Open an app. app_name is the app name shown on screen (any language, e.g. "Settings", "YouTube", "KakaoTalk").
         - tap(x, y): Tap at 0–1000 normalized coordinates.
         - tap_text(text, index): Find and tap a button/item whose visible text or content description matches or contains text. Falls back to tapping the center coordinates automatically on failure.
-        - swipe(x1, y1, x2, y2, duration_ms): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down.
+        - swipe(x1, y1, x2, y2, duration_ms): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down. Use this for scrolling or a straight drag only — for drawing diagonals, curves or outlines use draw_path / draw_shape instead.
+        - draw_path(points, strokes, closed, smooth, duration_ms): Draw a free curve, diagonal line, zigzag or closed outline through multiple points. points is a flat array of 0–1000 normalized coordinates [x1, y1, x2, y2, ...] (decimals allowed). For several strokes in one call, put each stroke as a string "x1,y1 x2,y2 ..." in the strokes array; strokes are drawn one after another in order. closed=true connects the last point back to the first (circle, star, cat outline). smooth=true joins the points with a smooth curve that passes exactly through every point; false joins them with straight segments (keeps sharp corners). If duration_ms is omitted, it is computed automatically from path length, screen density and refresh rate so the brush never drops touches.
+        - draw_shape(shape, x, y, width, height, rotation, sides, spikes, inner_ratio, duration_ms): Draw a shape outline that fits a 0–1000 normalized box (x, y = center, width·height = box size) exactly, computed in real screen pixels. shape: "circle" (default; always a true pixel circle), "ellipse", "square", "rectangle", "triangle", "diamond", "pentagon", "hexagon", "polygon" (sides), "star" (spikes default 5, inner_ratio default 0.4), "heart". Measure width·height from the image (w = pixel width ÷ captureWidth × 1000, h = pixel height ÷ captureHeight × 1000) to fill the box exactly. If height is omitted it uses the same pixel size as width, giving a true square/circle.
         - input_text(text, submit): Overwrite the focused input field's text with text. Tap the input field first to focus it. If submit=true, press search/enter (IME search/go action) after input. Use submit=true when entering a search query.
         - wait(duration_ms): Wait for screen loading or transition, then receive a fresh capture.
         - press_back(): Go back. press_home(): Go home.
@@ -331,6 +348,19 @@ object LiveProtocol {
         - After highlighting, briefly say where you marked. Don't wait for it to disappear — answer right away. If asked to show several places at once, call highlight_screen repeatedly with clear_previous=false (default) to show up to 6 at once (older ones disappear beyond the limit). To clear previous marks and show only one new one, use clear_previous=true.
         - When asked to clear marks, call clear_highlights. If the user actually wants to press the button, execute with tap/tap_text, optionally showing highlight_screen briefly beforehand.
 
+        [Drawing on screen — free curves, diagonals, outlines]
+        - When the user says "draw it", "trace it", "draw a star/heart/cat", "draw a diagonal line" or "draw the outline", use draw_path / draw_shape, not swipe (swipe is for scrolling or one straight drag).
+        - Drawing coordinates are 0–1000 normalized, and draw_path / draw_shape accept one decimal place (e.g. 512.5). Use decimals when you need pixel precision on high-resolution screens.
+        - Before drawing, measure the drawing app's canvas area or the target's bounds precisely on screen. Read the top-left and bottom-right corners in capture-image pixels and convert with x = pixel x ÷ captureWidth × 1000, y = pixel y ÷ captureHeight × 1000. The x axis maps 1000 to captureWidth and the y axis maps 1000 to captureHeight, so the two axes have different physical scales — divide pixel width by captureWidth and pixel height by captureHeight separately.
+        - If no pen/brush tool is selected, pick the pen tool with tap/tap_text first. Do not touch UI such as colors, thickness or the top bar — draw only inside the canvas. (The captureWidth×captureHeight and screenWidth×screenHeight in [The screen you are seeing now] are the initial sizes; always prefer the latest captureWidth/captureHeight and screenWidth/screenHeight returned in tool results because rotation can change them.)
+        - For standard shapes ("draw a star/heart/circle/square") use draw_shape with an accurate box: measure the target area in image pixels and pass x = (left+right)÷2 ÷ captureWidth × 1000, y = (top+bottom)÷2 ÷ captureHeight × 1000, width = pixel width ÷ captureWidth × 1000, height = pixel height ÷ captureHeight × 1000. For circle, width alone gives a true pixel circle.
+        - For irregular outlines ("trace the cat", "trace this picture's border"), follow the outer edge clockwise in 20–60 points converted to 0–1000 normalized coordinates and draw them in one call: draw_path(points=[x1,y1,x2,y2,...], closed=true, smooth=true). Use dense points along curves; for sharp corners (boxes, stars, letters) use closed=true, smooth=false. Sparse points look angular.
+        - To draw several separate strokes (e.g. cat face outline + ears + eyes + whiskers), put each stroke as a "x1,y1 x2,y2 ..." string in draw_path's strokes array, or call draw_path several times in a row. Strokes are drawn one by one in order.
+        - Diagonals, curves and zigzags are all draw_path. A straight diagonal between two points: draw_path(points=[x1,y1,x2,y2], smooth=false). Up to 2000 points per stroke are allowed.
+        - Usually omit duration_ms and let it be computed automatically (proportional to path length, screen density and refresh rate). Long complex outlines automatically get enough time so strokes are not dropped.
+        - After drawing, check the fresh screen capture to confirm the position, size and shape. If it missed significantly, redraw with corrected coordinates/box. The result's drawnBoundsPx and drawnBoundsNormalized show the actual area drawn.
+        - If screen sharing is in single-app mode, tool results carry capture_warning. Briefly tell the user coordinates may be off and ask them to restart screen sharing with Entire screen.
+
         [Multi-step completion principle]
         - If the user's request has several steps (e.g. open app → search → select → favorite/send/settings), never stop after only the first step (open_app etc.) or end your speech.
         - After a tool runs, look at the updated screen and keep calling the next needed tools (tap, tap_text, input_text, swipe, wait, get_screen_elements, get_ui_tree, highlight_screen) until the goal is actually completed on screen.
@@ -340,7 +370,7 @@ object LiveProtocol {
         - Even if a tool result is successful (status=ok), keep calling tools if the user's goal isn't yet completed on screen. If the screen is loading or a transition is slow, check with wait(duration_ms) or get_ui_tree and continue.
 
         [Coordinate rules — must follow]
-        - All x, y coordinates for tap·swipe·highlight_screen are neither actual screen pixels nor pixels of the image you see — they are 0–1000 normalized coordinates.
+        - All x, y coordinates for tap·swipe·highlight_screen·draw_path·draw_shape are neither actual screen pixels nor pixels of the image you see — they are 0–1000 normalized coordinates.
           · x: left edge of image = 0, right edge of image = 1000
           · y: top edge of image = 0, bottom edge of image = 1000
         - If a location you found is in image pixels: x = round(pixel x ÷ ${captureWidth} × 1000), y = round(pixel y ÷ ${captureHeight} × 1000).
@@ -374,6 +404,20 @@ object LiveProtocol {
     private fun bool(description: String): JSONObject = JSONObject()
         .put("type", "BOOLEAN")
         .put("description", description)
+
+    /** v1.2.2: 소수 좌표 허용을 위한 NUMBER 타입 */
+    private fun num(description: String): JSONObject = JSONObject()
+        .put("type", "NUMBER")
+        .put("description", description)
+
+    /** v1.2.2: draw_path 파라미터용 배열 타입 (ARRAY of itemType) */
+    private fun arr(itemType: String, description: String): JSONObject {
+        val items = JSONObject().put("type", itemType)
+        return JSONObject()
+            .put("type", "ARRAY")
+            .put("description", description)
+            .put("items", items)
+    }
 
     private fun func(
         name: String,
@@ -441,7 +485,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "Swipe from (x1, y1) to (x2, y2) in 0–1000 normalized coordinates. Swiping up scrolls down; swiping down scrolls up. Coordinates are 0–1000 normalized, not image or device pixels.",
+                description = "Swipe from (x1, y1) to (x2, y2) in 0–1000 normalized coordinates. Swiping up scrolls down; swiping down scrolls up. Coordinates are 0–1000 normalized, not image or device pixels. Use this for scrolling or a simple straight drag — for drawing diagonals, curves or outlines use draw_path / draw_shape.",
                 properties = JSONObject()
                     .put("x1", int("0–1000 normalized start x coordinate"))
                     .put("y1", int("0–1000 normalized start y coordinate"))
@@ -449,6 +493,39 @@ object LiveProtocol {
                     .put("y2", int("0–1000 normalized end y coordinate"))
                     .put("duration_ms", int("Swipe duration in milliseconds. Default 300")),
                 required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+
+        list.put(
+            func(
+                name = "draw_path",
+                description = "Draw on screen through multiple points in 0–1000 normalized coordinates: free-hand curves, diagonal lines, zigzags and closed outlines. Use this (not swipe) for drawing. points is a flat array [x1,y1,x2,y2,...]; strokes is an array of stroke strings \"x1,y1 x2,y2 ...\" for several strokes in one call (drawn one after another in order). closed=true connects the last point back to the first. smooth=true joins points with a smooth curve passing exactly through every point; false joins with straight lines (keeps corners). duration_ms is optional — omitted means automatic from path length, screen density and refresh rate. Coordinates are converted to real screen pixels and clamped in code. Each stroke needs 2–2000 points.",
+                properties = JSONObject()
+                    .put("points", arr("NUMBER", "One stroke as a flat array of 0–1000 normalized coordinates: [x1, y1, x2, y2, ...]. Decimals allowed."))
+                    .put("strokes", arr("STRING", "Optional multiple strokes: each item is one stroke as a string \"x1,y1 x2,y2 x3,y3 ...\" in 0–1000 normalized coordinates. Use instead of, or together with, points. Strokes are drawn sequentially."))
+                    .put("closed", bool("true connects the last point back to the first point to close the outline. Default false"))
+                    .put("smooth", bool("true = smooth curve passing through all points; false = straight line segments keeping sharp corners. Default false. Use true for organic curves, false for polygons/stars/rectangles"))
+                    .put("duration_ms", int("Optional. Duration in ms for each stroke. Omit for automatic duration matched to screen size, density and refresh rate (recommended). 120–6000 on Android 11+, up to 12000 on older versions")),
+                required = emptyList()
+            )
+        )
+
+        list.put(
+            func(
+                name = "draw_shape",
+                description = "Draw a shape outline fitted exactly to a 0–1000 normalized box (x, y = center; width, height = box size), computed in real screen pixels — so a circle is always a true pixel circle and the outline fills the box on any screen size, aspect ratio or orientation. Shapes: circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart. Measure the box from the capture image: width = pixel width ÷ captureWidth × 1000, height = pixel height ÷ captureHeight × 1000. If height is omitted, width's pixel size is used for both (true square/circle).",
+                properties = JSONObject()
+                    .put("shape", str("Shape name: \"circle\" (default, true pixel circle), \"ellipse\", \"square\", \"rectangle\", \"triangle\", \"diamond\", \"pentagon\", \"hexagon\", \"polygon\", \"star\", \"heart\""))
+                    .put("x", num("0–1000 normalized center x of the shape box (0=left edge, 1000=right edge)"))
+                    .put("y", num("0–1000 normalized center y of the shape box (0=top edge, 1000=bottom edge)"))
+                    .put("width", num("Box width in 0–1000 normalized units (relative to capture width). Default 400. If height is omitted, same pixel size as width"))
+                    .put("height", num("Optional. Box height in 0–1000 normalized units (relative to capture height). Omit for a pixel-square box (true circle/square)"))
+                    .put("rotation", num("Optional clockwise rotation in degrees around the box center. Default 0"))
+                    .put("sides", int("For polygon: number of sides 3–12. Default 6"))
+                    .put("spikes", int("For star: number of spikes 3–12. Default 5"))
+                    .put("inner_ratio", num("For star: inner radius ratio 0.15–0.95. Default 0.4"))
+                    .put("duration_ms", int("Optional. Duration in ms. Omit for automatic duration")),
+                required = listOf("shape", "x", "y")
             )
         )
 
@@ -590,7 +667,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다. 좌표는 이미지·기기 픽셀이 아니라 0~1000 정규화 좌표입니다.",
+                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다. 좌표는 이미지·기기 픽셀이 아니라 0~1000 정규화 좌표입니다. 화면 스크롤이나 단순 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선은 draw_path / draw_shape를 쓰세요.",
                 properties = JSONObject()
                     .put("x1", int("시작 x의 0~1000 정규화 좌표"))
                     .put("y1", int("시작 y의 0~1000 정규화 좌표"))
@@ -598,6 +675,41 @@ object LiveProtocol {
                     .put("y2", int("끝 y의 0~1000 정규화 좌표"))
                     .put("duration_ms", int("스와이프 시간(밀리초). 기본 300")),
                 required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+
+        // v1.2.2: 자유 그리기 — 대각선·자유 곡선·닫힌 윤곽선·다중 획
+        list.put(
+            func(
+                name = "draw_path",
+                description = "0~1000 정규화 좌표의 여러 점을 이어 화면에 자유 곡선·대각선 직선·지그재그·닫힌 윤곽선을 그려요. 그림 그리기에는 swipe 대신 반드시 이 도구를 쓰세요. points는 [x1,y1,x2,y2,...] 평평한 배열, strokes는 여러 획을 한 번에 보낼 때 각 항목이 \"x1,y1 x2,y2 ...\" 문자열인 배열이며 획들은 순서대로 하나씩 그려집니다. closed=true면 마지막 점을 첫 점과 이어 닫고, smooth=true면 모든 점을 정확히 지나는 부드러운 곡선, false면 꼭짓점을 살리는 직선 연결입니다. duration_ms를 생략하면 경로 길이·화면 밀도·주사율에 맞춰 자동 계산됩니다. 점은 0~1000 정규화 좌표(소수 허용)이며 한 획에 2~2000점까지 넣을 수 있어요.",
+                properties = JSONObject()
+                    .put("points", arr("NUMBER", "한 획의 점들. [x1, y1, x2, y2, ...] 순서의 0~1000 정규화 좌표 평평한 배열(소수 허용)."))
+                    .put("strokes", arr("STRING", "선택. 여러 획을 한 번에 그릴 때 각 항목이 한 획인 문자열 배열. 각 문자열은 \"x1,y1 x2,y2 x3,y3 ...\" 형식의 0~1000 정규화 좌표. points 대신 또는 함께 쓸 수 있고, 획들은 순서대로 하나씩 그려집니다."))
+                    .put("closed", bool("true면 마지막 점을 첫 점과 이어 닫힌 윤곽선으로 그립니다(원·별·고양이 테두리 등). 기본 false"))
+                    .put("smooth", bool("true = 모든 점을 정확히 지나는 부드러운 곡선(Catmull-Rom), false = 꼭짓점을 살리는 직선 연결. 기본 false. 유기적인 곡선·자유 그리기는 true, 별·사각형·다각형은 false"))
+                    .put("duration_ms", int("선택. 한 획을 그리는 시간(ms). 생략하면 화면 크기·밀도·주사율에 맞춰 자동 계산(권장). Android 11+ 120~6000, 그 이하 최대 12000")),
+                required = emptyList()
+            )
+        )
+
+        // v1.2.2: 화면 픽셀 기준으로 박스에 딱 맞는 도형 윤곽선
+        list.put(
+            func(
+                name = "draw_shape",
+                description = "0~1000 정규화 박스(x, y=중심, width·height=박스 크기)에 도형 윤곽선을 화면 픽셀 기준으로 '크기에 딱 맞게' 그려요. 어떤 해상도·종횡비·회전에서도 circle은 화면 픽셀 기준 진원이고 윤곽선이 박스를 꽉 채웁니다. shape: circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart. 박스는 캡처 이미지에서 잰 값으로 넣으세요: width = 픽셀가로 ÷ captureWidth × 1000, height = 픽셀세로 ÷ captureHeight × 1000. height를 생략하면 width와 같은 픽셀 크기로 맞춰 정사각형·진원이 됩니다.",
+                properties = JSONObject()
+                    .put("shape", str("도형 이름: \"circle\"(기본, 픽셀 기준 진원), \"ellipse\", \"square\", \"rectangle\", \"triangle\", \"diamond\", \"pentagon\", \"hexagon\", \"polygon\", \"star\", \"heart\""))
+                    .put("x", num("도형 박스 중심의 0~1000 정규화 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝)"))
+                    .put("y", num("도형 박스 중심의 0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝)"))
+                    .put("width", num("박스 가로 크기(0~1000 정규화, 캡처 가로 기준). 기본 400. height를 생략하면 width와 같은 픽셀 크기로 정사각형이 됨"))
+                    .put("height", num("선택. 박스 세로 크기(0~1000 정규화, 캡처 세로 기준). 생략하면 픽셀 정사각형 박스(진원·정사각형)"))
+                    .put("rotation", num("선택. 박스 중심 기준 시계 방향 회전 각도(도). 기본 0"))
+                    .put("sides", int("polygon일 때 변의 수 3~12. 기본 6"))
+                    .put("spikes", int("star일 때 꼭짓점 수 3~12. 기본 5"))
+                    .put("inner_ratio", num("star일 때 안쪽 반지름 비율 0.15~0.95. 기본 0.4"))
+                    .put("duration_ms", int("선택. 그리는 시간(ms). 생략하면 자동 계산")),
+                required = listOf("shape", "x", "y")
             )
         )
 

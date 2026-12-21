@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
@@ -2615,6 +2616,31 @@ class OverlayController(
             cursorScreenY = y2
             pulseGlowLocked(0.9f)
             cursorView?.startSwipe(x1, y1, x2, y2, durationMs)
+        }
+    }
+
+    /**
+     * v1.2.2: draw_path / draw_shape 의 한 획(Path, 화면 픽셀 좌표)을 따라 커서 창이 durationMs 동안 이동한다.
+     * 실패해도 무시되고 그리기 제스처에는 영향을 주지 않는다.
+     */
+    fun playPathTrace(path: Path, durationMs: Long) {
+        val copy = Path(path)
+        var endX = cursorScreenX
+        var endY = cursorScreenY
+        try {
+            val pm = PathMeasure(copy, false)
+            val pos = FloatArray(2)
+            pm.getPosTan(pm.length, pos, null)
+            endX = pos[0]
+            endY = pos[1]
+        } catch (_: Throwable) {
+        }
+        postSafe {
+            cursorPlaced = true
+            cursorScreenX = endX
+            cursorScreenY = endY
+            pulseGlowLocked(0.9f)
+            cursorView?.startPathTrace(copy, durationMs)
         }
     }
 

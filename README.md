@@ -24,10 +24,12 @@
 
 > 🎥 **A 15-second demo recording is coming soon.** It will show: open Sky Agent and tap Start → ask it to do something → watch it tap, type and scroll on a real phone.
 
-## What's new in v1.2.1
+## What's new in v1.2.2
 
-- **Wake-word hands-free trigger removed** — the wake-word hands-free trigger has been removed due to stability issues.
-- **Safety guardrails removed** — safety guardrails have been removed due to stability issues.
+- **Free-hand drawing on screen** — new `draw_path` and `draw_shape` tools draw diagonals, smooth curves, zigzags and closed outlines through any number of points, plus circles, rectangles, triangles, diamonds, polygons, stars and hearts that fit the target box exactly.
+- **Multi-stroke outlines** — send several strokes in one call (e.g. a cat face outline, ears, eyes and whiskers); each stroke is drawn one after another with spacing and speed made for drawing apps.
+- **Pixel-exact coordinates on every device** — full-display pixel-center mapping (status bar, navigation bar and cutout included), Android 14+ single-app capture detection and correction, refresh-rate aware stroke timing (60/90/120 Hz) and 100 ms-sampling compensation on Android 8–10.
+- **Sharper screen capture** — JPEG quality raised from 75 to 85 for cleaner edges when tracing outlines.
 
 ## Why Sky Agent?
 
@@ -43,6 +45,7 @@
 - **Real-time voice** — natural conversation with the Gemini Live API; interrupt anytime.
 - **Live screen awareness** — Sky reads the current screen so its actions match what you actually see.
 - **Phone control** — open apps, tap, type, scroll, swipe, go back or home, in any app.
+- **Drawing** — ask Sky to sketch diagonals, curves, outlines or shapes (star, heart, circle, …) and it draws them on screen at the position and size you asked for.
 - **Highlights** — ask where something is and Sky glows the element on your screen.
 - **Overlay chat** — tap the floating **Gemini pill** at the bottom to type a message instead of speaking.
 - **Live subtitles** — captions show what you and Sky said, and stay above the chat bar and keyboard.
@@ -146,10 +149,12 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 > 🎥 **15초 데모 영상이 곧 올라옵니다.** **시작하기**를 누르고 말로 요청 → 실제 폰에서 탭·입력·스크롤하는 모습을 보여 줍니다.
 
-## v1.2.1 변경 사항
+## v1.2.2 변경 사항
 
-- **이름 불러서 시작(웨이크 워드) 기능 삭제** — 이름 불러서 시작(웨이크 워드) 기능은 오류로 인해 삭제되었습니다.
-- **안전 가드레일 삭제** — 안전 가드레일 기능은 오류로 인해 삭제되었습니다.
+- **화면 자유 그리기** — 새 `draw_path`·`draw_shape` 도구로 대각선, 부드러운 곡선, 지그재그, 닫힌 윤곽선을 여러 점으로 자유롭게 그리고, 원·사각형·삼각형·마름모·다각형·별·하트를 대상 박스에 딱 맞게 그립니다.
+- **여러 획 윤곽선** — 고양이 얼굴(테두리·귀·눈·수염)처럼 여러 획이 필요한 그림을 한 번에 보내면 그림 앱에 맞는 간격과 속도로 획을 하나씩 그립니다.
+- **모든 기기에서 1px 좌표 정밀도** — 상태바·내비게이션바·펀치홀까지 포함한 전체 화면 픽셀 기준 좌표(픽셀 중심 보정), Android 14+ '앱 하나만 공유' 감지·보정, 주사율(60/90/120Hz)에 맞춘 획 속도, Android 8~10의 100ms 샘플링 보정까지 적용했습니다.
+- **화면 캡처 선명도 향상** — JPEG 품질을 75 → 85로 올려 얇은 선과 윤곽선 끝이 더 또렷합니다.
 
 ## 왜 Sky Agent인가요?
 
@@ -165,6 +170,7 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 - **실시간 음성** — Gemini Live API로 자연스럽게 대화하고 언제든 끼어들 수 있습니다.
 - **실시간 화면 인식** — 지금 화면을 읽고 그에 맞게 동작합니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다.
+- **그리기** — 대각선·곡선·윤곽선이나 별·하트·원 같은 도형을 화면에 원하는 위치와 크기로 그려 줍니다.
 - **하이라이트** — 묻는 위치를 누르지 않고 화면에 빛나게 표시합니다.
 - **오버레이 채팅** — 하단 **Gemini 배지**를 누르면 말하는 대신 글로 메시지를 보낼 수 있습니다.
 - **실시간 자막** — 나와 Sky가 한 말을 자막으로 보여 주며, 입력창과 키보드 위에 유지됩니다.
