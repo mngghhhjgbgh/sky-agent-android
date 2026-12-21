@@ -339,7 +339,7 @@ class LocalLlmEngine(context: Context) {
     fun conversationTokens(): Int = synchronized(this) {
         val c = conversation ?: return 0
         try {
-            if (c.isAlive) c.tokenCount else 0
+            if (c.isAlive) c.getTokenCount() else 0
         } catch (_: Throwable) {
             0
         }
