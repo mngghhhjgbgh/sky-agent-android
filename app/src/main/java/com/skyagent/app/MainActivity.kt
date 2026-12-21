@@ -1089,7 +1089,7 @@ fun MainScreen() {
                         }
                     }
                     Text(
-                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. LiteRT-LM .litertlm 모델을 쓰며 기본값 CPU를 권장하고, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
+                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. LiteRT-LM .litertlm 모델을 쓰며 기본값 CPU를 권장하고, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 답변은 음성(TTS) 없이 자막·알림·상태 글로만 보여 주고, 대화 문맥을 이어 가며 Gemma 4는 도구 호출과 화면 이미지(비전)까지 활용합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
                         color = TextTertiary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

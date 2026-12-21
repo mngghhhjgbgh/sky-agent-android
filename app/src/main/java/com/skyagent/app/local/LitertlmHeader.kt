@@ -21,14 +21,127 @@ object LitertlmHeader {
     /** 앱에 내장된 litertlm-android 버전과 맞춘다 (app/build.gradle.kts). */
     const val RUNTIME_VERSION = "0.21.0"
 
+    /** v1.1.6: 모델이 스스로 선언한 기능(추론 태그·네이티브 도구 호출·비전 입력). */
+    data class ModelCapabilities(
+        val supportsThinking: Boolean = false,
+        val supportsFunctionCalling: Boolean = false,
+        val hasVision: Boolean = false
+    )
+
     private const val MAGIC = "LITERTLM"
     private const val MAX_HEADER_BYTES = 4 * 1024 * 1024L
     private const val MAX_SECTION_BYTES = 1024 * 1024L
     private const val SECTION_TYPE_LLM_METADATA_PROTO = 5
     private const val FIELD_MIN_RUNTIME_VERSION = 14
 
+    // v1.1.6: LlmMetadata 프로토콜 필드 번호
+    private const val FIELD_SUPPORTS_THINKING = 11
+    private const val FIELD_SUPPORTS_FUNCTION_CALLING = 12
+    private const val FIELD_TOOL_CALL_CONFIG = 15
+
     /** `.litertlm` 헤더의 `min_runtime_version`. 없거나 읽을 수 없거나 `.litertlm` 이 아니면 null. */
     fun readMinRuntimeVersion(file: File): String? {
+        return try {
+            val data = readLlmMetadata(file) ?: return null
+            parseMinRuntimeVersionProto(data)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * v1.1.6: `.litertlm` 메타데이터에서 기능 선언을 읽는다.
+     *  - Gemma 4 E2B/E4B 메타데이터: supports_thinking=true, supports_function_calling=true,
+     *    도구 호출 토큰(`<|tool_call>`)·이미지 토큰(`<|image>`) 포함 → 셋 다 true
+     *  - Gemma 3 1B: 메타데이터에 해당 필드·토큰 없음 → 모두 false (텍스트 전용·JSON 프롬프트 모드)
+     */
+    fun readCapabilities(file: File): ModelCapabilities {
+        return try {
+            val data = readLlmMetadata(file) ?: return ModelCapabilities()
+            var thinking = false
+            var functionCalling = false
+            var vision = containsAscii(data, 0, data.size, "<|image>")
+            var p = 0
+            while (p < data.size) {
+                var key = 0L
+                var shift = 0
+                while (true) {
+                    if (p >= data.size || shift > 63) return ModelCapabilities(thinking, functionCalling, vision)
+                    val c = data[p++].toInt() and 0xFF
+                    key = key or ((c and 0x7F).toLong() shl shift)
+                    if (c and 0x80 == 0) break
+                    shift += 7
+                }
+                val field = (key ushr 3).toInt()
+                val wire = (key and 7L).toInt()
+                when (wire) {
+                    0 -> {
+                        var v = 0L
+                        var s = 0
+                        while (true) {
+                            if (p >= data.size || s > 63) return ModelCapabilities(thinking, functionCalling, vision)
+                            val c = data[p++].toInt() and 0xFF
+                            v = v or ((c and 0x7F).toLong() shl s)
+                            if (c and 0x80 == 0) break
+                            s += 7
+                        }
+                        if (field == FIELD_SUPPORTS_THINKING && v != 0L) thinking = true
+                        if (field == FIELD_SUPPORTS_FUNCTION_CALLING && v != 0L) functionCalling = true
+                    }
+                    1 -> p += 8
+                    2 -> {
+                        var len = 0L
+                        var s = 0
+                        while (true) {
+                            if (p >= data.size || s > 63) return ModelCapabilities(thinking, functionCalling, vision)
+                            val c = data[p++].toInt() and 0xFF
+                            len = len or ((c and 0x7F).toLong() shl s)
+                            if (c and 0x80 == 0) break
+                            s += 7
+                        }
+                        if (len < 0L || len > data.size.toLong() || p + len.toInt() > data.size) {
+                            return ModelCapabilities(thinking, functionCalling, vision)
+                        }
+                        val end = p + len.toInt()
+                        if (field == FIELD_TOOL_CALL_CONFIG) functionCalling = true
+                        if (!functionCalling && containsAscii(data, p, end, "<|tool_call>")) functionCalling = true
+                        p = end
+                    }
+                    5 -> p += 4
+                    else -> return ModelCapabilities(thinking, functionCalling, vision)
+                }
+            }
+            ModelCapabilities(thinking, functionCalling, vision)
+        } catch (_: Throwable) {
+            ModelCapabilities()
+        }
+    }
+
+    private fun containsAscii(buf: ByteArray, from: Int, to: Int, needle: String): Boolean {
+        val n = needle.toByteArray(Charsets.US_ASCII)
+        if (n.isEmpty() || to - from < n.size) return false
+        val last = to - n.size
+        var i = from.coerceAtLeast(0)
+        val limit = last.coerceAtMost(buf.size - n.size)
+        outer@ while (i <= limit) {
+            if (buf[i] == n[0]) {
+                var j = 1
+                while (j < n.size) {
+                    if (buf[i + j] != n[j]) {
+                        i++
+                        continue@outer
+                    }
+                    j++
+                }
+                return true
+            }
+            i++
+        }
+        return false
+    }
+
+    /** `.litertlm` 안의 LlmMetadataProto 섹션 바이트. 없거나 읽을 수 없으면 null. */
+    private fun readLlmMetadata(file: File): ByteArray? {
         return try {
             RandomAccessFile(file, "r").use { raf ->
                 if (raf.length() < 32L) return null
@@ -47,7 +160,7 @@ object LitertlmHeader {
                 val data = ByteArray(len.toInt())
                 raf.seek(begin)
                 raf.readFully(data)
-                parseMinRuntimeVersionProto(data)
+                data
             }
         } catch (_: Throwable) {
             null

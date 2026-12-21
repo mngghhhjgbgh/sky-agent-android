@@ -766,7 +766,8 @@ class SkyForegroundService : Service() {
                 if (running) updateStatus(text, color)
             },
             refreshTranscript = { overlay.updateTranscript(AgentState.turns.value) },
-            onTurnEnded = { overlay.onTurnComplete() }
+            // v1.1.6: 로컬 모드는 글자 수에 비례한 유지 시간(4~8초)을 넘겨준다.
+            onTurnEnded = { lingerMs -> overlay.onTurnComplete(lingerMs) }
         )
         localController = controller
         overlay.updateAiBadge(badgeModelName())
@@ -779,6 +780,9 @@ class SkyForegroundService : Service() {
             controller.sendTextMessage(initial)
         }
     }
+
+    /** v1.1.6: 로컬 모드 비전 입력용 — 화면 캡처 스레드가 갱신하는 최신 화면 JPEG. */
+    fun latestScreenJpeg(): ByteArray? = latestJpeg
 
     /** 하단 AI 배지 문구를 판별할 모델 이름/프로바이더 문자열. */
     private fun badgeModelName(): String = when (runMode) {

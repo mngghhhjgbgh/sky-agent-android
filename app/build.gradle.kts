@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "1.1.5"
+        versionCode = 24
+        versionName = "1.1.6"
 
         // v1.1.5: 온디바이스 LLM(LiteRT-LM 0.21.0 + LiteRT) 네이티브 라이브러리는 64비트 ARM(arm64-v8a)만 포함한다.
         // (AAR 자체는 여러 ABI 를 담고 있으며 arm64 네이티브는 16KB 페이지 정렬을 지원한다)

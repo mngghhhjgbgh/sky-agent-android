@@ -131,6 +131,9 @@ class OverlayController(
     private var subtitleVisible: Boolean = false
     private var lastSpeechActivityAt: Long = 0L
 
+    /** v1.1.6: 자막 유지 시간(ms). 로컬 모드에서는 글자 수에 비례한 4~8초를 넘긴다. */
+    private var subtitleLingerMs: Long = SUBTITLE_LINGER_MS
+
     // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.8: 유체 흐름 + 모서리별 실제 곡률)
     private val edgeGlowViews = ArrayList<EdgeGlowView>(4)
     private val edgeGlowParams = ArrayList<WindowManager.LayoutParams>(4)
@@ -572,7 +575,8 @@ class OverlayController(
 
             showSubtitleLocked()
             lastSpeechActivityAt = SystemClock.uptimeMillis()
-            scheduleHideCheck(SUBTITLE_LINGER_MS)
+            subtitleLingerMs = SUBTITLE_LINGER_MS
+            scheduleHideCheck(subtitleLingerMs)
         }
     }
 
@@ -580,11 +584,12 @@ class OverlayController(
      * turnComplete 수신: AI 턴이 끝났음을 알린다.
      * 아직 AudioPlayer 재생이 남아 있으면 재생이 끝난 뒤부터 약 2.0초 뒤에 사라진다.
      */
-    fun onTurnComplete() {
+    fun onTurnComplete(lingerMs: Long = SUBTITLE_LINGER_MS) {
         postSafe {
             if (!subtitleVisible) return@postSafe
             lastSpeechActivityAt = SystemClock.uptimeMillis()
-            scheduleHideCheck(SUBTITLE_LINGER_MS)
+            subtitleLingerMs = lingerMs.coerceIn(SUBTITLE_LINGER_MS, 15_000L)
+            scheduleHideCheck(subtitleLingerMs)
         }
     }
 
@@ -634,10 +639,10 @@ class OverlayController(
             return
         }
         val elapsed = now - lastSpeechActivityAt
-        if (elapsed >= SUBTITLE_LINGER_MS) {
+        if (elapsed >= subtitleLingerMs) {
             fadeOutSubtitleLocked()
         } else {
-            scheduleHideCheck(SUBTITLE_LINGER_MS - elapsed + 30L)
+            scheduleHideCheck(subtitleLingerMs - elapsed + 30L)
         }
     }
 
