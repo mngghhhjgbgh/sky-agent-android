@@ -33,6 +33,9 @@ object AgentState {
     /** v1.0.4: 마지막으로 잡은 오류/크래시 요약. 메인 화면에 보여 줘 원인을 바로 알 수 있게 한다. */
     val lastCrash = MutableStateFlow("")
 
+    /** v1.1.1: 선제 실행(말이 끝나기 전 즉시 실행)이 동작했음을 자막에 짧게 보여 줄 한 줄. 예: "⚡ 선제 실행: 카메라 열기" */
+    val speculativeLine = MutableStateFlow("")
+
     /** v1.0.5: MainActivity가 onResume될 때마다 증가 — 권한 설정 화면에서 돌아오면 상태를 즉시 갱신한다. */
     val resumeTick = MutableStateFlow(0)
 
@@ -41,6 +44,18 @@ object AgentState {
         t.printStackTrace(java.io.PrintWriter(sw))
         val trace = sw.toString().lineSequence().take(10).joinToString("\n")
         lastCrash.value = "[$where] ${t.javaClass.name}: ${t.message ?: ""}\n$trace".trim()
+    }
+
+    /** v1.1.1: 예외 객체 없이 사람이 읽을 수 있는 오류 문구를 '최근 오류' 카드에 남긴다. */
+    fun recordErrorMessage(where: String, message: String) {
+        val text = message.trim()
+        if (text.isEmpty()) return
+        lastCrash.value = "[$where] $text"
+    }
+
+    /** v1.1.1: 선제 실행 자막 한 줄을 설정한다. 빈 문자열이면 숨김. */
+    fun setSpeculativeLine(text: String) {
+        speculativeLine.value = text.trim()
     }
 
     @Volatile
@@ -72,6 +87,24 @@ object AgentState {
             currentTurnClosed = false
         } else {
             list[list.lastIndex] = last.copy(userText = last.userText + delta)
+        }
+        lastUpdatedAt = System.currentTimeMillis()
+        turns.value = list.takeLast(MAX_TURNS)
+    }
+
+    /**
+     * v1.1.1: 현재 턴의 사용자 말(inputTranscription 누적·SpeechRecognizer 부분 인식 등)을 통째로 교체한다.
+     * 닫힌 턴이거나 턴이 없으면 새 턴을 연다.
+     */
+    @Synchronized
+    fun setUserText(text: String) {
+        val list = turns.value.toMutableList()
+        val last = list.lastOrNull()
+        if (last == null || currentTurnClosed) {
+            list.add(DialogTurn(id = nextTurnId++, userText = text))
+            currentTurnClosed = false
+        } else {
+            list[list.lastIndex] = last.copy(userText = text)
         }
         lastUpdatedAt = System.currentTimeMillis()
         turns.value = list.takeLast(MAX_TURNS)
@@ -147,6 +180,7 @@ object AgentState {
     fun resetTranscript() {
         turns.value = emptyList()
         toolLog.value = emptyList()
+        speculativeLine.value = ""
         nextTurnId = 1L
         currentTurnClosed = false
         lastUpdatedAt = 0L

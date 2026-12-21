@@ -22,6 +22,7 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
 import com.skyagent.app.SkyAgentApp
+import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.AudioPlayer
 import com.skyagent.app.audio.AudioStreamer
 import com.skyagent.app.audio.FullDuplexAudioRouter
@@ -32,6 +33,8 @@ import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.local.LocalAgentController
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.SecureSettings
+import com.skyagent.app.tools.SpeculativeAction
+import com.skyagent.app.tools.SpeculativeCommandRunner
 import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -70,6 +73,9 @@ class SkyForegroundService : Service() {
     private var screenCapturer: ScreenCapturer? = null
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
+
+    /** v1.1.1: 말이 끝나기 전에 부분 음성 인식으로 앞부분 명령을 즉시 선제 실행하는 엔진. */
+    private var speculativeRunner: SpeculativeCommandRunner? = null
 
     private var apiKey: String = ""
     private var modelId: String = ""
@@ -111,7 +117,7 @@ class SkyForegroundService : Service() {
         overlay = OverlayController(
             context = this,
             isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null },
-            // v1.0.5: 하단 AI 배지 문구(Gemini/ChatGPT/Claude · v1.1.0 Local LLM/Ollama)를 현재 모드·모델 ID로 판별한다.
+            // v1.0.5: 하단 AI 배지 문구(Gemini/ChatGPT/Claude · v1.1.0 Local LLM)를 현재 모드·모델 ID로 판별한다.
             modelNameProvider = { badgeModelName() }
         )
     }
@@ -188,6 +194,7 @@ class SkyForegroundService : Service() {
         runMode = settings.runMode
         if (runMode == SecureSettings.RUN_MODE_GEMINI && apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
+            AgentState.recordErrorMessage("시작", "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.")
             stopSelf()
             return
         }
@@ -195,13 +202,13 @@ class SkyForegroundService : Service() {
             val path = settings.localModelPath
             if (path.isBlank() || !java.io.File(path).exists()) {
                 Log.e(TAG, "Local model not selected")
+                AgentState.recordErrorMessage("로컬 모델", "모델 파일이 없어요. '로컬 모델' 창에서 모델을 내려받고 '사용하기'를 누른 뒤 다시 시작해 주세요.")
                 stopSelf()
                 return
             }
-        }
-        if (runMode == SecureSettings.RUN_MODE_LOCAL_SERVER) {
-            if (settings.localServerUrl.isBlank() || settings.localServerModel.isBlank()) {
-                Log.e(TAG, "Local server settings missing")
+            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                Log.e(TAG, "RECORD_AUDIO not granted in local mode")
+                AgentState.recordErrorMessage("로컬 모드", "마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 시작할 수 없어요. 앱에서 마이크 권한을 허용해 주세요.")
                 stopSelf()
                 return
             }
@@ -348,8 +355,10 @@ class SkyForegroundService : Service() {
 
             // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
             //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
+            //    v1.1.1: AI 발화 중·종료 후 400ms 동안 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
             val router = FullDuplexAudioRouter(
-                sendAudio = { chunk -> liveClient?.sendAudio(chunk) }
+                sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
+                isAiSpeaking = { audioPlayer?.isActive() ?: false }
             )
             audioRouter = router
             router.start()
@@ -394,7 +403,7 @@ class SkyForegroundService : Service() {
             return
         }
 
-        // 5-b) v1.1.0 로컬 LLM(온디바이스) / 로컬 서버(Ollama · LM Studio) 모드
+        // 5-b) v1.1.0 로컬 LLM(온디바이스) 모드 (v1.1.1: 로컬 서버 모드 삭제)
         if (isLocal) {
             startLocalSession()
             return
@@ -418,33 +427,34 @@ class SkyForegroundService : Service() {
             onFreshFrame = { sendFreshScreenFrame() }
         )
 
+        // 6-b) v1.1.1: 말이 끝나기 전 부분 인식 선제 실행 엔진
+        speculativeRunner = SpeculativeCommandRunner(
+            execute = { tool, args -> runSpeculativeTool(tool, args) },
+            onStarted = { action -> onSpeculativeStarted(action) },
+            onFinished = { action, message -> onSpeculativeFinished(action, message) }
+        )
+
         updateStatus("연결 중…", COLOR_YELLOW)
         connectLive()
     }
 
     /**
-     * v1.1.0: API 키 없이 도는 로컬 모드 세션을 시작한다.
+     * v1.1.0: API 키 없이 도는 로컬 모드 세션을 시작한다. (v1.1.1: 온디바이스 로컬 LLM 전용)
      *  - 로컬 LLM(온디바이스) : MediaPipe tasks-genai 로 모델을 로드해 폰 안에서 추론
-     *  - 로컬 서버(Ollama/LM Studio) : 같은 와이파이의 OpenAI 호환 /chat/completions 사용
-     * 음성 입력은 SpeechRecognizer, 출력은 TextToSpeech, 화면 조작은 기존 접근성 도구 경로를 쓴다.
+     * 음성 입력은 SpeechRecognizer(부분 인식 포함), 출력은 TextToSpeech, 화면 조작은 기존 접근성 도구 경로를 쓴다.
      */
     private fun startLocalSession() {
         val settings = SecureSettings(this)
         val controller = LocalAgentController(
             context = this,
-            useOnDevice = runMode == SecureSettings.RUN_MODE_LOCAL_LLM,
             modelPath = settings.localModelPath,
             backend = settings.localModelBackend,
-            serverUrl = settings.localServerUrl,
-            serverModel = settings.localServerModel,
-            serverApiKey = settings.localServerApiKey,
-            serverVision = settings.localServerVision,
             updateStatus = { text, color ->
                 if (running) updateStatus(text, color)
             },
             refreshTranscript = { overlay.updateTranscript(AgentState.turns.value) },
             onTurnEnded = { overlay.onTurnComplete() },
-            latestJpeg = { latestJpeg }
+            showSpeculativeBadge = { text -> overlay.showSpeculativeBadge(text) }
         )
         localController = controller
         overlay.updateAiBadge(badgeModelName())
@@ -454,7 +464,6 @@ class SkyForegroundService : Service() {
     /** 하단 AI 배지 문구를 판별할 모델 이름/프로바이더 문자열. */
     private fun badgeModelName(): String = when (runMode) {
         SecureSettings.RUN_MODE_LOCAL_LLM -> "local-llm"
-        SecureSettings.RUN_MODE_LOCAL_SERVER -> "ollama"
         else -> modelId
     }
 
@@ -546,6 +555,7 @@ class SkyForegroundService : Service() {
         }
         audioRouter?.resetForNewSession()
         speakingNotified = false
+        speculativeRunner?.resetAll()
 
         val setup = setupMessage ?: return
 
@@ -582,6 +592,9 @@ class SkyForegroundService : Service() {
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
                 speakingNotified = false
+                // v1.1.1: 선제 실행의 발화 턴을 닫고 자막 한 줄도 정리한다.
+                speculativeRunner?.onTurnEnd(clearResults = true)
+                clearSpeculativeLine()
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
@@ -591,6 +604,9 @@ class SkyForegroundService : Service() {
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
+                // v1.1.1: 선제 실행의 발화 턴을 닫고 자막 한 줄을 정리한다.
+                speculativeRunner?.onTurnEnd(clearResults = true)
+                clearSpeculativeLine()
                 // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
                 // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
                 AgentState.closeTurn()
@@ -605,6 +621,8 @@ class SkyForegroundService : Service() {
                 Log.i(TAG, "inputTranscription(+${text.length}): ${text.take(80)}")
                 AgentState.appendUserText(text)
                 overlay.updateTranscript(AgentState.turns.value)
+                // v1.1.1: 말이 끝나기 전에도 완성된 앞부분 절을 곧바로 선제 실행한다.
+                speculativeRunner?.onPartialDelta(text)
             }
 
             override fun onOutputTranscription(text: String) {
@@ -656,6 +674,113 @@ class SkyForegroundService : Service() {
         reconnectAttempts++
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    // ---------------------------------------------------------------- v1.1.1 선제 실행
+
+    /**
+     * 선제 실행 도구 하나를 실행한다. Gemini Live 모드에서는 ToolExecutor.runDirect 로 실행하고
+     * (Mutex 직렬화·화면 반영 대기·최신 프레임 전송 포함), 성공한 동작은 중복 방지 이력에 남긴다.
+     */
+    private suspend fun runSpeculativeTool(tool: String, args: JSONObject): String {
+        val executor = toolExecutor ?: return "도구 실행기가 준비되지 않았어요"
+        if (tool == SpeculativeCommandRunner.TOOL_SHUTTER) return runShutterSpeculative(executor)
+        val resp = executor.runDirect(tool, args)
+        val status = resp.optString("status", "")
+        if (status == "ok") {
+            try {
+                executor.notifySpeculativeExecuted(tool, args)
+            } catch (_: Throwable) {
+            }
+        }
+        return resp.optString("message", "").ifBlank { if (status == "ok") "완료" else "실패($status)" }
+    }
+
+    /** "사진 찍어" 선제 실행: 카메라 앱이 앞에 떠 있을 때만 촬영 버튼을 찾아 누른다. */
+    private suspend fun runShutterSpeculative(executor: ToolExecutor): String {
+        val svc = SkyAccessibilityService.instance ?: return "접근성 서비스가 꺼져 있어 셔터를 누르지 못했어요"
+        val fg = try {
+            svc.foregroundAppInfo()
+        } catch (_: Throwable) {
+            null
+        }
+        val pkg = fg?.first.orEmpty()
+        val appName = fg?.second.orEmpty()
+        if (!pkg.contains("camera", ignoreCase = true) && !appName.contains("카메라")) {
+            return "카메라가 아직 열려 있지 않아 셔터를 누르지 않았어요"
+        }
+        for (q in listOf("촬영", "사진 찍기", "셔터", "Shutter", "Take photo", "Capture")) {
+            val qArgs = JSONObject().put("text", q)
+            val r = executor.runDirect("tap_text", qArgs)
+            if (r.optString("status") == "ok") {
+                try {
+                    executor.notifySpeculativeExecuted("tap_text", qArgs)
+                } catch (_: Throwable) {
+                }
+                return "사진을 찍었어요"
+            }
+        }
+        val tArgs = JSONObject().put("x", 500).put("y", 880)
+        val r = executor.runDirect("tap", tArgs)
+        return if (r.optString("status") == "ok") {
+            try {
+                executor.notifySpeculativeExecuted("tap", tArgs)
+            } catch (_: Throwable) {
+            }
+            "셔터 버튼을 눌러 사진을 찍었어요"
+        } else {
+            "셔터 버튼을 찾지 못했어요"
+        }
+    }
+
+    private fun onSpeculativeStarted(action: SpeculativeAction) {
+        if (!running) return
+        val tag = "⚡ 선제 실행: ${action.label}"
+        AgentState.setSpeculativeLine(tag)
+        overlay.updateTranscript(AgentState.turns.value)
+        overlay.showSpeculativeBadge(tag)
+        updateStatus(tag, COLOR_BLUE)
+    }
+
+    private fun onSpeculativeFinished(action: SpeculativeAction, message: String) {
+        if (!running) return
+        val line = "⚡ 선제 실행 완료: ${action.label}"
+        AgentState.addToolLog("$line → ${message.take(70)}")
+        AgentState.setSpeculativeLine(line)
+        overlay.updateTranscript(AgentState.turns.value)
+        // 본 AI(Gemini Live)에게 이미 실행된 앞부분을 알려 중복 실행을 막고 남은 단계만 잇게 한다.
+        val sent = try {
+            liveClient?.sendSystemContext(buildSpeculativeContext(action, message)) ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        if (!sent) Log.w(TAG, "speculative context not sent (live not ready)")
+        if (currentToolName == null) {
+            val speaking = try {
+                audioPlayer?.isActive() == true
+            } catch (_: Throwable) {
+                false
+            }
+            updateStatus(if (speaking) "말하는 중" else "듣는 중", COLOR_GREEN)
+        }
+    }
+
+    private fun buildSpeculativeContext(action: SpeculativeAction, message: String): String {
+        val argsText = action.args.entries.joinToString(", ") { "${it.key}=${it.value}" }
+        return "[시스템 알림 — 선제 실행 완료] 사용자가 말을 끝내기 전에 앞부분 명령을 먼저 실행했어: " +
+            "${action.tool}($argsText) → $message (사용자 말: \"${action.clause}\"). " +
+            "화면은 이미 이 동작이 반영된 상태다. 이 앞부분을 다시 실행하지 말고, 사용자가 말을 마치면 " +
+            "지금 화면에서 남은 단계만 이어서 실행하라."
+    }
+
+    private fun clearSpeculativeLine() {
+        try {
+            if (AgentState.speculativeLine.value.isNotEmpty()) {
+                AgentState.setSpeculativeLine("")
+                overlay.updateTranscript(AgentState.turns.value)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- 조작
@@ -829,6 +954,13 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         toolExecutor = null
+
+        try {
+            speculativeRunner?.shutdown()
+        } catch (_: Throwable) {
+        }
+        speculativeRunner = null
+        AgentState.setSpeculativeLine("")
 
         val projection = mediaProjection
         mediaProjection = null

@@ -188,6 +188,27 @@ class GeminiLiveClient(private val listener: Listener) {
         return sendRaw(msg.toString())
     }
 
+    /**
+     * v1.1.1: 선제 실행(Speculative Early Execution) 결과를 대화 컨텍스트에만 추가한다.
+     * turnComplete=false 이므로 모델이 곧바로 응답하지 않고, 사용자의 현재 발화 턴이 끝날 때
+     * 다음 생성에 이 문맥이 함께 들어간다.
+     */
+    fun sendSystemContext(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (!isReady()) return false
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", t)))
+        val msg = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put("turns", JSONArray().put(turn))
+                .put("turnComplete", false)
+        )
+        return sendRaw(msg.toString())
+    }
+
     /** toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다. */
     fun sendToolResponse(id: String, name: String, response: JSONObject) {
         if (!isReady()) {

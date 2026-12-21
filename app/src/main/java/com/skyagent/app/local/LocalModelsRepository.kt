@@ -292,6 +292,14 @@ class LocalModelsRepository private constructor(context: Context) {
                 }
             }
             if (finalFile.exists() && finalFile.length() > 0L) {
+                if (!looksLikeModelFile(finalFile)) {
+                    // v1.1.1: 헤더가 모델 파일(PK/.litertlm/TFL3)이 아니면 손상·미완성 다운로드로 보고 알린다.
+                    try {
+                        finalFile.delete()
+                    } catch (_: Throwable) {
+                    }
+                    throw IllegalStateException("다운로드된 파일이 모델 형식이 아니에요(손상되었거나 연결이 중간에 끊겼어요). 다시 다운로드해 주세요.")
+                }
                 val len = finalFile.length()
                 statePut(entry.id, ModelDownloadState(DownloadStatus.COMPLETED, len, len, 100, "다운로드 완료"))
             } else {
@@ -488,6 +496,11 @@ class LocalModelsRepository private constructor(context: Context) {
                 _importState.value = null
                 return@withContext "파일이 비어 있어 등록하지 않았어요."
             }
+            if (!looksLikeModelFile(finalFile)) {
+                finalFile.delete()
+                _importState.value = null
+                return@withContext "선택한 파일이 모델 파일 형식(.task / .litertlm)이 아니거나 손상되었어요."
+            }
             val id = "import_" + System.currentTimeMillis().toString(36)
             val entry = LocalModelEntry(
                 id = id,
@@ -516,6 +529,23 @@ class LocalModelsRepository private constructor(context: Context) {
     }
 
     // ---------------------------------------------------------------- 내부 유틸
+
+    /** v1.1.1: 파일 헤더가 MediaPipe .task(zip, PK) · LiteRT-LM(.litertlm, LITERTLM) · TFLite(TFL3) 인지 검사한다. */
+    private fun looksLikeModelFile(file: File): Boolean {
+        return try {
+            val header = ByteArray(8)
+            val n = RandomAccessFile(file, "r").use { it.read(header) }
+            if (n < 2) return false
+            val isZip = header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
+            val ascii = String(header, 0, n, Charsets.US_ASCII)
+            val isLitertLm = ascii.startsWith("LITERTLM")
+            val isTflite = n >= 8 && header[4] == 'T'.code.toByte() && header[5] == 'F'.code.toByte() &&
+                header[6] == 'L'.code.toByte() && header[7] == '3'.code.toByte()
+            isZip || isLitertLm || isTflite
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun sanitizeFileName(raw: String): String {
         val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')

@@ -39,7 +39,45 @@ class ToolExecutor(
     private val jobs = ConcurrentHashMap<String, Job>()
     private val actionMutex = Mutex()
 
+    /** v1.1.1: 선제 실행으로 방금 실행한 동작 키 → 실행 시각(ms). 본 AI가 같은 동작을 곧바로 다시 호출하면 건너뛴다. */
+    private val recentSpeculative = ConcurrentHashMap<String, Long>()
+
+    /**
+     * v1.1.1: 선제 실행(Speculative Early Execution)으로 동작을 실행하고 결과를 기록한다.
+     * 서버 toolCall 없이 바로 실행하며, 일반 toolCall 과 같은 actionMutex 로 직렬화된다.
+     */
+    fun notifySpeculativeExecuted(name: String, args: JSONObject) {
+        val now = System.currentTimeMillis()
+        synchronized(recentSpeculative) {
+            recentSpeculative.entries.removeAll { now - it.value > SPECULATIVE_DEDUPE_WINDOW_MS }
+            recentSpeculative[SpeculativeActionKeys.forJson(name, args)] = now
+        }
+    }
+
+    private fun isRecentSpeculativeDuplicate(name: String, args: JSONObject): Boolean {
+        val key = SpeculativeActionKeys.forJson(name, args)
+        val now = System.currentTimeMillis()
+        val ts = synchronized(recentSpeculative) {
+            recentSpeculative.entries.removeAll { now - it.value > SPECULATIVE_DEDUPE_WINDOW_MS }
+            recentSpeculative[key]
+        } ?: return false
+        return now - ts <= SPECULATIVE_DEDUPE_WINDOW_MS
+    }
+
     fun handleToolCall(id: String, name: String, args: JSONObject) {
+        // v1.1.1: 선제 실행으로 방금 이미 처리한 동작이면 다시 실행하지 않고 성공으로 응답한다.
+        if (isRecentSpeculativeDuplicate(name, args)) {
+            Log.i(TAG, "skip duplicate of speculative execution: $name")
+            val resp = JSONObject()
+                .put("status", "ok")
+                .put("retryable", false)
+                .put("message", "이미 선제 실행으로 방금 실행했어요. 같은 동작을 다시 실행하지 않았습니다. 지금 화면을 확인하고 다음 단계를 이어가세요.")
+                .put("speculative_duplicate", true)
+                .put("screen_updated", false)
+            onToolFinished(name, "선제 실행 중복 생략 · $name")
+            onToolResult(id, name, resp)
+            return
+        }
         val job = scope.launch {
             onToolStarted(name)
             val response = try {
@@ -65,8 +103,26 @@ class ToolExecutor(
         }
     }
 
+    /**
+     * v1.1.1: 선제 실행용 직접 실행.
+     * 서버 toolCall 없이 이름·인자로 도구를 즉시 실행하고, 화면 반영 대기·최신 프레임 전송(postProcess)까지
+     * 마친 결과 JSONObject 를 돌려준다. 진행 알림(onToolStarted/Finished)과 toolResponse 전송은 호출자가 맡는다.
+     */
+    suspend fun runDirect(name: String, args: JSONObject): JSONObject {
+        return actionMutex.withLock {
+            val result = try {
+                execute(name, args)
+            } catch (t: Throwable) {
+                Log.w(TAG, "direct tool $name failed", t)
+                error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
+            }
+            postProcess(name, args, result)
+        }
+    }
+
     fun shutdown() {
         jobs.clear()
+        recentSpeculative.clear()
         scope.cancel()
     }
 
@@ -300,5 +356,8 @@ class ToolExecutor(
 
     companion object {
         private const val TAG = "SkyToolExecutor"
+
+        /** 선제 실행 결과와 본 AI toolCall 이 같은 동작일 때 중복 실행을 막는 시간 창(ms). */
+        private const val SPECULATIVE_DEDUPE_WINDOW_MS = 8000L
     }
 }
