@@ -109,6 +109,18 @@ class SecureSettings(context: Context) {
             prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
         }
 
+    // ---------------------------------------------------------------- v1.1.5 느린 인터넷 절약 모드
+
+    /**
+     * 느린 인터넷 절약 모드. true 면 Gemini Live 화면 스트리밍을 항상 저대역폭
+     * (540px · JPEG 품질 45 · 2.2초 간격)으로 보내고, false(기본)면 회선 상태를 감지해 자동으로 전환·복귀한다.
+     */
+    var slowInternetMode: Boolean
+        get() = prefs.getBoolean(KEY_SLOW_INTERNET, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SLOW_INTERNET, value).apply()
+        }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
@@ -135,5 +147,6 @@ class SecureSettings(context: Context) {
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_NAMES = "wake_word_names"
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
+        private const val KEY_SLOW_INTERNET = "slow_internet_mode"
     }
 }

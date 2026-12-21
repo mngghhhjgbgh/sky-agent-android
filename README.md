@@ -1,9 +1,9 @@
 # Sky Agent
 
 [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](#)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)](#)
 [![Gemini Live API](https://img.shields.io/badge/Gemini%20Live%20API-BidiGenerateContent-4285F4?logo=google&logoColor=white)](#)
-[![On-Device LLM](https://img.shields.io/badge/On--Device%20LLM-MediaPipe%20GenAI-00897B)](#)
+[![On-Device LLM](https://img.shields.io/badge/On--Device%20LLM-LiteRT--LM-00897B)](#)
 [![Release](https://img.shields.io/github/v/release/mngghhhjgbgh/sky-agent-android?label=release)](https://github.com/mngghhhjgbgh/sky-agent-android/releases)
 
 **English** | [한국어](#한국어)
@@ -28,7 +28,9 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 - **Smooth tab transitions** — the **에이전트 | 로컬 모델** tabs slide and cross-fade smoothly when you switch.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
-- **On-device LLM** — MediaPipe LLM Inference with `.task` / `.litertlm` models, a built-in model downloader, live loading status, CPU (default) / GPU backends with automatic CPU fallback, and one-tap model deletion. You can also type commands in chat or from the notification at any time.
+- **On-device LLM (LiteRT-LM 0.21.0)** — runs Google Gemma models in `.litertlm` format on the official LiteRT-LM engine (`litertlm-android:0.21.0`), with a built-in model downloader, live loading status, header `min_runtime_version` checking before load (blocks a model that needs a newer runtime instead of crashing), CPU (default) / GPU backends with automatic CPU fallback, load breadcrumb + `getHistoricalProcessExitReasons()` native-crash diagnostics shown in **최근 오류**, and one-tap model deletion.
+- **Local voice that recovers** — local mode explicitly targets the best available `RecognitionService` (system default → Google TTS → Google app → Android System Intelligence → third-party → Samsung trampoline), rotates to the next candidate on `ERROR_CLIENT` / `ERROR_AUDIO` / `ERROR_LANGUAGE_*`, shows the connected service and last error code, retries after permission errors instead of stopping, synchronizes the voice-activity probe before listening, and re-creates the recognizer after each turn so every sentence is recognized.
+- **Slow-network resilience** — the app streams a JPEG frame only when the screen actually changed (at least one heartbeat frame every 5 s, and always right after a tool runs), detects WebSocket queue back-pressure or send failures and automatically drops to a savings profile (**540 px · JPEG quality 45 · 2.2 s interval**), then returns to the normal profile when the link recovers. The ⚙ settings dialog has a **느린 인터넷 절약 모드** toggle to stay in low-bandwidth mode; OkHttp uses generous timeouts (25 s connect, 20 s ping) and reconnects automatically with a short backoff and an on-screen notice.
 - **Overlays** — edge glow, cursor, subtitles, bottom AI badge and glowing highlights that never block your touch.
 
 ## Quick Start
@@ -37,7 +39,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 2. **Grant the 4 permissions** — on first launch the app walks you through: microphone + notifications, *Display over other apps*, and the *Sky Agent 화면 제어* Accessibility Service.
 3. **Choose a brain**
    - **Gemini Live (API)** — paste a Gemini API key and pick a model (`gemini-live-1` is recommended).
-   - **로컬 LLM (온디바이스)** — open the **로컬 모델** tab, download a Gemma model (**Gemma 3 270M IT Q8** is the lightest start; **Gemma 4 E2B IT** is the recommended multimodal model), tap **사용하기**, and choose CPU or GPU.
+   - **로컬 LLM (온디바이스)** — open the **로컬 모델** tab, download a Gemma `.litertlm` model (**Gemma 4 E2B IT** is the recommended multimodal model; **Gemma 3 1B IT INT4** is the lightest), tap **사용하기**, and choose CPU or GPU.
 4. Tap **시작하기** and accept the screen-sharing dialog. Switch to any app and just talk.
 5. *(Optional)* **Wake word** — tap the ⚙ button at the top right, enter a name to call Sky, and enable *이름 부르면 바로 시작*.
 
@@ -51,7 +53,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 │  Microphone (16 kHz PCM)            ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
-│   (or) Local LLM   ◄─ MediaPipe ──►   ├─ ToolExecutor       │
+│   (or) Local LLM   ◄─ LiteRT-LM ──►   ├─ ToolExecutor       │
 │                                        └─ Overlays           │
 │  Voice + Tool calls ◄─────────────────┘        │            │
 │                                                ▼            │
@@ -62,14 +64,13 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## On-Device Models
 
-| Model | Format | Size |
-|---|---|---|
-| Gemma 4 E2B IT — recommended | `.litertlm` | ~2.31 GB |
-| Gemma 4 E4B IT | `.litertlm` | ~3.25 GB |
-| Gemma 3 1B IT INT4 | `.litertlm` | ~557 MB |
-| Gemma 3 270M IT Q8 | `.task` | ~290 MB |
+| Model | Format | Size | Min LiteRT-LM runtime |
+|---|---|---|---|
+| Gemma 4 E2B IT — recommended | `.litertlm` | ~2.31 GB | 0.20.0 |
+| Gemma 4 E4B IT | `.litertlm` | ~3.25 GB | 0.20.0 |
+| Gemma 3 1B IT INT4 | `.litertlm` | ~557 MB | (none) |
 
-All four are public, non-gated Google Gemma models verified with HTTP 206 and exact `Content-Range` sizes (2026-12-21). Downloads resume over HTTP `Range`, and you can also import a local `.task` / `.litertlm` file from the **로컬 모델** tab.
+All three are public, non-gated Google Gemma models verified with HTTP 206 and exact `Content-Range` sizes (2026-12-21). The old `.task` model (Gemma 3 270M) was removed because LiteRT-LM cannot open `.task` files. Downloads resume over HTTP `Range`, and you can import a local `.litertlm` file from the **로컬 모델** tab. Before loading, Sky reads the file's `min_runtime_version` header field and blocks models that require a newer runtime than the bundled 0.21.0.
 
 ## Permissions & Privacy
 
@@ -85,7 +86,7 @@ cd sky-agent-android
 ./gradlew assembleDebug
 ```
 
-Requires JDK 17 and Android SDK 34. CI builds the APK on every push with GitHub Actions. Debug builds are signed with the fixed key `app/skyagent-debug.p12` (alias `skyagent`), so new builds install over older ones.
+Requires JDK 17 and Android SDK 34 (Kotlin 2.4.0, AGP 8.5.2, Gradle 8.7). CI builds the APK on every push with GitHub Actions. Debug builds are signed with the fixed key `app/skyagent-debug.p12` (alias `skyagent`), so new builds install over older ones.
 
 ## License
 
@@ -98,9 +99,9 @@ Personal project — released for learning and personal use. Use at your own ris
 # Sky Agent
 
 [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)](#)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.0-7F52FF?logo=kotlin&logoColor=white)](#)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)](#)
 [![Gemini Live API](https://img.shields.io/badge/Gemini%20Live%20API-BidiGenerateContent-4285F4?logo=google&logoColor=white)](#)
-[![On-Device LLM](https://img.shields.io/badge/On--Device%20LLM-MediaPipe%20GenAI-00897B)](#)
+[![On-Device LLM](https://img.shields.io/badge/On--Device%20LLM-LiteRT--LM-00897B)](#)
 [![Release](https://img.shields.io/github/v/release/mngghhhjgbgh/sky-agent-android?label=release)](https://github.com/mngghhhjgbgh/sky-agent-android/releases)
 
 **한국어** | [English](#sky-agent)
@@ -125,7 +126,9 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 - **부드러운 탭 전환** — **에이전트 | 로컬 모델** 탭을 바꿀 때 선택 표시가 미끄러지고 본문이 슬라이드·페이드로 자연스럽게 전환됩니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.
-- **온디바이스 LLM** — MediaPipe LLM Inference로 `.task` / `.litertlm` 모델을 실행합니다. 내장 모델 다운로더, 로딩 진행 상태 표시, CPU(기본)/GPU 백엔드와 CPU 자동 폴백, 모델 삭제를 지원합니다.
+- **온디바이스 LLM (LiteRT-LM 0.21.0)** — 공식 LiteRT-LM 엔진(`litertlm-android:0.21.0`)으로 Google Gemma `.litertlm` 모델을 실행합니다. 내장 모델 다운로더, 로딩 진행 상태 표시, 로드 전 `.litertlm` 헤더의 `min_runtime_version` 검사(내장 0.21.0보다 높으면 크래시 전에 차단·안내), CPU(기본)/GPU 백엔드와 CPU 자동 폴백, 로드 breadcrumb + `getHistoricalProcessExitReasons()` 기반 네이티브 크래시 진단(**최근 오류** 카드 표시), 모델 삭제를 지원합니다.
+- **로컬 음성 인식 자동 폴백** — 로컬 모드에서 사용 가능한 `RecognitionService`를 우선순위(시스템 기본 → Google TTS → Google 앱 → Android System Intelligence → 제3자 → 삼성 트램폴린)로 열거해 명시 지정하고, `ERROR_CLIENT`·`ERROR_AUDIO`·`ERROR_LANGUAGE_*`가 나오면 같은 후보를 반복하지 않고 다음 후보로 자동 전환합니다. `ERROR_INSUFFICIENT_PERMISSIONS(9)`는 재시도로 이어지고, 현재 인식 서비스명과 마지막 오류 코드를 화면에 표시하며, `VoiceActivityProbe`를 동기화 해제한 뒤 280ms 여유를 두고 듣고, 결과를 받은 뒤에는 인식기를 재생성해 매 문장을 인식합니다.
+- **느린 인터넷 대응** — 화면이 거의 바뀌지 않으면 프레임 전송을 건너뛰고(최소 5초마다 heartbeat, 도구 실행 직후에는 즉시 전송), WebSocket 전송 큐 적체나 전송 실패를 감지하면 자동으로 절약 모드(**540px · JPEG 품질 45 · 2.2초 간격**)로 낮추었다가 회선이 회복되면 원래 화질로 돌아갑니다. ⚙ 설정 창의 **느린 인터넷 절약 모드** 토글을 켜면 항상 저대역폭으로 보냅니다. OkHttp 타임아웃도 넉넉하게(연결 25초 · ping 20초) 조정하고, 일시 단절 시 짧은 백오프로 자동 재연결하며 자막으로 안내합니다.
 - **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지, 빛나는 하이라이트. 터치를 막지 않습니다.
 
 ## 빠른 시작
@@ -134,7 +137,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 2. **권한 4종 허용** — 처음 실행하면 마이크·알림 → *다른 앱 위에 표시* → *Sky Agent 화면 제어* 접근성 서비스 순서로 안내합니다.
 3. **두뇌 고르기**
    - **Gemini Live (API)** — Gemini API 키를 붙여넣고 모델을 고릅니다(`gemini-live-1` 권장).
-   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 Gemma 모델을 내려받고(**Gemma 3 270M IT Q8**이 가장 가벼운 시작용, **Gemma 4 E2B IT**가 권장 멀티모달 모델) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
+   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 Gemma `.litertlm` 모델을 내려받고(**Gemma 4 E2B IT**가 권장 멀티모달 모델, **Gemma 3 1B IT INT4**가 가장 가벼움) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
 5. *(선택)* **웨이크 워드** — 상단 오른쪽 ⚙ 버튼에서 호출 이름을 입력하고 *이름 부르면 바로 시작*을 켜요.
 
@@ -148,7 +151,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 │  마이크 (16 kHz PCM)                ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
-│   (또는) 로컬 LLM  ◄─ MediaPipe ──►   ├─ ToolExecutor       │
+│   (또는) 로컬 LLM  ◄─ LiteRT-LM ──►   ├─ ToolExecutor       │
 │                                        └─ 오버레이           │
 │  음성 + 도구 호출 ◄────────────────────┘        │            │
 │                                                ▼            │
@@ -159,14 +162,13 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 온디바이스 모델
 
-| 모델 | 형식 | 용량 |
-|---|---|---|
-| Gemma 4 E2B IT — 권장 | `.litertlm` | 약 2.31 GB |
-| Gemma 4 E4B IT | `.litertlm` | 약 3.25 GB |
-| Gemma 3 1B IT INT4 | `.litertlm` | 약 557 MB |
-| Gemma 3 270M IT Q8 | `.task` | 약 290 MB |
+| 모델 | 형식 | 용량 | 최소 LiteRT-LM 런타임 |
+|---|---|---|---|
+| Gemma 4 E2B IT — 권장 | `.litertlm` | 약 2.31 GB | 0.20.0 |
+| Gemma 4 E4B IT | `.litertlm` | 약 3.25 GB | 0.20.0 |
+| Gemma 3 1B IT INT4 | `.litertlm` | 약 557 MB | (없음) |
 
-네 모델 모두 공개·비게이팅 Google Gemma 모델이며 2026-12-21 `curl -sI -r 0-0 -L`로 HTTP 206과 실제 `Content-Range` 바이트 크기를 확인했습니다. 다운로드는 HTTP `Range`로 이어받기를 지원하며, **로컬 모델** 탭에서 로컬 `.task` / `.litertlm` 파일을 가져올 수도 있습니다.
+세 모델 모두 공개·비게이팅 Google Gemma 모델이며 2026-12-21 `curl -sI -r 0-0 -L`로 HTTP 206과 실제 `Content-Range` 바이트 크기를 확인했습니다. 예전 `.task` 모델(Gemma 3 270M)은 LiteRT-LM이 열지 못해 목록에서 제거했습니다. 다운로드는 HTTP `Range`로 이어받기를 지원하며, **로컬 모델** 탭에서 로컬 `.litertlm` 파일을 가져올 수도 있습니다. 로드 전에 파일 헤더의 `min_runtime_version`을 읽어 내장 런타임(0.21.0)보다 높은 모델은 미리 차단합니다.
 
 ## 권한 및 개인정보
 
@@ -182,7 +184,7 @@ cd sky-agent-android
 ./gradlew assembleDebug
 ```
 
-JDK 17과 Android SDK 34가 필요합니다. GitHub Actions에서 푸시할 때마다 APK를 빌드합니다. 디버그 빌드는 고정 키 `app/skyagent-debug.p12`(별칭 `skyagent`)로 서명되어 이전 버전 위에 덮어쓰기 설치가 됩니다.
+JDK 17과 Android SDK 34가 필요합니다(Kotlin 2.4.0 · AGP 8.5.2 · Gradle 8.7). GitHub Actions에서 푸시할 때마다 APK를 빌드합니다. 디버그 빌드는 고정 키 `app/skyagent-debug.p12`(별칭 `skyagent`)로 서명되어 이전 버전 위에 덮어쓰기 설치가 됩니다.
 
 ## 라이선스
 

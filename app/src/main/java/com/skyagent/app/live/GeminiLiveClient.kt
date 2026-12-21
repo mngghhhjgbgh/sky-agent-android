@@ -116,6 +116,16 @@ class GeminiLiveClient(private val listener: Listener) {
 
     fun isReady(): Boolean = ready && !closed
 
+    /**
+     * v1.1.5: 아직 네트워크로 나가지 못하고 OkHttp 큐에 쌓여 있는 바이트 수.
+     * 느린 회선에서 화면 프레임이 밀리면 이 값이 커진다 → SkyForegroundService 가 절약 모드로 전환한다.
+     */
+    fun queueSize(): Long = try {
+        socket?.queueSize() ?: 0L
+    } catch (_: Throwable) {
+        0L
+    }
+
     fun disconnect() {
         closed = true
         ready = false
@@ -143,9 +153,9 @@ class GeminiLiveClient(private val listener: Listener) {
         sendRaw(msg.toString())
     }
 
-    /** 1 FPS JPEG 화면 프레임을 전송한다. */
-    fun sendVideoFrame(jpeg: ByteArray) {
-        if (!isReady() || jpeg.isEmpty()) return
+    /** 화면 JPEG 프레임을 전송한다. v1.1.5: 전송 큐에 넣지 못하면 false (절약 모드 판단에 사용). */
+    fun sendVideoFrame(jpeg: ByteArray): Boolean {
+        if (!isReady() || jpeg.isEmpty()) return false
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
@@ -156,7 +166,7 @@ class GeminiLiveClient(private val listener: Listener) {
                     .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
             )
         )
-        sendRaw(msg.toString())
+        return sendRaw(msg.toString())
     }
 
     /** 마이크를 끌 때 서버에 오디오 스트림 종료를 알린다(자동 VAD 활성 상태에서만 유효). */
@@ -340,11 +350,15 @@ class GeminiLiveClient(private val listener: Listener) {
         private const val TAG = "SkyLiveClient"
 
         // 세션을 여러 번 열고 닫아도 스레드가 쌓이지 않도록 OkHttpClient 하나를 공유한다.
+        // v1.1.5: 느린 모바일 망에서도 버티도록 연결/쓰기 타임아웃을 넉넉히 두고 ping(20s)으로
+        //         끊긴 회선을 빨리 감지해 자동 재연결한다. (읽기는 스트리밍이라 0 = 무제한)
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
+                .connectTimeout(25, TimeUnit.SECONDS)
                 .readTimeout(0, TimeUnit.MILLISECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
                 .pingInterval(20, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
                 .build()
         }
     }

@@ -436,7 +436,8 @@ class LocalModelsRepository private constructor(context: Context) {
 
     // ---------------------------------------------------------------- 로컬 파일 가져오기
 
-    /** SAF 로 고른 .task / .litertlm / .bin 파일을 앱 저장소(local_models)로 복사해 목록에 추가한다. */
+    /** v1.1.5: SAF 로 고른 .litertlm 파일을 앱 저장소(local_models)로 복사해 목록에 추가한다.
+     *  (.task 파일은 LiteRT-LM 엔진이 열 수 없어 거부하고, min_runtime_version 이 0.21.0 보다 높아도 거부한다) */
     suspend fun importFromUri(uri: Uri): String = withContext(Dispatchers.IO) {
         try {
             var displayName = "imported_model"
@@ -452,8 +453,8 @@ class LocalModelsRepository private constructor(context: Context) {
                 }
             } catch (_: Throwable) {
             }
-            var fn = sanitizeFileName(displayName).ifBlank { "imported_model.task" }
-            if (!hasKnownExtension(fn)) fn += ".task"
+            var fn = sanitizeFileName(displayName).ifBlank { "imported_model.litertlm" }
+            if (!fn.lowercase().endsWith(".litertlm")) fn += ".litertlm"
             val part = File(dir, fn + ".part")
             val finalFile = File(dir, fn)
             var copied = 0L
@@ -500,13 +501,18 @@ class LocalModelsRepository private constructor(context: Context) {
             if (!looksLikeModelFile(finalFile)) {
                 finalFile.delete()
                 _importState.value = null
-                return@withContext "선택한 파일이 모델 파일 형식(.task / .litertlm)이 아니거나 손상되었어요."
+                return@withContext "LiteRT-LM 엔진은 .litertlm 모델 파일만 열 수 있어요(.task 등은 지원하지 않아요). 선택한 파일을 등록하지 않았어요."
+            }
+            LitertlmHeader.compatibilityError(finalFile)?.let { err ->
+                finalFile.delete()
+                _importState.value = null
+                return@withContext err
             }
             val id = "import_" + System.currentTimeMillis().toString(36)
             val entry = LocalModelEntry(
                 id = id,
                 name = fn.substringBeforeLast('.').take(48),
-                desc = "직접 선택한 로컬 파일",
+                desc = "직접 선택한 로컬 .litertlm 파일",
                 url = "",
                 fileName = fn,
                 sizeBytes = len,
@@ -531,38 +537,31 @@ class LocalModelsRepository private constructor(context: Context) {
 
     // ---------------------------------------------------------------- 내부 유틸
 
-    /** v1.1.1: 파일 헤더가 MediaPipe .task(zip, PK) · LiteRT-LM(.litertlm, LITERTLM) · TFLite(TFL3) 인지 검사한다. */
+    /** v1.1.5: 파일 헤더가 LiteRT-LM(.litertlm, "LITERTLM" 매직)인지 검사한다. (.task/PK·TFL3 는 제외) */
     private fun looksLikeModelFile(file: File): Boolean {
         return try {
             val header = ByteArray(8)
             val n = RandomAccessFile(file, "r").use { it.read(header) }
-            if (n < 2) return false
-            val isZip = header[0] == 'P'.code.toByte() && header[1] == 'K'.code.toByte()
-            val ascii = String(header, 0, n, Charsets.US_ASCII)
-            val isLitertLm = ascii.startsWith("LITERTLM")
-            val isTflite = n >= 8 && header[4] == 'T'.code.toByte() && header[5] == 'F'.code.toByte() &&
-                header[6] == 'L'.code.toByte() && header[7] == '3'.code.toByte()
-            isZip || isLitertLm || isTflite
+            if (n < 8) return false
+            String(header, 0, n, Charsets.US_ASCII).startsWith("LITERTLM")
         } catch (_: Throwable) {
             false
         }
     }
 
+    /** v1.1.5: 모델 파일의 min_runtime_version 이 내장 LiteRT-LM(0.21.0)보다 높으면 차단 문구, 호환되면 null. */
+    fun compatibilityError(entry: LocalModelEntry): String? = LitertlmHeader.compatibilityError(fileFor(entry))
+
     private fun sanitizeFileName(raw: String): String {
         val cleaned = raw.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_')
-        return if (cleaned.length > 80) cleaned.takeLast(80) else cleaned.ifBlank { "model.task" }
+        return if (cleaned.length > 80) cleaned.takeLast(80) else cleaned.ifBlank { "model.litertlm" }
     }
 
     private fun hasKnownExtension(fn: String): Boolean {
-        val lower = fn.lowercase()
-        return lower.endsWith(".task") || lower.endsWith(".litertlm") || lower.endsWith(".bin")
+        return fn.lowercase().endsWith(".litertlm")
     }
 
-    private fun formatOf(fn: String): String = when {
-        fn.lowercase().endsWith(".litertlm") -> "LITERTLM"
-        fn.lowercase().endsWith(".bin") -> "BIN"
-        else -> "TASK"
-    }
+    private fun formatOf(fn: String): String = if (fn.lowercase().endsWith(".litertlm")) "LITERTLM" else "UNKNOWN"
 
     private fun loadCustomEntries(): List<LocalModelEntry> {
         val out = ArrayList<LocalModelEntry>()
@@ -638,9 +637,11 @@ class LocalModelsRepository private constructor(context: Context) {
         }
 
         /**
-         * v1.1.4: 내장 온디바이스 모델 목록 — 검증된 최신 비게이팅 Google Gemma 4종.
-         * 모두 2026-12-21 `curl -sI -r 0-0 -L` 요청으로 리다이렉트 후 HTTP 206 과
-         * Content-Range 실제 바이트 크기를 확인했다(인증·토큰·게이팅 없음).
+         * v1.1.5: 내장 온디바이스 모델 목록 — LiteRT-LM(.litertlm) 3종.
+         *  - v1.1.4 의 Gemma 3 270M IT Q8(.task)은 LiteRT-LM 엔진이 열지 못해 목록에서 제거했다.
+         *  - 모두 2026-12-21 `curl -sI -r 0-0 -L` 요청으로 리다이렉트 후 HTTP 206 과
+         *    Content-Range 실제 바이트 크기를 확인했다(인증·토큰·게이팅 없음).
+         *  - Gemma 4 E2B/E4B 헤더의 min_runtime_version 은 0.20.0 (내장 런타임 0.21.0 ≥ 0.20.0 → 호환).
          */
         val BUILTIN_MODELS: List<LocalModelEntry> = listOf(
             LocalModelEntry(
@@ -670,15 +671,6 @@ class LocalModelsRepository private constructor(context: Context) {
                 fileName = "gemma3-1b-it-int4.litertlm",
                 sizeBytes = 584_417_280L,
                 format = "LITERTLM"
-            ),
-            LocalModelEntry(
-                id = "gemma3_270m_it_q8",
-                name = "Gemma 3 270M IT Q8",
-                desc = "초경량 Gemma 3 270M · MediaPipe .task · 약 290MB",
-                url = "https://huggingface.co/72fstudio/gemma-3/resolve/main/gemma3-270m-it-q8.task",
-                fileName = "gemma3-270m-it-q8.task",
-                sizeBytes = 303_950_933L,
-                format = "TASK"
             )
         )
     }

@@ -195,7 +195,12 @@ internal fun LocalModelsScreen(
                 message = ""
             },
             onUse = {
-                if (repo.selectModel(entry)) {
+                // v1.1.5: .litertlm 헤더의 min_runtime_version 이 내장 런타임(0.21.0)보다 높으면
+                //          네이티브 크래시 전에 선택을 막고 안내한다.
+                val compatError = repo.compatibilityError(entry)
+                if (compatError != null) {
+                    message = compatError
+                } else if (repo.selectModel(entry)) {
                     message = "'${entry.name}' 모델을 사용하도록 선택했어요."
                     onUseModel()
                 } else {
@@ -214,8 +219,8 @@ internal fun LocalModelsScreen(
             fontSize = 14.sp
         )
         Text(
-            "폰에 받아 둔 .task · .litertlm · .bin 모델 파일을 골라 목록에 등록해요. " +
-                "파일은 앱 내부 저장소(local_models)로 복사된 뒤 사용할 수 있어요.",
+            "폰에 받아 둔 .litertlm 모델 파일을 골라 목록에 등록해요. " +
+                "LiteRT-LM 엔진은 .litertlm 만 지원하며(.task 미지원), 파일은 앱 내부 저장소(local_models)로 복사된 뒤 사용할 수 있어요.",
             color = TextTertiary,
             fontSize = 11.sp,
             lineHeight = 16.sp

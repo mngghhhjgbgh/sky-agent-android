@@ -12,11 +12,11 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 22
-        versionName = "1.1.4"
+        versionCode = 23
+        versionName = "1.1.5"
 
-        // v1.1.0: 온디바이스 LLM(MediaPipe tasks-genai) 네이티브 라이브러리는 64비트 ARM(arm64-v8a)만 포함한다.
-        // (AAR 자체는 arm64-v8a · armeabi-v7a · x86 · x86_64 를 모두 담고 있으며 16KB 페이지 크기를 지원한다)
+        // v1.1.5: 온디바이스 LLM(LiteRT-LM 0.21.0 + LiteRT) 네이티브 라이브러리는 64비트 ARM(arm64-v8a)만 포함한다.
+        // (AAR 자체는 여러 ABI 를 담고 있으며 arm64 네이티브는 16KB 페이지 정렬을 지원한다)
         ndk {
             abiFilters.add("arm64-v8a")
         }
@@ -52,12 +52,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
+    }
+}
+
+// v1.1.5: Kotlin 2.4.0 (litertlm-android 0.21.0 / kotlin-reflect 2.4.0 호환)
+// kotlinOptions 대신 최신 compilerOptions DSL 을 쓴다.
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -71,9 +75,11 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    // v1.1.0: 온디바이스 LLM 엔진 — MediaPipe Tasks GenAI (Google Maven 최신 안정 0.10.35, 2026-04-27)
-    //  · AAR minSdk 21(앱 minSdk 26 과 호환), targetSdk 34
-    //  · 네이티브: jni/arm64-v8a/libllm_inference_engine_jni.so · OpenCL uses-native-library 선언 포함
-    //  · API: LlmInference / LlmInferenceSession / ProgressListener (0.10.35 기준 확인)
-    implementation("com.google.mediapipe:tasks-genai:0.10.35")
+    // v1.1.5: 온디바이스 LLM 엔진 — LiteRT-LM (Google Maven 최신 0.21.0, 2026-12-17)
+    //  · 기존 MediaPipe tasks-genai:0.10.35 의 내장 LiteRT-LM 런타임이 Gemma 4(.litertlm, min_runtime_version 0.20.0)를
+    //    열지 못해 네이티브 SIGSEGV/SIGABRT 로 강제종료되던 문제를 근본 해결한다.
+    //  · AAR minSdk 24(앱 minSdk 26 과 호환), 네이티브 jni/arm64-v8a/liblitertlm_jni.so (16KB 페이지 정렬)
+    //  · 전이 의존성: litert-ynnpack 2.5.0 · litert-gpu 2.5.0 · gson 2.14.0 · kotlin-reflect 2.4.0 · coroutines 1.11.0
+    //  · API: Engine(EngineConfig) → initialize() → createConversation(ConversationConfig) → sendMessage/sendMessageStream → close()
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.21.0")
 }

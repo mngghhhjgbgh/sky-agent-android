@@ -1,15 +1,20 @@
 package com.skyagent.app.local
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.media.AudioAttributes
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
@@ -102,6 +107,17 @@ class LocalAgentController(
     private var speechUnavailable = false
     private var voiceProbe: VoiceActivityProbe? = null
     private var recognizerRetryJob: Job? = null
+
+    // ---- v1.1.5: 인식 서비스 후보 열거·명시 지정·자동 폴백 + 진단
+    private var recognizerCandidates: List<ComponentName> = emptyList()
+    private var candidateIndex: Int = 0
+    private var currentRecognizerComponent: ComponentName? = null
+    private var candidateRotations: Int = 0
+    private var silentWatchdogRestarts: Int = 0
+
+    /** v1.1.5: VoiceActivityProbe.stop() 이 마이크를 놓은 시각 — SpeechRecognizer 시작 전 280ms 여유용 */
+    @Volatile
+    private var lastProbeStopAt: Long = 0L
 
     // ---- 음성 출력 (TextToSpeech) + 에코 방지
     private var tts: TextToSpeech? = null
@@ -353,10 +369,18 @@ class LocalAgentController(
 
     private val listenWatchdogRunnable = Runnable {
         if (destroyed || busy || muted || !listening) return@Runnable
-        Log.w(TAG, "SpeechRecognizer watchdog timeout — 재시작")
+        // v1.1.5: onReadyForSpeech 이후 35초 동안 아무 콜백이 없으면 오류 자막 없이 조용히 재시작한다.
+        Log.w(TAG, "SpeechRecognizer watchdog timeout(${LISTEN_WATCHDOG_MS}ms) — 조용히 재시작")
         listening = false
+        silentWatchdogRestarts++
         recreateRecognizer()
-        registerSpeechFailure(WATCHDOG_FAILURE_CODE, "음성 인식이 응답하지 않아요")
+        if (silentWatchdogRestarts >= SILENT_WATCHDOG_LIMIT) {
+            silentWatchdogRestarts = 0
+            // 같은 후보가 반복해서 무응답이면 다음 후보로 조용히 넘어간다.
+            rotateCandidate(quiet = true)
+        } else {
+            scheduleListening(300L)
+        }
     }
 
     private fun armListenWatchdog() {
@@ -382,10 +406,157 @@ class LocalAgentController(
         }
     }
 
+    // ================================================================ v1.1.5: 인식 서비스 후보·진단
+
+    private fun parseComponent(flat: String?): ComponentName? {
+        val s = flat?.trim().orEmpty()
+        if (s.isEmpty()) return null
+        return try {
+            ComponentName.unflattenFromString(s) ?: run {
+                val pkg = s.substringBefore('/', "")
+                val cls = s.substringAfter('/', "")
+                if (pkg.isNotBlank() && cls.isNotBlank()) ComponentName(pkg, cls) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun recognizerLabel(c: ComponentName): String =
+        "${c.className.substringAfterLast('.')} (${c.packageName})"
+
+    @Suppress("DEPRECATION")
+    private fun queryRecognitionServices(): List<ComponentName> {
+        val out = ArrayList<ComponentName>()
+        try {
+            val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+            val infos: List<ResolveInfo> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                appContext.packageManager.queryIntentServices(intent, 0)
+            }
+            for (ri in infos) {
+                val si = ri.serviceInfo ?: continue
+                if (si.packageName.isNullOrBlank() || si.name.isNullOrBlank()) continue
+                out.add(ComponentName(si.packageName, si.name))
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "queryIntentServices(RecognitionService) failed: ${t.message}")
+        }
+        return out
+    }
+
+    private fun isSamsungService(c: ComponentName): Boolean {
+        val pkg = c.packageName.lowercase()
+        return pkg.contains("samsung") || pkg.contains("bixby") ||
+            c.className.contains("RecognitionServiceTrampoline", ignoreCase = true)
+    }
+
+    /**
+     * v1.1.5: 인식 서비스 후보 목록과 우선순위
+     *  ① 시스템 기본 (Settings.Secure "voice_recognition_service", 실제 존재하고 삼성 트램폴린이 아닐 때)
+     *  ② Google TTS (com.google.android.tts)
+     *  ③ Google 앱 (com.google.android.googlequicksearchbox)
+     *  ④ Android System Intelligence (com.google.android.as)
+     *  ⑤ 기타 제3자
+     *  ⑥ 삼성 트램폴린/빅스비
+     */
+    private fun buildRecognizerCandidates(): List<ComponentName> {
+        val queried = queryRecognitionServices()
+        val defaultFlat = try {
+            Settings.Secure.getString(appContext.contentResolver, "voice_recognition_service")
+        } catch (_: Throwable) {
+            null
+        }
+        val defaultComp = parseComponent(defaultFlat)
+        val installed = if (queried.isNotEmpty()) queried else listOfNotNull(defaultComp)
+        val ordered = ArrayList<ComponentName>()
+        if (defaultComp != null && defaultComp in installed && !isSamsungService(defaultComp)) {
+            ordered.add(defaultComp)
+        }
+        fun addMatching(predicate: (ComponentName) -> Boolean) {
+            for (c in installed) if (predicate(c) && c !in ordered) ordered.add(c)
+        }
+        addMatching { it.packageName == "com.google.android.tts" }
+        addMatching { it.packageName == "com.google.android.googlequicksearchbox" }
+        addMatching { it.packageName == "com.google.android.as" }
+        addMatching {
+            !isSamsungService(it) &&
+                it.packageName != "com.google.android.tts" &&
+                it.packageName != "com.google.android.googlequicksearchbox" &&
+                it.packageName != "com.google.android.as"
+        }
+        addMatching { isSamsungService(it) }
+        if (defaultComp != null && defaultComp !in ordered) ordered.add(defaultComp)
+        Log.i(TAG, "SpeechRecognizer candidates: ${ordered.joinToString(" → ") { recognizerLabel(it) }} (default=$defaultFlat)")
+        return ordered
+    }
+
+    private fun setSpeechDiagnostics(service: String? = null, error: String? = null) {
+        try {
+            if (service != null) AgentState.speechService.value = service
+            if (error != null) AgentState.lastSpeechError.value = error
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun speechErrorLabel(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "ERROR_NETWORK_TIMEOUT(1)"
+        SpeechRecognizer.ERROR_NETWORK -> "ERROR_NETWORK(2)"
+        SpeechRecognizer.ERROR_AUDIO -> "ERROR_AUDIO(3)"
+        SpeechRecognizer.ERROR_SERVER -> "ERROR_SERVER(4)"
+        SpeechRecognizer.ERROR_CLIENT -> "ERROR_CLIENT(5)"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "ERROR_SPEECH_TIMEOUT(6)"
+        SpeechRecognizer.ERROR_NO_MATCH -> "ERROR_NO_MATCH(7)"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ERROR_RECOGNIZER_BUSY(8)"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "ERROR_INSUFFICIENT_PERMISSIONS(9)"
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "ERROR_LANGUAGE_NOT_SUPPORTED(12)"
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "ERROR_LANGUAGE_UNAVAILABLE(13)"
+        WATCHDOG_FAILURE_CODE -> "WATCHDOG(-10)"
+        NO_SERVICE_FAILURE_CODE -> "NO_SERVICE(-11)"
+        CLIENT_FAILURE_CODE -> "CLIENT(-12)"
+        SERVICE_ROTATION_FAILURE_CODE -> "SERVICE_ROTATION(-13)"
+        else -> "ERROR_$code"
+    }
+
+    /**
+     * v1.1.5: ERROR_CLIENT(5) / ERROR_LANGUAGE_UNAVAILABLE(12) / ERROR_LANGUAGE_NOT_SUPPORTED(13) /
+     * ERROR_AUDIO(3) 등에서 같은 후보만 반복하지 않고 다음 후보로 자동 전환한다.
+     */
+    private fun rotateCandidate(quiet: Boolean) {
+        if (destroyed || muted || busy) return
+        if (recognizerCandidates.isEmpty()) recognizerCandidates = buildRecognizerCandidates()
+        if (recognizerCandidates.size <= 1) {
+            recreateRecognizer()
+            scheduleListening(if (quiet) 300L else 600L)
+            return
+        }
+        candidateRotations++
+        if (candidateRotations >= recognizerCandidates.size * 2) {
+            candidateRotations = 0
+            enterSpeechUnavailable(SERVICE_ROTATION_FAILURE_CODE, "모든 음성 인식 서비스 실패")
+            return
+        }
+        candidateIndex = (candidateIndex + 1) % recognizerCandidates.size
+        val next = recognizerCandidates[candidateIndex]
+        langFallbackTried = false
+        Log.i(TAG, "음성 인식 서비스 전환 → ${recognizerLabel(next)} (rotations=$candidateRotations)")
+        if (!quiet) {
+            try {
+                AgentState.addToolLog("음성 인식 서비스 전환 → ${recognizerLabel(next)}")
+            } catch (_: Throwable) {
+            }
+        }
+        setSpeechDiagnostics(service = recognizerLabel(next))
+        recreateRecognizer()
+        scheduleListening(if (quiet) 300L else 500L)
+    }
+
     /** v1.1.2: SpeechRecognizer 실패를 한 곳에서 세고, 3회 연속 실패면 채팅+AudioRecord 감지 모드로 전환한다. */
     private fun registerSpeechFailure(code: Int, label: String) {
         if (destroyed || muted || busy) return
         consecutiveErrors++
+        setSpeechDiagnostics(error = speechErrorLabel(code))
         Log.w(TAG, "speech failure #$consecutiveErrors code=$code ($label)")
         if (consecutiveErrors >= SPEECH_FAILURE_LIMIT) {
             enterSpeechUnavailable(code, label)
@@ -432,11 +603,18 @@ class LocalAgentController(
             delay(RECOGNIZER_RETRY_MS)
             mainHandler.post {
                 if (destroyed || busy || muted || !speechUnavailable) return@post
-                // 재시도 전에 AudioRecord 점유를 놓는다.
+                // 재시도 전에 AudioRecord 점유를 놓는다. (stopProbe 가 동기화된 stop + 해제 완료)
                 stopProbe()
                 speechUnavailable = false
                 consecutiveErrors = SPEECH_FAILURE_LIMIT - 1 // 한 번 더 실패하면 곧바로 다시 전환
-                startListening()
+                // v1.1.5: 다음 후보부터 다시 시도하고, probe 해제 후 280ms 여유를 둔 뒤 시작한다.
+                recognizerCandidates = buildRecognizerCandidates()
+                if (recognizerCandidates.isNotEmpty()) {
+                    candidateIndex = (candidateIndex + 1) % recognizerCandidates.size
+                    candidateRotations = 0
+                }
+                recreateRecognizer()
+                scheduleListening(PROBE_HANDOFF_MS + 20L)
             }
         }
     }
@@ -461,26 +639,40 @@ class LocalAgentController(
     private fun stopProbe() {
         val p = voiceProbe
         voiceProbe = null
-        try {
-            p?.stop()
-        } catch (_: Throwable) {
+        if (p != null) {
+            try {
+                p.stop() // v1.1.5: 동기화된 stop — 마이크를 놓을 때까지(최대 350ms) 기다린다
+            } catch (_: Throwable) {
+            }
+            lastProbeStopAt = SystemClock.uptimeMillis()
         }
     }
 
     private fun ensureRecognizer(): SpeechRecognizer? {
         val existing = recognizer
         if (existing != null) return existing
-        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) return null
+        // v1.1.5: 후보를 열거해 우선순위 순서대로 명시 ComponentName 으로 생성한다.
+        if (recognizerCandidates.isEmpty()) recognizerCandidates = buildRecognizerCandidates()
+        if (recognizerCandidates.isEmpty()) return null
+        val comp = recognizerCandidates[candidateIndex % recognizerCandidates.size]
+        currentRecognizerComponent = comp
+        setSpeechDiagnostics(service = recognizerLabel(comp))
         val r = try {
-            SpeechRecognizer.createSpeechRecognizer(appContext)
+            SpeechRecognizer.createSpeechRecognizer(appContext, comp)
         } catch (t: Throwable) {
-            Log.w(TAG, "SpeechRecognizer create failed", t)
-            AgentState.recordErrorMessage("음성 인식", "SpeechRecognizer 생성 실패: ${t.message ?: t.javaClass.simpleName}")
+            Log.w(TAG, "SpeechRecognizer create failed (${recognizerLabel(comp)})", t)
+            setSpeechDiagnostics(error = "CREATE_FAIL(${comp.packageName})")
+            AgentState.recordErrorMessage("음성 인식", "SpeechRecognizer 생성 실패(${recognizerLabel(comp)}): ${t.message ?: t.javaClass.simpleName}")
             null
         } ?: return null
         r.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                // v1.1.5: onReadyForSpeech 에서도 워치독을 재무장(무음 대기 35초)한다.
+                armListenWatchdog()
                 consecutiveErrors = 0
+                silentWatchdogRestarts = 0
+                candidateRotations = 0
+                currentRecognizerComponent?.let { setSpeechDiagnostics(service = recognizerLabel(it)) }
                 if (speechUnavailable) {
                     speechUnavailable = false
                     stopProbe()
@@ -525,10 +717,15 @@ class LocalAgentController(
                 listening = false
                 cancelListenWatchdog()
                 consecutiveErrors = 0
+                silentWatchdogRestarts = 0
+                candidateRotations = 0
                 if (speechUnavailable) {
                     speechUnavailable = false
                     stopProbe()
                 }
+                // v1.1.5: 일부 인식 서비스는 두 번째 startListening 부터 응답하지 않는다("첫 문장만 인식" 버그).
+                //         결과를 받은 뒤 다음 턴 전에 인식기를 재생성한다.
+                recreateRecognizer()
                 val text = try {
                     results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
@@ -581,12 +778,30 @@ class LocalAgentController(
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
+            setSpeechDiagnostics(error = speechErrorLabel(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
             reportSpeechError("마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 할 수 없어요. 앱에서 마이크 권한을 허용해 주세요. (채팅 입력은 사용할 수 있어요)")
             return
         }
+        // v1.1.5: VoiceActivityProbe 가 아직 살아 있으면 먼저 동기화 해제하고 280ms 여유를 둔다.
+        if (voiceProbe != null) {
+            stopProbe()
+            scheduleListening(PROBE_HANDOFF_MS + 20L)
+            return
+        }
+        if (lastProbeStopAt > 0L) {
+            val sinceProbe = SystemClock.uptimeMillis() - lastProbeStopAt
+            if (sinceProbe < PROBE_HANDOFF_MS) {
+                scheduleListening(PROBE_HANDOFF_MS - sinceProbe + 20L)
+                return
+            }
+        }
         val r = ensureRecognizer()
         if (r == null) {
-            enterSpeechUnavailable(NO_SERVICE_FAILURE_CODE, "음성 인식 서비스 없음")
+            if (recognizerCandidates.size > 1 && candidateRotations < recognizerCandidates.size) {
+                rotateCandidate(quiet = true)
+            } else {
+                enterSpeechUnavailable(NO_SERVICE_FAILURE_CODE, "음성 인식 서비스 없음")
+            }
             return
         }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -612,46 +827,69 @@ class LocalAgentController(
 
     private fun onRecognizerError(error: Int) {
         if (destroyed || muted || busy) return
+        setSpeechDiagnostics(error = speechErrorLabel(error))
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 consecutiveErrors = 0
                 scheduleListening(250L)
             }
-            SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
                 recreateRecognizer()
-                registerSpeechFailure(error, "인식기 오류")
+                scheduleListening(450L)
+            }
+            // v1.1.5: 같은 후보만 반복하지 않고 다음 후보로 자동 전환한다.
+            SpeechRecognizer.ERROR_CLIENT,
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
+            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
+            SpeechRecognizer.ERROR_AUDIO -> {
+                val cur = currentRecognizerComponent?.let { recognizerLabel(it) } ?: "?"
+                Log.w(TAG, "speech error ${speechErrorLabel(error)} on $cur — 다음 후보로 전환 시도")
+                recreateRecognizer()
+                rotateCandidate(quiet = false)
             }
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                reportSpeechError("마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 할 수 없어요. 앱에서 마이크 권한을 허용해 주세요. (채팅 입력은 사용할 수 있어요)")
+                handleInsufficientPermissions()
             }
             SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> {
                 recreateRecognizer()
                 registerSpeechFailure(error, "인식 서버 오류")
             }
-            SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                if (!langFallbackTried) {
-                    langFallbackTried = true
-                    recreateRecognizer()
-                    scheduleListening(500L)
-                } else {
-                    enterSpeechUnavailable(error, "한국어 인식 미지원")
-                }
-            }
-            SpeechRecognizer.ERROR_AUDIO -> {
-                recreateRecognizer()
-                registerSpeechFailure(error, "마이크 오디오 오류")
-            }
             else -> {
-                if (!langFallbackTried) {
-                    langFallbackTried = true
-                    recreateRecognizer()
-                    scheduleListening(500L)
-                } else {
-                    recreateRecognizer()
-                    registerSpeechFailure(error, "음성 인식 오류")
-                }
+                recreateRecognizer()
+                registerSpeechFailure(error, "음성 인식 오류")
             }
         }
+    }
+
+    /**
+     * v1.1.5: ERROR_INSUFFICIENT_PERMISSIONS(9) — 우리 앱 RECORD_AUDIO 가 이미 있으면
+     * 인식 서비스 앱(예: com.google.android.tts, 빅스비)의 마이크 권한/제한 문제임을 안내하고,
+     * dead-end 가 되지 않게 다음 후보 전환·재시도(scheduleListening)를 걸어 둔다.
+     */
+    private fun handleInsufficientPermissions() {
+        val comp = currentRecognizerComponent
+        val pkg = comp?.packageName
+        val svcLabel = comp?.let { recognizerLabel(it) } ?: "음성 인식 서비스"
+        val ourGranted = ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val msg = if (ourGranted) {
+            "ERROR_INSUFFICIENT_PERMISSIONS(9): 앱의 마이크 권한은 있지만 인식 서비스 '$svcLabel' 앱(${pkg ?: "알 수 없음"})이 마이크를 쓸 수 없어요. " +
+                "설정 → 애플리케이션 → ${pkg ?: "음성 인식 앱"} → 권한에서 마이크를 허용해 주세요. 잠시 후 자동으로 다시 시도합니다. (채팅 입력도 사용할 수 있어요)"
+        } else {
+            "ERROR_INSUFFICIENT_PERMISSIONS(9): 마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 할 수 없어요. 앱에서 마이크 권한을 허용해 주세요. 잠시 후 다시 시도합니다. (채팅 입력은 사용할 수 있어요)"
+        }
+        reportSpeechError(msg)
+        try {
+            updateStatus("음성 인식 권한 오류 · 재시도 대기", COLOR_ORANGE)
+        } catch (_: Throwable) {
+        }
+        recreateRecognizer()
+        // 다른 후보가 있으면 다음 후보로 넘기고, 재시도 예약으로 dead-end 를 막는다.
+        if (recognizerCandidates.size > 1) {
+            candidateIndex = (candidateIndex + 1) % recognizerCandidates.size
+            setSpeechDiagnostics(service = recognizerLabel(recognizerCandidates[candidateIndex]))
+        }
+        scheduleListening(INSUFFICIENT_PERMISSION_RETRY_MS)
     }
 
     // ================================================================ 음성 출력
@@ -1589,8 +1827,17 @@ class LocalAgentController(
         private const val COLOR_ORANGE = "#F59E0B"
         private const val COLOR_RED = "#EF4444"
 
-        /** SpeechRecognizer 가 아무 콜백도 주지 않을 때 재시작하기까지의 시간(ms). */
-        private const val LISTEN_WATCHDOG_MS = 12_000L
+        /** v1.1.5: SpeechRecognizer 가 onReadyForSpeech 이후 아무 콜백도 주지 않을 때 조용히 재시작하기까지(ms). */
+        private const val LISTEN_WATCHDOG_MS = 35_000L
+
+        /** v1.1.5: 같은 후보가 무응답으로 조용히 재시작된 횟수가 이만큼이면 다음 후보로 넘긴다. */
+        private const val SILENT_WATCHDOG_LIMIT = 3
+
+        /** v1.1.5: VoiceActivityProbe 해제 후 SpeechRecognizer.startListening 전 여유(ms). */
+        private const val PROBE_HANDOFF_MS = 280L
+
+        /** v1.1.5: 오류 9(권한) 후 자동 재시도 간격(ms). */
+        private const val INSUFFICIENT_PERMISSION_RETRY_MS = 2_500L
 
         /** TTS 발화 종료 후 다시 듣기까지의 에코 방지 쿨다운(ms). */
         private const val TTS_ECHO_COOLDOWN_MS = 400L
@@ -1607,6 +1854,7 @@ class LocalAgentController(
         private const val WATCHDOG_FAILURE_CODE = -10
         private const val NO_SERVICE_FAILURE_CODE = -11
         private const val CLIENT_FAILURE_CODE = -12
+        private const val SERVICE_ROTATION_FAILURE_CODE = -13
 
         private val TOOL_CALL_REGEX = Regex(
             "(?i)\\b(open_app|tap_text|tap|swipe|input_text|press_back|back|press_home|home|highlight_screen|clear_highlights|remember_memory|forget_memory|wait|done)\\s*\\(([^)]*)\\)"

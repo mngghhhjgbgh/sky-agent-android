@@ -45,6 +45,12 @@ object AgentState {
     /** v1.1.3: 알림의 '화면 공유 허용'을 눌러 MainActivity에 화면 공유 동의 요청이 들어오면 증가한다. */
     val screenShareRequestTick = MutableStateFlow(0)
 
+    /** v1.1.5: 로컬 모드에서 현재 붙은 음성 인식 서비스명(예: GoogleTTSRecognitionService (com.google.android.tts)) */
+    val speechService = MutableStateFlow("")
+
+    /** v1.1.5: 마지막 음성 인식 오류 코드(예: ERROR_AUDIO(3)) — 상태/최근 오류 카드에 표시 */
+    val lastSpeechError = MutableStateFlow("")
+
     /** v1.1.4: 웨이크 워드로 화면 공유 동의 창을 띄울 때 — 동의 즉시 자동 시작 여부·첫 명령·웨이크 워드 여부 */
     @Volatile
     var autoStartAfterShare: Boolean = false

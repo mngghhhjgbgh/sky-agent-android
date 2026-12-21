@@ -258,6 +258,8 @@ fun MainScreen() {
     var memoryEnabled by remember { mutableStateOf(settings.memoryEnabled) }
     var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
+    // v1.1.5: 느린 인터넷 절약 모드 토글
+    var slowInternetMode by remember { mutableStateOf(settings.slowInternetMode) }
     val wakeWordListening by AgentState.wakeWordListening.collectAsState()
     val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
     val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
@@ -298,6 +300,9 @@ fun MainScreen() {
     val status by AgentState.status.collectAsState()
     val lastCrash by AgentState.lastCrash.collectAsState()
     val resumeTick by AgentState.resumeTick.collectAsState()
+    // v1.1.5: 로컬 모드 음성 인식 진단 (현재 인식 서비스명 · 마지막 오류 코드)
+    val speechService by AgentState.speechService.collectAsState()
+    val lastSpeechError by AgentState.lastSpeechError.collectAsState()
 
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -755,6 +760,14 @@ fun MainScreen() {
                         lineHeight = 15.sp,
                         color = TextSecondary
                     )
+                    if (speechService.isNotBlank() || lastSpeechError.isNotBlank()) {
+                        Text(
+                            "음성 인식 진단: ${speechService.ifBlank { "서비스 미확인" }} · 마지막 오류 ${lastSpeechError.ifBlank { "없음" }}",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextTertiary
+                        )
+                    }
                 }
             }
 
@@ -1076,7 +1089,20 @@ fun MainScreen() {
                         }
                     }
                     Text(
-                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. 기본값 CPU를 권장하며, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
+                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. LiteRT-LM .litertlm 모델을 쓰며 기본값 CPU를 권장하고, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                    // v1.1.5: 음성 인식 진단 — 현재 연결된 인식 서비스명과 마지막 오류 코드
+                    Text(
+                        "음성 인식 진단",
+                        fontWeight = FontWeight.Medium,
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "인식 서비스: ${speechService.ifBlank { "아직 연결 전" }}\n마지막 오류: ${lastSpeechError.ifBlank { "없음" }}",
                         color = TextTertiary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp
@@ -1259,6 +1285,7 @@ fun MainScreen() {
                 micGranted = micGranted,
                 memoryEnabled = memoryEnabled,
                 memoryCount = memoryCount,
+                slowInternetMode = slowInternetMode,
                 onWakeNamesChange = { value ->
                     wakeWordNames = value
                     settings.wakeWordNames = value
@@ -1276,6 +1303,11 @@ fun MainScreen() {
                     memoryEnabled = enabled
                     settings.memoryEnabled = enabled
                     memoryCount = memoryStore.totalCount()
+                },
+                onSlowInternetModeChange = { enabled ->
+                    slowInternetMode = enabled
+                    settings.slowInternetMode = enabled
+                    SkyForegroundService.instance?.onSlowInternetSettingChanged(enabled)
                 },
                 onOpenMemory = {
                     memoryCount = memoryStore.totalCount()
@@ -1394,9 +1426,11 @@ private fun SettingsDialog(
     micGranted: Boolean,
     memoryEnabled: Boolean,
     memoryCount: Int,
+    slowInternetMode: Boolean,
     onWakeNamesChange: (String) -> Unit,
     onWakeEnabledChange: (Boolean) -> Unit,
     onMemoryEnabledChange: (Boolean) -> Unit,
+    onSlowInternetModeChange: (Boolean) -> Unit,
     onOpenMemory: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -1556,6 +1590,49 @@ private fun SettingsDialog(
                     label = "저장된 기억 보기 (${memoryCount}개)",
                     onClick = onOpenMemory
                 )
+
+                HorizontalDivider(color = DividerHairline)
+
+                // v1.1.5: 느린 인터넷 절약 모드
+                Text(
+                    "느린 인터넷",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "느린 인터넷 절약 모드",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            "켜면 화면을 540px · JPEG 품질 45 · 2.2초 간격으로만 보내 느린 모바일 망에서도 연결이 끊기지 않아요. " +
+                                "끄면 회선 상태를 감지해 자동으로 절약 모드로 전환하고, 회복되면 원래 화질로 돌아갑니다.",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = slowInternetMode,
+                        onCheckedChange = onSlowInternetModeChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentLive,
+                            checkedBorderColor = AccentLive,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Surface3,
+                            uncheckedBorderColor = BorderSubtle
+                        )
+                    )
+                }
             }
         },
         confirmButton = {

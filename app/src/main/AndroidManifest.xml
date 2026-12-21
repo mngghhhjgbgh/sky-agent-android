@@ -37,6 +37,20 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.SkyAgent">
 
+        <!-- v1.1.5: LiteRT-LM(0.21.0) + LiteRT GPU 용 벤더 네이티브 라이브러리 선언 (기존 libOpenCL 등 유지) -->
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL-car.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL-pixel.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
