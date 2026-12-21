@@ -116,16 +116,6 @@ class GeminiLiveClient(private val listener: Listener) {
 
     fun isReady(): Boolean = ready && !closed
 
-    /**
-     * v1.1.5: 아직 네트워크로 나가지 못하고 OkHttp 큐에 쌓여 있는 바이트 수.
-     * 느린 회선에서 화면 프레임이 밀리면 이 값이 커진다 → SkyForegroundService 가 절약 모드로 전환한다.
-     */
-    fun queueSize(): Long = try {
-        socket?.queueSize() ?: 0L
-    } catch (_: Throwable) {
-        0L
-    }
-
     fun disconnect() {
         closed = true
         ready = false
@@ -153,7 +143,7 @@ class GeminiLiveClient(private val listener: Listener) {
         sendRaw(msg.toString())
     }
 
-    /** 화면 JPEG 프레임을 전송한다. v1.1.5: 전송 큐에 넣지 못하면 false (절약 모드 판단에 사용). */
+    /** 화면 JPEG 프레임을 전송한다. 전송 큐에 넣지 못하면 false. */
     fun sendVideoFrame(jpeg: ByteArray): Boolean {
         if (!isReady() || jpeg.isEmpty()) return false
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)

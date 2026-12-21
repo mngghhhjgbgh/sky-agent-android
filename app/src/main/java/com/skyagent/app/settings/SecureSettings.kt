@@ -6,7 +6,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 /**
- * Gemini API 키와 모델 ID, 그리고 웨이크 워드·영구 메모리·느린 인터넷 절약 모드 설정을
+ * Gemini API 키와 모델 ID, 그리고 웨이크 워드·영구 메모리 설정을
  * EncryptedSharedPreferences(AES-256)에 저장한다.
  * v1.1.7: 온디바이스 로컬 모델 기능이 임시 삭제되면서 실행 모드·로컬 모델 설정은 제거했다.
  *         (항상 Gemini Live API 모드로 동작한다)
@@ -74,18 +74,6 @@ class SecureSettings(context: Context) {
             prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
         }
 
-    // ---------------------------------------------------------------- v1.1.5 느린 인터넷 절약 모드
-
-    /**
-     * 느린 인터넷 절약 모드. true 면 Gemini Live 화면 스트리밍을 항상 저대역폭
-     * (540px · JPEG 품질 45 · 2.2초 간격)으로 보내고, false(기본)면 회선 상태를 감지해 자동으로 전환·복귀한다.
-     */
-    var slowInternetMode: Boolean
-        get() = prefs.getBoolean(KEY_SLOW_INTERNET, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_SLOW_INTERNET, value).apply()
-        }
-
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
@@ -104,6 +92,5 @@ class SecureSettings(context: Context) {
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_NAMES = "wake_word_names"
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
-        private const val KEY_SLOW_INTERNET = "slow_internet_mode"
     }
 }

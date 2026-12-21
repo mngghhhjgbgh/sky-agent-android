@@ -97,15 +97,6 @@ class SkyForegroundService : Service() {
     private var reconnectAttempts: Int = 0
     private var speakingNotified = false
 
-    // v1.1.5: 느린 인터넷 절약 모드(수동 설정 + 자동 적응형 저대역폭)
-    @Volatile
-    private var slowInternetSetting: Boolean = false
-    @Volatile
-    private var savingsModeActive: Boolean = false
-    @Volatile
-    private var lastCongestionAt: Long = 0L
-    @Volatile
-    private var lastSendFailureAt: Long = 0L
     @Volatile
     private var reconnectNoticeShown: Boolean = false
 
@@ -148,18 +139,6 @@ class SkyForegroundService : Service() {
 
     private val reconnectRunnable = Runnable {
         if (running) connectLive()
-    }
-
-    /** v1.1.5: 2초마다 WebSocket 큐 적체·복구를 확인해 절약 모드를 자동 전환한다. */
-    private val networkMonitorRunnable = object : Runnable {
-        override fun run() {
-            if (!running) return
-            try {
-                updateAdaptiveCapture(SystemClock.elapsedRealtime())
-            } catch (_: Throwable) {
-            }
-            mainHandler.postDelayed(this, NETWORK_MONITOR_INTERVAL_MS)
-        }
     }
 
     override fun onCreate() {
@@ -253,7 +232,6 @@ class SkyForegroundService : Service() {
         val settings = SecureSettings(this)
         apiKey = settings.apiKey.trim()
         modelId = settings.modelId
-        slowInternetSetting = settings.slowInternetMode
         if (apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
             AgentState.recordErrorMessage("시작", "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.")
@@ -314,9 +292,6 @@ class SkyForegroundService : Service() {
         live1011FallbackTried = false
         liveGotResponse = false
         liveConnectStartedAt = 0L
-        savingsModeActive = false
-        lastCongestionAt = 0L
-        lastSendFailureAt = 0L
         reconnectNoticeShown = false
         sessionStartedWithProjection = hasProjection
         projectionAttachedLater = false
@@ -523,108 +498,37 @@ class SkyForegroundService : Service() {
         sh: Int,
         densityDpi: Int
     ): ScreenCapturer? {
-        // v1.1.5: '느린 인터넷 절약 모드'가 켜져 있으면 처음부터 저대역폭 프로필로 시작한다.
-        val startSavings = slowInternetSetting
+        // v1.1.8: 화면 캡처·전송은 항상 일반 화질(1080px · 품질 75 · 700ms 간격) 고정이다.
         val capturer = ScreenCapturer(
             mediaProjection = projection,
             initialWidth = sw,
             initialHeight = sh,
             densityDpi = densityDpi,
-            maxShortSide = if (startSavings) ScreenCapturer.SAVINGS_MAX_SHORT_SIDE else ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
-            jpegQuality = if (startSavings) ScreenCapturer.SAVINGS_JPEG_QUALITY else ScreenCapturer.DEFAULT_JPEG_QUALITY,
+            maxShortSide = ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
+            jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
             screenSizeProvider = { ScreenMetrics.displaySize(this) },
             onFrame = { jpeg, cw, ch ->
                 if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
                     captureWidth = cw
                     captureHeight = ch
                 }
-                // v1.1.5: 전송 큐 적체·전송 실패를 감지해 절약 모드로 자동 전환/복귀
-                updateAdaptiveCapture(SystemClock.elapsedRealtime())
-                val ok = liveClient?.sendVideoFrame(jpeg) ?: false
-                if (!ok) lastSendFailureAt = SystemClock.elapsedRealtime()
+                liveClient?.sendVideoFrame(jpeg)
             },
             onContentSizeChanged = { newSw, newSh, newCw, newCh ->
                 handleContentSizeChanged(newSw, newSh, newCw, newCh)
             }
         )
-        if (startSavings) {
-            capturer.setProfile(
-                ScreenCapturer.SAVINGS_MAX_SHORT_SIDE,
-                ScreenCapturer.SAVINGS_JPEG_QUALITY,
-                ScreenCapturer.SAVINGS_FRAME_INTERVAL_MS
-            )
-        }
-        savingsModeActive = startSavings
         screenCapturer = capturer
         if (!capturer.start()) {
             screenCapturer = null
             return null
         }
         AgentState.screenCaptureActive.value = true
-        mainHandler.removeCallbacks(networkMonitorRunnable)
-        mainHandler.postDelayed(networkMonitorRunnable, NETWORK_MONITOR_INTERVAL_MS)
         return capturer
-    }
-
-    // ---------------------------------------------------------------- v1.1.5: 적응형 저대역폭
-
-    /**
-     * v1.1.5: 느린 인터넷 적응형 저대역폭.
-     *  - WebSocket 전송 큐 적체(queueSize > 1.5MB) 또는 전송 실패가 감지되면
-     *    절약 모드(540px · JPEG 품질 45 · 2.2초 간격)로 자동 전환
-     *  - 15초 동안 적체·실패가 없으면 원래 프로필(1080px · 품질 75 · 0.7초)로 복귀
-     *  - 설정의 '느린 인터넷 절약 모드'가 켜져 있으면 회선과 무관하게 항상 절약 모드
-     */
-    private fun updateAdaptiveCapture(now: Long) {
-        val capturer = screenCapturer ?: return
-        val queue = liveClient?.queueSize() ?: 0L
-        val failedRecently = lastSendFailureAt > 0L && (now - lastSendFailureAt) < CONGESTION_HOLD_MS
-        val congested = queue > QUEUE_HIGH_BYTES || failedRecently
-        if (congested) lastCongestionAt = now
-        val wantSavings = slowInternetSetting ||
-            (lastCongestionAt > 0L && (now - lastCongestionAt) < CONGESTION_HOLD_MS)
-        if (wantSavings == savingsModeActive) return
-        savingsModeActive = wantSavings
-        if (wantSavings) {
-            capturer.setProfile(
-                ScreenCapturer.SAVINGS_MAX_SHORT_SIDE,
-                ScreenCapturer.SAVINGS_JPEG_QUALITY,
-                ScreenCapturer.SAVINGS_FRAME_INTERVAL_MS
-            )
-            Log.i(TAG, "adaptive capture → SAVINGS (queue=$queue slowSetting=$slowInternetSetting)")
-            AgentState.addToolLog("느린 인터넷 절약 모드 켜짐 (540px · 품질 45 · 2.2초 간격)")
-        } else {
-            capturer.setProfile(
-                ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
-                ScreenCapturer.DEFAULT_JPEG_QUALITY,
-                ScreenCapturer.FRAME_INTERVAL_MS
-            )
-            Log.i(TAG, "adaptive capture → NORMAL")
-            AgentState.addToolLog("회선 회복 · 일반 화질로 복귀 (1080px · 품질 75)")
-        }
-    }
-
-    /** v1.1.5: 설정 창의 '느린 인터넷 절약 모드' 토글 변경을 실행 중 세션에 즉시 반영한다. */
-    fun onSlowInternetSettingChanged(enabled: Boolean) {
-        slowInternetSetting = enabled
-        if (!enabled) lastCongestionAt = 0L
-        val action = Runnable {
-            if (running) updateAdaptiveCapture(SystemClock.elapsedRealtime())
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
     /** v1.1.5: 재연결 백오프 — 0.5s → 1s → 2s → 4s → 5s(최대) */
     private fun nextBackoffMs(): Long = minOf(500L shl reconnectAttempts.coerceAtMost(4), 5000L)
-
-    private fun markNetworkCongestion() {
-        val now = SystemClock.elapsedRealtime()
-        lastSendFailureAt = now
-        lastCongestionAt = now
-        mainHandler.post {
-            if (running) updateAdaptiveCapture(SystemClock.elapsedRealtime())
-        }
-    }
 
     /** v1.1.5: 자동 재연결 중임을 자막·상태로 한 번만 안내한다. */
     private fun showReconnectNotice() {
@@ -729,8 +633,7 @@ class SkyForegroundService : Service() {
                         captureWidth = cw
                         captureHeight = ch
                     }
-                    val ok = client.sendVideoFrame(jpeg)
-                    if (!ok) lastSendFailureAt = SystemClock.elapsedRealtime()
+                    client.sendVideoFrame(jpeg)
                     if (!deferred.isCompleted) deferred.complete(true)
                 } catch (t: Throwable) {
                     Log.w(TAG, "fresh frame send failed", t)
@@ -836,7 +739,6 @@ class SkyForegroundService : Service() {
                 liveSetupCompleted = true
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
-                lastSendFailureAt = 0L
                 updateStatus(
                     if (screenCapturer != null) "듣는 중" else "듣는 중 · 화면 캡처 없음",
                     COLOR_GREEN
@@ -943,7 +845,6 @@ class SkyForegroundService : Service() {
                     return
                 }
                 // v1.1.5: 비정상 종료(1006 등)·일시 단절은 짧은 백오프로 자동 재연결 + 자막 안내
-                if (code == 1006 || code == 1005 || code == 1001) markNetworkCongestion()
                 updateStatus("연결 끊김 ($code) · 자동 재연결 중…", COLOR_ORANGE)
                 showReconnectNotice()
                 scheduleReconnect(nextBackoffMs())
@@ -960,8 +861,7 @@ class SkyForegroundService : Service() {
                     scheduleReconnect(250L)
                     return
                 }
-                // v1.1.5: IOException·1006 등 네트워크 일시 단절 — 절약 모드로 전환하고 짧은 백오프로 자동 재연결
-                markNetworkCongestion()
+                // v1.1.5: IOException·1006 등 네트워크 일시 단절 — 짧은 백오프로 자동 재연결
                 try {
                     AgentState.recordErrorMessage("Gemini Live 오류", (t.message ?: t.javaClass.simpleName).take(200))
                 } catch (_: Throwable) {
@@ -1377,9 +1277,6 @@ class SkyForegroundService : Service() {
         sessionStartedWithProjection = false
         projectionAttachedLater = false
         pendingInitialText = ""
-        savingsModeActive = false
-        lastCongestionAt = 0L
-        lastSendFailureAt = 0L
         reconnectNoticeShown = false
         if (wasRunning) AgentState.status.value = "대기 중"
         overlay.updateStatus("대기 중", COLOR_GRAY)
@@ -1615,11 +1512,6 @@ class SkyForegroundService : Service() {
         const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 10
-        /** v1.1.5: WebSocket 전송 큐가 이 바이트를 넘으면 느린 회선으로 보고 절약 모드로 전환 */
-        private const val QUEUE_HIGH_BYTES = 1_500_000L
-        /** v1.1.5: 적체·실패가 사라진 뒤 일반 화질로 복귀하기까지 기다리는 시간(ms) */
-        private const val CONGESTION_HOLD_MS = 15_000L
-        private const val NETWORK_MONITOR_INTERVAL_MS = 2_000L
         private const val REQ_MUTE = 11
         private const val REQ_STOP = 12
         private const val REQ_REPLY = 13

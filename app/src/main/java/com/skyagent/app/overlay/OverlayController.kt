@@ -1,41 +1,60 @@
 package com.skyagent.app.overlay
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.ComponentCallbacks
 import android.content.Context
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Region
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.ShapeDrawable
+import android.graphics.drawable.shapes.OvalShape
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
 import android.text.Layout
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.RoundedCorner
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.skyagent.app.AgentState
+import com.skyagent.app.R
 import com.skyagent.app.DialogTurn
 import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
@@ -185,15 +204,26 @@ class OverlayController(
     private var cursorScreenX: Float = 0f
     private var cursorScreenY: Float = 0f
 
-    // ---- 하단 AI 사용 중 배지
-    private var badgeRoot: LinearLayout? = null
+    // ---- 하단 AI 사용 중 배지 + v1.1.8: 같은 창 안에서 그 자리로 펼쳐지는 인라인 채팅 입력 바
+    private var badgeRoot: FrameLayout? = null
+    private var badgePill: LinearLayout? = null
     private var badgeLabel: TextView? = null
     private var badgeParams: WindowManager.LayoutParams? = null
-
-    // ---- v1.1.7: 배지를 누르면 열리는 오버레이 채팅 입력창 (사용자만 사용, AI 제스처 중에는 터치 통과)
-    private var chatRoot: LinearLayout? = null
-    private var chatParams: WindowManager.LayoutParams? = null
+    private var chatBar: LinearLayout? = null
     private var chatInput: EditText? = null
+    private var chatSend: ImageView? = null
+    private var chatPanelDrawable: GradientDrawable? = null
+    /** 펼침/접힘 목표 상태와 애니메이션 상태 */
+    private var chatExpanded: Boolean = false
+    private var badgeAnimator: ValueAnimator? = null
+    /** 접힌 배지의 마지막 실측 크기(px) — 이 크기에서 펼쳐진다 */
+    private var collapsedW: Int = 0
+    private var collapsedH: Int = 0
+    /** v1.1.8: 키보드(IME) 높이(px) 추적 — 입력 바가 키보드에 가리지 않게 창을 위로 올린다 */
+    private var imeHeightInsetsPx: Int = 0
+    private var imeHeightFramePx: Int = 0
+    private var lastImeHeightPx: Int = 0
+    private var imeLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
 
     /** v1.1.7: AI 제스처 실행 중 true — 배지·채팅 입력창에 FLAG_NOT_TOUCHABLE 을 걸어 뒤쪽 앱으로 터치를 통과시킨다. */
     @Volatile
@@ -413,27 +443,41 @@ class OverlayController(
             }
         }
 
-        val chat = chatRoot
-        chatRoot = null
-        chatParams = null
-        chatInput = null
-        if (chat != null) {
-            try {
-                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.hideSoftInputFromWindow(chat.windowToken, 0)
-            } catch (_: Throwable) {
-            }
-            try {
-                hostWm.removeView(chat)
-            } catch (_: Throwable) {
-            }
-        }
-
+        // v1.1.8: 배지와 인라인 입력 바는 하나의 창(badgeRoot)이다.
+        badgeAnimator?.cancel()
+        badgeAnimator = null
         val badge = badgeRoot
         badgeRoot = null
+        badgePill = null
         badgeLabel = null
         badgeParams = null
+        chatBar = null
+        chatInput = null
+        chatSend = null
+        chatPanelDrawable = null
+        chatExpanded = false
+        collapsedW = 0
+        collapsedH = 0
+        imeHeightInsetsPx = 0
+        imeHeightFramePx = 0
+        lastImeHeightPx = 0
         if (badge != null) {
+            try {
+                badge.setOnApplyWindowInsetsListener(null)
+                imeLayoutListener?.let { l ->
+                    try {
+                        badge.viewTreeObserver.removeOnGlobalLayoutListener(l)
+                    } catch (_: Throwable) {
+                    }
+                }
+                imeLayoutListener = null
+            } catch (_: Throwable) {
+            }
+            try {
+                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(badge.windowToken, 0)
+            } catch (_: Throwable) {
+            }
             try {
                 hostWm.removeView(badge)
             } catch (_: Throwable) {
@@ -760,129 +804,101 @@ class OverlayController(
         return if (text.length <= maxChars) text else "…" + text.takeLast(maxChars)
     }
 
-    // ---------------------------------------------------------------- 하단 AI 사용 중 배지
+    // ---------------------------------------------------------------- 하단 AI 사용 중 배지 + 인라인 확장 채팅 바 (v1.1.8)
 
+    /**
+     * v1.1.8: 하단 "Gemini가 사용 중" 배지와 채팅 입력 바를 **하나의 오버레이 창**으로 합쳤다.
+     *  - 접힌 상태: 작은 알약 배지(스카이블루 글로우 점 + 라벨)만 보이고 창 크기도 그만큼 작다.
+     *  - 배지를 누르면 별도 창을 띄우지 않고 그 자리에서 창의 폭·높이와 내용의 알파/스케일을
+     *    ValueAnimator 로 부드럽게 보간해 세련된 플로팅 입력 바(+)로 펼쳐진다.
+     *  - 닫기(×) 또는 전송하면 같은 자리에서 부드럽게 접혀 원래의 작은 배지로 돌아간다.
+     *  - 펼쳐진 동안에만 FLAG_NOT_FOCUSABLE 을 풀어 키보드로 입력할 수 있고, alpha 0.75 와
+     *    AI 제스처 중 FLAG_NOT_TOUCHABLE 규칙은 v1.1.7 그대로 유지한다.
+     */
     private fun addAiBadgeLocked() {
         if (badgeRoot != null) return
         try {
+            val root = FrameLayout(hostContext).apply {
+                clipChildren = true
+                clipToPadding = false
+            }
+
+            // --- 접힌 상태: 작은 "Gemini가 사용 중" 알약 배지
             val pill = LinearLayout(hostContext).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(6), dp(13), dp(6))
+                setPadding(dp(11), dp(6), dp(13), dp(6))
                 background = badgeBackground()
-                // v1.1.7: 사용자가 배지를 누르면 오버레이 채팅 입력창을 연다. (AI 제스처 중엔 터치 통과)
                 isClickable = true
                 isFocusable = false
                 contentDescription = "Sky Agent 채팅 입력 열기"
                 setOnClickListener { onBadgeTapped() }
             }
-            val dot = View(hostContext).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#3B82F6"))
-                }
+            val badgeDot = View(hostContext).apply {
+                background = glowDotDrawable(6f, 14f)
                 isClickable = false
                 isFocusable = false
             }
             pill.addView(
-                dot,
-                LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(6) }
+                badgeDot,
+                LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(3) }
             )
             val label = TextView(hostContext).apply {
                 text = usageBadgeLabel(modelNameProvider())
-                setTextColor(Color.parseColor("#E4E4E7"))
+                setTextColor(COLOR_TEXT_PRIMARY)
                 textSize = 11.5f
                 maxLines = 1
                 includeFontPadding = false
+                letterSpacing = 0.01f
                 isClickable = false
                 isFocusable = false
             }
             pill.addView(label)
+            root.addView(
+                pill,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            )
 
-            val lp = baseLp(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                "SkyAgentAiBadge"
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                x = 0
-                y = dp(BADGE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
-                // v1.1.7: 배지 창만 사용자 터치를 받는다(FLAG_NOT_FOCUSABLE 유지 → 평소 키보드/뒤 앱 방해 없음,
-                // alpha 0.75 유지 → Android 12+ 터치 가림 차단 기준 0.8 미만).
-                flags = flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                if (aiGesturePassThrough) {
-                    flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                }
-            }
-            hostWm.addView(pill, lp)
-            badgeRoot = pill
-            badgeLabel = label
-            badgeParams = lp
-        } catch (t: Throwable) {
-            Log.w(TAG, "AI badge overlay add failed", t)
-        }
-    }
-
-    private fun badgeBackground(): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpf(999f)
-        setColor(Color.parseColor("#CC0D0D10"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
-    }
-
-    // ---------------------------------------------------------------- v1.1.7 배지 탭 → 플로팅 채팅 입력창
-
-    private fun onBadgeTapped() {
-        if (aiGesturePassThrough) return
-        openChatInputLocked()
-    }
-
-    /**
-     * v1.1.7: 배지 아래쪽에 뜨는 오버레이 채팅 입력창(EditText + 전송 + 닫기).
-     * 이 창이 열려 있을 때만 FLAG_NOT_FOCUSABLE 을 풀어 키보드로 입력할 수 있고,
-     * 닫으면 다시 FLAG_NOT_FOCUSABLE 로 돌아간다. 창 alpha 는 0.75 유지(터치 가림 기준 0.8 미만).
-     */
-    private fun openChatInputLocked() {
-        if (!sessionShown) return
-        if (chatRoot != null) {
-            focusChatInputLocked()
-            return
-        }
-        try {
-            val screenW = context.resources.displayMetrics.widthPixels
-            val chatWidth = min(screenW - dp(32), dp(420)).coerceAtLeast(dp(220))
-
-            val container = LinearLayout(hostContext).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                background = chatPanelBackground()
+            // --- 펼친 상태: 옵시디언 다크 + 스카이블루 글래스 인라인 입력 바
+            val panelBg = chatPanelBackground()
+            val bar = LinearLayout(hostContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), 0, dp(8), 0)
+                background = panelBg
+                visibility = View.GONE
+                alpha = 0f
                 isClickable = true
                 isFocusable = false
+                contentDescription = "Gemini에게 메시지 입력"
             }
-            val title = TextView(hostContext).apply {
-                text = "Sky에게 메시지"
-                setTextColor(Color.parseColor("#A1A1AA"))
-                textSize = 11f
-                includeFontPadding = false
+            val barDot = View(hostContext).apply {
+                background = glowDotDrawable(7f, 16f)
                 isClickable = false
                 isFocusable = false
             }
-            container.addView(title)
+            bar.addView(
+                barDot,
+                LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) }
+            )
 
-            val row = LinearLayout(hostContext).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
             val input = EditText(hostContext).apply {
-                hint = "메시지 입력…"
-                setHintTextColor(Color.parseColor("#71717A"))
-                setTextColor(Color.parseColor("#F4F4F5"))
-                textSize = 13f
+                hint = "Gemini에게 말하기…"
+                setHintTextColor(COLOR_TEXT_TERTIARY)
+                setTextColor(COLOR_TEXT_PRIMARY)
+                textSize = 14.5f
                 setSingleLine(true)
                 includeFontPadding = false
-                background = chatInputBackground()
-                setPadding(dp(12), dp(9), dp(12), dp(9))
+                letterSpacing = 0f
+                background = null
+                setPadding(0, 0, dp(4), 0)
+                minimumHeight = 0
                 imeOptions = EditorInfo.IME_ACTION_SEND
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
                 setOnEditorActionListener { _, actionId, event ->
                     if (actionId == EditorInfo.IME_ACTION_SEND ||
                         (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
@@ -894,76 +910,432 @@ class OverlayController(
                     }
                 }
             }
-            row.addView(
+            bar.addView(
                 input,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             )
 
-            val send = TextView(hostContext).apply {
-                text = "전송"
-                setTextColor(android.graphics.Color.WHITE)
-                textSize = 12.5f
-                gravity = Gravity.CENTER
-                setPadding(dp(11), dp(9), dp(11), dp(9))
-                background = chatButtonBackground("#3B82F6")
+            val send = ImageView(hostContext).apply {
+                setImageResource(R.drawable.ic_chat_send)
+                setColorFilter(COLOR_TEXT_PRIMARY)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = sendButtonBackground()
+                contentDescription = "보내기"
                 isClickable = true
+                alpha = 0.45f
                 setOnClickListener { sendChatInputLocked() }
             }
-            row.addView(
+            bar.addView(
                 send,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
+                LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginStart = dp(6) }
             )
 
-            val close = TextView(hostContext).apply {
-                text = "닫기"
-                setTextColor(Color.parseColor("#D4D4D8"))
-                textSize = 12.5f
-                gravity = Gravity.CENTER
-                setPadding(dp(11), dp(9), dp(11), dp(9))
-                background = chatButtonBackground("#27272A")
+            val close = ImageView(hostContext).apply {
+                setImageResource(R.drawable.ic_chat_close)
+                setColorFilter(COLOR_TEXT_SECONDARY)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = iconButtonBackground()
+                contentDescription = "닫기"
                 isClickable = true
-                setOnClickListener { closeChatInputLocked() }
+                setOnClickListener { collapseChatLocked() }
             }
-            row.addView(
+            bar.addView(
                 close,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginStart = dp(6) }
-            )
-            container.addView(
-                row,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
+                LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(2) }
             )
 
-            val lp = baseLp(chatWidth, WindowManager.LayoutParams.WRAP_CONTENT, "SkyAgentChatInput").apply {
-                // 키보드에 가리지 않도록 화면 위쪽(상태바 아래)에 띄운다.
-                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            root.addView(
+                bar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    dp(CHAT_BAR_HEIGHT_DP),
+                    Gravity.CENTER_VERTICAL
+                )
+            )
+
+            // 입력 내용에 따라 전송 버튼의 활성 느낌을 바꾼다.
+            input.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    try {
+                        val hasText = !s.isNullOrBlank()
+                        send.alpha = if (hasText) 1f else 0.45f
+                        send.isEnabled = hasText
+                    } catch (_: Throwable) {
+                    }
+                }
+
+                override fun afterTextChanged(s: Editable?) {}
+            })
+            // 포커스 링: 입력 중이면 은은한 스카이블루(#38BDF8) 테두리
+            input.setOnFocusChangeListener { _, hasFocus ->
+                try {
+                    chatPanelDrawable?.setStroke(
+                        dp(if (hasFocus) 1.5f else 1f).coerceAtLeast(1),
+                        if (hasFocus) COLOR_ACCENT_SKY else COLOR_BORDER
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+
+            val lp = baseLp(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                "SkyAgentAiBadge"
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = systemBarTopInsetPx() + dp(14)
-                // 이 창이 열려 있는 동안만 터치·포커스를 받는다 (키보드 입력 가능).
+                y = dp(BADGE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
+                // v1.1.8: 배지 창만 사용자 터치를 받는다(평소 FLAG_NOT_FOCUSABLE 유지, alpha 0.75 유지).
                 flags = flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
                 if (aiGesturePassThrough) {
                     flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                 }
-                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
-                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
-                alpha = min(OVERLAY_WINDOW_ALPHA, 0.75f)
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             }
-            hostWm.addView(container, lp)
-            chatRoot = container
-            chatParams = lp
+            hostWm.addView(root, lp)
+            badgeRoot = root
+            badgePill = pill
+            badgeLabel = label
+            chatBar = bar
             chatInput = input
-            focusChatInputLocked()
+            chatSend = send
+            chatPanelDrawable = panelBg
+            badgeParams = lp
+
+            // v1.1.8: 키보드(IME) 인셋을 추적해 입력 바가 키보드에 가리지 않게 창을 위로 올린다.
+            root.setOnApplyWindowInsetsListener { _, insets ->
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+                        updateImeHeightLocked(fromInsets = imeBottom, fromFrame = null)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val sysBottom = insets.systemWindowInsetBottom
+                        val thresh = systemBarBottomInsetPx() + dp(IME_FALLBACK_THRESHOLD_DP)
+                        updateImeHeightLocked(
+                            fromInsets = if (sysBottom > thresh) sysBottom else 0,
+                            fromFrame = null
+                        )
+                    }
+                } catch (_: Throwable) {
+                }
+                insets
+            }
+            // 오버레이 창에 따라 인셋 콜백이 오지 않는 기기를 위한 보조 감지(같은 값이면 무시).
+            val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+                try {
+                    val insets = root.rootWindowInsets
+                    var fromInsets = 0
+                    if (insets != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            fromInsets = insets.getInsets(WindowInsets.Type.ime()).bottom
+                        } else {
+                            @Suppress("DEPRECATION")
+                            val sysBottom = insets.systemWindowInsetBottom
+                            val thresh = systemBarBottomInsetPx() + dp(IME_FALLBACK_THRESHOLD_DP)
+                            fromInsets = if (sysBottom > thresh) sysBottom else 0
+                        }
+                    }
+                    val rect = Rect()
+                    root.getWindowVisibleDisplayFrame(rect)
+                    val screenH = appContext.resources.displayMetrics.heightPixels
+                    val hidden = (screenH - rect.bottom).coerceAtLeast(0)
+                    val threshFrame = systemBarBottomInsetPx() + dp(IME_FALLBACK_THRESHOLD_DP)
+                    val fromFrame = if (hidden > threshFrame) hidden else 0
+                    updateImeHeightLocked(fromInsets, fromFrame)
+                } catch (_: Throwable) {
+                }
+            }
+            imeLayoutListener = layoutListener
+            root.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
         } catch (t: Throwable) {
-            Log.w(TAG, "chat input overlay add failed", t)
+            Log.w(TAG, "AI badge overlay add failed", t)
+        }
+    }
+
+    /** 옵시디언 다크 글래스 알약 배지(#141B29 → #0E131D, 보더 #26334A). */
+    private fun badgeBackground(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(COLOR_SURFACE_HI, COLOR_SURFACE_LO)
+    ).apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(999f)
+        setStroke(dp(1f).coerceAtLeast(1), COLOR_BORDER)
+    }
+
+    /** 펼쳐진 입력 바 배경 — 앱 UI 와 같은 옵시디언 다크 + 은은한 보더, 포커스 시 스카이블루 링. */
+    private fun chatPanelBackground(): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(COLOR_SURFACE_HI, COLOR_SURFACE_LO)
+    ).apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(CHAT_BAR_CORNER_RADIUS_DP)
+        setStroke(dp(1f).coerceAtLeast(1), COLOR_BORDER)
+    }
+
+    /** 스카이블루 글로우 점: 부드러운 방사형 후광 + 또렷한 코어. */
+    private fun glowDotDrawable(coreDp: Float, haloDp: Float): Drawable {
+        val halo = ShapeDrawable(OvalShape()).apply {
+            paint.isAntiAlias = true
+            paint.shader = RadialGradient(
+                dpf(haloDp) / 2f,
+                dpf(haloDp) / 2f,
+                dpf(haloDp) / 2f,
+                intArrayOf(0xE638BDF8.toInt(), 0x8038BDF8.toInt(), 0x0038BDF8),
+                floatArrayOf(0f, 0.45f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        val core = ShapeDrawable(OvalShape()).apply {
+            paint.isAntiAlias = true
+            paint.color = COLOR_ACCENT_SKY
+        }
+        val inset = ((haloDp - coreDp) / 2f * density).roundToInt()
+        return LayerDrawable(arrayOf(halo, core)).apply {
+            setLayerInset(1, inset, inset, inset, inset)
+        }
+    }
+
+    /** 스카이블루 원형 전송 버튼 배경. */
+    private fun sendButtonBackground(): Drawable = GradientDrawable(
+        GradientDrawable.Orientation.TL_BR,
+        intArrayOf(COLOR_ACCENT_LIGHT, COLOR_ACCENT_SKY, COLOR_ACCENT_DEEP)
+    ).apply {
+        shape = GradientDrawable.OVAL
+        setStroke(dp(1f).coerceAtLeast(1), 0x66FFFFFF)
+    }
+
+    /** 은은한 원형 리플 아이콘 버튼(닫기 ×) 배경. */
+    private fun iconButtonBackground(): Drawable {
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), null, mask)
+    }
+
+    // ---------------------------------------------------------------- v1.1.8 배지 탭 → 그 자리에서 펼쳐지는 인라인 입력 바
+
+    private fun onBadgeTapped() {
+        if (aiGesturePassThrough) return
+        if (chatExpanded) return
+        expandChatLocked()
+    }
+
+    private fun expandedBarWidthPx(): Int {
+        val screenW = context.resources.displayMetrics.widthPixels
+        return min(screenW - dp(32), dp(420)).coerceAtLeast(dp(220))
+    }
+
+    private fun expandedBarHeightPx(): Int = dp(CHAT_BAR_HEIGHT_DP)
+
+    private fun expandChatLocked() {
+        if (!sessionShown) return
+        val root = badgeRoot ?: return
+        val lp = badgeParams ?: return
+        val bar = chatBar ?: return
+        if (chatExpanded && badgeAnimator == null) {
+            focusChatInputLocked()
+            return
+        }
+        // 접힌 배지의 실제 크기를 기준으로 그 자리에서 자라난다.
+        if (lp.width == WindowManager.LayoutParams.WRAP_CONTENT && root.width > 0) {
+            collapsedW = root.width
+            collapsedH = root.height
+        }
+        if (collapsedW <= 0) collapsedW = dp(112)
+        if (collapsedH <= 0) collapsedH = dp(30)
+        chatExpanded = true
+        bar.visibility = View.VISIBLE
+        // 이 창이 열려 있는 동안만 포커스를 받아 키보드로 입력할 수 있다.
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        lp.flags = if (aiGesturePassThrough) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        try {
+            hostWm.updateViewLayout(root, lp)
+        } catch (_: Throwable) {
+        }
+        animateBadgeExpansion(expand = true)
+    }
+
+    private fun collapseChatLocked() {
+        val root = badgeRoot ?: return
+        val lp = badgeParams ?: return
+        if (!chatExpanded && badgeAnimator == null) return
+        // 키보드부터 내려 원래 배지 자리로 접힐 공간을 만든다.
+        try {
+            val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(root.windowToken, 0)
+            chatInput?.let { input ->
+                imm?.hideSoftInputFromWindow(input.windowToken, 0)
+            }
+        } catch (_: Throwable) {
+        }
+        chatInput?.let { input ->
+            try {
+                input.clearFocus()
+            } catch (_: Throwable) {
+            }
+        }
+        chatExpanded = false
+        // 더 이상 포커스를 받지 않는다(키보드 내려감, 뒤 앱 방해 없음).
+        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNSPECIFIED or
+            WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        try {
+            hostWm.updateViewLayout(root, lp)
+        } catch (_: Throwable) {
+        }
+        animateBadgeExpansion(expand = false)
+    }
+
+    /**
+     * v1.1.8: 배지 ↔ 입력 바 전환. 창의 폭·높이를 프레임마다 보간하고
+     * 접힌 배지는 빠르게 사라지며 입력 바는 살짝 커지며 나타난다(같은 자리에서 펼쳐지는 느낌).
+     */
+    private fun animateBadgeExpansion(expand: Boolean) {
+        val root = badgeRoot ?: return
+        val lp = badgeParams ?: return
+        if (badgePill == null || chatBar == null) return
+        badgeAnimator?.cancel()
+        val targetF = if (expand) 1f else 0f
+        val curW = lp.width.takeIf { it > 0 } ?: if (expand) collapsedW else expandedBarWidthPx()
+        val curH = lp.height.takeIf { it > 0 } ?: if (expand) collapsedH else expandedBarHeightPx()
+        val startF = currentExpandFraction(curW, curH)
+        val fullMs = if (expand) CHAT_EXPAND_MS else CHAT_COLLAPSE_MS
+        val anim = ValueAnimator.ofFloat(startF, targetF)
+        anim.duration = (fullMs * abs(targetF - startF)).toLong().coerceAtLeast(90L)
+        anim.interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        var cancelled = false
+        anim.addUpdateListener { va ->
+            try {
+                val f = (va.animatedValue as Float).coerceIn(0f, 1f)
+                applyExpandFractionLocked(f)
+            } catch (t: Throwable) {
+                Log.w(TAG, "badge animation frame failed", t)
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (cancelled) return
+                try {
+                    if (badgeAnimator === animation) badgeAnimator = null
+                    if (expand && chatExpanded) {
+                        applyExpandFractionLocked(1f)
+                        focusChatInputLocked()
+                    } else if (!expand && !chatExpanded) {
+                        applyExpandFractionLocked(0f)
+                        // 완전히 접히면 창을 원래의 WRAP_CONTENT 배지 크기로 되돌린다.
+                        lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        try {
+                            hostWm.updateViewLayout(root, lp)
+                        } catch (_: Throwable) {
+                        }
+                        badgePill?.let { p ->
+                            p.visibility = View.VISIBLE
+                            p.alpha = 1f
+                            p.scaleX = 1f
+                            p.scaleY = 1f
+                        }
+                        chatBar?.let { b ->
+                            b.visibility = View.GONE
+                            b.alpha = 0f
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "badge animation end failed", t)
+                }
+            }
+        })
+        badgeAnimator = anim
+        anim.start()
+    }
+
+    /** 현재 창 크기(px)로부터 접힘(0)~펼침(1) 진행률을 역산한다(중간에 방향을 바꿔도 튀지 않게). */
+    private fun currentExpandFraction(w: Int, h: Int): Float {
+        val cw = collapsedW.toFloat().coerceAtLeast(1f)
+        val ch = collapsedH.toFloat().coerceAtLeast(1f)
+        val ew = expandedBarWidthPx().toFloat()
+        val eh = expandedBarHeightPx().toFloat()
+        val fw = ((w - cw) / (ew - cw).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        val fh = ((h - ch) / (eh - ch).coerceAtLeast(1f)).coerceIn(0f, 1f)
+        return max(fw, fh)
+    }
+
+    private fun applyExpandFractionLocked(f: Float) {
+        val root = badgeRoot ?: return
+        val lp = badgeParams ?: return
+        val pill = badgePill ?: return
+        val bar = chatBar ?: return
+        val cw = collapsedW.toFloat().coerceAtLeast(1f)
+        val ch = collapsedH.toFloat().coerceAtLeast(1f)
+        val ew = expandedBarWidthPx().toFloat()
+        val eh = expandedBarHeightPx().toFloat()
+        val w = (cw + (ew - cw) * f).roundToInt()
+        val h = (ch + (eh - ch) * f).roundToInt()
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            try {
+                hostWm.updateViewLayout(root, lp)
+            } catch (_: Throwable) {
+            }
+        }
+        // 접힌 배지는 빠르게 사라지고(0~45%), 입력 바는 살짝 커지며(94%→100%) 뒤따라 나타난다.
+        val pillFade = (1f - f * 2.2f).coerceIn(0f, 1f)
+        pill.alpha = pillFade
+        val pillScale = 0.9f + 0.1f * pillFade
+        pill.scaleX = pillScale
+        pill.scaleY = pillScale
+        // alpha 0 인 배지가 터치를 가로채지 않도록 INVISIBLE 로 내린다.
+        pill.visibility = if (pillFade <= 0.001f) View.INVISIBLE else View.VISIBLE
+
+        val barT = ((f - 0.22f) / 0.78f).coerceIn(0f, 1f)
+        bar.alpha = barT
+        val barScale = 0.94f + 0.06f * barT
+        bar.scaleX = 1f
+        bar.scaleY = barScale
+        bar.visibility = if (barT <= 0.001f) View.INVISIBLE else View.VISIBLE
+    }
+
+    // ---------------------------------------------------------------- v1.1.8 키보드(IME) 대응
+
+    private fun updateImeHeightLocked(fromInsets: Int?, fromFrame: Int?) {
+        if (fromInsets != null) imeHeightInsetsPx = fromInsets.coerceAtLeast(0)
+        if (fromFrame != null) imeHeightFramePx = fromFrame.coerceAtLeast(0)
+        val h = max(imeHeightInsetsPx, imeHeightFramePx)
+        if (h == lastImeHeightPx) return
+        lastImeHeightPx = h
+        applyBadgeYLocked()
+    }
+
+    /** 키보드가 올라와 있으면 그 위로, 없으면 내비게이션 바 위 원래 자리로 배지·입력 바를 둔다. */
+    private fun applyBadgeYLocked() {
+        val lp = badgeParams ?: return
+        val root = badgeRoot ?: return
+        val base = dp(BADGE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
+        val lifted = if (lastImeHeightPx > 0) lastImeHeightPx + dp(CHAT_IME_GAP_DP) else 0
+        val target = max(base, lifted)
+        if (lp.y != target) {
+            lp.y = target
+            try {
+                hostWm.updateViewLayout(root, lp)
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -971,13 +1343,13 @@ class OverlayController(
         val input = chatInput ?: return
         try {
             input.requestFocus()
-            input.post {
+            input.postDelayed({
                 try {
                     val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                     imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
                 } catch (_: Throwable) {
                 }
-            }
+            }, 40L)
         } catch (_: Throwable) {
         }
     }
@@ -992,46 +1364,7 @@ class OverlayController(
             Log.w(TAG, "chat send failed", t)
         }
         input.setText("")
-        closeChatInputLocked()
-    }
-
-    private fun closeChatInputLocked() {
-        val root = chatRoot
-        val input = chatInput
-        chatRoot = null
-        chatParams = null
-        chatInput = null
-        try {
-            if (input != null) {
-                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.hideSoftInputFromWindow(input.windowToken, 0)
-            }
-        } catch (_: Throwable) {
-        }
-        try {
-            if (root != null) hostWm.removeView(root)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun chatPanelBackground(): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpf(16f)
-        setColor(Color.parseColor("#CC0D0D10"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
-    }
-
-    private fun chatInputBackground(): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpf(10f)
-        setColor(Color.parseColor("#F21A1A1F"))
-        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#26FFFFFF"))
-    }
-
-    private fun chatButtonBackground(colorHex: String): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpf(10f)
-        setColor(Color.parseColor(colorHex))
+        collapseChatLocked()
     }
 
     /**
@@ -1043,7 +1376,6 @@ class OverlayController(
         val action = Runnable {
             aiGesturePassThrough = enabled
             applyBadgeTouchFlagsLocked()
-            applyChatTouchFlagsLocked()
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             action.run()
@@ -1079,26 +1411,12 @@ class OverlayController(
         }
     }
 
-    private fun applyChatTouchFlagsLocked() {
-        val lp = chatParams ?: return
-        val chat = chatRoot ?: return
-        lp.flags = if (aiGesturePassThrough) {
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        } else {
-            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        }
-        try {
-            hostWm.updateViewLayout(chat, lp)
-        } catch (_: Throwable) {
-        }
-    }
-
     /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. */
     fun updateAiBadge(modelName: String) {
         postSafe {
             if (!sessionShown) return@postSafe
             badgeLabel?.text = usageBadgeLabel(modelName)
-            badgeLabel?.setTextColor(Color.parseColor("#E4E4E7"))
+            badgeLabel?.setTextColor(COLOR_TEXT_PRIMARY)
         }
     }
 
@@ -2136,6 +2454,27 @@ class OverlayController(
 
         /** 하단 AI 배지 bottomMargin(dp) — 내비게이션 바 위. */
         private const val BADGE_BOTTOM_MARGIN_DP = 28
+
+        /** v1.1.8: 인라인 채팅 입력 바 높이·모서리 반지름(dp)과 펼침/접힘 애니메이션 시간(ms). */
+        private const val CHAT_BAR_HEIGHT_DP = 52
+        private const val CHAT_BAR_CORNER_RADIUS_DP = 26f
+        private const val CHAT_EXPAND_MS = 300L
+        private const val CHAT_COLLAPSE_MS = 230L
+
+        /** v1.1.8: 키보드 상단과 입력 바 사이 여유(dp), 구형 API IME 폴백 판정 임계값(dp). */
+        private const val CHAT_IME_GAP_DP = 10
+        private const val IME_FALLBACK_THRESHOLD_DP = 72
+
+        /** v1.1.8: 옵시디언 다크 + 스카이블루 글래스 팔레트. */
+        private val COLOR_SURFACE_LO = 0xFF0E131D.toInt()
+        private val COLOR_SURFACE_HI = 0xFF141B29.toInt()
+        private val COLOR_BORDER = 0xFF26334A.toInt()
+        private val COLOR_ACCENT_SKY = 0xFF38BDF8.toInt()
+        private val COLOR_ACCENT_LIGHT = 0xFF7DD3FC.toInt()
+        private val COLOR_ACCENT_DEEP = 0xFF0EA5E9.toInt()
+        private val COLOR_TEXT_PRIMARY = 0xFFF4F4F5.toInt()
+        private val COLOR_TEXT_SECONDARY = 0xFFA1A1AA.toInt()
+        private val COLOR_TEXT_TERTIARY = 0xFF71717A.toInt()
 
         /** v1.1.7: 자막 줄 수(나 4줄 · Sky 6줄)에 들어가는 최대 글자 수 — 뒤쪽(최신) 글자를 남긴다. */
         private const val SUBTITLE_USER_MAX_CHARS = 96

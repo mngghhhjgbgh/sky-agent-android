@@ -26,11 +26,11 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 - **Real-time voice** — talk naturally and interrupt anytime with Gemini Live.
 - **Wake word** — open the ⚙ settings button at the top right, type the name you want to call Sky (for example `스카이`, `구름아` — several names separated by commas are allowed, and particles like 야/아/이/님 are matched automatically), and turn on *이름 부르면 바로 시작*. A lightweight background service listens quietly; say the name and Sky shows only the system screen-sharing consent dialog from a transparent activity — the app screen itself is not opened (if a phone blocks background launches, a high-priority notification opens the same dialog instead). Allow it and Sky starts immediately with screen capture + voice — whatever you say right after the name is sent as your first command. If you cancel, it returns to waiting automatically, and the app you were looking at stays exactly where it was.
 - **Persistent memory** — Sky remembers what you asked it to do (last 30 tasks) and the facts you tell it to keep (up to 40 long-term memories) in a local JSON file. Recent tasks and preferences are loaded into the conversation automatically on every new session, the AI can save or forget things itself (`remember_memory` / `forget_memory`), and you can manage everything from **⚙ → 저장된 기억 보기** (add, delete one by one, or clear all).
-- **Tap the AI badge to chat (v1.1.7)** — tap the floating **"Gemini가 사용 중"** pill at the bottom of the screen and a compact overlay chat input opens right above it (`EditText` + **전송** + **닫기**, keyboard enabled only while that box is open). Send a message and it goes straight to Gemini Live, then the box closes back to its non-focusable state. The AI itself can never tap the badge: right before any AI gesture (tap / tap_text / swipe) the overlay windows are switched to `FLAG_NOT_TOUCHABLE` and restored about 150–200 ms after the gesture, so AI touches always pass through to the app underneath, and our own overlay windows are excluded from `ui_elements` / `ui_tree`.
+- **Tap the AI badge to chat (v1.1.8)** — tap the floating **"Gemini가 사용 중"** pill at the bottom of the screen and **the pill itself smoothly expands in place** into a glassy floating input bar (obsidian dark `#0E131D`–`#141B29`, subtle `#26334A` border that turns skyblue `#38BDF8` on focus): a small skyblue glow dot, a borderless transparent input (`Gemini에게 말하기…`), a round skyblue **↑ send** button and a subtle **× close** button. The window width, height and content fade/scale are animated together with a `ValueAnimator`, and the bar lifts above the keyboard (IME inset aware) so it is never covered. Sending goes straight to Gemini Live; sending or closing collapses it smoothly back into the small pill at the same spot. Keyboard focus is enabled only while it is open. The AI itself can never tap the badge: right before any AI gesture (tap / tap_text / swipe) the overlay window is switched to `FLAG_NOT_TOUCHABLE` and restored about 150–200 ms after the gesture, so AI touches always pass through to the app underneath (window alpha stays 0.75), and our own overlay windows are excluded from `ui_elements` / `ui_tree`.
 - **Clean subtitles (v1.1.7)** — the subtitle bubble is now sized to the screen width with roomier line counts (you: 4 lines, Sky: 6 lines), high-quality word wrapping and no awkward clipping; it re-measures immediately as text grows, keeps the newest words visible, and filters `<noise>`, `<|…|>` control tokens, control characters, broken UTF-16 surrogates and stray markdown markers before anything reaches the screen. English chunks receive a missing space between words, and each new turn starts clean.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
-- **Slow-network resilience** — the app streams a JPEG frame only when the screen actually changed (at least one heartbeat frame every 5 s, and always right after a tool runs), detects WebSocket queue back-pressure or send failures and automatically drops to a savings profile (**540 px · JPEG quality 45 · 2.2 s interval**), then returns to the normal profile when the link recovers. The ⚙ settings dialog has a **느린 인터넷 절약 모드** toggle to stay in low-bandwidth mode; OkHttp uses generous timeouts (25 s connect, 20 s ping) and reconnects automatically with a short backoff and an on-screen notice.
+- **Connection resilience** — OkHttp uses generous timeouts (25 s connect, 20 s ping) and reconnects automatically with a short backoff and an on-screen notice when the live link drops.
 - **Overlays** — edge glow, cursor, subtitles, bottom AI badge (tap to chat) and glowing highlights that never block your touch.
 
 ## Quick Start
@@ -48,7 +48,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ```
 ┌─────────────────────── Android phone ───────────────────────┐
-│  MediaProjection (screen, 1 FPS JPEG) ─┐                    │
+│  MediaProjection (screen, 0.7 s JPEG) ─┐                    │
 │  Microphone (16 kHz PCM)            ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
@@ -63,7 +63,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## Permissions & Privacy
 
-Sky Agent needs **microphone** (voice), **notifications** (foreground service), **Display over other apps** (overlays), **Accessibility** (taps and gestures) and **screen sharing** (1 FPS capture).
+Sky Agent needs **microphone** (voice), **notifications** (foreground service), **Display over other apps** (overlays), **Accessibility** (taps and gestures) and **screen sharing** (screen capture) permissions.
 
 Only screen frames and microphone audio are sent to the Gemini Live API. No analytics, no accounts, no tracking.
 
@@ -113,11 +113,11 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 - **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있습니다.
 - **호출 이름(웨이크 워드)** — 상단 오른쪽 ⚙ 설정에서 호출 이름(기본 `스카이`, `구름아`처럼 쉼표로 여러 개, 야·아·이·님 조사 자동 매칭)을 정하고 *이름 부르면 바로 시작*을 켜면, 경량 백그라운드 서비스가 조용히 듣고 있다가 이름을 부를 때 투명 액티비티로 화면 공유 동의 팝업만 바로 띄웁니다 — 앱 화면은 열리지 않습니다(백그라운드 실행이 막힌 기기에서는 고우선순위 알림으로 같은 동의 창을 띄움). 동의를 누르면 즉시 화면 공유 + 음성 풀 기능으로 시작되고, 이름 뒤에 이어 말한 내용은 첫 명령으로 전달됩니다. 취소하면 자동으로 다시 대기하며, 보고 있던 앱 화면이 그대로 유지됩니다.
 - **영구 메모리** — 시킨 일(최근 30건)과 사용자의 취향·중요 정보(장기 기억 최대 40건)를 폰 안 JSON 파일에 저장해, 앱을 껐다 켜도 새 세션에서 자동으로 기억합니다. AI가 대화 중 직접 저장·삭제(`remember_memory` / `forget_memory`)할 수 있고, ⚙ 설정 → **저장된 기억 보기**에서 직접 추가·개별 삭제·전체 비우기를 할 수 있어요.
-- **하단 AI 배지를 눌러 채팅 (v1.1.7)** — 화면 아래 **"Gemini가 사용 중"** 배지를 누르면 그 위에 깔끔한 오버레이 채팅 입력창(`EditText` + **전송** + **닫기**)이 뜨고, 이 창이 열려 있을 때만 키보드로 입력할 수 있습니다(닫으면 다시 포커스 없는 상태로 복귀). **전송**을 누르면 즉시 Gemini Live로 전달되고 입력창이 닫힙니다. AI는 이 배지를 절대 누를 수 없습니다 — AI 제스처(tap / tap_text / swipe) 직전에 오버레이 창을 `FLAG_NOT_TOUCHABLE`로 바꾸고 제스처가 끝난 약 150~200ms 뒤 복원해 AI의 터치는 항상 뒤쪽 앱 화면으로 통과하며, 우리 앱 오버레이 창은 `ui_elements` / `ui_tree`에서 제외됩니다.
+- **하단 AI 배지를 눌러 채팅 (v1.1.8)** — 화면 아래 **"Gemini가 사용 중"** 배지를 누르면 별도 창이 뜨는 대신 **그 자리에서 배지 자체가 부드럽게 펼쳐져** 옵시디언 다크 + 스카이블루 글래스 입력 바(배경 `#0E131D`~`#141B29`, `#26334A` 보더 → 포커스 시 스카이블루 `#38BDF8` 링)가 됩니다. 왼쪽 스카이블루 글로우 점, 무테두리 투명 입력칸(`Gemini에게 말하기…`), 스카이블루 원형 **↑ 전송** 버튼, 은은한 **× 닫기** 버튼으로 구성되며 창의 폭·높이와 내용의 알파·스케일이 `ValueAnimator`로 함께 보간됩니다. 키보드(IME) 높이를 추적해 입력 바가 키보드에 가리지 않게 위로 올라갑니다. 전송하거나 닫으면 같은 자리에서 부드럽게 접혀 원래의 작은 배지로 돌아갑니다. 이 창이 열려 있을 때만 키보드 입력 포커스를 받습니다. AI는 이 배지를 절대 누를 수 없습니다 — AI 제스처(tap / tap_text / swipe) 직전에 오버레이 창을 `FLAG_NOT_TOUCHABLE`로 바꾸고 제스처가 끝난 약 150~200ms 뒤 복원해 AI의 터치는 항상 뒤쪽 앱 화면으로 통과하며(창 alpha 0.75 유지), 우리 앱 오버레이 창은 `ui_elements` / `ui_tree`에서 제외됩니다.
 - **자막 깨짐·잘림 수정 (v1.1.7)** — 자막 버블을 화면 폭에 맞춰 고정하고 줄 수를 넉넉히(나 4줄 · Sky 6줄) 잡았으며, 한국어에 어울리는 고품질 줄바꿈과 즉시 재측정으로 글자가 반쯤 잘리지 않습니다. 최신(뒤쪽) 글자를 남겨 표시하고, `<noise>`·`<|…|>` 제어 토큰·제어문자·깨진 유니코드(짝 없는 서로게이트)·불완전한 마크다운 기호는 화면에 나오기 전에 걸러 냅니다. 영문 조각 사이 빠진 공백을 보정하고 새 턴은 이전 자막과 섞이지 않게 깔끔히 시작합니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.
-- **느린 인터넷 대응** — 화면이 거의 바뀌지 않으면 프레임 전송을 건너뛰고(최소 5초마다 heartbeat, 도구 실행 직후에는 즉시 전송), WebSocket 전송 큐 적체나 전송 실패를 감지하면 자동으로 절약 모드(**540px · JPEG 품질 45 · 2.2초 간격**)로 낮추었다가 회선이 회복되면 원래 화질로 돌아갑니다. ⚙ 설정 창의 **느린 인터넷 절약 모드** 토글을 켜면 항상 저대역폭으로 보냅니다. OkHttp 타임아웃도 넉넉하게(연결 25초 · ping 20초) 조정하고, 일시 단절 시 짧은 백오프로 자동 재연결하며 자막으로 안내합니다.
+- **연결 안정성** — OkHttp 타임아웃을 넉넉하게(연결 25초 · ping 20초) 잡고, 일시 단절 시 짧은 백오프로 자동 재연결하며 자막으로 안내합니다.
 - **오버레이** — 엣지 글로우, 커서, 자막, 하단 AI 배지(눌러서 채팅), 빛나는 하이라이트. 터치를 막지 않습니다.
 
 ## 빠른 시작
@@ -135,7 +135,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ```
 ┌─────────────────────── 안드로이드 폰 ───────────────────────┐
-│  MediaProjection (화면, 1 FPS JPEG) ──┐                    │
+│  MediaProjection (화면, 0.7초 JPEG) ──┐                    │
 │  마이크 (16 kHz PCM)                ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
@@ -150,7 +150,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 권한 및 개인정보
 
-Sky Agent는 **마이크**(음성), **알림**(포그라운드 서비스), **다른 앱 위에 표시**(오버레이), **접근성**(탭·제스처), **화면 공유**(1 FPS 캡처) 권한이 필요합니다.
+Sky Agent는 **마이크**(음성), **알림**(포그라운드 서비스), **다른 앱 위에 표시**(오버레이), **접근성**(탭·제스처), **화면 공유**(화면 캡처) 권한이 필요합니다.
 
 화면 프레임과 마이크 오디오만 Gemini Live API로 전송됩니다. 분석 도구·계정·추적은 없습니다.
 

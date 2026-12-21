@@ -10,11 +10,9 @@ import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -40,19 +38,9 @@ class ScreenCapturer(
     private val onContentSizeChanged: (screenW: Int, screenH: Int, capW: Int, capH: Int) -> Unit = { _, _, _, _ -> }
 ) {
 
-    // v1.1.5: 적응형 저대역폭 — 실행 중에도 해상도·JPEG 품질·캡처 간격을 바꿀 수 있게 volatile 로 둔다.
-    @Volatile
-    private var currentMaxShortSide: Int = maxShortSide.coerceIn(240, 2160)
-
-    @Volatile
-    private var currentJpegQuality: Int = jpegQuality.coerceIn(20, 95)
-
-    @Volatile
-    private var currentFrameIntervalMs: Long = FRAME_INTERVAL_MS
-
-    // v1.1.5: 중복 프레임 스킵 — 직전에 보낸 화면의 24×24 밝기 서명과 시각
-    private var lastSignature: IntArray? = null
-    private var lastSentAt: Long = 0L
+    // v1.1.8: 캡처 화질은 항상 일반 화질(1080px · 품질 75 · 700ms 간격) 고정이다.
+    private val captureMaxShortSide: Int = maxShortSide.coerceIn(240, 2160)
+    private val captureJpegQuality: Int = jpegQuality.coerceIn(20, 95)
 
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -139,21 +127,8 @@ class ScreenCapturer(
         return true
     }
 
-    /**
-     * v1.1.5: 실행 중 화질 프로필을 바꾼다.
-     *  - 일반: 1080px · 품질 75 · 0.7초 간격
-     *  - 절약(느린 인터넷): 540px · 품질 45 · 2.2초 간격
-     */
-    fun setProfile(maxShortSide: Int, jpegQuality: Int, frameIntervalMs: Long) {
-        synchronized(this) {
-            currentMaxShortSide = maxShortSide.coerceIn(240, 2160)
-            currentJpegQuality = jpegQuality.coerceIn(20, 95)
-            currentFrameIntervalMs = frameIntervalMs.coerceIn(200L, 5000L)
-        }
-    }
-
     /** 현재 캡처(JPEG) 크기. ScreenMetrics 크기와 같은 비율 계산식(outputSizeFor)을 쓴다. */
-    fun captureSize(): Pair<Int, Int> = outputSizeFor(contentWidth, contentHeight, currentMaxShortSide)
+    fun captureSize(): Pair<Int, Int> = outputSizeFor(contentWidth, contentHeight, captureMaxShortSide)
 
     /** 현재 캡처 기준 화면 크기(px). */
     fun contentSize(): Pair<Int, Int> = contentWidth to contentHeight
@@ -197,8 +172,7 @@ class ScreenCapturer(
                 old?.close()
             } catch (_: Throwable) {
             }
-            lastSignature = null // v1.1.5: 크기 변경 후 첫 프레임은 반드시 전송
-            val (capW, capH) = outputSizeFor(width, height, currentMaxShortSide)
+            val (capW, capH) = outputSizeFor(width, height, captureMaxShortSide)
             try {
                 onContentSizeChanged(width, height, capW, capH)
             } catch (_: Throwable) {
@@ -216,7 +190,7 @@ class ScreenCapturer(
             } catch (t: Throwable) {
                 Log.w(TAG, "captureOnce failed", t)
             }
-            handler?.postDelayed(this, currentFrameIntervalMs)
+            handler?.postDelayed(this, FRAME_INTERVAL_MS)
         }
     }
 
@@ -319,20 +293,7 @@ class ScreenCapturer(
                 }
             }
 
-            // v1.1.5: 연속 프레임 변화 감지(24×24 밝기 서명) — 화면이 거의 안 바뀌면 인코딩·전송을 건너뛴다.
-            //  - 도구 응답 직후(freshCallbacks 대기)에는 변화와 무관하게 즉시 전송
-            //  - 아무리 안 바뀌어도 HEARTBEAT_MS(5초)마다 1장은 보낸다
-            val sig = signatureOf(frame)
-            val prevSig = lastSignature
-            val nowMs = SystemClock.elapsedRealtime()
-            val pendingFresh = freshCallbacks.isNotEmpty()
-            val unchanged = prevSig != null && changedCells(prevSig, sig) < CHANGE_MIN_CELLS
-            if (!pendingFresh && unchanged && (nowMs - lastSentAt) < HEARTBEAT_MS) {
-                frame.recycle()
-                return
-            }
-
-            val (outW, outH) = outputSizeFor(frame.width, frame.height, currentMaxShortSide)
+            val (outW, outH) = outputSizeFor(frame.width, frame.height, captureMaxShortSide)
             val scaled = if (frame.width != outW || frame.height != outH) {
                 Bitmap.createScaledBitmap(frame, outW, outH, true)
             } else {
@@ -340,7 +301,7 @@ class ScreenCapturer(
             }
 
             val bos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, currentJpegQuality, bos)
+            scaled.compress(Bitmap.CompressFormat.JPEG, captureJpegQuality, bos)
             val bytes = bos.toByteArray()
 
             if (scaled !== frame) scaled.recycle()
@@ -361,8 +322,6 @@ class ScreenCapturer(
                 } else {
                     onFrame(bytes, outW, outH)
                 }
-                lastSignature = sig
-                lastSentAt = SystemClock.elapsedRealtime()
             }
         } catch (t: Throwable) {
             Log.w(TAG, "frame encode failed", t)
@@ -399,57 +358,10 @@ class ScreenCapturer(
         handler = null
     }
 
-    // ---------------------------------------------------------------- v1.1.5: 프레임 변화 감지 유틸
-
-    private fun signatureOf(bmp: Bitmap): IntArray {
-        val grid = SIGNATURE_GRID
-        val out = IntArray(grid * grid)
-        val w = bmp.width
-        val h = bmp.height
-        if (w <= 0 || h <= 0) return out
-        for (gy in 0 until grid) {
-            val yy = (((gy * 2 + 1) * h) / (grid * 2)).coerceIn(0, h - 1)
-            for (gx in 0 until grid) {
-                val xx = (((gx * 2 + 1) * w) / (grid * 2)).coerceIn(0, w - 1)
-                val px = try {
-                    bmp.getPixel(xx, yy)
-                } catch (_: Throwable) {
-                    0
-                }
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                out[gy * grid + gx] = (r * 77 + g * 150 + b * 29) shr 8
-            }
-        }
-        return out
-    }
-
-    private fun changedCells(prev: IntArray, cur: IntArray): Int {
-        if (prev.size != cur.size) return cur.size
-        var count = 0
-        for (i in prev.indices) {
-            if (abs(prev[i] - cur[i]) >= CELL_DIFF_THRESHOLD) count++
-        }
-        return count
-    }
-
     companion object {
         private const val TAG = "SkyScreenCapture"
         /** v1.1.2: 1000ms → 700ms — 화면 변화를 더 빨리 모델에게 전달한다. */
         const val FRAME_INTERVAL_MS = 700L
-
-        /** v1.1.5: 느린 인터넷 절약 모드 프로필 (적응형 자동 전환에도 사용) */
-        const val SAVINGS_MAX_SHORT_SIDE = 540
-        const val SAVINGS_JPEG_QUALITY = 45
-        const val SAVINGS_FRAME_INTERVAL_MS = 2200L
-
-        /** v1.1.5: 화면이 안 바뀌어도 최소 이 간격(5초)마다 1장은 heartbeat 로 보낸다. */
-        const val HEARTBEAT_MS = 5000L
-
-        private const val SIGNATURE_GRID = 24
-        private const val CELL_DIFF_THRESHOLD = 14
-        private const val CHANGE_MIN_CELLS = 5
 
         /**
          * v1.0.6: 작은 버튼·검색창 좌표가 뭉개지지 않도록 캡처 선명도를 올렸다.
