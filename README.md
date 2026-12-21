@@ -31,7 +31,7 @@ Sky Agent watches your Android screen, talks with you by voice, and carries out 
 ## Setup (permission order)
 
 1. On first launch, the microphone/notification system dialog appears immediately, followed by the **Display over other apps** settings screen and the **Accessibility** (`Sky Agent 화면 제어`) settings screen (each auto-opened once per app entry; the remaining permission card lets you retry any refused step).
-2. Enter your **Gemini API key**, pick a **model** from the chips — `gemini-live-1` (recommended · default), `gemini-4-live`, `gemini-3.8-live` — or choose **직접 입력 (custom)** and type any Live model ID, then tap **Save**.
+2. Enter your **Gemini API key** and tap the **model** dropdown box — it shows the current model in a single line and smoothly expands to the options `gemini-live-1` (recommended · default), `gemini-4-live`, `gemini-3.8-live`, and **직접 입력 (custom)**. Tap an option to apply and save it immediately (the list folds back automatically); choosing **직접 입력** reveals a custom model ID field right below. Tap **Save** to store the API key and model.
 3. When all four permissions are granted, the permission card and guide disappear, leaving only the API settings card and **시작하기 (Start)** button.
 4. Tap **시작하기 (Start)** and confirm the system screen-sharing dialog.
 5. Switch to any app and speak; the agent sees the screen, calls tools, and controls the phone for you — multi-step requests continue until the goal is actually completed on screen.
@@ -130,7 +130,7 @@ Sky Agent는 안드로이드 폰 화면을 보면서 사용자와 음성으로 �
 ## 사용법 (권한 허용 순서)
 
 1. 앱을 처음 실행하면 **마이크 · 알림** 시스템 권한 팝업이 바로 뜨고 → **다른 앱 위에 표시(오버레이)** 설정 화면 → **접근성 서비스**(`Sky Agent 화면 제어`) 설정 화면이 차례로 열립니다(한 번씩만 자동으로 열리며, 거절했거나 뒤로 닫았다면 남아 있는 **권한** 카드의 버튼으로 다시 켤 수 있습니다).
-2. **Gemini API 키**를 입력하고 **모델** 선택 칩에서 `gemini-live-1`(권장 · 기본), `gemini-4-live`, `gemini-3.8-live` 중 고르거나 **직접 입력**을 선택해 원하는 Live 모델 ID를 적은 뒤 **저장**.
+2. **Gemini API 키**를 입력하고 **모델** 선택 박스를 누르면 현재 모델이 1줄로 표시된 박스가 부드럽게 펼쳐지며 `gemini-live-1`(권장 · 기본), `gemini-4-live`, `gemini-3.8-live`, **직접 입력** 옵션이 나타납니다. 옵션을 누르면 즉시 선택·저장되고 목록이 자동으로 접히며, **직접 입력**을 고를 때만 바로 아래에 커스텀 모델 ID 입력칸이 표시됩니다. **저장**을 누르면 API 키와 모델이 암호화 저장됩니다.
 3. 네 가지 권한이 모두 허용되면 권한 카드·사용 방법 안내가 사라지고 API 설정 카드와 **시작하기** 버튼만 남습니다.
 4. **시작하기** → 시스템 화면 공유 동의 팝업에서 `지금 시작`.
    - 다른 앱으로 가서 말로 명령하면, 에이전트가 화면을 보며 도구를 호출해 대신 조작합니다(여러 단계가 필요한 요청도 중간에 멈추지 않고 목표가 완료될 때까지 이어서 실행합니다).

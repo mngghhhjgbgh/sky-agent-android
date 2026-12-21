@@ -15,7 +15,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -25,6 +27,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -154,7 +160,8 @@ fun MainScreen() {
 
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var modelId by remember { mutableStateOf(settings.modelId) }
-    // v1.0.8: 모델 선택창 — 프리셋 칩 + "직접 입력"
+    // v1.0.9: 접힌 1줄 모델 선택 박스 — 탭하면 인라인으로 부드럽게 펼쳐진다.
+    var modelMenuExpanded by remember { mutableStateOf(false) }
     var customModel by remember { mutableStateOf(settings.modelId !in PRESET_MODEL_IDS) }
     var customModelText by remember {
         mutableStateOf(if (settings.modelId !in PRESET_MODEL_IDS) settings.modelId else "")
@@ -520,56 +527,131 @@ fun MainScreen() {
                     colors = skyTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                // v1.0.8: 모델 선택창 — 프리셋 칩 3개(권장·기본 포함) + "직접 입력" 칩
+                // v1.0.9: 펼침형 모델 선택창 — 평소에는 현재 모델 1줄 박스만 보이고,
+                // 탭하면 AnimatedVisibility로 부드럽게 펼쳐지는 인라인 선택 목록.
                 Text(
                     "모델",
                     fontWeight = FontWeight.Medium,
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val dropdownShape = RoundedCornerShape(12.dp)
+                val selectedModelLabel = if (customModel) {
+                    customModelText.trim().ifBlank { "직접 입력" }
+                } else {
+                    modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }
+                }
+                val chevronRotation by animateFloatAsState(
+                    targetValue = if (modelMenuExpanded) 180f else 0f,
+                    animationSpec = tween(220),
+                    label = "modelChevron"
+                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(dropdownShape)
+                        .background(Surface2)
+                        .border(
+                            1.dp,
+                            if (modelMenuExpanded) BorderFocus else BorderSubtle,
+                            dropdownShape
+                        )
+                        .animateContentSize(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        )
+                ) {
+                    // 1줄 선택 박스: 현재 선택된 모델 이름 + ∨/∧ 셰브론
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { modelMenuExpanded = !modelMenuExpanded }
+                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        ModelChip(
-                            label = "gemini-live-1",
-                            badge = "권장 · 기본",
-                            selected = !customModel && modelId == "gemini-live-1",
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .background(AccentLive, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            selectedModelLabel,
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
                             modifier = Modifier.weight(1f)
-                        ) {
-                            customModel = false
-                            modelId = "gemini-live-1"
-                        }
-                        ModelChip(
-                            label = "gemini-4-live",
-                            selected = !customModel && modelId == "gemini-4-live",
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            customModel = false
-                            modelId = "gemini-4-live"
-                        }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        GlyphIcon(
+                            glyph = Glyph.CHEVRON,
+                            tint = TextSecondary,
+                            size = 16.dp,
+                            modifier = Modifier.graphicsLayer { rotationZ = chevronRotation }
+                        )
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    AnimatedVisibility(
+                        visible = modelMenuExpanded,
+                        enter = expandVertically(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing)
+                        ) + fadeIn(tween(180)),
+                        exit = shrinkVertically(
+                            animationSpec = tween(200, easing = FastOutSlowInEasing)
+                        ) + fadeOut(tween(150))
                     ) {
-                        ModelChip(
-                            label = "gemini-3.8-live",
-                            selected = !customModel && modelId == "gemini-3.8-live",
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            customModel = false
-                            modelId = "gemini-3.8-live"
-                        }
-                        ModelChip(
-                            label = "직접 입력",
-                            badge = "원하는 모델 ID",
-                            selected = customModel,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            customModel = true
-                            modelId = customModelText.trim()
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(0.5.dp)
+                                    .background(DividerHairline)
+                            )
+                            Column(
+                                modifier = Modifier.padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                ModelOptionRow(
+                                    label = "gemini-live-1",
+                                    badge = "권장",
+                                    selected = !customModel && modelId == "gemini-live-1"
+                                ) {
+                                    customModel = false
+                                    modelId = "gemini-live-1"
+                                    settings.modelId = modelId
+                                    modelMenuExpanded = false
+                                }
+                                ModelOptionRow(
+                                    label = "gemini-4-live",
+                                    selected = !customModel && modelId == "gemini-4-live"
+                                ) {
+                                    customModel = false
+                                    modelId = "gemini-4-live"
+                                    settings.modelId = modelId
+                                    modelMenuExpanded = false
+                                }
+                                ModelOptionRow(
+                                    label = "gemini-3.8-live",
+                                    selected = !customModel && modelId == "gemini-3.8-live"
+                                ) {
+                                    customModel = false
+                                    modelId = "gemini-3.8-live"
+                                    settings.modelId = modelId
+                                    modelMenuExpanded = false
+                                }
+                                ModelOptionRow(
+                                    label = "직접 입력",
+                                    badge = "원하는 모델 ID",
+                                    selected = customModel
+                                ) {
+                                    customModel = true
+                                    modelId = customModelText.trim()
+                                    if (modelId.isNotBlank()) settings.modelId = modelId
+                                    modelMenuExpanded = false
+                                }
+                            }
                         }
                     }
                 }
@@ -579,6 +661,7 @@ fun MainScreen() {
                         onValueChange = {
                             customModelText = it
                             modelId = it.trim()
+                            if (modelId.isNotBlank()) settings.modelId = modelId
                         },
                         label = { Text("모델 ID 직접 입력") },
                         placeholder = { Text("예: gemini-live-1") },
@@ -952,49 +1035,49 @@ private fun PulsingDot(color: Color, size: Dp) {
     }
 }
 
-/** v1.0.8: 모델 선택 칩 — 선택되면 뮤티드 블루 포인트와 체크 점으로 표시된다. */
+/** v1.0.9: 펼침형 모델 선택창의 옵션 행 — 선택된 항목은 뮤티드 블루와 체크로 표시된다. */
 @Composable
-private fun ModelChip(
+private fun ModelOptionRow(
     label: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
     badge: String? = null,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(12.dp)
-    val bg = if (selected) Color(0x1F3B82F6) else Surface2
-    val borderColor = if (selected) Color(0x803B82F6) else BorderSubtle
-    Column(
+    val shape = RoundedCornerShape(8.dp)
+    Row(
         modifier = modifier
+            .fillMaxWidth()
             .clip(shape)
-            .background(bg)
-            .border(1.dp, borderColor, shape)
+            .background(if (selected) Color(0x1F3B82F6) else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .background(if (selected) AccentLive else TextTertiary, CircleShape)
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                label,
-                color = if (selected) TextPrimary else TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1
-            )
-        }
+        Text(
+            label,
+            color = if (selected) TextPrimary else TextBody,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            modifier = Modifier.weight(1f)
+        )
         if (badge != null) {
             Text(
                 badge,
-                color = if (selected) AccentLive else TextTertiary,
+                color = when {
+                    badge == "권장" -> AccentLive
+                    selected -> TextSecondary
+                    else -> TextTertiary
+                },
                 fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
                 maxLines = 1
             )
+            Spacer(Modifier.width(6.dp))
+        }
+        if (selected) {
+            GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
         }
     }
 }
