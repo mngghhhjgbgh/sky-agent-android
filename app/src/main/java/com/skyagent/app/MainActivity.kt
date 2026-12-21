@@ -113,7 +113,7 @@ import com.skyagent.app.service.WakeWordService
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1180,22 +1180,21 @@ private fun SettingsDialog(
         animationSpec = tween(220),
         label = "languageChevron"
     )
-    // v1.1.12(덮어쓰기): 설정 창 내부 스크롤 상태. 언어 목록이 펼쳐지며 내용이 길어지면
-    // 펼침 애니메이션에 맞춰 화면도 아래로 따라 내려가 펼쳐진 언어 옵션이 가리지 않고 전부 보이게 한다.
+    // v1.1.12(덮어쓰기): 설정 창 내부 스크롤 상태.
+    // 언어 목록이 펼쳐지는 동안 AnimatedVisibility(expandVertically)가 내용 높이를 매 프레임 키우면 그만큼 maxValue가 커진다.
+    // animateScrollTo로 뒤따라가면 매 프레임 취소·재시작되어 박자가 어긋나므로, maxValue가 커질 때마다
+    // scrollTo(max)로 즉시 같은 픽셀만큼 내려 펼침 곡선과 스크롤이 1:1로 정확히 함께 움직이게 한다.
+    // 펼침이 끝나 maxValue가 더 이상 커지지 않으면 아무 동작도 하지 않고, 사용자가 수동으로 스크롤할 때도 간섭하지 않는다.
     val settingsScrollState = rememberScrollState()
     LaunchedEffect(languageMenuExpanded) {
         if (!languageMenuExpanded) return@LaunchedEffect
-        // 펼침 애니메이션 동안 maxValue가 조금씩 커지므로, 값이 바뀔 때마다 최신 바닥을 향해 이어서 따라간다.
-        // 펼침이 끝나 maxValue가 더 이상 변하지 않으면 아무 동작도 하지 않아 수동 스크롤을 방해하지 않는다.
-        snapshotFlow { settingsScrollState.maxValue }
-            .collectLatest { max ->
-                if (max > settingsScrollState.value) {
-                    settingsScrollState.animateScrollTo(
-                        max,
-                        animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)
-                    )
-                }
+        var previousMax = settingsScrollState.maxValue
+        snapshotFlow { settingsScrollState.maxValue }.collect { max ->
+            if (max > previousMax && max > settingsScrollState.value && !settingsScrollState.isScrollInProgress) {
+                settingsScrollState.scrollTo(max)
             }
+            previousMax = max
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1372,6 +1371,10 @@ private fun SettingsDialog(
                     color = TextPrimary
                 )
                 val languageShape = RoundedCornerShape(12.dp)
+                // v1.1.12(덮어쓰기): animateContentSize를 겹치지 않는다.
+                // AnimatedVisibility(expandVertically)가 이미 220ms 곡선으로 높이를 그리므로,
+                // 컨테이너에 spring animateContentSize를 또 걸면 이중 이징으로 늦게 따라와 어색해진다.
+                // 컨테이너 높이는 AnimatedVisibility 높이를 그대로 따라 매 프레임 1:1로 늘어난다.
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1381,12 +1384,6 @@ private fun SettingsDialog(
                             1.dp,
                             if (languageMenuExpanded) BorderFocus else BorderSubtle,
                             languageShape
-                        )
-                        .animateContentSize(
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow
-                            )
                         )
                 ) {
                     // 1줄 선택 박스: 현재 선택된 언어 이름 + ∨/∧ 셰브론
