@@ -884,7 +884,7 @@ fun MainScreen() {
                         }
                     }
                     Text(
-                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. GPU 로딩이 실패하면 CPU로 자동 재시도합니다.",
+                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. 기본값 CPU를 권장하며, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
                         color = TextTertiary,
                         fontSize = 11.sp,
                         lineHeight = 16.sp

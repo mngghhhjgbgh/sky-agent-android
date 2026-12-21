@@ -18,10 +18,12 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.audio.VoiceActivityProbe
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.SpeculativeAction
 import com.skyagent.app.tools.SpeculativeCommandRunner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -29,25 +31,28 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * v1.1.0 / v1.1.1: 온디바이스 로컬 LLM 모드의 에이전트 루프. (v1.1.1: 로컬 서버 모드 삭제)
+ * v1.1.0 / v1.1.1 / v1.1.2: 온디바이스 로컬 LLM 모드의 에이전트 루프.
  *
  *  음성 입력  : Android SpeechRecognizer (ko-KR) — 부분 인식(onPartialResults)으로 말이 끝나기 전
  *               선제 실행(Speculative Early Execution)을 하고, 응답 생성·TTS 중에는 완전히 멈춘다.
  *               TTS 발화 중(onStart~onDone) + 종료 후 400ms 쿨다운 동안에는 절대 듣지 않는다(에코 방지).
+ *               v1.1.2: 연속 3회 실패하면 SpeechRecognizer 를 잠시 포기하고 AudioRecord 기반
+ *               VoiceActivityProbe 로 전환해 "음성인식 연결 실패 — 채팅으로 입력 가능"을 명확히 알리고,
+ *               채팅/알림 RemoteInput 입력은 로딩 중·오류 상태와 무관하게 항상 로컬 LLM 으로 들어간다.
  *  음성 출력  : Android TextToSpeech (한국어, USAGE_MEDIA / CONTENT_TYPE_SPEECH — 통화 모드 없음).
  *  화면 인식  : 접근성 서비스의 ui_elements(텍스트 + 0~1000 정규화 중심 좌표 + w·h)와 포그라운드 앱.
  *  도구 실행  : 모델이 JSON 하나({"say":…,"tool":…,"args":{…}})를 출력하면 파싱해 실행하고,
  *               결과와 새 화면 상태를 다시 모델에 넣어 최대 8단계까지 이어서 완수한다.
- *  v1.1.1 수정:
- *               · 프롬프트 예산(입력+출력 ≤ maxTokens 1024)을 sizeInTokens 로 재어 초과하지 않게 줄인다.
- *               · 모델 로드·추론·SpeechRecognizer 오류를 자막·상태·'최근 오류' 카드에 즉시 표시한다.
- *               · SpeechRecognizer 무응답 워치독·권한 확인·재생성으로 멈춤을 막고, 채팅/알림 RemoteInput
- *                 입력은 항상 살아 있게 둔다.
+ *  v1.1.2 수정:
+ *               · 모델 로드 시작~완료/실패까지 상태 배지("모델 로딩 중…" → "준비 완료 · 말씀하세요" / "오류: …") 실시간 표시.
+ *               · 프롬프트를 초경량(1줄 지시 + 예시 1개)으로 줄이고, JSON 이 아닌 도구 호출식·키워드도 도구로 해석.
+ *               · 도구 실행 후 대기 시간을 대폭 줄여 작은 모델에서도 연속 동작이 빠르게 이어진다.
  *  오버레이   : AgentState(자막) · updateStatus(엣지 글로우/알림) · onTurnEnded(자막 유지 타이머) 콜백.
  */
 class LocalAgentController(
@@ -75,6 +80,15 @@ class LocalAgentController(
 
     private var agentJob: Job? = null
 
+    // ---- v1.1.2 모델 로드 상태
+    @Volatile
+    private var modelReady = false
+
+    @Volatile
+    private var loadFailedMessage: String? = null
+
+    private val modelReadySignal = CompletableDeferred<Boolean>()
+
     // ---- 음성 인식 (SpeechRecognizer)
     private var recognizer: SpeechRecognizer? = null
 
@@ -84,6 +98,11 @@ class LocalAgentController(
     private var langFallbackTried = false
     private var lastSpeechErrorAt = 0L
     private var lastSpeechErrorText = ""
+
+    /** v1.1.2: SpeechRecognizer 를 포기하고 채팅+AudioRecord 감지로 전환한 상태 */
+    private var speechUnavailable = false
+    private var voiceProbe: VoiceActivityProbe? = null
+    private var recognizerRetryJob: Job? = null
 
     // ---- 음성 출력 (TextToSpeech) + 에코 방지
     private var tts: TextToSpeech? = null
@@ -112,26 +131,57 @@ class LocalAgentController(
         mainHandler.post {
             if (!destroyed && tts == null) initTts()
         }
+        // v1.1.2: 코루틴이 시작되기 전에 곧바로 로딩 상태를 띄워 사용자가 "멈춘 건지 로딩 중인지" 바로 알게 한다.
+        try {
+            updateStatus("모델 로딩 중…", COLOR_YELLOW)
+        } catch (_: Throwable) {
+        }
         scope.launch {
             if (destroyed) return@launch
-            updateStatus("로컬 모델 불러오는 중…", COLOR_YELLOW)
             try {
-                engine.load(modelPath, LocalLlmEngine.DEFAULT_MAX_TOKENS, backend)
+                engine.load(modelPath, LocalLlmEngine.DEFAULT_MAX_TOKENS, backend) { stage ->
+                    if (!destroyed) {
+                        try {
+                            updateStatus("모델 로딩 중… $stage", COLOR_YELLOW)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 Log.e(TAG, "local model load failed", t)
+                val detail = t.message ?: t.javaClass.simpleName
+                loadFailedMessage = detail
+                if (!modelReadySignal.isCompleted) modelReadySignal.complete(false)
                 if (!destroyed) {
                     AgentState.recordCrash("로컬 모델 로드", t)
-                    showError("로컬 모델 로드 실패", t.message ?: t.javaClass.simpleName, fatal = true)
+                    showError("로컬 모델 로드 실패", detail, fatal = true)
+                    try {
+                        updateStatus("오류: ${detail.take(60)}", COLOR_RED)
+                    } catch (_: Throwable) {
+                    }
                 }
                 return@launch
             }
             if (destroyed) return@launch
+            modelReady = true
+            loadFailedMessage = null
+            if (!modelReadySignal.isCompleted) modelReadySignal.complete(true)
             val used = engine.loadedBackend()
-            AgentState.addToolLog("로컬 모델 로드 완료 · ${modelPath.substringAfterLast('/')} · $used")
+            val note = engine.loadNote()
+            AgentState.addToolLog(
+                "로컬 모델 로드 완료 · ${modelPath.substringAfterLast('/')} · $used" +
+                    if (note.isNotBlank()) " ($note)" else ""
+            )
+            try {
+                AgentState.clearCrash()
+            } catch (_: Throwable) {
+            }
             if (!muted) {
-                updateStatus("듣는 중", COLOR_GREEN)
-                scheduleListening(150L)
+                updateStatus("준비 완료 · 말씀하세요", COLOR_GREEN)
+                scheduleListening(250L)
+            } else {
+                updateStatus("음소거됨", COLOR_ORANGE)
             }
         }
     }
@@ -139,6 +189,11 @@ class LocalAgentController(
     fun stop() {
         destroyed = true
         cancelListenWatchdog()
+        stopProbe()
+        try {
+            recognizerRetryJob?.cancel()
+        } catch (_: Throwable) {
+        }
         try {
             agentJob?.cancel()
         } catch (_: Throwable) {
@@ -185,6 +240,7 @@ class LocalAgentController(
             if (destroyed) return@post
             if (value) {
                 cancelListenWatchdog()
+                stopProbe()
                 try {
                     if (listening) recognizer?.cancel()
                 } catch (_: Throwable) {
@@ -203,14 +259,16 @@ class LocalAgentController(
                 }
             } else {
                 if (!busy) {
-                    updateStatus("듣는 중", COLOR_GREEN)
-                    scheduleListening(200L)
+                    resumeIdleListening()
                 }
             }
         }
     }
 
-    /** 채팅·알림 RemoteInput 으로 들어온 텍스트 명령. 음성 명령과 같은 경로로 처리한다. */
+    /**
+     * 채팅·알림 RemoteInput 으로 들어온 텍스트 명령. 음성 명령과 같은 경로로 처리한다.
+     * v1.1.2: 모델이 아직 로딩 중이어도 입력을 버리지 않고, 로드가 끝나는 즉시 처리한다.
+     */
     fun sendTextMessage(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty() || destroyed) return false
@@ -231,6 +289,7 @@ class LocalAgentController(
                 busy = false
             }
             cancelListenWatchdog()
+            stopProbe()
             try {
                 if (listening) recognizer?.cancel()
             } catch (_: Throwable) {
@@ -279,18 +338,30 @@ class LocalAgentController(
             refreshTranscript()
         } catch (_: Throwable) {
         }
-        try {
-            updateStatus("음성 인식 오류 · 채팅 입력 가능", COLOR_ORANGE)
-        } catch (_: Throwable) {
-        }
     }
 
     // ================================================================ 음성 인식
 
+    private fun resumeIdleListening() {
+        if (destroyed) return
+        if (muted) {
+            updateStatus("음소거됨", COLOR_ORANGE)
+            return
+        }
+        if (speechUnavailable) {
+            updateStatus("음성인식 연결 실패 · 채팅으로 입력 가능", COLOR_ORANGE)
+            startProbe()
+            scheduleRecognizerRetry()
+            return
+        }
+        updateStatus("듣는 중", COLOR_GREEN)
+        scheduleListening(200L)
+    }
+
     private fun scheduleListening(delayMs: Long) {
         if (destroyed) return
         mainHandler.postDelayed({
-            if (!destroyed && !busy && !muted) startListening()
+            if (!destroyed && !busy && !muted && !speechUnavailable) startListening()
         }, delayMs.coerceAtLeast(0L))
     }
 
@@ -299,9 +370,7 @@ class LocalAgentController(
         Log.w(TAG, "SpeechRecognizer watchdog timeout — 재시작")
         listening = false
         recreateRecognizer()
-        consecutiveErrors++
-        reportSpeechError("음성 인식이 응답하지 않아 다시 시작했어요. 계속 안 되면 알림창이나 앱의 채팅 입력을 사용해 주세요.")
-        scheduleListening(900L)
+        registerSpeechFailure(WATCHDOG_FAILURE_CODE, "음성 인식이 응답하지 않아요")
     }
 
     private fun armListenWatchdog() {
@@ -327,6 +396,91 @@ class LocalAgentController(
         }
     }
 
+    /** v1.1.2: SpeechRecognizer 실패를 한 곳에서 세고, 3회 연속 실패면 채팅+AudioRecord 감지 모드로 전환한다. */
+    private fun registerSpeechFailure(code: Int, label: String) {
+        if (destroyed || muted || busy) return
+        consecutiveErrors++
+        Log.w(TAG, "speech failure #$consecutiveErrors code=$code ($label)")
+        if (consecutiveErrors >= SPEECH_FAILURE_LIMIT) {
+            enterSpeechUnavailable(code, label)
+            return
+        }
+        reportSpeechError("음성 인식 오류($label, 코드 $code) — 다시 시도합니다. 채팅 입력도 사용할 수 있어요.")
+        try {
+            updateStatus("음성 인식 오류 · 채팅 입력 가능", COLOR_ORANGE)
+        } catch (_: Throwable) {
+        }
+        recreateRecognizer()
+        scheduleListening(if (consecutiveErrors >= 2) 1200L else 600L)
+    }
+
+    private fun enterSpeechUnavailable(code: Int, label: String) {
+        if (destroyed) return
+        speechUnavailable = true
+        cancelListenWatchdog()
+        listening = false
+        recreateRecognizer()
+        val msg = "음성인식 연결 실패 — 채팅으로 입력 가능"
+        Log.w(TAG, "SpeechRecognizer unavailable (code=$code $label) — switching to chat + AudioRecord probe")
+        reportSpeechError(msg)
+        try {
+            AgentState.setAgentText("⚠ $msg")
+            refreshTranscript()
+        } catch (_: Throwable) {
+        }
+        try {
+            updateStatus(msg, COLOR_ORANGE)
+        } catch (_: Throwable) {
+        }
+        startProbe()
+        scheduleRecognizerRetry()
+    }
+
+    private fun scheduleRecognizerRetry() {
+        if (destroyed) return
+        try {
+            recognizerRetryJob?.cancel()
+        } catch (_: Throwable) {
+        }
+        recognizerRetryJob = scope.launch {
+            delay(RECOGNIZER_RETRY_MS)
+            mainHandler.post {
+                if (destroyed || busy || muted || !speechUnavailable) return@post
+                // 재시도 전에 AudioRecord 점유를 놓는다.
+                stopProbe()
+                speechUnavailable = false
+                consecutiveErrors = SPEECH_FAILURE_LIMIT - 1 // 한 번 더 실패하면 곧바로 다시 전환
+                startListening()
+            }
+        }
+    }
+
+    private fun startProbe() {
+        if (destroyed || muted || busy) return
+        if (voiceProbe != null) return
+        val p = VoiceActivityProbe {
+            mainHandler.post {
+                if (destroyed || muted || busy || !speechUnavailable) return@post
+                try {
+                    updateStatus("🎤 말소리 감지됨 · 음성인식 연결 실패 — 채팅에 입력하세요", COLOR_ORANGE)
+                    AgentState.addToolLog("마이크 소리 감지됨(마이크 정상) · 음성인식 연결 실패 — 채팅 입력 사용")
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        voiceProbe = p
+        p.start()
+    }
+
+    private fun stopProbe() {
+        val p = voiceProbe
+        voiceProbe = null
+        try {
+            p?.stop()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun ensureRecognizer(): SpeechRecognizer? {
         val existing = recognizer
         if (existing != null) return existing
@@ -341,6 +495,19 @@ class LocalAgentController(
         r.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
                 consecutiveErrors = 0
+                if (speechUnavailable) {
+                    speechUnavailable = false
+                    stopProbe()
+                    try {
+                        recognizerRetryJob?.cancel()
+                    } catch (_: Throwable) {
+                    }
+                    Log.i(TAG, "SpeechRecognizer recovered")
+                }
+                try {
+                    updateStatus("듣는 중", COLOR_GREEN)
+                } catch (_: Throwable) {
+                }
             }
 
             override fun onBeginningOfSpeech() {
@@ -373,6 +540,11 @@ class LocalAgentController(
             override fun onResults(results: Bundle?) {
                 listening = false
                 cancelListenWatchdog()
+                consecutiveErrors = 0
+                if (speechUnavailable) {
+                    speechUnavailable = false
+                    stopProbe()
+                }
                 val text = try {
                     results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()?.trim().orEmpty()
@@ -398,6 +570,7 @@ class LocalAgentController(
                 if (destroyed || busy || muted || text.isEmpty()) return
                 // 부분 인식이 계속 들어오면 워치독을 미룬다.
                 armListenWatchdog()
+                consecutiveErrors = 0
                 // 자막에 듣는 중인 말을 실시간 표시하고, 말이 끝나기 전에 선제 실행한다.
                 AgentState.setUserText(text)
                 refreshTranscript()
@@ -411,7 +584,7 @@ class LocalAgentController(
     }
 
     private fun startListening() {
-        if (destroyed || busy || muted || listening) return
+        if (destroyed || busy || muted || listening || speechUnavailable) return
         // v1.1.1: TTS 가 말하는 중·직후 400ms 에는 절대 듣지 않는다(폰 스피커 소리가 마이크로 들어가는 에코 방지).
         if (ttsSpeaking) {
             scheduleListening(TTS_ECHO_COOLDOWN_MS)
@@ -430,8 +603,7 @@ class LocalAgentController(
         }
         val r = ensureRecognizer()
         if (r == null) {
-            reportSpeechError("이 기기에서 음성 인식 서비스를 사용할 수 없어요. 알림창의 '💬 메시지 보내기'나 앱의 채팅 입력으로 명령해 주세요.")
-            scheduleListening(5000L)
+            enterSpeechUnavailable(NO_SERVICE_FAILURE_CODE, "음성 인식 서비스 없음")
             return
         }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -441,7 +613,7 @@ class LocalAgentController(
             // v1.1.1: 부분 인식(말이 끝나기 전 자막 + 선제 실행)을 위해 켠다.
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
         }
         try {
             r.startListening(intent)
@@ -450,8 +622,8 @@ class LocalAgentController(
         } catch (t: Throwable) {
             Log.w(TAG, "startListening failed", t)
             listening = false
-            reportSpeechError("음성 인식을 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}. 채팅 입력을 사용할 수 있어요.")
-            scheduleListening(1200L)
+            recreateRecognizer()
+            registerSpeechFailure(CLIENT_FAILURE_CODE, "시작 실패: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
@@ -460,51 +632,40 @@ class LocalAgentController(
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 consecutiveErrors = 0
-                scheduleListening(300L)
+                scheduleListening(250L)
             }
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
                 recreateRecognizer()
-                consecutiveErrors++
-                if (consecutiveErrors == 2 || consecutiveErrors == 4) {
-                    reportSpeechError("음성 인식기가 응답하지 않아요 (오류 코드 $error). 다시 듣는 중… 계속되면 채팅 입력을 사용해 주세요.")
-                }
-                scheduleListening(if (consecutiveErrors > 3) 2000L else 700L)
+                registerSpeechFailure(error, "인식기 오류")
             }
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
                 reportSpeechError("마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 할 수 없어요. 앱에서 마이크 권한을 허용해 주세요. (채팅 입력은 사용할 수 있어요)")
             }
             SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT, SpeechRecognizer.ERROR_SERVER -> {
-                consecutiveErrors++
-                if (consecutiveErrors == 2 || consecutiveErrors == 4) {
-                    reportSpeechError("음성 인식 서버 오류(코드 $error)가 났어요. 네트워크와 음성 인식 설정을 확인해 주세요. 채팅 입력은 사용할 수 있어요.")
-                }
-                scheduleListening(1500L)
+                recreateRecognizer()
+                registerSpeechFailure(error, "인식 서버 오류")
             }
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                // 한국어 미지원 등: 한국어 지정 없이 한 번 더 시도한다.
                 if (!langFallbackTried) {
                     langFallbackTried = true
                     recreateRecognizer()
-                    scheduleListening(600L)
+                    scheduleListening(500L)
                 } else {
-                    reportSpeechError("한국어 음성 인식을 이 기기에서 사용할 수 없어요(오류 $error). 채팅 입력을 사용해 주세요.")
+                    enterSpeechUnavailable(error, "한국어 인식 미지원")
                 }
             }
             SpeechRecognizer.ERROR_AUDIO -> {
-                reportSpeechError("마이크 오디오 오류(코드 $error)가 났어요. 다시 시도합니다.")
-                scheduleListening(800L)
+                recreateRecognizer()
+                registerSpeechFailure(error, "마이크 오디오 오류")
             }
             else -> {
                 if (!langFallbackTried) {
                     langFallbackTried = true
                     recreateRecognizer()
-                    scheduleListening(600L)
+                    scheduleListening(500L)
                 } else {
-                    consecutiveErrors++
-                    if (consecutiveErrors == 3) {
-                        reportSpeechError("음성 인식 오류(코드 $error)가 났어요. 채팅 입력은 사용할 수 있어요.")
-                    }
-                    scheduleListening(if (consecutiveErrors > 5) 2500L else 600L)
+                    recreateRecognizer()
+                    registerSpeechFailure(error, "음성 인식 오류")
                 }
             }
         }
@@ -589,6 +750,7 @@ class LocalAgentController(
             }
             // v1.1.1: TTS 재생 전에 마이크 입력(SpeechRecognizer)을 확실히 끊는다.
             cancelListenWatchdog()
+            stopProbe()
             try {
                 if (listening) recognizer?.cancel()
             } catch (_: Throwable) {
@@ -642,13 +804,8 @@ class LocalAgentController(
             busy = false
             AgentState.closeTurn()
             onTurnEnded()
-            if (!muted) {
-                updateStatus("듣는 중", COLOR_GREEN)
-                // v1.1.1: TTS 종료 후 400ms 잔향 쿨다운 뒤에 다시 듣는다.
-                scheduleListening(TTS_ECHO_COOLDOWN_MS + 40L)
-            } else {
-                updateStatus("음소거됨", COLOR_ORANGE)
-            }
+            // v1.1.1: TTS 종료 후 400ms 잔향 쿨다운 뒤에 다시 듣는다.
+            mainHandler.postDelayed({ resumeIdleListening() }, TTS_ECHO_COOLDOWN_MS + 40L)
         }
     }
 
@@ -661,12 +818,7 @@ class LocalAgentController(
             busy = false
             AgentState.closeTurn()
             onTurnEnded()
-            if (!muted) {
-                updateStatus("듣는 중", COLOR_GREEN)
-                scheduleListening(TTS_ECHO_COOLDOWN_MS + 40L)
-            } else {
-                updateStatus("음소거됨", COLOR_ORANGE)
-            }
+            mainHandler.postDelayed({ resumeIdleListening() }, TTS_ECHO_COOLDOWN_MS + 40L)
         }
     }
 
@@ -694,13 +846,13 @@ class LocalAgentController(
         for (q in listOf("촬영", "사진 찍기", "셔터", "Shutter", "Take photo", "Capture")) {
             val r = svc.tapText(q, 0)
             if (r.optString("status") == "ok") {
-                delay(550L)
+                delay(250L)
                 return "사진을 찍었어요"
             }
         }
         val r = svc.tapNormalized(500f, 880f)
         if (r.optString("status") == "ok") {
-            delay(550L)
+            delay(250L)
             return "셔터 버튼을 눌러 사진을 찍었어요"
         }
         return "셔터 버튼을 찾지 못했어요"
@@ -725,18 +877,28 @@ class LocalAgentController(
             AgentState.addToolLog("$line → ${message.take(70)}")
             AgentState.setSpeculativeLine(line)
             refreshTranscript()
-            if (!busy) updateStatus("듣는 중", COLOR_GREEN)
+            if (!busy && !muted) updateStatus("듣는 중", COLOR_GREEN)
         } catch (_: Throwable) {
         }
     }
 
     // ================================================================ 사용자 명령 처리
 
+    /** v1.1.2: 모델 로드가 끝날 때까지 기다린다. 로드 실패면 오류 문구를 돌려준다. */
+    private suspend fun awaitModelReady(): String? {
+        if (modelReady) return null
+        loadFailedMessage?.let { return it }
+        val ok = withTimeoutOrNull(LOAD_WAIT_TIMEOUT_MS) { modelReadySignal.await() } ?: false
+        if (modelReady) return null
+        return loadFailedMessage ?: "로컬 모델을 아직 불러오는 중이에요. 잠시 후 다시 시도해 주세요."
+    }
+
     private fun handleUserUtterance(text: String) {
         // mainHandler 위에서 호출된다.
         if (destroyed || busy) return
         busy = true
         cancelListenWatchdog()
+        stopProbe()
         try {
             if (listening) recognizer?.cancel()
         } catch (_: Throwable) {
@@ -751,6 +913,25 @@ class LocalAgentController(
         agentJob = scope.launch {
             var finalSay = ""
             try {
+                if (!modelReady) {
+                    try {
+                        updateStatus("모델 로딩 중…", COLOR_YELLOW)
+                        AgentState.setAgentText("⏳ 로컬 모델을 불러오는 중이에요. 준비되면 바로 처리할게요.")
+                        refreshTranscript()
+                    } catch (_: Throwable) {
+                    }
+                }
+                val waitError = awaitModelReady()
+                if (waitError != null) {
+                    finalSay = "로컬 모델을 불러오지 못했어: ${waitError.take(160)}"
+                    try {
+                        AgentState.setAgentText("⚠ $finalSay")
+                        refreshTranscript()
+                    } catch (_: Throwable) {
+                    }
+                    speakAndResume(finalSay)
+                    return@launch
+                }
                 speculative.awaitIdle(SPECULATIVE_WAIT_MS)
                 val specResults = speculative.takeResultsForPrompt()
                 finalSay = runAgentLoop(text, specResults)
@@ -843,15 +1024,16 @@ class LocalAgentController(
                 ToolOutcome("도구 오류: ${t.message ?: t.javaClass.simpleName}", 0L)
             }
             AgentState.addToolLog("$tool → ${outcome.result.take(70)}")
-            history.add("$step) $tool(${compactArgs(decision.args)}) → ${outcome.result.take(110)}")
+            history.add("$step) $tool(${compactArgs(decision.args)}) → ${outcome.result.take(100)}")
             if (outcome.settleMs > 0L) delay(outcome.settleMs)
         }
         return lastSay
     }
 
     /**
-     * v1.1.1: 엔진의 maxTokens(입력+출력 합계 1024)를 넘지 않도록 화면 요소·단계·요청 길이를 줄여 가며
-     * 프롬프트를 만든다. 엔진의 sizeInTokens 로 실제 토큰 수를 잰다.
+     * v1.1.2: 엔진의 maxTokens(입력+출력 합계 1024)를 넘지 않도록 화면 요소·단계·요청 길이를 줄여 가며
+     * 프롬프트를 만든다. 빠른 근사 토큰 수를 먼저 쓰고, 예산 근처일 때만 네이티브 sizeInTokens 를
+     * 한 번 호출한다(네이티브 sizeInTokens 는 호출마다 세션을 새로 여는 비용이 있다).
      */
     private fun buildBudgetedPrompt(
         userText: String,
@@ -860,12 +1042,13 @@ class LocalAgentController(
     ): String {
         val budget = (LocalLlmEngine.DEFAULT_MAX_TOKENS - LocalLlmEngine.OUTPUT_RESERVE_TOKENS).coerceAtLeast(360)
         val attempts = listOf(
-            Triple(10, 4, 300),
-            Triple(6, 2, 220),
-            Triple(3, 1, 140),
+            Triple(8, 3, 220),
+            Triple(5, 2, 160),
+            Triple(3, 1, 120),
             Triple(1, 0, 80)
         )
         var lastPrompt = ""
+        var nativeMeasured = false
         for ((maxElements, histCount, userLimit) in attempts) {
             val state = collectScreenState(maxElements)
             val prompt = SYSTEM_PROMPT + "\n\n" + buildUserPrompt(
@@ -875,23 +1058,31 @@ class LocalAgentController(
                 speculativeResults
             )
             lastPrompt = prompt
-            val tokens = countTokens(prompt)
-            if (tokens < 0 || tokens <= budget) return prompt
-            Log.i(TAG, "prompt over budget ($tokens > $budget) — 줄여서 다시 구성")
+            val estimate = estimateTokens(prompt)
+            if (estimate <= (budget * 0.88).toInt()) return prompt
+            if (!nativeMeasured) {
+                nativeMeasured = true
+                val actual = engine.sizeInTokens(prompt)
+                if (actual in 1..budget) return prompt
+                if (actual > budget) {
+                    Log.i(TAG, "prompt over budget ($actual > $budget) — 줄여서 다시 구성")
+                    continue
+                }
+            } else if (estimate <= budget) {
+                return prompt
+            }
         }
         return lastPrompt
     }
 
-    private fun countTokens(text: String): Int {
-        val measured = engine.sizeInTokens(text)
-        if (measured > 0) return measured
-        // sizeInTokens 를 못 쓰는 경우를 위한 보수적 어림: 한글 1자 ≈ 0.8토큰, 그 밖 4자 ≈ 1토큰
+    /** 한글 1자≈1토큰, 그 밖 3자≈1토큰으로 보수적 근사. 템플릿 여유 24토큰 포함. */
+    private fun estimateTokens(text: String): Int {
         var hangul = 0
         var other = 0
         for (c in text) {
             if (c.code in 0xAC00..0xD7A3 || c.code in 0x3130..0x318F) hangul++ else other++
         }
-        return (hangul * 0.85).toInt() + other / 4 + 1
+        return hangul + other / 3 + 24
     }
 
     private fun collectScreenState(maxElements: Int): ScreenState {
@@ -928,7 +1119,7 @@ class LocalAgentController(
                         else -> "글자"
                     }
                     if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(o.optInt("i", i)).append('|').append(txt.take(14)).append('|')
+                    sb.append(o.optInt("i", i)).append('|').append(txt.take(12)).append('|')
                         .append(x).append(',').append(y).append('|')
                         .append(w).append('x').append(h).append('|').append(kind)
                 }
@@ -946,21 +1137,19 @@ class LocalAgentController(
         speculativeResults: List<String>
     ): String {
         val sb = StringBuilder()
-        sb.append("[사용자 요청]\n").append(userText.take(400)).append('\n')
+        sb.append("[요청] ").append(userText.take(220)).append('\n')
         if (speculativeResults.isNotEmpty()) {
-            sb.append("[선제 실행 완료] (말이 끝나기 전에 이미 실행됨 — 같은 동작을 다시 하지 말고 남은 단계만 이어서 실행)\n")
-            for (r in speculativeResults.takeLast(4)) sb.append("- ").append(r.take(160)).append('\n')
+            sb.append("[이미 실행됨] 같은 동작 다시 하지 말고 남은 것만:\n")
+            for (r in speculativeResults.takeLast(3)) sb.append("- ").append(r.take(90)).append('\n')
         }
-        sb.append("[현재 앱] ").append(state.fgName)
-        if (state.fgPkg.isNotBlank()) sb.append(" (").append(state.fgPkg).append(')')
-        sb.append('\n')
-        sb.append("[화면 요소] 번호|글자|중심x,y|w x h|종류\n")
-        sb.append(state.elements.ifBlank { "(요소 없음)" }).append('\n')
+        sb.append("[앱] ").append(state.fgName).append(' ')
+        sb.append("[요소] 번호|글자|중심x,y|w x h|종류\n")
+        sb.append(state.elements.ifBlank { "(없음)" }).append('\n')
         if (history.isNotEmpty()) {
-            sb.append("[이전 단계]\n")
-            for (h in history.takeLast(4)) sb.append(h).append('\n')
+            sb.append("[이전]\n")
+            for (h in history.takeLast(3)) sb.append(h).append('\n')
         }
-        sb.append("[지금 출력할 JSON 하나]")
+        sb.append("JSON 하나만:")
         return sb.toString()
     }
 
@@ -970,15 +1159,15 @@ class LocalAgentController(
         while (keys.hasNext()) {
             val k = keys.next()
             if (sb.isNotEmpty()) sb.append(',')
-            sb.append(k).append('=').append(a.opt(k)?.toString()?.take(30) ?: "")
+            sb.append(k).append('=').append(a.opt(k)?.toString()?.take(24) ?: "")
         }
-        return sb.toString().take(90)
+        return sb.toString().take(70)
     }
 
     // ================================================================ 응답 JSON 파싱
 
     private fun parseDecision(raw: String): Decision {
-        val text = raw.trim()
+        val text = raw.trim().trim('`').trim()
         if (text.isEmpty()) return Decision("", "done", JSONObject(), false)
         val jsonText = extractJsonObject(text)
         if (jsonText != null) {
@@ -1016,11 +1205,148 @@ class LocalAgentController(
                     }
                     args = top
                 }
-                return Decision(say, tool.trim(), args ?: JSONObject(), true)
+                val d = Decision(say, tool.trim(), args ?: JSONObject(), true)
+                if (d.tool.isBlank() || d.tool.lowercase() in setOf("done", "none", "finish", "stop")) {
+                    // 도구 없이 답만 온 경우에도, 그 문장이 명령형이면 키워드 폴백으로 도구를 뽑아 본다.
+                    keywordFallback(say)?.let { return it }
+                }
+                return d
             }
         }
-        // JSON이 없으면 글자 전체를 답변으로 본다.
-        return Decision(text.take(300), "done", JSONObject(), false)
+        // v1.1.2: JSON 이 아니어도 모델이 도구 호출식(예: open_app(app_name="카카오톡"))을 쓴 경우를 해석한다.
+        parseToolCallExpression(text)?.let { return it }
+        // v1.1.2: 평문 응답이 짧은 명령형 문장이면 키워드로 도구를 추출해 실제로 실행한다.
+        keywordFallback(text)?.let { return it }
+        // 그 밖에는 글자 전체를 답변으로 본다.
+        return Decision(cleanPlainSay(text).take(300), "done", JSONObject(), false)
+    }
+
+    private fun cleanPlainSay(text: String): String =
+        text.replace("```json", "").replace("```", "").trim().trim('"').trim()
+
+    /** v1.1.2: 괄호형 도구 호출식 해석 — open_app(app_name="카카오톡"), tap(500, 800) 등. */
+    private fun parseToolCallExpression(text: String): Decision? {
+        val m = TOOL_CALL_REGEX.find(text) ?: return null
+        val tool = m.groupValues[1].trim()
+        val inner = m.groupValues[2].trim()
+        val args = JSONObject()
+        if (inner.isNotEmpty()) {
+            val parts = splitArgs(inner)
+            var positional = 0
+            for (p in parts) {
+                val kv = Regex("^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*[:=]\\s*(.+?)\\s*$").matchEntire(p)
+                if (kv != null) {
+                    putParsedArg(args, kv.groupValues[1], kv.groupValues[2])
+                } else {
+                    val v = p.trim().trim('"', '\'')
+                    when (tool.lowercase()) {
+                        "open_app" -> args.put(if (positional == 0) "app_name" else "package_name", v)
+                        "tap_text" -> if (positional == 0) args.put("text", v) else args.put("index", v.toIntOrNull() ?: 0)
+                        "input_text" -> if (positional == 0) args.put("text", v) else args.put("submit", v.toBoolean())
+                        "tap" -> if (positional == 0) args.put("x", v.toDoubleOrNull() ?: 0.0) else args.put("y", v.toDoubleOrNull() ?: 0.0)
+                        "swipe" -> when (positional) {
+                            0 -> args.put("x1", v.toDoubleOrNull() ?: 0.0)
+                            1 -> args.put("y1", v.toDoubleOrNull() ?: 0.0)
+                            2 -> args.put("x2", v.toDoubleOrNull() ?: 0.0)
+                            else -> args.put("y2", v.toDoubleOrNull() ?: 0.0)
+                        }
+                        "wait" -> args.put("duration_ms", v.toLongOrNull() ?: 800L)
+                        else -> {}
+                    }
+                    positional++
+                }
+            }
+        }
+        val prefixSay = text.substring(0, m.range.first).trim().trim('"', '\'')
+        val say = if (prefixSay.isNotEmpty() && prefixSay.length <= 40) cleanPlainSay(prefixSay) else ""
+        return Decision(say, tool, args, false)
+    }
+
+    private fun splitArgs(inner: String): List<String> {
+        val out = ArrayList<String>()
+        val sb = StringBuilder()
+        var quote: Char? = null
+        for (c in inner) {
+            when {
+                quote != null -> {
+                    sb.append(c)
+                    if (c == quote) quote = null
+                }
+                c == '"' || c == '\'' -> {
+                    quote = c
+                    sb.append(c)
+                }
+                c == ',' -> {
+                    out.add(sb.toString())
+                    sb.setLength(0)
+                }
+                else -> sb.append(c)
+            }
+        }
+        if (sb.isNotEmpty()) out.add(sb.toString())
+        return out
+    }
+
+    private fun putParsedArg(args: JSONObject, key: String, rawValue: String) {
+        val v = rawValue.trim().trim('"', '\'')
+        when {
+            v.equals("true", true) -> args.put(key, true)
+            v.equals("false", true) -> args.put(key, false)
+            else -> {
+                val asLong = v.toLongOrNull()
+                val asDouble = v.toDoubleOrNull()
+                when {
+                    key in setOf("x", "y", "x1", "y1", "x2", "y2", "width", "height", "cx", "cy", "start_x", "start_y", "end_x", "end_y") ->
+                        args.put(key, asDouble ?: 0.0)
+                    asLong != null -> args.put(key, asLong)
+                    else -> args.put(key, v)
+                }
+            }
+        }
+    }
+
+    /**
+     * v1.1.2: 소형 모델이 JSON 대신 짧은 명령형 문장만 뱉었을 때를 위한 보수적 키워드 폴백.
+     * "카카오톡 열어", "뒤로 가", "검색 눌러", "날씨 검색" 같은 명확한 명령만 도구로 바꾼다.
+     */
+    private fun keywordFallback(raw: String): Decision? {
+        val t = cleanPlainSay(raw).trim('*', '-', '·').trim()
+        if (t.isEmpty() || t.length > 40) return null
+        if (t.endsWith("?") || t.endsWith("까요") || t.endsWith("요?")) return null
+        if (Regex("^(뒤로|뒤로\\s?가|백)(\\s?(가|가기|돌아가|돌아가기))?$").matches(t)) {
+            return Decision("뒤로 갈게", "back", JSONObject(), false)
+        }
+        if (Regex("^(홈|바탕\\s?화면|홈\\s?화면)(으로)?(\\s?(가|가기|이동|이동하기|돌아가))?$").matches(t)) {
+            return Decision("홈으로 갈게", "home", JSONObject(), false)
+        }
+        // "OO(앱|어플)? (을|를)? 열어/틀어/켜/실행"
+        val open = Regex("^(?:앱\\s?)?(.{1,20}?)\\s?(?:앱|어플)?\\s?(?:을|를)?\\s?(?:열어줘|열어|열기|틀어줘|틀어|틀기|켜줘|켜기|실행해줘|실행|열자)$")
+            .matchEntire(t)
+        if (open != null) {
+            val app = open.groupValues[1].trim().removeSuffix("앱").trim()
+            if (app.length >= 2 && app !in NON_TARGETS) {
+                return Decision("$app 열게", "open_app", JSONObject().put("app_name", app), false)
+            }
+        }
+        // "OO (버튼|창)? (을|를)? 눌러/클릭/탭"
+        val tap = Regex("^(.{1,15}?)\\s?(?:버튼|창|아이콘|탭)?\\s?(?:을|를)?\\s?(?:눌러줘|눌러|누르기|클릭해줘|클릭하고|클릭|탭해줘|탭)$")
+            .matchEntire(t)
+        if (tap != null) {
+            val target = tap.groupValues[1].trim().removeSuffix("창").removeSuffix("버튼").trim()
+            if (target.isNotEmpty() && target !in NON_TARGETS) {
+                return Decision("$target 누를게", "tap_text", JSONObject().put("text", target), false)
+            }
+        }
+        // "OO 검색" / "검색창에 OO 입력"
+        val search = Regex("^(?:검색창에|입력창에)?\\s*(.{1,25}?)\\s?(?:을|를)?\\s?(?:검색해줘|검색해|검색|입력해줘|입력)$")
+            .matchEntire(t)
+        if (search != null && (t.contains("검색") || t.contains("입력"))) {
+            val q = search.groupValues[1].trim().trim('"', '\'')
+            if (q.isNotEmpty() && q !in NON_TARGETS) {
+                return Decision("$q 입력할게", "input_text", JSONObject().put("text", q).put("submit", true), false)
+            }
+        }
+        return null
     }
 
     private fun extractJsonObject(text: String): String? {
@@ -1029,16 +1355,20 @@ class LocalAgentController(
             var depth = 0
             var inStr = false
             var escape = false
+            var quote = '"'
             var end = -1
             for (i in start until text.length) {
                 val c = text[i]
                 if (inStr) {
                     if (escape) escape = false
                     else if (c == '\\') escape = true
-                    else if (c == '"') inStr = false
+                    else if (c == quote) inStr = false
                 } else {
                     when (c) {
-                        '"' -> inStr = true
+                        '"', '\'' -> {
+                            inStr = true
+                            quote = c
+                        }
                         '{' -> depth++
                         '}' -> {
                             depth--
@@ -1062,15 +1392,26 @@ class LocalAgentController(
         } catch (_: Throwable) {
         }
         try {
-            val fixed = s
+            var fixed = s
                 .replace('\u201C', '"')
                 .replace('\u201D', '"')
-                .replace(Regex(",\\s*([}\\]])"), "$1")
-            return JSONObject(fixed)
-        } catch (_: Throwable) {
-        }
-        try {
-            return JSONObject(s.replace('\'', '"'))
+                .replace('\u2018', '\'')
+                .replace('\u2019', '\'')
+            // 끝 쉼표 제거 (v1.1.1 버그 수정 유지: 리터럴 $1 이 아니라 실제 그룹 값으로)
+            fixed = Regex(",\\s*([}\\]])").replace(fixed, "$1")
+            // 따옴표 없는 키: {say: "..."} → {"say": "..."}
+            fixed = Regex("([{,{]\\s*)([A-Za-z_][A-Za-z0-9_]*)\\s*:").replace(fixed) { m ->
+                m.groupValues[1] + "\"" + m.groupValues[2] + "\":"
+            }
+            try {
+                return JSONObject(fixed)
+            } catch (_: Throwable) {
+            }
+            // 작은따옴표를 큰따옴표로
+            try {
+                return JSONObject(fixed.replace('\'', '"'))
+            } catch (_: Throwable) {
+            }
         } catch (_: Throwable) {
         }
         return null
@@ -1100,19 +1441,27 @@ class LocalAgentController(
                     appName = a.optString("app_name", "").ifBlank { a.optString("app", a.optString("name", "")) },
                     packageName = a.optString("package_name", "")
                 )
-                return ToolOutcome(brief(r), 1200L)
+                return ToolOutcome(brief(r), 550L)
             }
             "tap" -> {
                 val svc = SkyAccessibilityService.instance
                     ?: return ToolOutcome("접근성 서비스가 꺼져 있어요", 0L)
                 val x = firstDouble(a, "x", "cx", "center_x")
                 val y = firstDouble(a, "y", "cy", "center_y")
-                if (x.isNaN() || y.isNaN()) return ToolOutcome("tap에는 x, y가 필요해요", 0L)
+                if (x.isNaN() || y.isNaN()) {
+                    // v1.1.2: 좌표 대신 글자만 준 경우 tap_text 로 폴백
+                    val text = a.optString("text", "").ifBlank { a.optString("label", "") }
+                    if (text.isNotBlank()) {
+                        val r = svc.tapText(text, a.optInt("index", 0))
+                        return ToolOutcome(brief(r), 200L)
+                    }
+                    return ToolOutcome("tap에는 x, y가 필요해요", 0L)
+                }
                 val r = svc.tapNormalized(
                     x.toFloat().coerceIn(0f, 1000f),
                     y.toFloat().coerceIn(0f, 1000f)
                 )
-                return ToolOutcome(brief(r), 550L)
+                return ToolOutcome(brief(r), 200L)
             }
             "tap_text" -> {
                 val svc = SkyAccessibilityService.instance
@@ -1122,7 +1471,7 @@ class LocalAgentController(
                 }
                 if (text.isBlank()) return ToolOutcome("tap_text에는 text가 필요해요", 0L)
                 val r = svc.tapText(text, a.optInt("index", 0))
-                return ToolOutcome(brief(r), 550L)
+                return ToolOutcome(brief(r), 200L)
             }
             "swipe" -> {
                 val svc = SkyAccessibilityService.instance
@@ -1141,7 +1490,7 @@ class LocalAgentController(
                     y2.toFloat().coerceIn(0f, 1000f),
                     a.optLong("duration_ms", 300L)
                 )
-                return ToolOutcome(brief(r), 550L)
+                return ToolOutcome(brief(r), 280L)
             }
             "input_text" -> {
                 val svc = SkyAccessibilityService.instance
@@ -1150,17 +1499,17 @@ class LocalAgentController(
                 if (text.isBlank()) return ToolOutcome("input_text에는 text가 필요해요", 0L)
                 val submit = a.optBoolean("submit", false) || a.optBoolean("enter", false)
                 val r = svc.inputText(text, submit)
-                return ToolOutcome(brief(r), if (submit) 800L else 550L)
+                return ToolOutcome(brief(r), if (submit) 380L else 260L)
             }
             "back" -> {
                 val svc = SkyAccessibilityService.instance
                     ?: return ToolOutcome("접근성 서비스가 꺼져 있어요", 0L)
-                return ToolOutcome(if (svc.performBack()) "뒤로 갔어요" else "뒤로 가기 실패", 550L)
+                return ToolOutcome(if (svc.performBack()) "뒤로 갔어요" else "뒤로 가기 실패", 200L)
             }
             "home" -> {
                 val svc = SkyAccessibilityService.instance
                     ?: return ToolOutcome("접근성 서비스가 꺼져 있어요", 0L)
-                return ToolOutcome(if (svc.performHome()) "홈으로 이동했어요" else "홈 이동 실패", 550L)
+                return ToolOutcome(if (svc.performHome()) "홈으로 이동했어요" else "홈 이동 실패", 200L)
             }
             "highlight_screen" -> {
                 val svc = SkyForegroundService.instance
@@ -1189,14 +1538,14 @@ class LocalAgentController(
                 return ToolOutcome(
                     if (shown) "화면 (${x.toInt()}, ${y.toInt()})에 $shape 표시를 ${duration}ms 동안 띄웠어요"
                     else "하이라이트 표시 실패",
-                    200L
+                    150L
                 )
             }
             "clear_highlights" -> {
                 val svc = SkyForegroundService.instance
                     ?: return ToolOutcome("세션이 실행 중이 아니에요", 0L)
                 val done = svc.clearHighlights()
-                return ToolOutcome(if (done) "하이라이트를 모두 지웠어요" else "하이라이트 지우기 실패", 150L)
+                return ToolOutcome(if (done) "하이라이트를 모두 지웠어요" else "하이라이트 지우기 실패", 100L)
             }
             "wait" -> {
                 val ms = a.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
@@ -1243,19 +1592,39 @@ class LocalAgentController(
         /** 발화 종료 후 진행 중인 선제 실행을 기다리는 최대 시간(ms). */
         private const val SPECULATIVE_WAIT_MS = 4500L
 
+        /** v1.1.2: 채팅 명령이 모델 로딩을 기다리는 최대 시간(ms). */
+        private const val LOAD_WAIT_TIMEOUT_MS = 180_000L
+
+        /** v1.1.2: SpeechRecognizer 연속 실패 한도 — 이만큼 실패하면 채팅+AudioRecord 감지로 전환. */
+        private const val SPEECH_FAILURE_LIMIT = 3
+
+        /** v1.1.2: 음성인식 불가 상태에서 재시도까지의 간격(ms). */
+        private const val RECOGNIZER_RETRY_MS = 20_000L
+
+        private const val WATCHDOG_FAILURE_CODE = -10
+        private const val NO_SERVICE_FAILURE_CODE = -11
+        private const val CLIENT_FAILURE_CODE = -12
+
+        private val TOOL_CALL_REGEX = Regex(
+            "(?i)\\b(open_app|tap_text|tap|swipe|input_text|press_back|back|press_home|home|highlight_screen|clear_highlights|wait|done)\\s*\\(([^)]*)\\)"
+        )
+
+        private val NON_TARGETS = setOf(
+            "그거", "이거", "저거", "그것", "이것", "저것", "여기", "거기", "화면", "앱", "어플",
+            "뭐", "아무거나", "다음", "이전", "위", "아래", "왼쪽", "오른쪽"
+        )
+
         /**
-         * 로컬 모델용 시스템 프롬프트. 작은 모델(0.5B, maxTokens 1024)에서도 들어가도록 짧고 규칙 중심으로 쓴다.
+         * v1.1.2: 로컬 모델용 시스템 프롬프트. 소형 모델(0.5B, maxTokens 1024)에서도 가볍게 들어가도록
+         * "1줄 지시 + 예시 1개"로 최소화했다.
          */
         private val SYSTEM_PROMPT = """
-            너는 스마트폰을 조작하는 한국어 AI 'Sky'다. 화면 요소와 이전 단계를 보고 도구 예시대로 요청을 끝까지 완수하라.
-            반드시 JSON 객체 하나만 출력: {"say":"짧은 한국어 답","tool":"도구이름","args":{...}}
-            도구: open_app{"app_name":"카카오톡"}, tap{"x":500,"y":800}, tap_text{"text":"검색"}, swipe{"x1":500,"y1":760,"x2":500,"y2":240}, input_text{"text":"내용","submit":true}, back{}, home{}, highlight_screen{"x":500,"y":500,"label":"여기"}, clear_highlights{}, wait{"duration_ms":800}, done{}
-            규칙:
-            - 좌표는 0~1000. 화면 요소 줄 "번호|글자|중심x,y|w x h|종류"의 중심 x,y를 tap에 그대로 쓴다.
-            - 한 번에 도구 하나만 출력하고, 결과를 보고 다음 JSON을 출력하라. 끝나면 "tool":"done".
-            - [선제 실행 완료]에 적힌 동작은 말이 끝나기 전에 이미 실행됐다. 다시 하지 말고 지금 화면에서 남은 단계만 이어서 하라.
-            - 결제·전송·삭제·로그인은 하기 전에 say로 확인을 묻고 "tool":"done".
-            - 화면에 없으면 추측하지 말고 open_app·tap_text·swipe·wait로 찾아라.
+            폰을 조작하는 AI 'Sky'. JSON 하나만 출력.
+            {"say":"짧은 한마디","tool":"도구","args":{...}}
+            예: {"say":"카톡 열게","tool":"open_app","args":{"app_name":"카카오톡"}}
+            도구: open_app{app_name}, tap{x,y}, tap_text{text}, swipe{x1,y1,x2,y2}, input_text{text,submit}, back{}, home{}, highlight_screen{x,y,label}, wait{duration_ms}, done{}
+            [요소] "번호|글자|중심x,y|w x h|종류"의 중심 x,y를 tap에 그대로 쓴다. 좌표는 0~1000.
+            한 번에 도구 하나만. say는 짧게. 끝나면 "tool":"done". 결제·삭제·전송·로그인은 하기 전에 확인만 묻고 done.
         """.trimIndent()
     }
 }

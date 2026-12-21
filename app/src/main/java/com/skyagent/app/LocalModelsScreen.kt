@@ -18,12 +18,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -166,11 +169,16 @@ internal fun LocalModelsScreen(
     entries.forEach { entry ->
         val st = states[entry.id] ?: ModelDownloadState()
         val filePath = repo.fileFor(entry).absolutePath
+        val canDelete = when (st.status) {
+            DownloadStatus.IMPORTING -> false
+            DownloadStatus.NOT_DOWNLOADED -> !entry.builtIn && entry.url.isNotBlank()
+            else -> true
+        }
         ModelEntryCard(
             entry = entry,
             state = st,
             selected = selectedPath.isNotEmpty() && selectedPath == filePath,
-            confirmingDelete = confirmDeleteId == entry.id,
+            canDelete = canDelete,
             onDownload = {
                 repo.startDownload(entry.id)
                 message = ""
@@ -180,18 +188,56 @@ internal fun LocalModelsScreen(
                 confirmDeleteId = entry.id
                 message = ""
             },
-            onCancelDelete = { confirmDeleteId = null },
-            onDelete = {
-                repo.deleteModel(entry.id)
-                confirmDeleteId = null
-                message = "'${entry.name}' 모델 파일을 삭제했어요."
-            },
             onUse = {
                 if (repo.selectModel(entry)) {
                     message = "'${entry.name}' 모델을 사용하도록 선택했어요."
                     onUseModel()
                 } else {
                     message = "모델 파일이 아직 준비되지 않았어요."
+                }
+            }
+        )
+    }
+
+    // ---------------- v1.1.2: 삭제 확인 다이얼로그 (스크롤 안 버튼 대신 모달 다이얼로그로 확실하게 확인)
+    val deleteTarget = confirmDeleteId?.let { id -> entries.firstOrNull { it.id == id } }
+    LaunchedEffect(confirmDeleteId, deleteTarget) {
+        if (confirmDeleteId != null && deleteTarget == null) confirmDeleteId = null
+    }
+    if (deleteTarget != null) {
+        val targetState = states[deleteTarget.id]
+        val targetSize = formatModelSize(
+            if (targetState != null && targetState.downloadedBytes > 0L) targetState.downloadedBytes
+            else deleteTarget.sizeBytes
+        )
+        AlertDialog(
+            onDismissRequest = { confirmDeleteId = null },
+            containerColor = Surface1,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text("모델 삭제", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(
+                    "'${deleteTarget.name}' ($targetSize) 모델 파일을 폰에서 삭제할까요?\n" +
+                        "삭제하면 다시 쓰려면 다시 다운로드해야 해요.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val result = repo.deleteModel(deleteTarget.id)
+                    confirmDeleteId = null
+                    message = result
+                }) {
+                    Text("삭제", color = Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteId = null }) {
+                    Text("취소", color = TextSecondary)
                 }
             }
         )
@@ -330,12 +376,10 @@ private fun ModelEntryCard(
     entry: LocalModelEntry,
     state: ModelDownloadState,
     selected: Boolean,
-    confirmingDelete: Boolean,
+    canDelete: Boolean,
     onDownload: () -> Unit,
     onPause: () -> Unit,
     onAskDelete: () -> Unit,
-    onCancelDelete: () -> Unit,
-    onDelete: () -> Unit,
     onUse: () -> Unit
 ) {
     SurfaceCard {
@@ -444,7 +488,7 @@ private fun ModelEntryCard(
             when (state.status) {
                 DownloadStatus.NOT_DOWNLOADED -> {
                     ActionButton(
-                        label = if (entry.url.isBlank()) "다시 선택" else "다운로드",
+                        label = if (entry.url.isBlank()) "목록에서 제거" else "다운로드",
                         container = TextPrimary,
                         content = Background,
                         modifier = Modifier.weight(1f),
@@ -492,34 +536,14 @@ private fun ModelEntryCard(
                 }
             }
 
-            if (state.status == DownloadStatus.COMPLETED ||
-                state.status == DownloadStatus.PAUSED ||
-                state.status == DownloadStatus.ERROR
-            ) {
-                if (confirmingDelete) {
-                    ActionButton(
-                        label = "정말 삭제?",
-                        container = DangerTint,
-                        content = Danger,
-                        modifier = Modifier.weight(1f),
-                        onClick = onDelete
-                    )
-                    ActionButton(
-                        label = "취소",
-                        container = Surface3,
-                        content = TextPrimary,
-                        modifier = Modifier.weight(1f),
-                        onClick = onCancelDelete
-                    )
-                } else {
-                    ActionButton(
-                        label = "삭제",
-                        container = Surface3,
-                        content = Danger,
-                        modifier = Modifier.weight(1f),
-                        onClick = onAskDelete
-                    )
-                }
+            if (canDelete) {
+                ActionButton(
+                    label = "삭제",
+                    container = Surface3,
+                    content = Danger,
+                    modifier = Modifier.weight(1f),
+                    onClick = onAskDelete
+                )
             }
         }
     }

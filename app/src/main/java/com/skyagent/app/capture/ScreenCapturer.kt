@@ -93,8 +93,8 @@ class ScreenCapturer(
     }
 
     /**
-     * v1.0.5: 도구 실행 직후 최신 화면을 1 FPS 주기를 기다리지 않고 바로 1장 캡처해 콜백으로 넘긴다.
-     * 캡처 스레드의 큐 맨 앞에 잡아 넣고, 새 프레임이 없으면 150ms 뒤 한 번 더 시도한다(그래도 없으면 콜백 제거).
+     * v1.0.5: 도구 실행 직후 최신 화면을 캡처 주기를 기다리지 않고 바로 1장 캡처해 콜백으로 넘긴다.
+     * 캡처 스레드의 큐 맨 앞에 잡아 넣고, 새 프레임이 없으면 120ms 뒤 한 번 더 시도한다(그래도 없으면 콜백 제거).
      * 이 요청으로 캡처된 프레임은 일반 onFrame 대신 이 콜백(또는 먼저 등록된 다른 콜백)으로만 전달한다.
      */
     fun requestFreshFrame(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
@@ -117,7 +117,7 @@ class ScreenCapturer(
                         }
                         freshCallbacks.remove(onCaptured)
                     }
-                }, 150L)
+                }, 120L)
             }
         }
         return true
@@ -356,7 +356,8 @@ class ScreenCapturer(
 
     companion object {
         private const val TAG = "SkyScreenCapture"
-        const val FRAME_INTERVAL_MS = 1000L
+        /** v1.1.2: 1000ms → 700ms — 화면 변화를 더 빨리 모델에게 전달한다. */
+        const val FRAME_INTERVAL_MS = 700L
 
         /**
          * v1.0.6: 작은 버튼·검색창 좌표가 뭉개지지 않도록 캡처 선명도를 올렸다.

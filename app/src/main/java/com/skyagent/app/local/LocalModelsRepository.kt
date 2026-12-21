@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
+import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -81,6 +82,9 @@ class LocalModelsRepository private constructor(context: Context) {
 
     private val jobs = ConcurrentHashMap<String, Job>()
 
+    /** v1.1.2: 삭제 중인 모델 id — 취소된 다운로드 잡이 뒤늦게 상태를 PAUSED 로 덮어쓰지 않게 한다. */
+    private val deletedIds: MutableSet<String> = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+
     private val _entries = MutableStateFlow<List<LocalModelEntry>>(emptyList())
     val entries: StateFlow<List<LocalModelEntry>> = _entries
 
@@ -157,6 +161,7 @@ class LocalModelsRepository private constructor(context: Context) {
         val entry = _entries.value.firstOrNull { it.id == id } ?: return
         if (entry.url.isBlank()) return
         if (jobs[id]?.isActive == true) return
+        deletedIds.remove(id)
         val finalFile = File(dir, entry.fileName)
         if (finalFile.exists() && finalFile.length() > 0L) {
             val len = finalFile.length()
@@ -187,6 +192,7 @@ class LocalModelsRepository private constructor(context: Context) {
         val part = File(dir, entry.fileName + ".part")
         var existing = if (part.exists()) part.length() else 0L
         val initialTotal = maxOf(entry.sizeBytes, existing)
+        if (entry.id in deletedIds) return
         statePut(
             entry.id,
             ModelDownloadState(
@@ -281,6 +287,7 @@ class LocalModelsRepository private constructor(context: Context) {
             }
 
             coroutineContext.ensureActive()
+            if (entry.id in deletedIds) return
             if (!finalFile.exists() || finalFile.length() <= 0L) {
                 if (part.exists() && part.length() > 0L) {
                     if (finalFile.exists()) finalFile.delete()
@@ -301,16 +308,20 @@ class LocalModelsRepository private constructor(context: Context) {
                     throw IllegalStateException("다운로드된 파일이 모델 형식이 아니에요(손상되었거나 연결이 중간에 끊겼어요). 다시 다운로드해 주세요.")
                 }
                 val len = finalFile.length()
+                if (entry.id in deletedIds) return
                 statePut(entry.id, ModelDownloadState(DownloadStatus.COMPLETED, len, len, 100, "다운로드 완료"))
             } else {
                 throw IllegalStateException("다운로드된 파일이 비어 있어요")
             }
         } catch (ce: CancellationException) {
-            val done = if (part.exists()) part.length() else 0L
-            val total = maxOf(entry.sizeBytes, done)
-            statePut(entry.id, ModelDownloadState(DownloadStatus.PAUSED, done, total, percentOf(done, total), "일시정지됨"))
+            if (entry.id !in deletedIds) {
+                val done = if (part.exists()) part.length() else 0L
+                val total = maxOf(entry.sizeBytes, done)
+                statePut(entry.id, ModelDownloadState(DownloadStatus.PAUSED, done, total, percentOf(done, total), "일시정지됨"))
+            }
             throw ce
         } catch (t: Throwable) {
+            if (entry.id in deletedIds) return
             val done = if (part.exists()) part.length() else 0L
             val total = maxOf(entry.sizeBytes, done)
             if (!coroutineContext.isActive) {
@@ -331,32 +342,84 @@ class LocalModelsRepository private constructor(context: Context) {
 
     // ---------------------------------------------------------------- 삭제 · 선택
 
-    fun deleteModel(id: String) {
-        jobs[id]?.cancel()
-        jobs.remove(id)
-        val entry = _entries.value.firstOrNull { it.id == id } ?: return
+    /**
+     * v1.1.2: 모델 삭제. 진행 중 다운로드 취소 → 사용 중인 로컬 세션 중지 → 선택 해제 →
+     * 파일(최종·.part·잔여 조각) 삭제 → 메타데이터 제거 → 상태 즉시 갱신까지 한 번에 처리한다.
+     * @return 사용자에게 보여 줄 결과 문구
+     */
+    fun deleteModel(id: String): String {
+        val entry = _entries.value.firstOrNull { it.id == id } ?: return "삭제할 모델을 찾을 수 없어요."
         val finalFile = File(dir, entry.fileName)
         val partFile = File(dir, entry.fileName + ".part")
+        val wasSelected = settings.localModelPath == finalFile.absolutePath
+
+        // 1) 진행 중인 다운로드 취소 + 뒤늦은 상태 덮어쓰기 차단
+        deletedIds.add(id)
+        val job = jobs.remove(id)
         try {
-            finalFile.delete()
+            job?.cancel()
         } catch (_: Throwable) {
         }
-        try {
-            partFile.delete()
-        } catch (_: Throwable) {
+
+        // 2) 실행 중인 로컬 세션이 이 모델을 쓰고 있으면 먼저 중지해 네이티브 핸들을 놓는다.
+        if (wasSelected) {
+            try {
+                SkyForegroundService.instance?.onLocalModelDeleted(finalFile.absolutePath)
+            } catch (_: Throwable) {
+            }
         }
-        if (entry.url.isBlank()) {
-            // 직접 가져온 로컬 파일 항목은 파일이 없어졌으므로 목록에서도 뺀다.
-            val remaining = loadCustomEntries().filterNot { it.id == id }
-            saveCustomEntries(remaining)
-            _entries.value = BUILTIN_MODELS + remaining
-        }
-        if (settings.localModelPath == finalFile.absolutePath) {
+
+        // 3) 선택 해제 (UI 가 삭제된 파일을 가리키지 않게 먼저 비운다)
+        if (wasSelected) {
             settings.localModelPath = ""
             settings.localModelName = ""
             _selectedPath.value = ""
         }
         statePut(id, ModelDownloadState(DownloadStatus.NOT_DOWNLOADED))
+
+        // 4) 관련 파일 전부 삭제 (최종 파일 · .part · 같은 이름의 잔여 조각)
+        val failed = ArrayList<File>()
+        try {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && (f.name == entry.fileName || f.name == entry.fileName + ".part" ||
+                        f.name.startsWith(entry.fileName + "."))
+                ) {
+                    if (!deleteWithRetry(f)) failed.add(f)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        if (finalFile.exists() && !deleteWithRetry(finalFile)) failed.add(finalFile)
+        if (partFile.exists() && !deleteWithRetry(partFile)) failed.add(partFile)
+
+        // 5) 사용자 추가/가져오기 항목은 목록과 메타데이터에서도 제거
+        if (!entry.builtIn || entry.url.isBlank()) {
+            val remaining = loadCustomEntries().filterNot { it.id == id }
+            saveCustomEntries(remaining)
+            _entries.value = BUILTIN_MODELS + remaining
+        }
+        // 6) 상태를 다시 한번 확실히 NOT_DOWNLOADED 로 고정
+        statePut(id, ModelDownloadState(DownloadStatus.NOT_DOWNLOADED))
+        Log.i(TAG, "deleteModel $id (${entry.fileName}) selected=$wasSelected failed=${failed.size}")
+        return when {
+            failed.isNotEmpty() ->
+                "'${entry.name}' 일부 파일을 삭제하지 못했어요: ${failed.joinToString(", ") { it.name }}"
+            wasSelected -> "'${entry.name}' 모델 파일을 삭제했어요. 선택도 해제됐어요."
+            else -> "'${entry.name}' 모델 파일을 삭제했어요."
+        }
+    }
+
+    private fun deleteWithRetry(file: File): Boolean {
+        try {
+            if (file.delete()) return true
+        } catch (_: Throwable) {
+        }
+        try {
+            file.setWritable(true)
+            if (file.delete()) return true
+        } catch (_: Throwable) {
+        }
+        return !file.exists()
     }
 
     fun selectModel(entry: LocalModelEntry): Boolean {

@@ -37,7 +37,8 @@ object LiveProtocol {
         screenWidth: Int,
         screenHeight: Int,
         captureWidth: Int,
-        captureHeight: Int
+        captureHeight: Int,
+        includeThinkingConfig: Boolean = true
     ): JSONObject {
         val setup = JSONObject()
 
@@ -47,6 +48,16 @@ object LiveProtocol {
         generationConfig.put("responseModalities", JSONArray().put("AUDIO"))
         // v1.0.1(재빌드): 화면 글씨·좌표 인식 정확도를 높이기 위해 프레임당 비전 토큰을 HIGH로 할당한다.
         generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
+        // v1.1.2 속도: 모델별로 안전하게 지원하는 최소 추론 설정.
+        //  - gemini-live-1 / gemini-4-live / gemini-3.1-flash-live: thinkingLevel MINIMAL (기본 초저지연)
+        //  - extended-thinking 모델: MINIMAL 이 거부되므로 LOW
+        //  - gemini-3.8-live: thinkingLevel 자체가 미지원이라 넣지 않는다
+        //  - duplex: minimal 거부
+        //  - 2.5 flash 계열(thinkingBudget 지원): thinkingBudget 0
+        if (includeThinkingConfig) {
+            val thinking = thinkingConfigFor(modelId)
+            if (thinking != null) generationConfig.put("thinkingConfig", thinking)
+        }
         setup.put("generationConfig", generationConfig)
 
         // 음성 자막(디버그/표시용)
@@ -72,8 +83,9 @@ object LiveProtocol {
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
         vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
-        vad.put("prefixPaddingMs", 400)
-        vad.put("silenceDurationMs", 500)
+        vad.put("prefixPaddingMs", 300)
+        // v1.1.2 속도: 발화 종료 판정을 500ms → 400ms 로 줄여 명령 후 응답 시작이 빨라지게 한다.
+        vad.put("silenceDurationMs", 400)
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
@@ -86,6 +98,26 @@ object LiveProtocol {
         setup.put("tools", tools)
 
         return JSONObject().put("setup", setup)
+    }
+
+    /**
+     * v1.1.2: 모델별로 BidiGenerateContent setup 의 generationConfig.thinkingConfig 를 만든다.
+     * 지원하지 않는 모델에 잘못된 필드를 보내면 setup 이 거부되므로 보수적으로 매핑한다.
+     * (지원 여부는 ai.google.dev Live API thinking 문서 기준)
+     */
+    private fun thinkingConfigFor(modelId: String): JSONObject? {
+        val id = modelId.trim().lowercase().removePrefix("models/")
+        if (id.isBlank()) return null
+        return when {
+            id.contains("duplex") -> null
+            id.contains("extended-thinking") -> JSONObject().put("thinkingLevel", "LOW")
+            id.contains("3.8-live") -> null
+            id.startsWith("gemini-live-1") || id.startsWith("gemini-4-live") ||
+                id.contains("3.1-flash-live") -> JSONObject().put("thinkingLevel", "MINIMAL")
+            id.startsWith("gemini-2.5-flash") || id.startsWith("gemini-2.5-pro") ->
+                JSONObject().put("thinkingBudget", 0)
+            else -> null
+        }
     }
 
     private fun buildSystemPrompt(
@@ -112,6 +144,7 @@ object LiveProtocol {
         - 사용자는 폰 스피커로 네 목소리를 듣는다. 한 번에 두세 문장 이내로 짧고 분명하게 말한다.
         - 화면에서 무엇을 해야 할지 파악되면 말로만 설명하지 말고 곧바로 도구(function)를 호출해 직접 조작한다.
         - 답변은 한국어로 한다. 도구 이름·영문 용어는 필요할 때만 쓴다.
+        - [속도 — 최우선] 설명을 길게 하지 말고 짧게 한 마디만 하고 곧바로 도구를 호출하라. "열었어요", "눌렀어요" 같은 중간 보고로 멈추지 말고, 다음 도구가 필요하면 응답을 끝내지 않고 지체 없이 연달아 호출하라. 이미 ui_elements 에 보이는 대상을 누를 때는 get_screen_elements 를 다시 부르지 말고 바로 tap 하라. 도구 호출 사이에 사용자에게 묻거나 설명을 덧붙이지 마라(되돌리기 어려운 동작의 확인만 예외). 최종 완료 후에만 짧게 결과를 말하라.
 
         [대화 흐름]
         - 사용자가 말을 시작하면(끼어들기/barge-in) 하던 말을 즉시 멈추고 사용자의 새 말을 끝까지 듣는다.

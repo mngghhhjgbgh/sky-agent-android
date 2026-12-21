@@ -105,6 +105,11 @@ class SkyForegroundService : Service() {
     private var reconnectAttempts: Int = 0
     private var speakingNotified = false
 
+    /** v1.1.2: 현재 setup 이 완료됐는지 / thinkingConfig 없이 재시도했는지 */
+    @Volatile
+    private var liveSetupCompleted: Boolean = false
+    private var thinkingFallbackTried: Boolean = false
+
     @Volatile
     private var currentToolName: String? = null
 
@@ -233,6 +238,8 @@ class SkyForegroundService : Service() {
 
         running = true
         reconnectAttempts = 0
+        thinkingFallbackTried = false
+        liveSetupCompleted = false
         instance = this
         AgentState.running.value = true
         AgentState.muted.value = false
@@ -458,6 +465,7 @@ class SkyForegroundService : Service() {
         )
         localController = controller
         overlay.updateAiBadge(badgeModelName())
+        updateStatus("로컬 모델 로딩 중…", COLOR_YELLOW)
         controller.start()
     }
 
@@ -517,7 +525,10 @@ class SkyForegroundService : Service() {
         if (runMode == SecureSettings.RUN_MODE_GEMINI) {
             try {
                 val model = modelId.ifBlank { SecureSettings(this).modelId }
-                setupMessage = LiveProtocol.buildSetupMessage(model, newScreenW, newScreenH, newCapW, newCapH)
+                setupMessage = LiveProtocol.buildSetupMessage(
+                    model, newScreenW, newScreenH, newCapW, newCapH,
+                    includeThinkingConfig = !thinkingFallbackTried
+                )
             } catch (t: Throwable) {
                 Log.w(TAG, "rebuild setupMessage failed", t)
             }
@@ -558,6 +569,7 @@ class SkyForegroundService : Service() {
         speculativeRunner?.resetAll()
 
         val setup = setupMessage ?: return
+        liveSetupCompleted = false
 
         val holder = arrayOfNulls<GeminiLiveClient>(1)
         val listener = object : GeminiLiveClient.Listener {
@@ -570,6 +582,7 @@ class SkyForegroundService : Service() {
 
             override fun onSetupComplete() {
                 if (!isCurrent()) return
+                liveSetupCompleted = true
                 reconnectAttempts = 0
                 updateStatus("듣는 중", COLOR_GREEN)
                 AgentState.addToolLog("세션 연결됨")
@@ -648,12 +661,20 @@ class SkyForegroundService : Service() {
 
             override fun onClosed(code: Int, reason: String) {
                 if (!isCurrent() || !running) return
+                if (retryWithoutThinkingIfNeeded()) {
+                    scheduleReconnect(250L)
+                    return
+                }
                 updateStatus("연결 끊김 ($code) · 재연결 중…", COLOR_ORANGE)
                 scheduleReconnect(1200L)
             }
 
             override fun onFailure(t: Throwable) {
                 if (!isCurrent() || !running) return
+                if (retryWithoutThinkingIfNeeded()) {
+                    scheduleReconnect(250L)
+                    return
+                }
                 updateStatus("연결 오류 · 재연결 중…", COLOR_ORANGE)
                 scheduleReconnect(2000L)
             }
@@ -674,6 +695,48 @@ class SkyForegroundService : Service() {
         reconnectAttempts++
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    /**
+     * v1.1.2: setup 이 thinkingConfig 때문에 거부된 경우(일부 모델/프리뷰) thinkingConfig 없이 한 번 더 시도한다.
+     */
+    private fun retryWithoutThinkingIfNeeded(): Boolean {
+        if (liveSetupCompleted || thinkingFallbackTried) return false
+        val current = setupMessage ?: return false
+        val gc = current.optJSONObject("setup")?.optJSONObject("generationConfig") ?: return false
+        if (!gc.has("thinkingConfig")) return false
+        thinkingFallbackTried = true
+        return try {
+            setupMessage = LiveProtocol.buildSetupMessage(
+                modelId, screenWidth, screenHeight, captureWidth, captureHeight,
+                includeThinkingConfig = false
+            )
+            Log.i(TAG, "setup rejected — retrying without thinkingConfig")
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "rebuild setup without thinkingConfig failed", t)
+            false
+        }
+    }
+
+    /**
+     * v1.1.2: 사용자가 로컬 모델을 삭제할 때, 그 모델로 실행 중인 세션이 있으면 먼저 중지해
+     * 네이티브 엔진이 파일 핸들을 놓게 한다. (삭제 후에는 용량도 즉시 반환된다)
+     */
+    fun onLocalModelDeleted(path: String) {
+        val action = Runnable {
+            if (!running) return@Runnable
+            val selected = try {
+                SecureSettings(this).localModelPath
+            } catch (_: Throwable) {
+                ""
+            }
+            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM && selected == path) {
+                Log.i(TAG, "local model deleted while in use — stopping local session")
+                stopAgent()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
     }
 
     // ---------------------------------------------------------------- v1.1.1 선제 실행

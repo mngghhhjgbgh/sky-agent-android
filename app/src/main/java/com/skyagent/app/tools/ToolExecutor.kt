@@ -21,9 +21,11 @@ import java.util.concurrent.ConcurrentHashMap
  * toolCallCancellation이 오면 대기/실행 중인 작업을 취소한다.
  *
  * v1.0.5 다단계 작업 완수 개선:
- *  - 도구 실행 후 화면 전환이 반영될 만큼 잠깐 기다린다(open_app ~1200ms, tap·tap_text·swipe·input_text·back·home ~550ms,
- *    wait 는 지정 시간). 그다음 최신 화면 캡처 1장을 즉시 Live API로 먼저 보내고(onFreshFrame),
+ *  - 도구 실행 후 화면 전환이 반영될 만큼 잠깐 기다린다. 그다음 최신 화면 캡처 1장을 즉시 Live API로 먼저 보내고(onFreshFrame),
  *    그 직후에 toolResponse를 보낸다. → 모델이 방금 바뀐 화면(예: 네이버지도)을 바로 보고 다음 도구를 연달아 호출한다.
+ * v1.1.2 속도 개선:
+ *  - 고정 대기 시간을 대폭 줄였다(tap·tap_text·back·home 200ms, swipe·input_text 280ms, open_app 550ms).
+ *  - 화면 캡처 주기도 700ms 로 줄이고, 도구 실행 직후 requestFreshFrame 으로 최신 프레임을 곧바로 보낸다.
  *  - toolResponse에 next_step_hint 와 foreground_app/foreground_package 를 담아 목표가 실제로 완료될 때까지
  *    멈추지 않고 도구를 계속 호출하도록 안내한다.
  */
@@ -274,11 +276,12 @@ class ToolExecutor(
         else -> "circle"
     }
 
-    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). */
+    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). v1.1.2: 빠른 연속 처리 위해 대폭 축소. */
     private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
-        "open_app" -> 1200L
-        "tap", "tap_text", "swipe", "press_back", "back", "press_home", "home" -> 550L
-        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 800L else 550L
+        "open_app" -> 550L
+        "tap", "tap_text", "press_back", "back", "press_home", "home" -> 200L
+        "swipe" -> 280L
+        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 380L else 260L
         "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
         else -> 0L
     }
