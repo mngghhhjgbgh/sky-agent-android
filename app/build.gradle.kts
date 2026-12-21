@@ -12,7 +12,7 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
+        versionCode = 22
         versionName = "1.1.4"
 
         // v1.1.0: 온디바이스 LLM(MediaPipe tasks-genai) 네이티브 라이브러리는 64비트 ARM(arm64-v8a)만 포함한다.

@@ -101,6 +101,15 @@ internal fun LocalModelsScreen(
         if (st?.status == DownloadStatus.COMPLETED) (st?.downloadedBytes ?: 0L) else 0L
     }
 
+    // ---------------- v1.1.5: 레이아웃 겹침 수정
+    // MainActivity의 AnimatedContent 콘텐츠 슬롯은 Box(자식들이 모두 같은 자리에서 시작)다.
+    // 이 컴포저블이 SurfaceCard들을 최상위로 여러 개 방출하면 전부 한 위치에 겹쳐 그려지므로
+    // (저장 용량 카드·모델 카드 4종·'파일에서 추가' 카드가 한 자리에 쌓여 마지막 카드만 덮여 보임),
+    // 반드시 Column 하나로 감싸 위에서 아래로 순서대로 배치한다.
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
     // ---------------- 저장 공간 안내
     SurfaceCard {
         Text(
@@ -196,50 +205,6 @@ internal fun LocalModelsScreen(
         )
     }
 
-    // ---------------- v1.1.2: 삭제 확인 다이얼로그 (스크롤 안 버튼 대신 모달 다이얼로그로 확실하게 확인)
-    val deleteTarget = confirmDeleteId?.let { id -> entries.firstOrNull { it.id == id } }
-    LaunchedEffect(confirmDeleteId, deleteTarget) {
-        if (confirmDeleteId != null && deleteTarget == null) confirmDeleteId = null
-    }
-    if (deleteTarget != null) {
-        val targetState = states[deleteTarget.id]
-        val targetSize = formatModelSize(
-            if (targetState != null && targetState.downloadedBytes > 0L) targetState.downloadedBytes
-            else deleteTarget.sizeBytes
-        )
-        AlertDialog(
-            onDismissRequest = { confirmDeleteId = null },
-            containerColor = Surface1,
-            titleContentColor = TextPrimary,
-            textContentColor = TextSecondary,
-            title = {
-                Text("모델 삭제", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            },
-            text = {
-                Text(
-                    "'${deleteTarget.name}' ($targetSize) 모델 파일을 폰에서 삭제할까요?\n" +
-                        "삭제하면 다시 쓰려면 다시 다운로드해야 해요.",
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val result = repo.deleteModel(deleteTarget.id)
-                    confirmDeleteId = null
-                    message = result
-                }) {
-                    Text("삭제", color = Danger, fontWeight = FontWeight.SemiBold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDeleteId = null }) {
-                    Text("취소", color = TextSecondary)
-                }
-            }
-        )
-    }
-
     // ---------------- 로컬 파일 선택 (SAF OpenDocument)
     SurfaceCard {
         Text(
@@ -306,6 +271,51 @@ internal fun LocalModelsScreen(
                 fontWeight = FontWeight.Medium
             )
         }
+    }
+    } // end of Column (v1.1.5: 카드 세로 나열)
+
+    // ---------------- v1.1.2: 삭제 확인 다이얼로그 (스크롤 안 버튼 대신 모달 다이얼로그로 확실하게 확인)
+    val deleteTarget = confirmDeleteId?.let { id -> entries.firstOrNull { it.id == id } }
+    LaunchedEffect(confirmDeleteId, deleteTarget) {
+        if (confirmDeleteId != null && deleteTarget == null) confirmDeleteId = null
+    }
+    if (deleteTarget != null) {
+        val targetState = states[deleteTarget.id]
+        val targetSize = formatModelSize(
+            if (targetState != null && targetState.downloadedBytes > 0L) targetState.downloadedBytes
+            else deleteTarget.sizeBytes
+        )
+        AlertDialog(
+            onDismissRequest = { confirmDeleteId = null },
+            containerColor = Surface1,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            title = {
+                Text("모델 삭제", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+            },
+            text = {
+                Text(
+                    "'${deleteTarget.name}' ($targetSize) 모델 파일을 폰에서 삭제할까요?\n" +
+                        "삭제하면 다시 쓰려면 다시 다운로드해야 해요.",
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val result = repo.deleteModel(deleteTarget.id)
+                    confirmDeleteId = null
+                    message = result
+                }) {
+                    Text("삭제", color = Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteId = null }) {
+                    Text("취소", color = TextSecondary)
+                }
+            }
+        )
     }
 }
 
