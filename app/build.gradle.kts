@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.0.12"
+        versionCode = 16
+        versionName = "1.0.13"
     }
 
     // v1.0.1(재빌드): 고정 서명 키스토어.

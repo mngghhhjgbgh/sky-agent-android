@@ -75,15 +75,19 @@ internal object GlowPalette {
 }
 
 /**
- * 화면 한 변의 직선 스트립(두께 16dp)을 담당하는 유체 엣지 글로우 뷰 (v1.0.8).
+ * 화면 한 변의 직선 스트립(두께 16dp)을 담당하는 유체 엣지 글로우 뷰 (v1.0.13).
  *
  * v1.0.7의 "상·하·좌·우 4개 얇은 스트립 창 + 모서리 4개 창" 구조를 유지하되,
  *  - 색은 화면 전체 둘레를 기준으로 한 주기 팔레트(#3B82F6 → #38BDF8 → #60A5FA)를
  *    [LinearGradient] + [Shader.TileMode.REPEAT] 로 타일링하고, 로컬 행렬 이동만으로
  *    시간 위상(phase)에 따라 물결처럼 천천히 흐르게 한다. (셰이더 재생성 없음)
  *  - 화면 외곽에서 안쪽으로 7겹 알파 감쇠 레이어를 그려 부드럽게 번지는 글로우를 만든다.
- *  - [setFlowGeometry] 로 이 스트립의 로컬 0 이 놓인 둘레 좌표(pBasePx)·주기 길이·방향을 받는다.
- *    → 모서리 창([CornerGlowView])과 색·위상이 정확히 이어져 이음매가 보이지 않는다.
+ *  - [setFlowGeometry] 로 이 스트립의 로컬 0 이 놓인 둘레 좌표(pBasePx)·주기 길이·방향과
+ *    글로우 두께·안쪽 여유(insetPx)를 받는다.
+ *    → 모서리 창([CornerGlowView])과 색·위상·두께·깊이가 정확히 이어져 이음매가 보이지 않는다.
+ *  - v1.0.13: 글로우 바깥 경계를 화면 물리 경계에서 [insetPx] 만큼 안쪽으로 띄운다(코너와 동일).
+ *    또 둘레 좌표가 감소하는 변(아래·왼쪽)의 그라디언트 방향·위상을 뒤집어, 아래·왼쪽 스트립의 색이
+ *    코너 호의 둘레 색과 같은 함수(`colorAt(pBase ± local)`)를 따르도록 바로잡았다.
  *  - 터치 불가 오버레이 내부 뷰. 모든 창 alpha 는 [OverlayController] 가 0.75 로 유지한다.
  */
 class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
@@ -110,6 +114,10 @@ class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
     private var cycleLenPx = 0f
     /** 둘레 좌표가 로컬 좌표와 같은 방향(+1)인지 반대 방향(-1)인지. */
     private var flowDir = 1
+    /** 글로우 띠 두께(px). 0 이면 뷰 두께로 폴백. */
+    private var thicknessPx = 0f
+    /** 화면 물리 경계에서 글로우 바깥 경계까지의 안쪽 여유(px). */
+    private var insetPx = 0f
     /** 유체 흐름 위상(0..1). */
     private var phase = 0f
 
@@ -121,18 +129,32 @@ class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
     }
 
     /**
-     * 이 스트립의 유체 흐름 좌표를 지정한다.
+     * 이 스트립의 유체 흐름 좌표와 두께·여유를 지정한다.
      *  - pBasePx: 둘레 좌표(왼쪽 위=0, 시계 방향). 로컬 좌표가 +1 방향일 때 로컬 0 의 둘레 값.
      *  - cycleLenPx: 색 한 주기의 길이(px).
      *  - flowDir: +1 이면 로컬 좌표 증가 방향으로 둘레 좌표가 증가, -1 이면 감소.
+     *  - thicknessPx: 글로우 띠 두께(px) — 코너 창과 같은 값.
+     *  - insetPx: 화면 경계에서 글로우 바깥 경계까지의 안쪽 여유(px) — 코너 창과 같은 값.
      */
-    fun setFlowGeometry(pBasePx: Float, cycleLenPx: Float, flowDir: Int) {
+    fun setFlowGeometry(
+        pBasePx: Float,
+        cycleLenPx: Float,
+        flowDir: Int,
+        thicknessPx: Float,
+        insetPx: Float
+    ) {
         val dir = if (flowDir < 0) -1 else 1
         val cycle = cycleLenPx.coerceAtLeast(1f)
-        if (this.pBasePx == pBasePx && this.cycleLenPx == cycle && this.flowDir == dir && shader != null) return
+        val th = thicknessPx.coerceAtLeast(1f)
+        val inset = insetPx.coerceAtLeast(0f)
+        if (this.pBasePx == pBasePx && this.cycleLenPx == cycle && this.flowDir == dir &&
+            this.thicknessPx == th && this.insetPx == inset && shader != null
+        ) return
         this.pBasePx = pBasePx
         this.cycleLenPx = cycle
         this.flowDir = dir
+        this.thicknessPx = th
+        this.insetPx = inset
         rebuildShader()
         invalidate()
     }
@@ -178,15 +200,20 @@ class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
             val cycle = cycleLenPx.coerceAtLeast(1f)
             val colors = GlowPalette.PERIOD_COLORS
             val positions = GlowPalette.PERIOD_POSITIONS
+            // 그라디언트 진행 방향: flowDir >= 0 이면 로컬 0→+cycle, flowDir < 0 이면 로컬 0→-cycle.
+            // 로컬 행렬 이동(shift)과 합쳐지면 로컬 좌표 q 의 색이
+            //   flowDir >= 0: colorAt(pBase + q)
+            //   flowDir <  0: colorAt(pBase - q)
+            // 가 되어 모서리 호(둘레 좌표 기반 colorAt)와 이음매 없이 이어진다.
             shader = when {
                 horizontal && flowDir >= 0 ->
                     LinearGradient(0f, 0f, cycle, 0f, colors, positions, Shader.TileMode.REPEAT)
                 horizontal ->
-                    LinearGradient(w.toFloat(), 0f, w.toFloat() - cycle, 0f, colors, positions, Shader.TileMode.REPEAT)
+                    LinearGradient(0f, 0f, -cycle, 0f, colors, positions, Shader.TileMode.REPEAT)
                 flowDir >= 0 ->
                     LinearGradient(0f, 0f, 0f, cycle, colors, positions, Shader.TileMode.REPEAT)
                 else ->
-                    LinearGradient(0f, h.toFloat(), 0f, h.toFloat() - cycle, colors, positions, Shader.TileMode.REPEAT)
+                    LinearGradient(0f, 0f, 0f, -cycle, colors, positions, Shader.TileMode.REPEAT)
             }
             cachedW = w
             cachedH = h
@@ -225,21 +252,38 @@ class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
         val horizontal = edge == Edge.TOP || edge == Edge.BOTTOM
         // 유체 흐름: 색 주기 패턴을 둘레 좌표 증가 방향으로 phase * cycleLen 만큼 흘린다.
         // (로컬 행렬 이동 — 셰이더는 한 번 만들고 재사용)
-        val shift = phase * cycleLenPx - pBasePx
+        val shift = if (flowDir >= 0) {
+            phase * cycleLenPx - pBasePx
+        } else {
+            pBasePx - phase * cycleLenPx
+        }
         if (horizontal) matrix.setTranslate(shift, 0f) else matrix.setTranslate(0f, shift)
         sh.setLocalMatrix(matrix)
         paint.shader = sh
 
-        val thickness = if (horizontal) h.toFloat() else w.toFloat()
+        val thickness = if (thicknessPx > 0f) thicknessPx else if (horizontal) h.toFloat() else w.toFloat()
+        val inset = insetPx
         for (i in GlowPalette.LAYER_FRACS.indices) {
             val stroke = (thickness * GlowPalette.LAYER_FRACS[i]).coerceAtLeast(1f)
             paint.strokeWidth = stroke
             paint.alpha = (255f * GlowPalette.LAYER_ALPHAS[i]).toInt().coerceIn(0, 255)
             when (edge) {
-                Edge.TOP -> canvas.drawLine(0f, stroke / 2f, w.toFloat(), stroke / 2f, paint)
-                Edge.BOTTOM -> canvas.drawLine(0f, h - stroke / 2f, w.toFloat(), h - stroke / 2f, paint)
-                Edge.LEFT -> canvas.drawLine(stroke / 2f, 0f, stroke / 2f, h.toFloat(), paint)
-                Edge.RIGHT -> canvas.drawLine(w - stroke / 2f, 0f, w - stroke / 2f, h.toFloat(), paint)
+                Edge.TOP -> {
+                    val y = inset + stroke / 2f
+                    canvas.drawLine(0f, y, w.toFloat(), y, paint)
+                }
+                Edge.BOTTOM -> {
+                    val y = h - inset - stroke / 2f
+                    canvas.drawLine(0f, y, w.toFloat(), y, paint)
+                }
+                Edge.LEFT -> {
+                    val x = inset + stroke / 2f
+                    canvas.drawLine(x, 0f, x, h.toFloat(), paint)
+                }
+                Edge.RIGHT -> {
+                    val x = w - inset - stroke / 2f
+                    canvas.drawLine(x, 0f, x, h.toFloat(), paint)
+                }
             }
         }
     }

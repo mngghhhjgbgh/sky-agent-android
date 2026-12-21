@@ -5,7 +5,10 @@ import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RectF
+import android.graphics.Region
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -19,6 +22,7 @@ import android.view.Display
 import android.view.Gravity
 import android.view.RoundedCorner
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
@@ -30,12 +34,33 @@ import com.skyagent.app.DialogTurn
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.8).
+ * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.13).
+ *
+ * v1.0.13 모서리 글로우 기기별 보정:
+ *  - CornerGlowView 가 레이어 스트로크 두께(paint.strokeWidth)를 실제로 지정하게 했다.
+ *    v1.0.8~v1.0.12 는 기본값 0(1px 헤어라인)으로 그려져 모서리만 가느다란 선으로 보였고,
+ *    스트립의 16dp 글로우 띠와 이어지지 않았다.
+ *  - 창 LayoutParams 의 파일 인셋(fit insets)을 끈다(API 30+: setFitInsetsTypes(0), setFitInsetsSides(0),
+ *    setFitInsetsIgnoringVisibility(true)). 기본값(fitInsetsTypes = systemBars()) 때문에 오버레이의 부모
+ *    프레임이 상태바·내비게이션 바만큼 줄어 하단 모서리·스트립 창이 화면 밖으로 밀리거나 잘리던 문제를 막는다.
+ *    하단에 붙는 자막 버블·AI 배지는 시스템 바 하단 인셋을 직접 더해 종전과 같은 위치에 띄운다.
+ *  - 모서리 반지름·중심을 Display.getRoundedCorner(API 31+)에서 받고(중심 좌표도 사용), 못 얻으면
+ *    부착된 코너 창의 WindowInsets.getRoundedCorner 로 보완한다. 그래도 없으면 기본 18dp 로 폴백한다.
+ *  - 글로우 바깥 경계를 화면 물리 경계에서 1.5dp 안쪽으로 인셋한다(호의 바깥 반지름 = max(0, radius - inset)).
+ *    직선 스트립도 같은 인셋에서 시작해 코너·스트립이 1px 도 어긋나지 않고, 베젤·라운드 마스크에
+ *    글로우 모서리가 먹히지 않는다. 반지름이 아주 작거나 0 이면 인셋 위치의 깔끔한 직각(L자)으로 잇는다.
+ *  - API 34+ 에서 시스템이 실제 디스플레이 모양(WindowInsets.getDisplayShape)을 주면, 검증 후 그 곡선을
+ *    따라 모양 안쪽으로만 그린다.
+ *  - 둘레 좌표가 감소하는 변(아래·왼쪽)의 그라디언트 방향·위상과 좌하단 코너의 끝 둘레 좌표를 바로잡아
+ *    네 변·네 모서리의 색이 같은 둘레 함수로 이어진다.
+ *  - 배치 후 getLocationOnScreen 으로 8개 창의 실제 화면 좌표를 확인해, 시스템이 창을 밀었다면 그 차이만큼
+ *    lp.x/lp.y 를 보정한다. (최대 2회)
  *
  * v1.0.8 유체 엣지·세밀 하이라이트:
  *  - 모서리 반지름을 모서리별 API 31+ `Display.getRoundedCorner` 실제 값 그대로 사용(각진 폰은 0~6dp 그대로,
@@ -110,6 +135,25 @@ class OverlayController(
     private val edgeGlowParams = ArrayList<WindowManager.LayoutParams>(4)
     private val cornerGlowViews = ArrayList<CornerGlowView>(4)
     private val cornerGlowParams = ArrayList<WindowManager.LayoutParams>(4)
+
+    // ---- v1.0.13: 글로우 창 배치 자기검증용 목표 좌표(화면 px)와 시도 횟수
+    private val edgeTargetX = IntArray(4)
+    private val edgeTargetY = IntArray(4)
+    private val cornerTargetX = IntArray(4)
+    private val cornerTargetY = IntArray(4)
+    private var glowVerifyAttempts = 0
+    private var glowVerifyScheduled = false
+    // v1.0.13: 모서리별 실제 기하 캐시 (회전 등으로 화면 크기가 바뀌면 다시 구한다)
+    private var cornerShapeCache: Array<CornerShape>? = null
+    private var cornerShapeCacheW = 0
+    private var cornerShapeCacheH = 0
+    private val glowVerifyRunnable = Runnable {
+        try {
+            verifyGlowPlacementLocked()
+        } catch (t: Throwable) {
+            Log.w(TAG, "glow placement verify failed", t)
+        }
+    }
 
     // ---- 엣지 글로우 알파 애니메이션: 8개 뷰가 함께 숨쉬도록 컨트롤러의 단일 ValueAnimator 가 구동 (v1.0.7)
     private var glowBreath: Float = 0.5f
@@ -288,6 +332,12 @@ class OverlayController(
 
     private fun removeAllOverlaysLocked() {
         mainHandler.removeCallbacks(hideCheckRunnable)
+        mainHandler.removeCallbacks(glowVerifyRunnable)
+        glowVerifyScheduled = false
+        glowVerifyAttempts = 0
+        cornerShapeCache = null
+        cornerShapeCacheW = 0
+        cornerShapeCacheH = 0
         subtitleVisible = false
         glowBreathAnimator?.cancel()
         glowBreathAnimator = null
@@ -378,6 +428,12 @@ class OverlayController(
             alpha = OVERLAY_WINDOW_ALPHA
             title = winTitle
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // v1.0.13: 오버레이 창은 시스템 바 fit 인셋을 받지 않고 디스플레이 전체 (0,0)-(w,h) 를
+                // 좌표 기준으로 쓴다. (기본값 fitInsetsTypes = systemBars() 때문에 부모 프레임이
+                // 내비게이션 바·상태바만큼 줄어 하단 모서리·스트립 창이 화면 밖으로 밀리거나 잘렸다)
+                setFitInsetsTypes(0)
+                setFitInsetsSides(0)
+                setFitInsetsIgnoringVisibility(true)
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -385,6 +441,26 @@ class OverlayController(
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
         }
+
+    /**
+     * v1.0.13: baseLp 에서 fitInsetsTypes 를 0 으로 했으므로, 하단(BOTTOM) 기준으로 띄우는 오버레이
+     * (자막 버블·하단 AI 배지)는 시스템 바(내비게이션 바·제스처 바) 하단 인셋을 직접 더해 종전과 같은
+     * 위치(시스템 바 바로 위)에 띄운다. API 30 미만은 시스템이 알아서 fit 하므로 0 을 돌려준다.
+     */
+    private fun systemBarBottomInsetPx(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0
+        return try {
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null) {
+                wm.maximumWindowMetrics.windowInsets
+                    .getInsets(WindowInsets.Type.systemBars()).bottom.coerceAtLeast(0)
+            } else {
+                0
+            }
+        } catch (_: Throwable) {
+            0
+        }
+    }
 
     // ---------------------------------------------------------------- 자막 전용 버블
 
@@ -428,7 +504,7 @@ class OverlayController(
                 // 화면 하단(내비게이션 바 위) 안전 구역. 하단 AI 배지(bottomMargin 28dp)와 겹치지 않게 80dp 위.
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = dp(SUBTITLE_BOTTOM_MARGIN_DP)
+                y = dp(SUBTITLE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
             }
 
             hostWm.addView(container, lp)
@@ -646,7 +722,7 @@ class OverlayController(
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
-                y = dp(BADGE_BOTTOM_MARGIN_DP)
+                y = dp(BADGE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
             }
             hostWm.addView(pill, lp)
             badgeRoot = pill
@@ -719,22 +795,40 @@ class OverlayController(
     }
 
     /**
-     * 모서리별 실제 화면 둥근 반지름(px)을 구한다. (API 31+ Display.getRoundedCorner — 모서리마다 따로)
-     *  - 반환 배열 순서: [TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT]
-     *  - API 31+ 에서는 각 모서리의 실제 radius 를 그대로 쓴다. 값이 0 이거나 RoundedCorner 가 없으면
-     *    "각진 모서리"(0)로 보고 그대로 0 을 돌려준다. (더 이상 최소 28dp 로 강제로 키우지 않는다)
-     *  - API 30 이하(또는 디스플레이를 못 구한 경우)만 폴백 18dp 를 쓴다.
-     *  - 안전 상한은 화면 짧은 변의 1/4.
+     * v1.0.13: 모서리 하나의 실제 기하(디스플레이 좌표계 px).
+     *  - radiusPx == 0 이면 각진 모서리.
+     *  - centerXPx / centerYPx 는 모서리 원 중심의 디스플레이 좌표.
+     *  - certain=false 는 시스템에서 모서리 정보를 못 얻어 기본값(18dp)으로 폴백한 상태.
      */
-    private fun resolveCornerRadiiPx(screenW: Int, screenH: Int): IntArray {
+    private data class CornerShape(
+        val radiusPx: Float,
+        val centerXPx: Float,
+        val centerYPx: Float,
+        val certain: Boolean
+    )
+
+    /**
+     * 모서리별 실제 화면 곡률(반지름 + 중심)을 구한다. (API 31+ Display.getRoundedCorner — 모서리마다 따로)
+     *  - 반환 배열 순서: [TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT]
+     *  - 반지름(radius)뿐 아니라 `RoundedCorner.getCenter()` 의 중심 좌표도 함께 쓴다. 시스템이 준 중심이
+     *    비정상(대칭 위치에서 크게 벗어남)이면 대칭 중심으로 보정한다.
+     *  - 시스템이 RoundedCorner 객체를 하나라도 돌려주면(radius 0 = 라운드 없음 포함) 그 정보를 신뢰하고,
+     *    돌려주지 않은(null) 모서리는 "라운드 없음(0)"으로 본다.
+     *  - API 30 이하이거나 시스템이 라운드 코너 정보를 전혀 주지 않은 경우만 기본 18dp 로 폴백한다.
+     *    (폴백 상태는 certain=false 로 표시해 두었다가, 창이 붙은 뒤 WindowInsets.getRoundedCorner 로
+     *     한 번 더 조회해 실제 값이 나오면 그 값으로 바꾼다)
+     */
+    private fun resolveCornerShapes(screenW: Int, screenH: Int): Array<CornerShape> {
         val minSide = min(screenW, screenH).coerceAtLeast(1)
-        val maxPx = (minSide / 4f).coerceAtLeast(1f)
-        val out = IntArray(4)
+        val maxRadius = (minSide / 2.2f).coerceAtLeast(1f)
+        val out = Array(4) { CornerShape(0f, 0f, 0f, false) }
+        var apiAnswered = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
                 val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
                 if (display != null) {
+                    // 0=TOP_LEFT, 1=TOP_RIGHT, 2=BOTTOM_LEFT, 3=BOTTOM_RIGHT
                     val positions = intArrayOf(
                         RoundedCorner.POSITION_TOP_LEFT,
                         RoundedCorner.POSITION_TOP_RIGHT,
@@ -747,28 +841,51 @@ class OverlayController(
                         } catch (_: Throwable) {
                             null
                         }
-                        val rad = rc?.radius?.toFloat() ?: 0f
-                        out[i] = rad.coerceIn(0f, maxPx).roundToInt().coerceAtLeast(0)
+                        if (rc == null) continue
+                        apiAnswered = true
+                        val rad = rc.radius.toFloat()
+                        if (rad <= 0f) {
+                            // 시스템이 "라운드 없음"을 알려준 모서리 → 각진 모서리(0)
+                            continue
+                        }
+                        val r = rad.coerceIn(0.5f, maxRadius)
+                        val symX = if (i == 0 || i == 2) r else screenW.toFloat() - r
+                        val symY = if (i <= 1) r else screenH.toFloat() - r
+                        val center = rc.center
+                        var cx = center?.x?.toFloat() ?: symX
+                        var cy = center?.y?.toFloat() ?: symY
+                        val tol = max(2f, r * 0.05f)
+                        if (abs(cx - symX) > tol) cx = symX
+                        if (abs(cy - symY) > tol) cy = symY
+                        out[i] = CornerShape(r, cx, cy, true)
                     }
-                    return out
                 }
             } catch (_: Throwable) {
             }
         }
-        val fallback = dpf(DEFAULT_CORNER_RADIUS_DP).coerceIn(0f, maxPx).roundToInt().coerceAtLeast(0)
-        java.util.Arrays.fill(out, fallback)
+        if (apiAnswered) return out
+        val fb = dpf(DEFAULT_CORNER_RADIUS_DP).coerceIn(0.5f, maxRadius)
+        for (i in out.indices) {
+            val symX = if (i == 0 || i == 2) fb else screenW.toFloat() - fb
+            val symY = if (i <= 1) fb else screenH.toFloat() - fb
+            out[i] = CornerShape(fb, symX, symY, false)
+        }
         return out
     }
 
     /**
-     * 8개 글로우 창(직선 스트립 4 + 코너 호 4)을 현재 화면 크기(회전 반영)에 맞춰 배치한다. (v1.0.8 유체 엣지)
+     * 8개 글로우 창(직선 스트립 4 + 코너 호 4)을 현재 화면 크기(회전 반영)에 맞춰 배치한다. (v1.0.13)
      *
-     *  - 모서리마다 실제 반지름 r_i(px)를 따로 쓴다. 코너 창 크기 c_i = max(r_i, 글로우 두께 t).
-     *    → 각진 폰(r≈0~6dp)은 작은 곡률 그대로, 큰 곡률의 폰은 그 곡률을 그대로 따라가고
-     *      창 최소 크기만 글로우 두께(16dp) 이상으로 유지한다.
-     *  - 상·하 스트립: 좌우로 cTL·cTR 만큼 줄인 폭. 좌·우 스트립: 위아래로 cTL·cBL 만큼 줄인 높이.
-     *    → 코너 창 사각형과 스트립 창 사각형은 경계만 맞닿고 1px도 겹치지 않는다.
-     *  - 색은 화면 전체 둘레(시계 방향, 왼쪽 위=0)를 CYCLES 개 주기로 나눠 각 스트립의 로컬 0 에
+     *  - 모서리마다 실제 반지름 r_i(px)와 중심 (cx_i, cy_i)를 따로 쓴다.
+     *  - 글로우 바깥 경계를 화면 물리 경계에서 inset(1.5dp) 만큼 안쪽으로 띄운다.
+     *      · 코너 호: 중심은 그대로 두고 호의 반지름을 `r - inset - 스트로크/2` 로 줄인다
+     *        → 가장 바깥 레이어의 바깥 경계 반지름 = r - inset (물리 라운드 경계 안쪽에 딱 붙는다).
+     *      · 직선 스트립: 창 두께를 `t + inset` 로 하고 레이어를 `inset` 안쪽에서 시작한다.
+     *      · 반지름이 아주 작거나 0 이면(호가 성립하지 않음) 인셋 위치의 직각(L자)으로 잇는다.
+     *  - 코너 창 크기 c_i = max(ceil(r_i), inset + t) — 정수 px 로 맞춰 스트립 끝점과 1px 도 어긋나지 않는다.
+     *      · 상·하 스트립: 좌우로 cTL·cTR 만큼 줄인 폭. 좌·우 스트립: 위아래로 cTL·cBL 만큼 줄인 높이.
+     *      · 코너 창 사각형과 스트립 창 사각형은 경계만 맞닿고 1px도 겹치지 않는다.
+     *  - 색은 화면 전체 둘레(시계 방향, 왼쪽 위=0)를 FLOW_CYCLES 개 주기로 나눠 각 스트립의 로컬 0 에
      *    해당하는 둘레 좌표(pBase)를 넘겨준다. 코너는 경로 시작·모서리 중앙·끝 접점의 둘레 좌표를 받아
      *    같은 팔레트·같은 위상으로 이어지므로 이음매 없이 물결처럼 흐른다.
      */
@@ -776,43 +893,57 @@ class OverlayController(
         if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
         val (w, h) = ScreenMetrics.displaySize(appContext)
         if (w <= 0 || h <= 0) return
-        val t = dp(GLOW_THICKNESS_DP).coerceAtLeast(1)
-        val radii = resolveCornerRadiiPx(w, h)
-        val cTL = max(radii[0], t)
-        val cTR = max(radii[1], t)
-        val cBL = max(radii[2], t)
-        val cBR = max(radii[3], t)
+        val t = dp(GLOW_THICKNESS_DP).coerceAtLeast(1)                     // 글로우 띠 두께(시각적 두께)
+        val inset = dpf(GLOW_EDGE_INSET_DP).roundToInt().coerceAtLeast(1) // 화면 물리 경계 안쪽 여유
+        val stripThick = t + inset                                         // 직선 스트립 창 두께(여유 포함)
+        val cachedShapes = cornerShapeCache
+        val shapes = if (cachedShapes != null && cornerShapeCacheW == w && cornerShapeCacheH == h) {
+            cachedShapes
+        } else {
+            resolveCornerShapes(w, h).also {
+                cornerShapeCache = it
+                cornerShapeCacheW = w
+                cornerShapeCacheH = h
+            }
+        }
+        val cTL = max(ceil(shapes[0].radiusPx).toInt(), inset + t)
+        val cTR = max(ceil(shapes[1].radiusPx).toInt(), inset + t)
+        val cBL = max(ceil(shapes[2].radiusPx).toInt(), inset + t)
+        val cBR = max(ceil(shapes[3].radiusPx).toInt(), inset + t)
         val perimeter = 2f * (w + h).toFloat()
         val cycleLen = (perimeter / FLOW_CYCLES).coerceAtLeast(1f)
 
         for (i in edgeGlowViews.indices) {
-            val v = edgeGlowViews[i]
+            val v = edgeGlowViews.getOrNull(i) ?: continue
             val lp = edgeGlowParams.getOrNull(i) ?: continue
             try {
                 when (v.edge) {
                     EdgeGlowView.Edge.TOP -> {
-                        v.setFlowGeometry(cTL.toFloat(), cycleLen, 1)
+                        v.setFlowGeometry(cTL.toFloat(), cycleLen, 1, t.toFloat(), inset.toFloat())
                         lp.x = cTL; lp.y = 0
-                        lp.width = (w - cTL - cTR).coerceAtLeast(1); lp.height = t
+                        lp.width = (w - cTL - cTR).coerceAtLeast(1); lp.height = stripThick
                     }
                     EdgeGlowView.Edge.BOTTOM -> {
-                        // 화면 왼쪽 위=0 시계 방향: 아래 변은 오른쪽→왼쪽으로 둘레 좌표가 증가한다.
-                        v.setFlowGeometry((w + h + cBR).toFloat(), cycleLen, -1)
-                        lp.x = cBL; lp.y = (h - t).coerceAtLeast(0)
-                        lp.width = (w - cBL - cBR).coerceAtLeast(1); lp.height = t
+                        // 둘레 좌표: 왼쪽 위=0, 시계 방향. 아래 변은 오른쪽→왼쪽으로 둘레가 커진다.
+                        // 로컬 0(왼쪽 끝)의 둘레 = 2w + h - cBL, 진행 방향 = -1 (둘레 감소).
+                        v.setFlowGeometry((2 * w + h - cBL).toFloat(), cycleLen, -1, t.toFloat(), inset.toFloat())
+                        lp.x = cBL; lp.y = (h - stripThick).coerceAtLeast(0)
+                        lp.width = (w - cBL - cBR).coerceAtLeast(1); lp.height = stripThick
                     }
                     EdgeGlowView.Edge.LEFT -> {
-                        // 왼쪽 변은 아래→위로 둘레 좌표가 증가한다.
-                        v.setFlowGeometry((2 * w + h + cBL).toFloat(), cycleLen, -1)
+                        // 왼쪽 변은 아래→위로 둘레가 커진다. 로컬 0(위 끝)의 둘레 = 2w + 2h - cTL, 방향 = -1.
+                        v.setFlowGeometry((perimeter - cTL).toFloat(), cycleLen, -1, t.toFloat(), inset.toFloat())
                         lp.x = 0; lp.y = cTL
-                        lp.width = t; lp.height = (h - cTL - cBL).coerceAtLeast(1)
+                        lp.width = stripThick; lp.height = (h - cTL - cBL).coerceAtLeast(1)
                     }
                     EdgeGlowView.Edge.RIGHT -> {
-                        v.setFlowGeometry((w + cTR).toFloat(), cycleLen, 1)
-                        lp.x = (w - t).coerceAtLeast(0); lp.y = cTR
-                        lp.width = t; lp.height = (h - cTR - cBR).coerceAtLeast(1)
+                        v.setFlowGeometry((w + cTR).toFloat(), cycleLen, 1, t.toFloat(), inset.toFloat())
+                        lp.x = (w - stripThick).coerceAtLeast(0); lp.y = cTR
+                        lp.width = stripThick; lp.height = (h - cTR - cBR).coerceAtLeast(1)
                     }
                 }
+                edgeTargetX[i] = lp.x
+                edgeTargetY[i] = lp.y
                 hostWm.updateViewLayout(v, lp)
             } catch (th: Throwable) {
                 Log.w(TAG, "edge glow strip layout failed", th)
@@ -820,36 +951,248 @@ class OverlayController(
         }
 
         for (i in cornerGlowViews.indices) {
-            val v = cornerGlowViews[i]
+            val v = cornerGlowViews.getOrNull(i) ?: continue
             val lp = cornerGlowParams.getOrNull(i) ?: continue
             try {
+                val size = when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> cTL
+                    CornerGlowView.Corner.TOP_RIGHT -> cTR
+                    CornerGlowView.Corner.BOTTOM_LEFT -> cBL
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> cBR
+                }
+                val winX = when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> 0
+                    CornerGlowView.Corner.TOP_RIGHT -> (w - cTR).coerceAtLeast(0)
+                    CornerGlowView.Corner.BOTTOM_LEFT -> 0
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> (w - cBR).coerceAtLeast(0)
+                }
+                val winY = when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> 0
+                    CornerGlowView.Corner.TOP_RIGHT -> 0
+                    CornerGlowView.Corner.BOTTOM_LEFT -> (h - cBL).coerceAtLeast(0)
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> (h - cBR).coerceAtLeast(0)
+                }
+                val shape = when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> shapes[0]
+                    CornerGlowView.Corner.TOP_RIGHT -> shapes[1]
+                    CornerGlowView.Corner.BOTTOM_LEFT -> shapes[2]
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> shapes[3]
+                }
+                // 경로 시작(위/오른쪽/아래 변 접점) · 모서리 중앙(둘레 꼭짓점) · 끝(왼쪽 변 접점)의 둘레 좌표
+                val pStart: Float
+                val pMid: Float
+                val pEnd: Float
                 when (v.corner) {
                     CornerGlowView.Corner.TOP_LEFT -> {
-                        lp.x = 0; lp.y = 0; lp.width = cTL; lp.height = cTL
-                        // 경로: 위 변 접점 → 모서리 중앙(둘레 0/S) → 왼쪽 변 접점
-                        v.setGeometry(radii[0].toFloat(), t.toFloat(), cycleLen,
-                            cTL.toFloat(), perimeter, perimeter - cTL)
+                        pStart = cTL.toFloat(); pMid = perimeter; pEnd = perimeter - cTL
                     }
                     CornerGlowView.Corner.TOP_RIGHT -> {
-                        lp.x = (w - cTR).coerceAtLeast(0); lp.y = 0; lp.width = cTR; lp.height = cTR
-                        v.setGeometry(radii[1].toFloat(), t.toFloat(), cycleLen,
-                            (w - cTR).toFloat(), w.toFloat(), (w + cTR).toFloat())
+                        pStart = (w - cTR).toFloat(); pMid = w.toFloat(); pEnd = (w + cTR).toFloat()
                     }
                     CornerGlowView.Corner.BOTTOM_RIGHT -> {
-                        lp.x = (w - cBR).coerceAtLeast(0); lp.y = (h - cBR).coerceAtLeast(0)
-                        lp.width = cBR; lp.height = cBR
-                        v.setGeometry(radii[3].toFloat(), t.toFloat(), cycleLen,
-                            (w + h - cBR).toFloat(), (w + h).toFloat(), (w + h + cBR).toFloat())
+                        pStart = (w + h - cBR).toFloat(); pMid = (w + h).toFloat(); pEnd = (w + h + cBR).toFloat()
                     }
                     CornerGlowView.Corner.BOTTOM_LEFT -> {
-                        lp.x = 0; lp.y = (h - cBL).coerceAtLeast(0); lp.width = cBL; lp.height = cBL
-                        v.setGeometry(radii[2].toFloat(), t.toFloat(), cycleLen,
-                            (2 * w + h - cBL).toFloat(), (2 * w + h).toFloat(), (2 * w + h + cBL).toFloat())
+                        // 왼쪽 변 접점 (0, cBL) 의 둘레 = 2w + 2h - cBL (= perimeter - cBL)
+                        pStart = (2 * w + h - cBL).toFloat(); pMid = (2 * w + h).toFloat(); pEnd = perimeter - cBL
                     }
                 }
+                lp.x = winX; lp.y = winY; lp.width = size; lp.height = size
+                // 모서리 원 중심을 코너 창 로컬 좌표로 변환해 그대로 넘긴다.
+                v.setGeometry(
+                    shape.radiusPx,
+                    shape.centerXPx - winX,
+                    shape.centerYPx - winY,
+                    t.toFloat(),
+                    inset.toFloat(),
+                    cycleLen,
+                    pStart, pMid, pEnd
+                )
+                cornerTargetX[i] = winX
+                cornerTargetY[i] = winY
                 hostWm.updateViewLayout(v, lp)
             } catch (th: Throwable) {
                 Log.w(TAG, "edge glow corner layout failed", th)
+            }
+        }
+
+        // v1.0.13: 배치 후 실제 화면 좌표를 검증(어긋나면 보정)하고 디스플레이 모양 경로를 반영한다.
+        glowVerifyAttempts = 0
+        scheduleGlowVerifyLocked()
+    }
+
+    private fun scheduleGlowVerifyLocked() {
+        if (glowVerifyScheduled) return
+        glowVerifyScheduled = true
+        mainHandler.postDelayed(glowVerifyRunnable, GLOW_VERIFY_DELAY_MS)
+    }
+
+    /**
+     * v1.0.13: 8개 글로우 창이 실제로 목표한 화면 좌표에 배치됐는지 getLocationOnScreen 으로 확인한다.
+     * 일부 제조사/버전에서 시스템 바 인셋·컷아웃 보정 등으로 창이 밀려 배치되면 그 차이만큼 lp.x/lp.y 를
+     * 보정해 다시 배치한다. (최대 GLOW_VERIFY_MAX_ATTEMPTS 회)
+     */
+    private fun verifyGlowPlacementLocked() {
+        glowVerifyScheduled = false
+        if (!sessionShown) return
+        if (glowVerifyAttempts >= GLOW_VERIFY_MAX_ATTEMPTS) return
+        var moved = false
+        val loc = IntArray(2)
+        for (i in edgeGlowViews.indices) {
+            val v = edgeGlowViews.getOrNull(i) ?: continue
+            val lp = edgeGlowParams.getOrNull(i) ?: continue
+            try {
+                v.getLocationOnScreen(loc)
+                val dx = edgeTargetX[i] - loc[0]
+                val dy = edgeTargetY[i] - loc[1]
+                if (dx != 0 || dy != 0) {
+                    lp.x += dx
+                    lp.y += dy
+                    hostWm.updateViewLayout(v, lp)
+                    moved = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "edge glow strip placement check failed", t)
+            }
+        }
+        for (i in cornerGlowViews.indices) {
+            val v = cornerGlowViews.getOrNull(i) ?: continue
+            val lp = cornerGlowParams.getOrNull(i) ?: continue
+            try {
+                v.getLocationOnScreen(loc)
+                val dx = cornerTargetX[i] - loc[0]
+                val dy = cornerTargetY[i] - loc[1]
+                if (dx != 0 || dy != 0) {
+                    lp.x += dx
+                    lp.y += dy
+                    hostWm.updateViewLayout(v, lp)
+                    moved = true
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "edge glow corner placement check failed", t)
+            }
+        }
+        refineCornerShapesFromWindowLocked()
+        refreshDisplayShapePathsLocked()
+        if (moved) {
+            glowVerifyAttempts++
+            scheduleGlowVerifyLocked()
+        }
+    }
+
+    /**
+     * v1.0.13: 폴백(18dp) 상태인 모서리는, 창이 붙은 뒤 그 창의 rootWindowInsets.getRoundedCorner 로
+     * 한 번 더 실제 값을 조회해 보완한다(Display API 가 null 을 준 기기 대비).
+     * WindowInsets 의 RoundedCorner 는 창 좌표계이므로 창의 화면 위치를 더해 디스플레이 좌표로 바꾼다.
+     */
+    private fun refineCornerShapesFromWindowLocked() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val cache = cornerShapeCache ?: return
+        if (cornerShapeCacheW <= 0 || cornerShapeCacheH <= 0) return
+        var changed = false
+        for (i in cornerGlowViews.indices) {
+            val shape = cache.getOrNull(i) ?: continue
+            if (shape.certain) continue
+            val v = cornerGlowViews.getOrNull(i) ?: continue
+            try {
+                val insets = v.rootWindowInsets ?: continue
+                val pos = when (v.corner) {
+                    CornerGlowView.Corner.TOP_LEFT -> RoundedCorner.POSITION_TOP_LEFT
+                    CornerGlowView.Corner.TOP_RIGHT -> RoundedCorner.POSITION_TOP_RIGHT
+                    CornerGlowView.Corner.BOTTOM_LEFT -> RoundedCorner.POSITION_BOTTOM_LEFT
+                    CornerGlowView.Corner.BOTTOM_RIGHT -> RoundedCorner.POSITION_BOTTOM_RIGHT
+                }
+                val rc = insets.getRoundedCorner(pos) ?: continue
+                val rad = rc.radius.toFloat()
+                if (rad <= 0f) continue
+                val minSide = min(cornerShapeCacheW, cornerShapeCacheH).coerceAtLeast(1)
+                val maxRadius = (minSide / 2.2f).coerceAtLeast(1f)
+                val r = rad.coerceIn(0.5f, maxRadius)
+                val loc = IntArray(2)
+                v.getLocationOnScreen(loc)
+                val cx = loc[0] + (rc.center?.x ?: 0)
+                val cy = loc[1] + (rc.center?.y ?: 0)
+                cache[i] = CornerShape(r, cx.toFloat(), cy.toFloat(), true)
+                changed = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "corner radius refine failed", t)
+            }
+        }
+        if (changed) {
+            updateStripLayoutLocked()
+        }
+    }
+
+    /**
+     * v1.0.13: API 34+ 에서는 `WindowInsets.getDisplayShape()` 로 디스플레이의 실제 외곽 모양을 얻을 수 있다.
+     * 창 좌표계로 옮겨진 경로가 "디스플레이 전체 크기의 외곽선"이고 이 모서리가 직각이 아닐 때만
+     * (제조사가 정의한 사용자 정의 디스플레이 모양) 코너 뷰에 넘겨 그 곡선을 그대로 따라 그리게 한다.
+     * 기본 사각형 모양이거나 검증에 실패하면 null 로 두어 원(quarter circle) 방식으로 그린다.
+     */
+    private fun refreshDisplayShapePathsLocked() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val (sw, sh) = ScreenMetrics.displaySize(appContext)
+        if (sw <= 0 || sh <= 0) return
+        for (i in cornerGlowViews.indices) {
+            val v = cornerGlowViews.getOrNull(i) ?: continue
+            try {
+                val insets = v.rootWindowInsets
+                if (insets == null) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                val shape = insets.displayShape
+                if (shape == null) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                val path: Path? = try {
+                    shape.path
+                } catch (_: Throwable) {
+                    // DisplayShape.NONE(빈 스펙)은 getPath() 가 IllegalArgumentException 을 던진다.
+                    null
+                }
+                if (path == null || path.isEmpty) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                val bounds = RectF()
+                path.computeBounds(bounds, true)
+                // 창 좌표계로 옮겨진 "디스플레이 전체" 외곽선인지 확인 (폭·높이가 화면 크기와 같아야 함)
+                if (abs(bounds.width() - sw) > 2f || abs(bounds.height() - sh) > 2f) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                val vw = v.width
+                val vh = v.height
+                if (vw <= 0 || vh <= 0) continue
+                val region = Region(0, 0, vw, vh)
+                val clip = Region(0, 0, vw, vh)
+                val ok = try {
+                    region.setPath(path, clip)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!ok) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                // 창의 "화면 안쪽" 모서리 점은 모양 안에 있어야 하고,
+                // 창의 "화면 바깥" 모서리 점(0,0)은 모양 밖이어야 한다 (곡선이 있는 경우).
+                // 바깥 모서리 점이 안에 있으면 이 모양은 직각(기본 사각형)이므로 원 방식에 맡긴다.
+                val innerIn = region.contains(vw - 1, vh - 1)
+                val outerIn = region.contains(0, 0)
+                if (!innerIn || outerIn) {
+                    v.setDisplayShapePath(null)
+                    continue
+                }
+                v.setDisplayShapePath(path)
+            } catch (t: Throwable) {
+                Log.w(TAG, "display shape inspect failed", t)
+                try {
+                    v.setDisplayShapePath(null)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -1374,6 +1717,16 @@ class OverlayController(
 
         /** 엣지 글로우 스트립 두께(dp) — 화면 끝 16dp 띠만 덮는다. (v1.0.8: 창 최소 크기도 이 두께 이상) */
         private const val GLOW_THICKNESS_DP = 16
+
+        /**
+         * v1.0.13: 글로우 바깥 경계를 화면 물리 경계(베젤·라운드 마스크) 안쪽으로 띄우는 여유(dp).
+         * 코너 호의 바깥 경계 반지름 = max(0, 모서리 반지름 - 이 값). 직선 스트립도 같은 만큼 안쪽에서 시작한다.
+         */
+        private const val GLOW_EDGE_INSET_DP = 1.5f
+
+        /** v1.0.13: 글로우 창 배치 검증 지연(ms)과 최대 보정 횟수 */
+        private const val GLOW_VERIFY_DELAY_MS = 120L
+        private const val GLOW_VERIFY_MAX_ATTEMPTS = 2
 
         /** API 30 이하(또는 반지름을 구하지 못한 경우) 폴백 코너 반지름(dp). API 31+ 는 실제 값을 그대로 쓴다. */
         private const val DEFAULT_CORNER_RADIUS_DP = 18f
