@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sky Agent — open-source Android AI agent powered by Gemini Live API</title>
+<meta name="description" content="Sky Agent sees your screen, listens in real time, and taps, types and scrolls for you — an open-source Android AI agent powered by the Gemini Live API.">
+<meta property="og:title" content="Sky Agent — open-source Android AI agent">
+<meta property="og:description" content="See your screen. Speak. It taps, types and scrolls. Free & open source (MIT).">
+<meta property="og:image" content="https://mngghhhjgbgh.github.io/sky-agent-android/assets/social-preview.jpg">
+<meta property="og:url" content="https://mngghhhjgbgh.github.io/sky-agent-android/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230B1220'/%3E%3Ccircle cx='32' cy='32' r='16' fill='none' stroke='%2338BDF8' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%235EEAD4'/%3E%3C/svg%3E">
+<style>
+  :root{
+    --bg:#0B1220; --bg2:#0E1628; --card:#131E33; --card2:#0F192C;
+    --line:#26344D; --text:#F1F5F9; --muted:#94A3B8; --soft:#CBD5E1;
+    --cyan:#38BDF8; --teal:#5EEAD4; --green:#3DDC84;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;
+    line-height:1.6;-webkit-font-smoothing:antialiased}
+  a{color:inherit;text-decoration:none}
+  img{max-width:100%;display:block}
+  .wrap{max-width:1120px;margin:0 auto;padding:0 22px}
+  header.nav{position:sticky;top:0;z-index:10;background:rgba(11,18,32,.82);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+  .nav .wrap{display:flex;align-items:center;gap:18px;height:62px}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:.2px}
+  .brand .dot{width:26px;height:26px;border-radius:50%;border:4px solid var(--cyan);display:grid;place-items:center}
+  .brand .dot i{width:7px;height:7px;border-radius:50%;background:var(--teal)}
+  nav.links{margin-left:auto;display:flex;gap:20px;align-items:center;font-size:14px;color:var(--soft)}
+  nav.links a:hover{color:#fff}
+  .lang{border:1px solid var(--line);background:var(--card2);color:var(--soft);border-radius:99px;padding:5px 12px;font-size:13px;cursor:pointer}
+  .lang:hover{border-color:var(--cyan);color:#fff}
+  @media(max-width:760px){ nav.links a.hide-m{display:none} }
+  .hero{padding:54px 0 22px;background:
+      radial-gradient(900px 420px at 85% 10%,rgba(56,189,248,.16),transparent 60%),
+      radial-gradient(700px 380px at 0% 80%,rgba(94,234,212,.07),transparent 60%)}
+  .hero h1{font-size:clamp(34px,5vw,54px);line-height:1.12;margin:18px 0 14px;font-weight:850;letter-spacing:-.5px}
+  .hero h1 em{font-style:normal;color:var(--cyan)}
+  .hero p.lead{font-size:clamp(17px,2vw,21px);color:var(--soft);max-width:760px;margin:0 0 26px}
+  .cta{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:26px}
+  .btn{display:inline-flex;align-items:center;gap:9px;padding:12px 20px;border-radius:12px;font-weight:700;font-size:15px;border:1px solid transparent;transition:.15s}
+  .btn.primary{background:var(--green);color:#06281a}
+  .btn.primary:hover{filter:brightness(1.08)}
+  .btn.ghost{border-color:var(--line);background:var(--card2);color:var(--text)}
+  .btn.ghost:hover{border-color:var(--cyan)}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:20px}
+  .chip{font-size:13px;color:#BAE6FD;border:1px solid rgba(56,189,248,.45);background:rgba(14,116,144,.22);padding:5px 12px;border-radius:99px}
+  .banner{border:1px solid var(--line);border-radius:18px;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.45)}
+  section{padding:64px 0;border-top:1px solid rgba(38,52,77,.55)}
+  h2{font-size:clamp(24px,3.2vw,34px);margin:0 0 10px;font-weight:820;letter-spacing:-.3px}
+  .sub{color:var(--muted);margin:0 0 30px;max-width:720px}
+  .demo{border:1px dashed rgba(56,189,248,.5);background:linear-gradient(180deg,rgba(56,189,248,.07),rgba(56,189,248,.02));border-radius:16px;padding:22px 24px;color:var(--soft)}
+  .demo b{color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:600px){.grid{grid-template-columns:1fr}}
+  .card{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--line);border-radius:16px;padding:20px}
+  .card .ico{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;background:rgba(56,189,248,.14);border:1px solid rgba(56,189,248,.35);font-size:19px;margin-bottom:12px}
+  .card h3{margin:0 0 6px;font-size:17px}
+  .card p{margin:0;color:var(--muted);font-size:14.5px}
+  .split{display:grid;grid-template-columns:1.15fr .85fr;gap:28px;align-items:start}
+  @media(max-width:900px){.split{grid-template-columns:1fr}}
+  .diagram{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#0A1222}
+  ol.steps{counter-reset:s;list-style:none;padding:0;margin:0;display:grid;gap:12px}
+  ol.steps li{counter-increment:s;position:relative;background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:14px 16px 14px 58px;color:var(--soft);font-size:15px}
+  ol.steps li::before{content:counter(s);position:absolute;left:14px;top:13px;width:30px;height:30px;border-radius:50%;background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.5);color:#BAE6FD;display:grid;place-items:center;font-weight:800;font-size:14px}
+  ol.steps b{color:#fff}
+  ul.notes{margin:0;padding:0;list-style:none;display:grid;gap:12px}
+  ul.notes li{background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:14px 16px;color:var(--muted);font-size:14.5px}
+  ul.notes b{color:var(--text)}
+  .codeblock{background:#070D19;border:1px solid var(--line);border-radius:14px;padding:16px 18px;overflow-x:auto;font:13.5px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#CBD5E1}
+  .codeblock .c{color:#64748B}
+  footer{border-top:1px solid var(--line);padding:34px 0 44px;color:var(--muted);font-size:14px}
+  footer .wrap{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}
+  footer a:hover{color:#fff}
+  [data-lang]{display:none}
+  html[data-active="en"] [data-lang="en"]{display:block}
+  html[data-active="ko"] [data-lang="ko"]{display:block}
+  .inline{display:inline !important}
+</style>
+</head>
+<body>
+<header class="nav">
+  <div class="wrap">
+    <a class="brand" href="#top"><span class="dot"><i></i></span> Sky Agent</a>
+    <nav class="links">
+      <a class="hide-m" href="#features"><span data-lang="en" class="inline">Features</span><span data-lang="ko" class="inline">기능</span></a>
+      <a class="hide-m" href="#how"><span data-lang="en" class="inline">How it works</span><span data-lang="ko" class="inline">구조</span></a>
+      <a class="hide-m" href="#start"><span data-lang="en" class="inline">Quick start</span><span data-lang="ko" class="inline">빠른 시작</span></a>
+      <a href="https://github.com/mngghhhjgbgh/sky-agent-android" target="_blank" rel="noopener">GitHub ↗</a>
+      <button class="lang" id="langBtn" type="button" aria-label="Switch language">한국어</button>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero" style="border-top:0">
+    <div class="wrap">
+      <div class="banner"><img src="assets/banner.png" alt="Sky Agent — See your screen. Speak. It taps, types and scrolls."></div>
+      <h1 data-lang="en">See your screen. Speak.<br><em>It taps, types and scrolls.</em></h1>
+      <h1 data-lang="ko">화면을 보고, 말을 들으면<br><em>대신 탭·입력·스크롤합니다.</em></h1>
+      <p class="lead" data-lang="en">Sky Agent is a free, open-source Android AI agent powered by the Gemini Live API. Call its name, say what you want, and watch it carry out multi-step tasks right on your phone.</p>
+      <p class="lead" data-lang="ko">Sky Agent는 Gemini Live API로 동작하는 무료 오픈소스 안드로이드 AI 에이전트입니다. 이름을 부르고 시키면 여러 단계 작업을 폰 화면에서 직접 해냅니다.</p>
+      <div class="chips">
+        <span class="chip">Android 8.0+</span>
+        <span class="chip">Kotlin · Jetpack Compose</span>
+        <span class="chip">Gemini Live API</span>
+        <span class="chip">MIT License</span>
+        <span class="chip" data-lang="en">Bring your own API key</span>
+        <span class="chip" data-lang="ko">내 API 키 사용</span>
+      </div>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/mngghhhjgbgh/sky-agent-android/releases/latest" target="_blank" rel="noopener">
+          <span data-lang="en" class="inline">⬇ Download the latest APK</span>
+          <span data-lang="ko" class="inline">⬇ 최신 APK 내려받기</span>
+        </a>
+        <a class="btn ghost" href="https://github.com/mngghhhjgbgh/sky-agent-android" target="_blank" rel="noopener">⭐ <span data-lang="en" class="inline">Star on GitHub</span><span data-lang="ko" class="inline">GitHub에서 스타 주기</span></a>
+        <a class="btn ghost" href="https://github.com/mngghhhjgbgh/sky-agent-android/discussions" target="_blank" rel="noopener">💬 Discussions</a>
+      </div>
+    </div>
+  </section>
+
+  <section id="features">
+    <div class="wrap">
+      <h2 data-lang="en">Why Sky Agent?</h2>
+      <h2 data-lang="ko">왜 Sky Agent인가요?</h2>
+      <p class="sub" data-lang="en">Everything you need to hand a task to your phone — no PC, no ADB, no root.</p>
+      <p class="sub" data-lang="ko">PC·ADB·루팅 없이 폰 하나로 끝납니다.</p>
+      <div class="grid">
+        <div class="card"><div class="ico">🗣️</div><h3 data-lang="en">Just call its name</h3><h3 data-lang="ko">이름만 부르면 시작</h3>
+          <p data-lang="en">Say the wake word (default “Sky”) and Sky starts right away — no need to open the app.</p>
+          <p data-lang="ko">호출 이름(기본 “스카이”)을 부르면 앱을 열 필요 없이 바로 시작됩니다.</p></div>
+        <div class="card"><div class="ico">🎙️</div><h3 data-lang="en">Real-time voice</h3><h3 data-lang="ko">실시간 음성</h3>
+          <p data-lang="en">Talk naturally with barge-in — or tap the floating Gemini pill to type instead.</p>
+          <p data-lang="ko">끼어들기도 되는 자연스러운 대화. 말하기 어려우면 Gemini 배지를 눌러 글로 보내세요.</p></div>
+        <div class="card"><div class="ico">👁️</div><h3 data-lang="en">It sees your screen</h3><h3 data-lang="ko">화면을 봅니다</h3>
+          <p data-lang="en">Sky reads the live screen so its taps and scrolls match what you actually see.</p>
+          <p data-lang="ko">지금 화면을 읽고 그에 맞게 탭·스크롤합니다.</p></div>
+        <div class="card"><div class="ico">👆</div><h3 data-lang="en">It finishes the job</h3><h3 data-lang="ko">끝까지 해냅니다</h3>
+          <p data-lang="en">Open apps, tap, type, scroll, swipe, go back or home — step by step in any app.</p>
+          <p data-lang="ko">앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈까지 어떤 앱에서든.</p></div>
+        <div class="card"><div class="ico">✨</div><h3 data-lang="en">It shows you where</h3><h3 data-lang="ko">어디 있는지 보여 줍니다</h3>
+          <p data-lang="en">Ask “Where is it?” and Sky highlights the button or field instead of tapping it.</p>
+          <p data-lang="ko">“어디 있어?”라고 물으면 누르지 않고 화면에 빛나게 알려 줍니다.</p></div>
+        <div class="card"><div class="ico">🧠</div><h3 data-lang="en">It remembers</h3><h3 data-lang="ko">기억합니다</h3>
+          <p data-lang="en">Recent requests and facts you ask it to keep carry over between sessions.</p>
+          <p data-lang="ko">시킨 일과 중요한 내용을 저장해 다음 대화에서 이어서 씁니다.</p></div>
+      </div>
+
+      <div class="demo" style="margin-top:22px" data-lang="en">
+        🎥 <b>Demo recording coming soon.</b> A 15-second clip will show: call “Sky” → ask it to do something → watch it tap, type and scroll on a real phone.
+      </div>
+      <div class="demo" style="margin-top:22px" data-lang="ko">
+        🎥 <b>15초 데모 영상이 곧 올라옵니다.</b> “스카이” 호출 → 말로 요청 → 실제 폰에서 탭·입력·스크롤하는 모습을 보여 줍니다.
+      </div>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2 data-lang="en">How it works</h2>
+      <h2 data-lang="ko">구조</h2>
+      <p class="sub" data-lang="en">Your own Gemini API key → Gemini Live API → Accessibility Service. Nothing leaves your phone except the session’s audio and screen frames.</p>
+      <p class="sub" data-lang="ko">내 Gemini API 키 → Gemini Live API → 접근성 서비스. 세션의 음성과 화면 프레임 외에는 아무것도 폰 밖으로 나가지 않습니다.</p>
+      <div class="diagram"><img src="assets/architecture.png" alt="Architecture diagram: phone screen and microphone feed Sky Agent, which streams to the Gemini Live API and drives the Accessibility Service"></div>
+      <div class="grid" style="margin-top:16px">
+        <div class="card"><div class="ico">🔑</div><h3 data-lang="en">Your key, your data</h3><h3 data-lang="ko">내 키, 내 데이터</h3>
+          <p data-lang="en">Bring your own Gemini API key. No accounts, no analytics, no tracking.</p>
+          <p data-lang="ko">내 Gemini API 키를 씁니다. 계정·분석·추적이 없습니다.</p></div>
+        <div class="card"><div class="ico">🧩</div><h3 data-lang="en">Open source, MIT</h3><h3 data-lang="ko">오픈소스, MIT</h3>
+          <p data-lang="en">Kotlin and Jetpack Compose. Read every line, build it yourself, or send a PR.</p>
+          <p data-lang="ko">Kotlin·Jetpack Compose. 코드를 직접 읽고 빌드하거나 PR을 보낼 수 있습니다.</p></div>
+        <div class="card"><div class="ico">📦</div><h3 data-lang="en">Auto-updates</h3><h3 data-lang="ko">자동 업데이트</h3>
+          <p data-lang="en">Add the repo to Obtainium and it installs every new GitHub release for you.</p>
+          <p data-lang="ko">Obtainium에 저장소를 추가하면 새 GitHub 릴리스를 알아서 설치합니다.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <div class="split">
+        <div>
+          <h2 data-lang="en">Quick start</h2>
+          <h2 data-lang="ko">빠른 시작</h2>
+          <p class="sub" data-lang="en">Up and running in about a minute. The in-app interface is currently in Korean; English UI is on the way.</p>
+          <p class="sub" data-lang="ko">1분이면 시작할 수 있습니다. 앱 화면은 아직 한국어만 지원하며, 영어 UI는 준비 중입니다.</p>
+          <ol class="steps">
+            <li data-lang="en"><b>Download</b> the latest <code>SkyAgent-*.apk</code> from Releases and open it.</li>
+            <li data-lang="ko"><b>내려받기</b> Releases에서 최신 <code>SkyAgent-*.apk</code>를 내려받아 엽니다.</li>
+            <li data-lang="en"><b>Allow the permissions</b>: microphone + notifications → Display over other apps → Sky Agent screen control (Accessibility).</li>
+            <li data-lang="ko"><b>권한 허용</b>: 마이크·알림 → 다른 앱 위에 표시 → Sky Agent 화면 제어(접근성) 순서로 허용합니다.</li>
+            <li data-lang="en"><b>Paste your Gemini API key</b> and pick a model — <code>gemini-live-1</code> is recommended.</li>
+            <li data-lang="ko"><b>Gemini API 키를 붙여넣고</b> 모델을 고릅니다 — <code>gemini-live-1</code> 권장.</li>
+            <li data-lang="en"><b>Tap Start</b>, accept the screen-sharing prompt, switch to any app and just talk.</li>
+            <li data-lang="ko"><b>시작하기</b>를 누르고 화면 공유를 허용한 뒤 다른 앱으로 가서 말로 시키면 됩니다.</li>
+          </ol>
+        </div>
+        <div>
+          <h2 data-lang="en">Good to know</h2>
+          <h2 data-lang="ko">알아 두면 좋아요</h2>
+          <ul class="notes">
+            <li data-lang="en"><b>Android 13+ greyed-out Accessibility toggle?</b> Settings → Apps → Sky Agent → ⋮ → Allow restricted settings.</li>
+            <li data-lang="ko"><b>Android 13+ 접근성이 막혀 있나요?</b> 설정 → 앱 → Sky Agent → ⋮ → 제한된 설정 허용을 누르세요.</li>
+            <li data-lang="en"><b>Play Protect warning?</b> Compare the SHA-256 checksum on the release page, or build from source.</li>
+            <li data-lang="ko"><b>Play Protect 경고가 뜨나요?</b> 릴리스 페이지의 SHA-256과 비교하거나 직접 빌드하세요.</li>
+            <li data-lang="en"><b>Earphones help.</b> Wired or Bluetooth earphones give the cleanest speech recognition.</li>
+            <li data-lang="ko"><b>이어폰을 쓰세요.</b> 유선·블루투스 이어폰에서 음성 인식이 가장 깨끗합니다.</li>
+          </ul>
+          <div class="codeblock" style="margin-top:16px">
+            <span class="c"># clone &amp; build</span><br>
+            git clone https://github.com/mngghhhjgbgh/sky-agent-android.git<br>
+            cd sky-agent-android &amp;&amp; ./gradlew assembleDebug
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div>© 2026 <a href="https://github.com/mngghhhjgbgh" target="_blank" rel="noopener">mngghhhjgbgh</a> · MIT License</div>
+    <div>
+      <a href="https://github.com/mngghhhjgbgh/sky-agent-android" target="_blank" rel="noopener">GitHub</a> ·
+      <a href="https://github.com/mngghhhjgbgh/sky-agent-android/releases" target="_blank" rel="noopener">Releases</a> ·
+      <a href="https://github.com/mngghhhjgbgh/sky-agent-android/discussions" target="_blank" rel="noopener">Discussions</a> ·
+      <a href="https://github.com/mngghhhjgbgh/sky-agent-android/issues" target="_blank" rel="noopener">Issues</a>
+    </div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var root=document.documentElement;
+  var btn=document.getElementById('langBtn');
+  function set(lang){
+    root.setAttribute('data-active',lang);
+    btn.textContent = lang==='en' ? '한국어' : 'English';
+    try{localStorage.setItem('skyagent-lang',lang);}catch(e){}
+  }
+  var saved=null;
+  try{saved=localStorage.getItem('skyagent-lang');}catch(e){}
+  var initial = saved || ((navigator.language||'en').toLowerCase().indexOf('ko')===0 ? 'ko' : 'en');
+  set(initial);
+  btn.addEventListener('click',function(){
+    set(root.getAttribute('data-active')==='en' ? 'ko' : 'en');
+  });
+})();
+</script>
+</body>
+</html>

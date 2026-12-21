@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 Questions & ideas
+    url: https://github.com/mngghhhjgbgh/sky-agent-android/discussions
+    about: Ask a question, share your setup, or show what Sky Agent can do.
+  - name: ⬇️ Download the latest APK
+    url: https://github.com/mngghhhjgbgh/sky-agent-android/releases/latest
+    about: Get the newest build from Releases.

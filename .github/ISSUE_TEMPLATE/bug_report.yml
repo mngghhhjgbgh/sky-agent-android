@@ -1,0 +1,71 @@
+name: 🐞 Bug report
+description: Something in Sky Agent does not work as expected.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please fill in as much as you can — it makes fixing it much faster.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you post
+      options:
+        - label: I searched existing issues and this has not been reported yet.
+          required: true
+        - label: I am on the latest release (or told my version below).
+          required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: Sky Agent version
+      description: Found in Settings, or in the APK file name (e.g. v1.1.10).
+      placeholder: "v1.1.10"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Phone and Android version
+      placeholder: "Samsung Galaxy S20 5G — Android 13"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Gemini model
+      placeholder: "gemini-live-1"
+    validations:
+      required: false
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you ask Sky to do, and what happened instead?
+      placeholder: "I said ... — Sky ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Say ...
+        3. ...
+    validations:
+      required: false
+  - type: textarea
+    id: logs
+    attributes:
+      label: Screenshots, recording or logs (optional)
+      description: Drag and drop an image or video here. Never include your API key.
+    validations:
+      required: false
