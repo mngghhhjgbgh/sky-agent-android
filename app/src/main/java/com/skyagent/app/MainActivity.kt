@@ -76,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -112,6 +113,7 @@ import com.skyagent.app.service.WakeWordService
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -1178,6 +1180,23 @@ private fun SettingsDialog(
         animationSpec = tween(220),
         label = "languageChevron"
     )
+    // v1.1.12(덮어쓰기): 설정 창 내부 스크롤 상태. 언어 목록이 펼쳐지며 내용이 길어지면
+    // 펼침 애니메이션에 맞춰 화면도 아래로 따라 내려가 펼쳐진 언어 옵션이 가리지 않고 전부 보이게 한다.
+    val settingsScrollState = rememberScrollState()
+    LaunchedEffect(languageMenuExpanded) {
+        if (!languageMenuExpanded) return@LaunchedEffect
+        // 펼침 애니메이션 동안 maxValue가 조금씩 커지므로, 값이 바뀔 때마다 최신 바닥을 향해 이어서 따라간다.
+        // 펼침이 끝나 maxValue가 더 이상 변하지 않으면 아무 동작도 하지 않아 수동 스크롤을 방해하지 않는다.
+        snapshotFlow { settingsScrollState.maxValue }
+            .collectLatest { max ->
+                if (max > settingsScrollState.value) {
+                    settingsScrollState.animateScrollTo(
+                        max,
+                        animationSpec = tween(durationMillis = 120, easing = FastOutSlowInEasing)
+                    )
+                }
+            }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Surface1,
@@ -1195,7 +1214,7 @@ private fun SettingsDialog(
             Column(
                 modifier = Modifier
                     .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(settingsScrollState),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
