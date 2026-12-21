@@ -24,6 +24,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 - **Real-time voice** — talk naturally and interrupt anytime with Gemini Live, or use Android speech recognition with Korean TTS in local mode.
 - **Wake word** — open the ⚙ settings button at the top right, type the name you want to call Sky (for example `스카이`, `구름아` — several names separated by commas are allowed, and particles like 야/아/이/님 are matched automatically), and turn on *이름 부르면 바로 시작*. A lightweight background service listens quietly; say the name and Sky starts immediately, even without a screen-sharing dialog (voice + accessibility mode — tap **화면 공유 허용** in the app or notification to add screen capture). When a session ends, it returns to waiting automatically.
+- **Persistent memory** — Sky remembers what you asked it to do (last 30 tasks) and the facts you tell it to keep (up to 40 long-term memories) in a local JSON file. Recent tasks and preferences are loaded into the conversation automatically on every new session, the AI can save or forget things itself (`remember_memory` / `forget_memory`), and you can manage everything from **⚙ → 저장된 기억 보기** (add, delete one by one, or clear all).
 - **Smooth tab transitions** — the **에이전트 | 로컬 모델** tabs slide and cross-fade smoothly when you switch.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
@@ -122,6 +123,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 - **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다. 음성 인식이 연결되지 않으면 채팅·알림 입력으로 바로 이어집니다.
 - **호출 이름(웨이크 워드)** — 상단 오른쪽 ⚙ 설정에서 호출 이름(기본 `스카이`, `구름아`처럼 쉼표로 여러 개, 야·아·이·님 조사 자동 매칭)을 정하고 *이름 부르면 바로 시작*을 켜면, 경량 백그라운드 서비스가 조용히 듣고 있다가 이름을 부를 때 즉시 시작합니다. 화면 공유 동의 창 없이도 음성·접근성 모드로 바로 시작되고, 실행 중 앱·알림의 **화면 공유 허용**으로 화면 캡처를 덧붙일 수 있습니다. 세션이 끝나면 자동으로 다시 대기합니다.
+- **영구 메모리** — 시킨 일(최근 30건)과 사용자의 취향·중요 정보(장기 기억 최대 40건)를 폰 안 JSON 파일에 저장해, 앱을 껐다 켜도 새 세션에서 자동으로 기억합니다. AI가 대화 중 직접 저장·삭제(`remember_memory` / `forget_memory`)할 수 있고, ⚙ 설정 → **저장된 기억 보기**에서 직접 추가·개별 삭제·전체 비우기를 할 수 있어요.
 - **부드러운 탭 전환** — **에이전트 | 로컬 모델** 탭을 바꿀 때 선택 표시가 미끄러지고 본문이 슬라이드·페이드로 자연스럽게 전환됩니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.

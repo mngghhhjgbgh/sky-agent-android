@@ -100,6 +100,15 @@ class SecureSettings(context: Context) {
             prefs.edit().putString(KEY_WAKE_NAMES, value.trim().ifBlank { DEFAULT_WAKE_NAMES }).apply()
         }
 
+    // ---------------------------------------------------------------- v1.1.4 영구 메모리
+
+    /** 에이전트 영구 메모리(최근 시킨 일·장기 기억) 켜기/끄기. 기본값 true. */
+    var memoryEnabled: Boolean
+        get() = prefs.getBoolean(KEY_MEMORY_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
+        }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
@@ -125,5 +134,6 @@ class SecureSettings(context: Context) {
         private const val KEY_LOCAL_BACKEND = "local_model_backend"
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_NAMES = "wake_word_names"
+        private const val KEY_MEMORY_ENABLED = "memory_enabled"
     }
 }

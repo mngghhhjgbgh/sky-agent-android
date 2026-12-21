@@ -38,7 +38,8 @@ object LiveProtocol {
         screenHeight: Int,
         captureWidth: Int,
         captureHeight: Int,
-        includeThinkingConfig: Boolean = true
+        includeThinkingConfig: Boolean = true,
+        memorySection: String = ""
     ): JSONObject {
         val setup = JSONObject()
 
@@ -64,13 +65,16 @@ object LiveProtocol {
         setup.put("inputAudioTranscription", JSONObject())
         setup.put("outputAudioTranscription", JSONObject())
 
+        val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+        val memory = memorySection.trim()
+        val fullPrompt = if (memory.isEmpty()) basePrompt else basePrompt + "\n\n" + memory
         val systemInstruction = JSONObject()
         systemInstruction.put(
             "parts",
             JSONArray().put(
                 JSONObject().put(
                     "text",
-                    buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+                    fullPrompt
                 )
             )
         )
@@ -168,6 +172,15 @@ object LiveProtocol {
           · shape="dot": 아주 작은 포인터 점(밝은 코어 + 부드러운 링). 항상 정원이고 생략 시 12dp이다.
           duration_ms는 표시 유지 시간(기본 5000, 최대 15000)이며 지나면 자동으로 사라진다. clear_previous=false(기본)면 기존 표시를 유지한 채 최대 6개까지 동시에 쌓이고, true면 기존 표시를 모두 지우고 새로 표시한다.
         - clear_highlights(): 화면에 표시 중인 모든 하이라이트를 즉시 지운다.
+        - remember_memory(content): 앞으로 기억해야 할 사용자의 취향·자주 쓰는 앱·중요 정보를 장기 기억에 영구 저장한다. content는 짧은 한 줄(예: "자주 쓰는 지도 앱: 네이버지도").
+        - forget_memory(query): 기억에서 지워 달라는 요청이 오면 query와 일치하는 장기 기억·최근 작업 기록을 삭제한다.
+
+        [기억]
+        - 시스템 프롬프트 끝에 [기억하고 있는 내용]이 있으면 이전에 사용자가 시킨 일과 알려 준 장기 기억이다. 대화에서 자연스럽게 참고하되 목록을 그대로 읽어 주지 마라.
+        - 사용자가 "이거 기억해 둬", "앞으로 이렇게 해", "자주 쓰는 앱은 …"처럼 기억할 정보를 말하면 곧바로 remember_memory(content)를 호출해 장기 기억에 저장하라. 단순 인사나 일회성 잡담은 저장하지 마라.
+        - 사용자가 "그거 잊어", "기억 지워", "삭제해"라고 하면 forget_memory(query)로 관련 기억을 지운다.
+        - 비밀번호·카드번호·주민번호 같은 민감한 정보는 절대 기억하지 마라.
+        - 사용자가 예전에 시킨 일을 언급하거나 이어서 부탁하면 [최근 시킨 일]을 참고해 맥락을 이어 가라.
 
         [화면에 표시해 주기]
         - 사용자가 화면에서 특정 버튼·위치·항목을 찾아달라거나 "표시해 줘", "어디 있어?", "여기라고 알려 줘", "화면에 뭐라고 써 줘(가리켜 줘)"처럼 누르지 말고 보여 주기만 원하면 tap·tap_text로 누르지 말고 highlight_screen으로 해당 위치를 표시해 주라.
@@ -371,6 +384,27 @@ object LiveProtocol {
             func(
                 name = "clear_highlights",
                 description = "화면에 표시 중인 모든 하이라이트(highlight_screen으로 띄운 원·타원·박스·밑줄·점·라벨)를 즉시 지워요."
+            )
+        )
+
+        // v1.1.4: 영구 메모리 — AI가 대화 중 장기 기억을 스스로 저장·삭제한다.
+        list.put(
+            func(
+                name = "remember_memory",
+                description = "사용자가 '이거 기억해 둬'라고 하거나 앞으로 기억해야 할 취향·자주 쓰는 앱·중요 정보를 알려 주면 장기 기억에 영구 저장해요. 짧은 한 줄로 정리해 넣으세요(예: \"자주 쓰는 지도 앱: 네이버지도\", \"유튜브 볼 때 항상 자동재생 꺼 둠\"). 비밀번호·카드번호 같은 민감 정보는 저장하지 마세요.",
+                properties = JSONObject()
+                    .put("content", str("기억할 내용 한 줄. 예: \"자주 쓰는 지도 앱: 네이버지도\"")),
+                required = listOf("content")
+            )
+        )
+
+        list.put(
+            func(
+                name = "forget_memory",
+                description = "사용자가 '그거 잊어', '기억 지워'라고 하면 query와 일치하는 장기 기억과 최근 작업 기록을 영구 메모리에서 삭제해요.",
+                properties = JSONObject()
+                    .put("query", str("지울 기억에서 찾을 키워드나 문장. 예: \"지도 앱\"")),
+                required = listOf("query")
             )
         )
 

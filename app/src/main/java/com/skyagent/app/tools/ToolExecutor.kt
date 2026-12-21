@@ -1,7 +1,9 @@
 package com.skyagent.app.tools
 
 import android.util.Log
+import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -85,6 +87,9 @@ class ToolExecutor(
                 return if (cleared) ok("화면에 표시 중인 하이라이트를 모두 지웠어요")
                 else error("하이라이트를 지울 수 없어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
             }
+            // v1.1.4: 영구 메모리 도구 — 접근성 서비스 없이도 동작한다.
+            "remember_memory", "remember", "save_memory" -> return handleRememberMemory(args)
+            "forget_memory", "forget", "delete_memory" -> return handleForgetMemory(args)
         }
 
         val service = SkyAccessibilityService.instance
@@ -151,6 +156,52 @@ class ToolExecutor(
             "get_screen_elements" -> service.dumpUiElements(args.optInt("max_elements", 24))
 
             else -> error("알 수 없는 도구예요: $name", retryable = false)
+        }
+    }
+
+    /** v1.1.4: AI가 대화 중 장기 기억을 스스로 저장한다. (remember_memory) */
+    private fun handleRememberMemory(args: JSONObject): JSONObject {
+        val content = args.optString("content", "")
+            .ifBlank { args.optString("text", "") }
+            .ifBlank { args.optString("fact", "") }
+            .ifBlank { args.optString("memory", "") }
+            .trim()
+        if (content.isBlank()) {
+            return error("remember_memory에는 content(기억할 내용)가 필요해요", retryable = true)
+        }
+        val store = try {
+            AgentMemoryStore.get(SkyAgentApp.instance)
+        } catch (t: Throwable) {
+            Log.w(TAG, "remember_memory store unavailable", t)
+            return error("메모리 저장소를 열지 못했어요", retryable = false)
+        }
+        val saved = store.rememberFact(content)
+            ?: return error("메모리가 꺼져 있어 저장하지 못했어요. 설정에서 '영구 메모리'를 켜 주세요.", retryable = false)
+        return ok("기억해 뒀어요: ${saved.content.take(80)}")
+            .put("memory", saved.content)
+            .put("total_count", store.totalCount())
+    }
+
+    /** v1.1.4: AI가 대화 중 장기 기억·최근 작업 기록을 지운다. (forget_memory) */
+    private fun handleForgetMemory(args: JSONObject): JSONObject {
+        val query = args.optString("query", "")
+            .ifBlank { args.optString("content", "") }
+            .ifBlank { args.optString("text", "") }
+            .ifBlank { args.optString("keyword", "") }
+            .trim()
+        if (query.isBlank()) {
+            return error("forget_memory에는 query(찾을 내용)가 필요해요", retryable = true)
+        }
+        val removed = try {
+            AgentMemoryStore.get(SkyAgentApp.instance).forget(query)
+        } catch (t: Throwable) {
+            Log.w(TAG, "forget_memory failed", t)
+            0
+        }
+        return if (removed > 0) {
+            ok("'$query' 관련 기억 ${removed}건을 지웠어요").put("removed", removed)
+        } else {
+            ok("'$query'와 일치하는 기억을 찾지 못했어요").put("removed", 0)
         }
     }
 
@@ -237,6 +288,17 @@ class ToolExecutor(
      *  3) toolResponse에 다음 단계 안내(next_step_hint)·현재 포그라운드 앱(foreground_app)을 담는다.
      */
     private suspend fun postProcess(name: String, args: JSONObject, response: JSONObject): JSONObject {
+        // v1.1.4: 메모리 도구는 화면을 바꾸지 않으므로 화면 대기·재캡처 없이 바로 돌려준다.
+        if (isMemoryTool(name)) {
+            try {
+                response.put(
+                    "next_step_hint",
+                    "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
+                )
+            } catch (_: Throwable) {
+            }
+            return response
+        }
         val waitMs = settleDelayMs(name, args)
         if (waitMs > 0L) {
             try {
@@ -280,6 +342,11 @@ class ToolExecutor(
         } catch (_: Throwable) {
         }
         return response
+    }
+
+    private fun isMemoryTool(name: String): Boolean = when (name) {
+        "remember_memory", "remember", "save_memory", "forget_memory", "forget", "delete_memory" -> true
+        else -> false
     }
 
     private fun ok(message: String): JSONObject = JSONObject()

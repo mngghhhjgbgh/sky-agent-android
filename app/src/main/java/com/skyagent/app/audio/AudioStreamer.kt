@@ -29,6 +29,11 @@ class AudioStreamer(
     @Volatile
     var muted: Boolean = false
 
+    /** v1.1.4: 하드웨어 AcousticEchoCanceler가 이 입력 세션에서 실제로 켜져 있는지. */
+    @Volatile
+    var aecEnabled: Boolean = false
+        private set
+
     @Volatile
     private var running: Boolean = false
 
@@ -105,12 +110,14 @@ class AudioStreamer(
     private fun enableAudioEffects(rec: AudioRecord) {
         val sessionId = rec.audioSessionId
         Log.i(TAG, "AudioRecord sessionId=$sessionId")
+        aecEnabled = false
         try {
             if (AcousticEchoCanceler.isAvailable()) {
                 val canceller = AcousticEchoCanceler.create(sessionId)
                 if (canceller != null) {
                     canceller.enabled = true
                     aec = canceller
+                    aecEnabled = canceller.enabled
                     Log.i(TAG, "AcousticEchoCanceler enabled=${canceller.enabled}")
                 }
             } else {
@@ -118,6 +125,7 @@ class AudioStreamer(
             }
         } catch (t: Throwable) {
             Log.w(TAG, "AEC setup failed", t)
+            aecEnabled = false
         }
         try {
             if (NoiseSuppressor.isAvailable()) {
@@ -186,6 +194,7 @@ class AudioStreamer(
         } catch (_: Throwable) {
         }
         aec = null
+        aecEnabled = false
         try {
             noiseSuppressor?.enabled = false
             noiseSuppressor?.release()

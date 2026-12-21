@@ -5,21 +5,25 @@ import android.util.Log
 import kotlin.math.sqrt
 
 /**
- * 마이크 입력 라우터 (v1.1.1: 하드웨어 AEC + 소프트웨어 Self-Echo Suppression).
+ * 마이크 입력 라우터 (v1.1.1: 하드웨어 AEC + 소프트웨어 Self-Echo Suppression → v1.1.4 바지인 복원).
  *
  *  - 평상시: AudioStreamer가 올려 준 마이크 20ms 프레임을 게이팅·버퍼링 없이 그대로 실시간 전송한다.
- *  - 모델 발화 중(그리고 재생이 끝난 뒤 400ms 잔향 쿨다운 동안):
- *      폰 스피커로 나오는 AI 목소리가 마이크로 되돌아오는 에코 루프를 막기 위해
- *      소프트웨어 에코 게이트를 닫는다. 프레임 RMS가 임계값(ECHO_GATE_RMS_THRESHOLD) 미만이면
- *      0으로 채운 무음 PCM을 전송해(스트림 타이밍 유지) 서버 VAD가 자기 목소리를 듣지 않게 한다.
- *      사용자가 가까이서 크게 말하면(RMS ≥ 임계값) 그 프레임은 그대로 통과시켜 바지인(barge-in)이
- *      동작한다. 서버가 interrupted:true를 보내면 AudioPlayer.flush()로 재생이 멈추고 게이트가 열린다.
+ *  - 모델 발화 중(그리고 재생이 끝난 뒤 잠깐의 잔향 쿨다운 동안):
+ *      v1.1.1의 RMS 2000 게이트는 보통 크기 사용자 음성(RMS 400~1500)까지 무음으로 버려
+ *      Gemini Live 서버의 바지인(START_OF_ACTIVITY_INTERRUPTS)이 동작하지 않았다.
+ *      v1.1.4: 하드웨어 AcousticEchoCanceler가 켜져 있으면 게이트를 적용하지 않고
+ *      모든 마이크 프레임을 그대로 보낸다. AEC가 없는 기기에서만 아주 낮은 RMS(< 350)만
+ *      스피커 잔향으로 보고 무음 처리한다.
+ *  - 사용자가 말을 시작하면 음성이 즉시 서버로 전달되고, 서버가 interrupted:true를 보내면
+ *    AudioPlayer.flush()로 재생이 즉시 멈춘다.
  *  - 통화 모드(AudioManager.MODE_IN_COMMUNICATION / USAGE_VOICE_COMMUNICATION)는 절대 쓰지 않는다.
  */
 class FullDuplexAudioRouter(
     private val sendAudio: (ByteArray) -> Unit,
     /** AI 음성 재생 중인지 알려 주는 프로바이더 (AudioPlayer.isActive()). */
     private val isAiSpeaking: () -> Boolean = { false },
+    /** v1.1.4: 하드웨어 AEC가 실제로 켜져 있는지 (AudioStreamer.aecEnabled). */
+    private val aecActive: () -> Boolean = { false },
     private val echoCooldownMs: Long = ECHO_COOLDOWN_MS
 ) {
 
@@ -79,11 +83,21 @@ class FullDuplexAudioRouter(
         val echoWindow = speakingNow || (lastSpeakingAt > 0L && now - lastSpeakingAt < echoCooldownMs)
         var out = frame
         if (echoWindow) {
+            val aecOn = try {
+                aecActive()
+            } catch (_: Throwable) {
+                false
+            }
+            // v1.1.4: AEC가 켜져 있으면 게이트를 아예 적용하지 않아 모든 프레임을 그대로 보낸다.
+            // AEC가 없을 때만 아주 낮은 잔향(350 미만)을 무음 처리한다.
+            val threshold = if (aecOn) 0.0 else ECHO_GATE_RMS_THRESHOLD
             val rms = rmsOf(frame)
-            if (rms < ECHO_GATE_RMS_THRESHOLD) {
+            if (rms < threshold) {
                 // AI 목소리·스피커 잔향 구간: 무음 PCM을 보내 스트림 타이밍은 유지하고 서버 VAD에는 들리지 않게 한다.
                 out = ByteArray(frame.size)
                 gatedFrames++
+            } else if (aecOn) {
+                passedDuringEcho++
             } else {
                 passedDuringEcho++
                 if (now - lastGateOpenLogAt > 600L) {
@@ -120,13 +134,13 @@ class FullDuplexAudioRouter(
     companion object {
         private const val TAG = "SkyAudioRouter"
 
-        /** AI 발화 종료 후 잔향 에코를 막는 쿨다운(ms). */
-        const val ECHO_COOLDOWN_MS = 400L
+        /** AI 발화 종료 후 잔향 에코를 막는 쿨다운(ms). AEC가 켜져 있으면 게이트를 쓰지 않는다. */
+        const val ECHO_COOLDOWN_MS = 150L
 
         /**
-         * AI 발화 중 바지인으로 통과를 허용하는 사용자 음성 최소 RMS(16-bit 기준, 약 -24 dBFS).
-         * 하드웨어 AEC를 거친 스피커 잔향은 보통 이보다 훨씬 낮고, 가까이서 말한 사용자 목소리는 이보다 크다.
+         * v1.1.4: AEC가 없는 기기에서만 잔향으로 보고 무음 처리하는 최소 RMS(16-bit 기준, 약 -39 dBFS).
+         * v1.1.1의 2000은 보통 크기 사용자 음성(400~1500)까지 버려 바지인이 막혔다.
          */
-        const val ECHO_GATE_RMS_THRESHOLD = 2000.0
+        const val ECHO_GATE_RMS_THRESHOLD = 350.0
     }
 }

@@ -32,6 +32,7 @@ import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.local.LocalAgentController
+import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.ToolExecutor
@@ -124,6 +125,15 @@ class SkyForegroundService : Service() {
 
     @Volatile
     private var currentToolName: String? = null
+
+    // v1.1.4: Gemini Live 모드 자동 작업 기록용 턴 상태
+    private val memoryLock = Any()
+    private val memoryTurnRequest = StringBuilder()
+    private val memoryTurnOutput = StringBuilder()
+    private val memoryTurnTools = ArrayList<String>()
+    private var memoryTurnHadError = false
+    private var memoryTurnHadTools = false
+    private var memoryAwaitingUser = true
 
     private val reconnectRunnable = Runnable {
         if (running) connectLive()
@@ -414,7 +424,10 @@ class SkyForegroundService : Service() {
         captureWidth = capW
         captureHeight = capH
         val isLocal = runMode != SecureSettings.RUN_MODE_GEMINI
-        setupMessage = if (isLocal) null else LiveProtocol.buildSetupMessage(modelId, sw, sh, capW, capH)
+        setupMessage = if (isLocal) null else LiveProtocol.buildSetupMessage(
+            modelId, sw, sh, capW, capH,
+            memorySection = currentMemorySection()
+        )
         Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi mode=$runMode model=$modelId")
 
         if (!isLocal) {
@@ -432,10 +445,14 @@ class SkyForegroundService : Service() {
 
             // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
             //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
-            //    v1.1.1: AI 발화 중·종료 후 400ms 동안 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
+            //    v1.1.1: AI 발화 중·종료 후 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
+            //    v1.1.4: AEC가 켜져 있으면 게이트를 적용하지 않아 보통 크기 목소리로도 즉시 끼어들 수 있다(바지인 복원).
             val router = FullDuplexAudioRouter(
                 sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
-                isAiSpeaking = { audioPlayer?.isActive() ?: false }
+                isAiSpeaking = { audioPlayer?.isActive() ?: false },
+                // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
+                //         보통 크기 목소리에서도 즉시 서버로 전달한다.
+                aecActive = { audioStreamer?.aecEnabled == true }
             )
             audioRouter = router
             router.start()
@@ -479,6 +496,7 @@ class SkyForegroundService : Service() {
             onToolFinished = { name, summary ->
                 if (currentToolName == name) currentToolName = null
                 AgentState.addToolLog("$name → $summary")
+                noteMemoryToolFinished(name, summary)
                 if (running) {
                     updateStatus("듣는 중", COLOR_GREEN)
                 }
@@ -687,7 +705,8 @@ class SkyForegroundService : Service() {
                 val model = modelId.ifBlank { SecureSettings(this).modelId }
                 setupMessage = LiveProtocol.buildSetupMessage(
                     model, newScreenW, newScreenH, newCapW, newCapH,
-                    includeThinkingConfig = !thinkingFallbackTried
+                    includeThinkingConfig = !thinkingFallbackTried,
+                    memorySection = currentMemorySection()
                 )
             } catch (t: Throwable) {
                 Log.w(TAG, "rebuild setupMessage failed", t)
@@ -726,6 +745,23 @@ class SkyForegroundService : Service() {
         }
         audioRouter?.resetForNewSession()
         speakingNotified = false
+        synchronized(memoryLock) { resetMemoryTurnLocked() }
+
+        // v1.1.4: 재연결 때마다 최신 기억([기억하고 있는 내용])을 setup 시스템 프롬프트에 다시 싣는다.
+        if (runMode == SecureSettings.RUN_MODE_GEMINI &&
+            screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0
+        ) {
+            try {
+                setupMessage = LiveProtocol.buildSetupMessage(
+                    modelId.ifBlank { SecureSettings(this).modelId },
+                    screenWidth, screenHeight, captureWidth, captureHeight,
+                    includeThinkingConfig = !thinkingFallbackTried,
+                    memorySection = currentMemorySection()
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "refresh setupMessage memory failed", t)
+            }
+        }
 
         val setup = setupMessage ?: return
         liveSetupCompleted = false
@@ -773,6 +809,9 @@ class SkyForegroundService : Service() {
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
                 speakingNotified = false
+                // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
+                recordMemoryTurn(prefixOverride = "중단됨")
+                synchronized(memoryLock) { memoryAwaitingUser = true }
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
@@ -782,6 +821,9 @@ class SkyForegroundService : Service() {
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
+                // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
+                recordMemoryTurn()
+                synchronized(memoryLock) { memoryAwaitingUser = true }
                 // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
                 // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
                 AgentState.closeTurn()
@@ -794,18 +836,21 @@ class SkyForegroundService : Service() {
             override fun onInputTranscription(text: String) {
                 if (!isCurrent()) return
                 Log.i(TAG, "inputTranscription(+${text.length}): ${text.take(80)}")
+                noteMemoryUserDelta(text)
                 AgentState.appendUserText(text)
                 overlay.updateTranscript(AgentState.turns.value)
             }
 
             override fun onOutputTranscription(text: String) {
                 if (!isCurrent()) return
+                noteMemoryOutput(text)
                 AgentState.appendAgentText(text)
                 overlay.updateTranscript(AgentState.turns.value)
             }
 
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
+                noteMemoryToolCallStart()
                 toolExecutor?.handleToolCall(id, name, args)
             }
 
@@ -869,7 +914,8 @@ class SkyForegroundService : Service() {
         return try {
             setupMessage = LiveProtocol.buildSetupMessage(
                 modelId, screenWidth, screenHeight, captureWidth, captureHeight,
-                includeThinkingConfig = false
+                includeThinkingConfig = false,
+                memorySection = currentMemorySection()
             )
             Log.i(TAG, "setup rejected — retrying without thinkingConfig")
             true
@@ -899,6 +945,111 @@ class SkyForegroundService : Service() {
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
+    }
+
+    // ---------------------------------------------------------------- v1.1.4 영구 메모리 (자동 작업 기록)
+
+    private fun currentMemorySection(): String = try {
+        AgentMemoryStore.get(this).buildPromptSection()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    private fun resetMemoryTurnLocked() {
+        memoryTurnRequest.setLength(0)
+        memoryTurnOutput.setLength(0)
+        memoryTurnTools.clear()
+        memoryTurnHadError = false
+        memoryTurnHadTools = false
+        memoryAwaitingUser = true
+    }
+
+    /** Gemini Live inputTranscription 조각 — 새 사용자 발화가 시작되면 이전 요청 상태를 초기화한다. */
+    private fun noteMemoryUserDelta(delta: String) {
+        if (delta.isEmpty()) return
+        synchronized(memoryLock) {
+            if (memoryAwaitingUser) {
+                memoryTurnRequest.setLength(0)
+                memoryTurnOutput.setLength(0)
+                memoryTurnTools.clear()
+                memoryTurnHadError = false
+                memoryTurnHadTools = false
+                memoryAwaitingUser = false
+            }
+            if (memoryTurnRequest.length < 400) memoryTurnRequest.append(delta)
+        }
+    }
+
+    /** 채팅·웨이크 워드 텍스트 명령 — 전체 요청으로 새로 시작한다. */
+    private fun noteMemoryUserFull(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        synchronized(memoryLock) {
+            memoryTurnRequest.setLength(0)
+            memoryTurnRequest.append(t.take(400))
+            memoryTurnOutput.setLength(0)
+            memoryTurnTools.clear()
+            memoryTurnHadError = false
+            memoryTurnHadTools = false
+            memoryAwaitingUser = false
+        }
+    }
+
+    private fun noteMemoryOutput(delta: String) {
+        if (delta.isEmpty()) return
+        synchronized(memoryLock) {
+            if (memoryTurnRequest.isBlank()) return
+            if (memoryTurnOutput.length < 500) memoryTurnOutput.append(delta)
+        }
+    }
+
+    /** 새 도구 단계가 시작되면 직전 중간 멘트는 버리고 최종 응답만 남긴다. */
+    private fun noteMemoryToolCallStart() {
+        synchronized(memoryLock) {
+            memoryTurnOutput.setLength(0)
+        }
+    }
+
+    /** ToolExecutor.onToolFinished — 실행된 도구 흐름과 성공/실패 여부를 기록한다. */
+    private fun noteMemoryToolFinished(name: String, summary: String) {
+        if (name == "remember_memory" || name == "remember" || name == "save_memory" ||
+            name == "forget_memory" || name == "forget" || name == "delete_memory"
+        ) return
+        synchronized(memoryLock) {
+            if (memoryTurnRequest.isBlank()) return
+            memoryTurnHadTools = true
+            if (memoryTurnTools.size < 16) memoryTurnTools.add(name)
+            if (!summary.startsWith("ok")) memoryTurnHadError = true
+        }
+    }
+
+    /**
+     * 지금까지 쌓인 사용자 요청 + 도구 실행 흐름 + 응답을 TaskMemory에 저장한다.
+     * 도구가 하나도 실행되지 않은 잡담 턴은 저장하지 않는다.
+     */
+    private fun recordMemoryTurn(prefixOverride: String? = null) {
+        val request: String
+        val result: String
+        val success: Boolean
+        synchronized(memoryLock) {
+            if (!memoryTurnHadTools || memoryTurnRequest.isBlank()) return
+            request = memoryTurnRequest.toString().replace(Regex("\\s+"), " ").trim()
+            if (request.isEmpty()) return
+            val output = memoryTurnOutput.toString().replace(Regex("\\s+"), " ").trim()
+            val flow = memoryTurnTools.joinToString(" → ").take(90)
+            success = !memoryTurnHadError
+            val statusWord = prefixOverride ?: if (success) "완료" else "실패"
+            val detail = if (output.isNotEmpty()) output.take(80) else "도구 ${memoryTurnTools.size}단계 실행"
+            result = buildString {
+                append(statusWord)
+                append(" · ").append(detail)
+                if (flow.isNotEmpty()) append(" (").append(flow).append(")")
+            }
+        }
+        try {
+            AgentMemoryStore.get(this).recordTask(request, result, success = success)
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- 조작
@@ -981,6 +1132,8 @@ class SkyForegroundService : Service() {
             val ctrl = localController ?: return false
             return ctrl.sendTextMessage(t)
         }
+        // v1.1.4: Gemini 모드 텍스트 명령도 새 작업 요청으로 기록한다.
+        noteMemoryUserFull(t)
         try {
             AgentState.appendUserText(t)
             overlay.updateTranscript(AgentState.turns.value)
@@ -1027,6 +1180,9 @@ class SkyForegroundService : Service() {
     fun stopAgent(resumeWake: Boolean = true) {
         val wasRunning = running
         running = false
+        // v1.1.4: 세션을 멈추기 전에 아직 마무리 턴이 오지 않은 작업이 있으면 기록한다.
+        recordMemoryTurn()
+        synchronized(memoryLock) { resetMemoryTurnLocked() }
         mainHandler.removeCallbacksAndMessages(null)
 
         val client = liveClient

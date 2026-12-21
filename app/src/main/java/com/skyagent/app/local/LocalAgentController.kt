@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.VoiceActivityProbe
+import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -897,6 +898,7 @@ class LocalAgentController(
     private suspend fun runAgentLoop(userText: String): String {
         val history = ArrayList<String>()
         var lastSay = ""
+        var hadError = false
         val maxSteps = 8
         for (step in 1..maxSteps) {
             if (destroyed || muted) break
@@ -915,7 +917,9 @@ class LocalAgentController(
                     refreshTranscript()
                 } catch (_: Throwable) {
                 }
-                return "로컬 모델 오류가 났어. 자세한 내용은 앱 화면의 최근 오류를 확인해 줘."
+                val errMsg = "로컬 모델 오류가 났어. 자세한 내용은 앱 화면의 최근 오류를 확인해 줘."
+                recordLocalTask(userText, errMsg, history, hadError = true)
+                return errMsg
             }
             if (destroyed) break
             val decision = parseDecision(raw)
@@ -943,17 +947,53 @@ class LocalAgentController(
                 Log.w(TAG, "tool $tool failed", t)
                 ToolOutcome("도구 오류: ${t.message ?: t.javaClass.simpleName}", 0L)
             }
+            val outcomeFailed = outcome.result.contains("실패") ||
+                outcome.result.startsWith("도구 오류") ||
+                outcome.result.contains("필요해요") ||
+                outcome.result.contains("꺼져 있") ||
+                outcome.result.contains("알 수 없는 도구")
+            if (outcomeFailed) hadError = true
             AgentState.addToolLog("$tool → ${outcome.result.take(70)}")
             history.add("$step) $tool(${compactArgs(decision.args)}) → ${outcome.result.take(100)}")
             if (outcome.settleMs > 0L) delay(outcome.settleMs)
         }
+        if (!destroyed) recordLocalTask(userText, lastSay, history, hadError)
         return lastSay
     }
+
+    /**
+     * v1.1.4: 로컬 LLM 모드 작업 턴이 끝나면 사용자 요청 + 결과 요약을 최근 작업 이력(TaskMemory)에 자동 저장한다.
+     */
+    private fun recordLocalTask(userText: String, finalSay: String, history: List<String>, hadError: Boolean) {
+        try {
+            val store = AgentMemoryStore.get(appContext)
+            val status = if (hadError) "실패" else "완료"
+            val detail = finalSay.trim().replace(Regex("\\s+"), " ").take(90)
+            val flow = history.joinToString(" → ") { h ->
+                h.substringAfter(") ", "").substringBefore("(").substringBefore(" →").trim().take(18)
+            }.take(80)
+            val result = buildString {
+                append(status)
+                if (detail.isNotEmpty()) append(" · ").append(detail)
+                if (flow.isNotEmpty()) append(" (").append(flow).append(")")
+            }
+            store.recordTask(userText, result, success = !hadError)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private data class PromptBudget(
+        val maxElements: Int,
+        val histCount: Int,
+        val userLimit: Int,
+        val memoryCount: Int
+    )
 
     /**
      * v1.1.2: 엔진의 maxTokens(입력+출력 합계 1024)를 넘지 않도록 화면 요소·단계·요청 길이를 줄여 가며
      * 프롬프트를 만든다. 빠른 근사 토큰 수를 먼저 쓰고, 예산 근처일 때만 네이티브 sizeInTokens 를
      * 한 번 호출한다(네이티브 sizeInTokens 는 호출마다 세션을 새로 여는 비용이 있다).
+     * v1.1.4: 토큰 예산 안에서 관련/최근 기억도 최대 4건까지 함께 넣는다.
      */
     private fun buildBudgetedPrompt(
         userText: String,
@@ -961,19 +1001,21 @@ class LocalAgentController(
     ): String {
         val budget = (LocalLlmEngine.DEFAULT_MAX_TOKENS - LocalLlmEngine.OUTPUT_RESERVE_TOKENS).coerceAtLeast(360)
         val attempts = listOf(
-            Triple(8, 3, 220),
-            Triple(5, 2, 160),
-            Triple(3, 1, 120),
-            Triple(1, 0, 80)
+            PromptBudget(8, 3, 220, 4),
+            PromptBudget(5, 2, 160, 3),
+            PromptBudget(3, 1, 120, 2),
+            PromptBudget(1, 0, 80, 0)
         )
         var lastPrompt = ""
         var nativeMeasured = false
-        for ((maxElements, histCount, userLimit) in attempts) {
-            val state = collectScreenState(maxElements)
+        for (attempt in attempts) {
+            val state = collectScreenState(attempt.maxElements)
+            val memoryLines = buildMemoryLines(userText, attempt.memoryCount)
             val prompt = SYSTEM_PROMPT + "\n\n" + buildUserPrompt(
-                userText.take(userLimit),
+                userText.take(attempt.userLimit),
                 state,
-                history.takeLast(histCount)
+                history.takeLast(attempt.histCount),
+                memoryLines
             )
             lastPrompt = prompt
             val estimate = estimateTokens(prompt)
@@ -991,6 +1033,13 @@ class LocalAgentController(
             }
         }
         return lastPrompt
+    }
+
+    /** v1.1.4: 로컬 프롬프트용 짧은 기억 줄. 꺼져 있거나 오류면 빈 목록. */
+    private fun buildMemoryLines(userText: String, maxItems: Int): List<String> = try {
+        AgentMemoryStore.get(appContext).buildLocalMemoryLines(userText, maxItems)
+    } catch (_: Throwable) {
+        emptyList()
     }
 
     /** 한글 1자≈1토큰, 그 밖 3자≈1토큰으로 보수적 근사. 템플릿 여유 24토큰 포함. */
@@ -1051,10 +1100,15 @@ class LocalAgentController(
     private fun buildUserPrompt(
         userText: String,
         state: ScreenState,
-        history: List<String>
+        history: List<String>,
+        memoryLines: List<String> = emptyList()
     ): String {
         val sb = StringBuilder()
         sb.append("[요청] ").append(userText.take(220)).append('\n')
+        if (memoryLines.isNotEmpty()) {
+            sb.append("[기억]\n")
+            for (m in memoryLines) sb.append(m.take(80)).append('\n')
+        }
         sb.append("[앱] ").append(state.fgName).append(' ')
         sb.append("[요소] 번호|글자|중심x,y|w x h|종류\n")
         sb.append(state.elements.ifBlank { "(없음)" }).append('\n')
@@ -1343,10 +1397,49 @@ class LocalAgentController(
             "home", "press_home" -> "home"
             "highlight_screen", "highlight", "show_highlight" -> "highlight_screen"
             "clear_highlights", "clear_highlight" -> "clear_highlights"
+            "remember_memory", "remember", "save_memory", "remember_fact" -> "remember_memory"
+            "forget_memory", "forget", "delete_memory", "forget_fact" -> "forget_memory"
             "wait", "sleep" -> "wait"
             else -> tool
         }
         when (t) {
+            // v1.1.4: 영구 메모리 도구 — 접근성 서비스 없이도 동작한다.
+            "remember_memory" -> {
+                val content = a.optString("content", "")
+                    .ifBlank { a.optString("text", "") }
+                    .ifBlank { a.optString("fact", "") }
+                    .ifBlank { a.optString("memory", "") }
+                    .trim()
+                if (content.isBlank()) return ToolOutcome("remember_memory에는 content가 필요해요", 0L)
+                val saved = try {
+                    AgentMemoryStore.get(appContext).rememberFact(content)
+                } catch (_: Throwable) {
+                    null
+                }
+                return ToolOutcome(
+                    if (saved != null) "기억해 뒀어요: ${saved.content.take(80)}"
+                    else "메모리가 꺼져 있어 기억하지 못했어요",
+                    0L
+                )
+            }
+            "forget_memory" -> {
+                val query = a.optString("query", "")
+                    .ifBlank { a.optString("content", "") }
+                    .ifBlank { a.optString("text", "") }
+                    .ifBlank { a.optString("keyword", "") }
+                    .trim()
+                if (query.isBlank()) return ToolOutcome("forget_memory에는 query가 필요해요", 0L)
+                val removed = try {
+                    AgentMemoryStore.get(appContext).forget(query)
+                } catch (_: Throwable) {
+                    0
+                }
+                return ToolOutcome(
+                    if (removed > 0) "'$query' 관련 기억 ${removed}건을 지웠어요"
+                    else "'$query'와 일치하는 기억을 찾지 못했어요",
+                    0L
+                )
+            }
             "open_app" -> {
                 val svc = SkyAccessibilityService.instance
                     ?: return ToolOutcome("접근성 서비스가 꺼져 있어요", 0L)
@@ -1516,7 +1609,7 @@ class LocalAgentController(
         private const val CLIENT_FAILURE_CODE = -12
 
         private val TOOL_CALL_REGEX = Regex(
-            "(?i)\\b(open_app|tap_text|tap|swipe|input_text|press_back|back|press_home|home|highlight_screen|clear_highlights|wait|done)\\s*\\(([^)]*)\\)"
+            "(?i)\\b(open_app|tap_text|tap|swipe|input_text|press_back|back|press_home|home|highlight_screen|clear_highlights|remember_memory|forget_memory|wait|done)\\s*\\(([^)]*)\\)"
         )
 
         private val NON_TARGETS = setOf(
@@ -1532,7 +1625,9 @@ class LocalAgentController(
             폰을 조작하는 AI 'Sky'. JSON 하나만 출력.
             {"say":"짧은 한마디","tool":"도구","args":{...}}
             예: {"say":"카톡 열게","tool":"open_app","args":{"app_name":"카카오톡"}}
-            도구: open_app{app_name}, tap{x,y}, tap_text{text}, swipe{x1,y1,x2,y2}, input_text{text,submit}, back{}, home{}, highlight_screen{x,y,label}, wait{duration_ms}, done{}
+            도구: open_app{app_name}, tap{x,y}, tap_text{text}, swipe{x1,y1,x2,y2}, input_text{text,submit}, back{}, home{}, highlight_screen{x,y,label}, wait{duration_ms}, remember_memory{content}, forget_memory{query}, done{}
+            "기억해 둬"라고 하면 remember_memory{content}, 잊어/지워라고 하면 forget_memory{query}.
+            [기억]이 있으면 이전에 시킨 일·취향이니 참고만 하고, 비밀번호·카드번호는 기억하지 마라.
             [요소] "번호|글자|중심x,y|w x h|종류"의 중심 x,y를 tap에 그대로 쓴다. 좌표는 0~1000.
             한 번에 도구 하나만. say는 짧게. 끝나면 "tool":"done". 결제·삭제·전송·로그인은 하기 전에 확인만 묻고 done.
         """.trimIndent()

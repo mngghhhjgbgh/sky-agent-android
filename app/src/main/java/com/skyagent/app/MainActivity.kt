@@ -112,6 +112,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.local.LocalModelsRepository
+import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.service.WakeWordService
@@ -119,6 +120,9 @@ import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 // ---- v1.0.2 UI 리디자인: Neutral Obsidian 다크 + 절제된 단일 액센트(무채색/뮤티드 블루)
 // (제미나이 디자인 상담 반영: 네온 네이비·이모지·과한 오버슈트 모션 제거)
@@ -233,6 +237,11 @@ fun MainScreen() {
     var showSettings by remember { mutableStateOf(false) }
     var wakeWordEnabled by remember { mutableStateOf(settings.wakeWordEnabled) }
     var wakeWordNames by remember { mutableStateOf(settings.wakeWordNames) }
+    // v1.1.4: 영구 메모리 (켜기/끄기 · 저장된 기억 관리 창)
+    val memoryStore = remember { AgentMemoryStore.get(context) }
+    var memoryEnabled by remember { mutableStateOf(settings.memoryEnabled) }
+    var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
+    var showMemoryDialog by remember { mutableStateOf(false) }
     val wakeWordListening by AgentState.wakeWordListening.collectAsState()
     val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
     val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
@@ -465,8 +474,11 @@ fun MainScreen() {
                 }
                 StatusBadge(running = running)
                 Spacer(Modifier.width(8.dp))
-                // v1.1.3: 상단 우측 ⚙ 설정 버튼 (호출 이름 · 이름 부르면 바로 시작)
-                SettingsButton(onClick = { showSettings = true })
+                // v1.1.3: 상단 우측 ⚙ 설정 버튼 (호출 이름 · 이름 부르면 바로 시작 · 영구 메모리)
+                SettingsButton(onClick = {
+                    memoryCount = memoryStore.totalCount()
+                    showSettings = true
+                })
             }
 
             // ---------------- v1.1.0: 상단 세그먼트 탭 (에이전트 | 로컬 모델)
@@ -1200,6 +1212,8 @@ fun MainScreen() {
                 wakeNames = wakeWordNames,
                 wakeListening = wakeWordListening,
                 micGranted = micGranted,
+                memoryEnabled = memoryEnabled,
+                memoryCount = memoryCount,
                 onWakeNamesChange = { value ->
                     wakeWordNames = value
                     settings.wakeWordNames = value
@@ -1213,7 +1227,29 @@ fun MainScreen() {
                         if (enabled) WakeWordService.start(context) else WakeWordService.stop(context)
                     }
                 },
+                onMemoryEnabledChange = { enabled ->
+                    memoryEnabled = enabled
+                    settings.memoryEnabled = enabled
+                    memoryCount = memoryStore.totalCount()
+                },
+                onOpenMemory = {
+                    memoryCount = memoryStore.totalCount()
+                    showSettings = false
+                    showMemoryDialog = true
+                },
                 onDismiss = { showSettings = false }
+            )
+        }
+
+        // v1.1.4: 저장된 기억 관리 창 (장기 기억 · 최근 시킨 일 · 개별 삭제 · 전체 비우기 · 직접 추가)
+        if (showMemoryDialog) {
+            MemoryDialog(
+                store = memoryStore,
+                memoryEnabled = memoryEnabled,
+                onDismiss = {
+                    memoryCount = memoryStore.totalCount()
+                    showMemoryDialog = false
+                }
             )
         }
     }
@@ -1311,8 +1347,12 @@ private fun SettingsDialog(
     wakeNames: String,
     wakeListening: Boolean,
     micGranted: Boolean,
+    memoryEnabled: Boolean,
+    memoryCount: Int,
     onWakeNamesChange: (String) -> Unit,
     onWakeEnabledChange: (Boolean) -> Unit,
+    onMemoryEnabledChange: (Boolean) -> Unit,
+    onOpenMemory: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val namesList = SecureSettings.parseWakeNames(wakeNames)
@@ -1330,7 +1370,12 @@ private fun SettingsDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Text(
                     "호출 이름 (웨이크 워드)",
                     fontSize = 13.sp,
@@ -1420,6 +1465,52 @@ private fun SettingsDialog(
                         color = Warning
                     )
                 }
+
+                HorizontalDivider(color = DividerHairline)
+
+                // v1.1.4: 영구 메모리 섹션
+                Text(
+                    "영구 메모리",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "기억 켜기",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            "시킨 일과 취향·중요 정보를 저장해 두고, 앱을 껐다 켜도 다음 대화에서 이어서 기억해요.",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = memoryEnabled,
+                        onCheckedChange = onMemoryEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentLive,
+                            checkedBorderColor = AccentLive,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Surface3,
+                            uncheckedBorderColor = BorderSubtle
+                        )
+                    )
+                }
+                MemoryManageButton(
+                    label = "저장된 기억 보기 (${memoryCount}개)",
+                    onClick = onOpenMemory
+                )
             }
         },
         confirmButton = {
@@ -1439,6 +1530,305 @@ private fun SettingsDialog(
             }
         }
     )
+}
+
+@Composable
+private fun MemoryManageButton(label: String, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Surface2)
+            .border(1.dp, BorderSubtle, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary,
+            modifier = Modifier.weight(1f)
+        )
+        Text("›", fontSize = 18.sp, color = TextSecondary)
+    }
+}
+
+/** v1.1.4: 저장된 장기 기억·최근 시킨 일을 보고 개별 삭제 · 전체 비우기 · 직접 추가하는 다크 다이얼로그 */
+@Composable
+private fun MemoryDialog(
+    store: AgentMemoryStore,
+    memoryEnabled: Boolean,
+    onDismiss: () -> Unit
+) {
+    var snapshot by remember { mutableStateOf(store.snapshot()) }
+    var showAdd by remember { mutableStateOf(false) }
+    var newContent by remember { mutableStateOf("") }
+    var addMessage by remember { mutableStateOf("") }
+    var confirmClear by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface1,
+        tonalElevation = 0.dp,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "저장된 기억",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "${snapshot.totalCount}개",
+                    fontSize = 12.sp,
+                    color = TextSecondary
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!memoryEnabled) {
+                    Text(
+                        "영구 메모리가 꺼져 있어요. 새 기억은 저장되지 않고 다음 대화에도 불러오지 않아요. (설정에서 켤 수 있어요)",
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = Warning
+                    )
+                }
+                if (memoryEnabled) {
+                    if (showAdd) {
+                        OutlinedTextField(
+                            value = newContent,
+                            onValueChange = {
+                                newContent = it
+                                addMessage = ""
+                            },
+                            placeholder = {
+                                Text("예: 자주 쓰는 지도 앱: 네이버지도", color = TextTertiary, fontSize = 13.sp)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = skyTextFieldColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (newContent.isBlank()) {
+                                        addMessage = "기억할 내용을 입력해 주세요."
+                                    } else {
+                                        val saved = store.rememberFact(newContent)
+                                        if (saved != null) {
+                                            newContent = ""
+                                            showAdd = false
+                                            addMessage = ""
+                                            snapshot = store.snapshot()
+                                            confirmClear = false
+                                        } else {
+                                            addMessage = "저장하지 못했어요. 잠시 후 다시 시도해 주세요."
+                                        }
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentLive,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Text("추가", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = {
+                                    showAdd = false
+                                    newContent = ""
+                                    addMessage = ""
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Surface3,
+                                    contentColor = TextPrimary
+                                ),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Text("취소", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        if (addMessage.isNotEmpty()) {
+                            Text(addMessage, fontSize = 11.sp, color = Warning)
+                        }
+                    } else {
+                        MemoryManageButton(
+                            label = "+ 직접 추가",
+                            onClick = { showAdd = true }
+                        )
+                    }
+                }
+
+                if (snapshot.facts.isNotEmpty()) {
+                    Text(
+                        "장기 기억 (${snapshot.facts.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextSecondary
+                    )
+                    for (fact in snapshot.facts) {
+                        MemoryItemRow(
+                            text = fact.content,
+                            onDelete = {
+                                store.deleteFact(fact.id)
+                                snapshot = store.snapshot()
+                                confirmClear = false
+                            }
+                        )
+                    }
+                }
+
+                if (snapshot.tasks.isNotEmpty()) {
+                    Text(
+                        "최근 시킨 일 (${snapshot.tasks.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextSecondary
+                    )
+                    for (task in snapshot.tasks) {
+                        val stamp = SimpleDateFormat("MM/dd HH:mm", Locale.KOREA).format(Date(task.timestamp))
+                        MemoryItemRow(
+                            text = task.request,
+                            subText = "$stamp · ${task.result}",
+                            error = !task.success,
+                            onDelete = {
+                                store.deleteTask(task.id)
+                                snapshot = store.snapshot()
+                                confirmClear = false
+                            }
+                        )
+                    }
+                }
+
+                if (snapshot.totalCount == 0) {
+                    Text(
+                        "아직 저장된 기억이 없어요.\n무언가 시키면 여기에 자동으로 기록되고, \"이거 기억해 둬\"라고 하면 장기 기억에 저장돼요.",
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                        color = TextTertiary
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            PressScale { _ ->
+                Button(
+                    onClick = {
+                        if (!confirmClear) {
+                            if (snapshot.totalCount > 0) confirmClear = true
+                        } else {
+                            store.clearAll()
+                            snapshot = store.snapshot()
+                            confirmClear = false
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (confirmClear) Danger else Surface3,
+                        contentColor = if (confirmClear) Color.White else Danger
+                    ),
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Text(
+                        if (confirmClear) "한 번 더 누르면 전체 삭제" else "전체 비우기",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            PressScale { _ ->
+                Button(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Surface2,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Text("닫기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    )
+}
+
+@Composable
+private fun MemoryItemRow(
+    text: String,
+    subText: String? = null,
+    error: Boolean = false,
+    onDelete: () -> Unit
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Surface2)
+            .border(1.dp, BorderSubtle, shape)
+            .padding(start = 12.dp, top = 9.dp, bottom = 9.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = TextPrimary
+            )
+            if (!subText.isNullOrBlank()) {
+                Text(
+                    subText,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    color = if (error) Danger else TextSecondary
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onDelete),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "×",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextSecondary
+            )
+        }
+    }
 }
 
 @Composable
