@@ -85,11 +85,15 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -559,6 +563,22 @@ fun MainScreen() {
                     animationSpec = tween(220),
                     label = "modelChevron"
                 )
+                // v1.0.12: 펼침형 모델 목록을 스크롤·플링할 때 남은 이동량을 여기서 모두 소비해
+                // 목록 끝에 닿아도 부모 전체 화면(바깥 verticalScroll)이 함께 내려가지 않게 막는다.
+                val blockParentScroll = remember {
+                    object : NestedScrollConnection {
+                        override fun onPostScroll(
+                            consumed: Offset,
+                            available: Offset,
+                            source: NestedScrollSource
+                        ): Offset = available
+
+                        override suspend fun onPostFling(
+                            consumed: Velocity,
+                            available: Velocity
+                        ): Velocity = available
+                    }
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -623,11 +643,14 @@ fun MainScreen() {
                                     .background(DividerHairline)
                             )
                             // v1.0.11: 모델이 늘어도 화면을 너무 밀지 않도록 최대 높이 안에서 스크롤.
+                            // v1.0.12: nestedScroll를 verticalScroll 바깥에 붙여 목록 스크롤이 부모 창으로 전파되지 않게 분리.
+                            val listScrollState = rememberScrollState()
                             Column(
                                 modifier = Modifier
                                     .padding(6.dp)
                                     .heightIn(max = 320.dp)
-                                    .verticalScroll(rememberScrollState()),
+                                    .nestedScroll(blockParentScroll)
+                                    .verticalScroll(listScrollState),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 PRESET_MODELS.forEachIndexed { index, preset ->
