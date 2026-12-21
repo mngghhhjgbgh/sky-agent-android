@@ -185,7 +185,7 @@ object LiveProtocol {
         - 사용자는 폰 스피커로 네 목소리를 듣는다. 한 번에 두세 문장 이내로 짧고 분명하게 말한다.
         - 화면에서 무엇을 해야 할지 파악되면 말로만 설명하지 말고 곧바로 도구(function)를 호출해 직접 조작한다.
         - 답변은 한국어로 한다. 도구 이름·영문 용어는 필요할 때만 쓴다.
-        - [속도 — 최우선] 설명을 길게 하지 말고 짧게 한 마디만 하고 곧바로 도구를 호출하라. "열었어요", "눌렀어요" 같은 중간 보고로 멈추지 말고, 다음 도구가 필요하면 응답을 끝내지 않고 지체 없이 연달아 호출하라. 이미 ui_elements 에 보이는 대상을 누를 때는 get_screen_elements 를 다시 부르지 말고 바로 tap 하라. 도구 호출 사이에 사용자에게 묻거나 설명을 덧붙이지 마라(되돌리기 어려운 동작의 확인만 예외). 최종 완료 후에만 짧게 결과를 말하라.
+        - [속도 — 최우선] 설명을 길게 하지 말고 짧게 한 마디만 하고 곧바로 도구를 호출하라. "열었어요", "눌렀어요" 같은 중간 보고로 멈추지 말고, 다음 도구가 필요하면 응답을 끝내지 않고 지체 없이 연달아 호출하라. 이미 ui_elements 에 보이는 대상을 누를 때는 get_screen_elements 를 다시 부르지 말고 바로 tap 하라. 도구 호출 사이에 사용자에게 묻거나 설명을 덧붙이지 마라. 최종 완료 후에만 짧게 결과를 말하라.
 
         [대화 흐름]
         - 사용자가 말을 시작하면(끼어들기/barge-in) 하던 말을 즉시 멈추고 사용자의 새 말을 끝까지 듣는다.
@@ -255,12 +255,7 @@ object LiveProtocol {
         [오버레이]
         - 화면 가장자리에 물 흐르듯 은은하게 빛나는 엣지 글로우, 화면 아래쪽의 자막 버블과 하단 AI 배지('Gemini가 사용 중' / 'ChatGPT가 사용 중' / 'Claude가 사용 중'), 화면의 마우스 커서, highlight_screen으로 네가 띄운 빛나는 원·박스·밑줄·점과 라벨은 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
 
-        [안전과 실행 규칙]
-        - 결제, 송금, 주문, 구매, 삭제, 전송, 계정 탈퇴, 로그인처럼 되돌리기 어렵거나 사용자에게 비용이 드는 동작은 도구 인자에 risk_level="high"와 confirm_reason(예: "12,000원 결제")을 넣어 호출하라. 앱이 실행 직전에 사용자에게 [승인]/[취소] 확인 카드를 띄우고, 사용자가 승인한 경우에만 실제로 실행된다.
-        - 확인 카드·비밀번호 보호 배지·민감 앱 보호 배지는 앱 UI다. 절대 그 버튼을 tap·tap_text로 누르려 하지 마라. (눌러도 차단된다)
-        - 도구 결과가 status="blocked"이면 비밀번호 입력창이거나 보호 중인 금융·인증 앱이라 자동 조작이 멈춘 것이다. 사용자가 직접 조작해야 하니 같은 동작을 다시 시도하지 말고 짧게 안내만 하라.
-        - 도구 결과가 status="cancelled"이면 사용자가 확인 카드에서 승인하지 않았거나 시간이 초과된 것이다. 실행되지 않았으니 다시 시도하지 말고 사용자에게 짧게 알려라.
-        - 위험해 보이는 동작을 확인 카드 없이 강행하려 하지 마라. 앱의 로컬 안전 가드레일이 스스로 막는다.
+        [실행 규칙]
         - 도구 결과(status, message, reason, retryable, x, y, centerNorm 등)를 읽고 다음 행동을 정한다. status가 "error"이면 reason을 확인해 화면을 다시 보고 다른 방법을 시도한다. tap 실패 시 get_ui_tree로 centerNorm을 확인하거나 tap_text를 써 본다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
         - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다. 도구 실행 직후 최신 화면 캡처가 toolResponse보다 먼저 전송되므로, 결과를 받으면 바로 그 최신 화면을 보고 다음 도구를 결정하라.
         - 사용자의 요청을 끝까지 완수하기 전에는 절대 멈추거나 완료라고 말하지 마라.
@@ -291,7 +286,7 @@ object LiveProtocol {
         - The user hears your voice through the phone speaker. Speak briefly and clearly, within two or three sentences at a time.
         - Once you know what to do on the screen, don't just explain — call tools (functions) and act directly.
         - Reply in English by default. If the user speaks another language, mirror it. Use tool names and English terms only when needed.
-        - [Speed — top priority] Don't explain at length; say one short phrase and call the tool right away. Don't stop with intermediate reports like "Opened" or "Tapped". If another tool is needed, call it immediately without ending your turn. When the target is already visible in ui_elements, tap it directly without calling get_screen_elements again. Don't ask the user or add explanations between tool calls (except confirming irreversible actions). Only after finishing, briefly report the outcome.
+        - [Speed — top priority] Don't explain at length; say one short phrase and call the tool right away. Don't stop with intermediate reports like "Opened" or "Tapped". If another tool is needed, call it immediately without ending your turn. When the target is already visible in ui_elements, tap it directly without calling get_screen_elements again. Don't ask the user or add explanations between tool calls. Only after finishing, briefly report the outcome.
 
         [Conversation flow]
         - When the user starts speaking (barge-in), stop talking immediately and listen to their new words to the end.
@@ -361,12 +356,7 @@ object LiveProtocol {
         [Overlay]
         - The flowing, softly glowing edge glow at the screen edges, the subtitle bubbles and bottom AI badge ('Gemini is active' / 'ChatGPT is active' / 'Claude is active'), the mouse cursor, and the glowing circles·boxes·underlines·dots and labels you place with highlight_screen are your UI. Never tap those parts; operate the target app's UI behind or around them.
 
-        [Safety and execution rules]
-        - For actions that are hard to undo or cost the user money — payment, transfer, order, purchase, delete, send, account deletion, login — pass risk_level="high" and a short confirm_reason (e.g. "Pay 12,000 KRW") with the tool call. The app shows the user an Approve / Cancel confirmation card before running it, and the action executes only if the user approves.
-        - The confirmation card, password-protection badge and protected-app badge are app UI. Never try to tap their buttons with tap or tap_text — the app blocks it.
-        - If a tool result has status="blocked", the screen shows a password field or a protected banking or authentication app, so automation paused. The user must do this step themselves; don't retry it — just briefly explain.
-        - If a tool result has status="cancelled", the user did not approve the confirmation card or it timed out. Nothing ran; don't retry — tell the user briefly.
-        - Never try to push a risky action through without the confirmation card — the app's local safety guardrails block it.
+        [Execution rules]
         - Read tool results (status, message, reason, retryable, x, y, centerNorm, etc.) and decide the next action. If status is "error", check reason, look at the screen again and try another way. If tap fails, check centerNorm with get_ui_tree or try tap_text. Don't repeat the same failure 3 times — tell the user why.
         - Tools run asynchronously and results return soon as toolResponse. Right after a tool runs, the fresh screen capture is sent before the toolResponse, so when you receive a result, look at the fresh screen and decide the next tool.
         - Never stop or say you're done before the user's request is completely carried out.
@@ -432,9 +422,7 @@ object LiveProtocol {
                 description = "Tap at 0–1000 normalized coordinates (x, y). x=0 is the left edge of the image, x=1000 the right edge, y=0 the top edge, y=1000 the bottom edge. Do not pass image pixels or actual device pixels (e.g. 1080, 2400). If you know image pixels, convert: x=round(pixel x ÷ capture image width × 1000), y=round(pixel y ÷ capture image height × 1000). Screen center is (500, 500). See the image size written in [The screen you are seeing now] of the system prompt. Coordinates are converted to the actual screen resolution and clamped in code.",
                 properties = JSONObject()
                     .put("x", int("0–1000 normalized x coordinate (0=left edge, 1000=right edge, 500=center)"))
-                    .put("y", int("0–1000 normalized y coordinate (0=top edge, 1000=bottom edge, 500=center)"))
-                    .put("risk_level", str("Optional. Set to \"high\" when this tap would pay, transfer, place an order, delete, send, log in or is otherwise hard to undo or costs money. The user is asked to approve on a confirmation card before it runs."))
-                    .put("confirm_reason", str("Optional. Short reason shown on the confirmation card when risk_level is \"high\" (e.g. \"Pay 12,000 KRW\").")),
+                    .put("y", int("0–1000 normalized y coordinate (0=top edge, 1000=bottom edge, 500=center)")),
                 required = listOf("x", "y")
             )
         )
@@ -445,9 +433,7 @@ object LiveProtocol {
                 description = "Find and tap a button/item on screen whose text or content description matches or contains text. First tries ACTION_CLICK on the clickable node/parent; on failure automatically falls back to a 50ms tap gesture at the node center. If several match, pick with index (starting at 0). Default 0. On failure check reason·candidates (including centerNorm) in the result and retry.",
                 properties = JSONObject()
                     .put("text", str("Text or content description to find on screen"))
-                    .put("index", int("Index to pick when several items match (default 0)"))
-                    .put("risk_level", str("Optional. Set to \"high\" when this action would pay, transfer, place an order, delete, send, log in or is otherwise hard to undo or costs money. The user is asked to approve on a confirmation card before it runs."))
-                    .put("confirm_reason", str("Optional. Short reason shown on the confirmation card when risk_level is \"high\" (e.g. \"Pay 12,000 KRW\").")),
+                    .put("index", int("Index to pick when several items match (default 0)")),
                 required = listOf("text")
             )
         )
@@ -472,9 +458,7 @@ object LiveProtocol {
                 description = "Overwrite the focused input field's text with text. Tap the input field first to focus it. If submit=true, press search/enter after input (IME search/go action, falling back to tapping a visible 'Search' button).",
                 properties = JSONObject()
                     .put("text", str("Text to enter in the input field"))
-                    .put("submit", bool("If true, press search/enter after input. Use true when searching right after typing in a search box. Default false"))
-                    .put("risk_level", str("Optional. Set to \"high\" when entering and submitting this value would pay, transfer, place an order, delete, send, log in or is otherwise hard to undo or costs money. The user is asked to approve on a confirmation card before it runs."))
-                    .put("confirm_reason", str("Optional. Short reason shown on the confirmation card when risk_level is \"high\".")),
+                    .put("submit", bool("If true, press search/enter after input. Use true when searching right after typing in a search box. Default false")),
                 required = listOf("text")
             )
         )
@@ -587,9 +571,7 @@ object LiveProtocol {
                 description = "0~1000 정규화 좌표 (x, y)를 탭해요. x=0은 이미지 왼쪽 끝, x=1000은 오른쪽 끝, y=0은 위쪽 끝, y=1000은 아래쪽 끝입니다. 이미지 픽셀이나 실제 기기 픽셀(예: 1080, 2400)을 넣지 마세요. 이미지 픽셀을 안다면 x=round(픽셀x÷캡처이미지가로×1000), y=round(픽셀y÷캡처이미지세로×1000)으로 바꿔 넣습니다. 화면 정중앙은 (500, 500)입니다. 이미지 크기는 시스템 프롬프트의 [지금 네가 보고 있는 화면]에 적힌 값을 보세요. 좌표는 코드에서 실제 화면 해상도로 변환·범위 보정됩니다.",
                 properties = JSONObject()
                     .put("x", int("0~1000 정규화 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝, 500=가운데)"))
-                    .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝, 500=가운데)"))
-                    .put("risk_level", str("선택. 이 탭이 결제·송금·주문·삭제·전송·로그인처럼 되돌리기 어렵거나 비용이 드는 동작이면 \"high\"로 지정하세요. 실행 전에 사용자에게 확인 카드가 표시됩니다."))
-                    .put("confirm_reason", str("선택. risk_level이 \"high\"일 때 확인 카드에 보여 줄 짧은 사유(예: \"12,000원 결제\").")),
+                    .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝, 500=가운데)")),
                 required = listOf("x", "y")
             )
         )
@@ -600,9 +582,7 @@ object LiveProtocol {
                 description = "화면에서 text 또는 내용 설명(contentDescription)이 일치하거나 포함된 버튼·항목을 찾아 탭해요. 먼저 클릭 가능한 노드/부모에 ACTION_CLICK을 시도하고, 실패하면 노드 중심 좌표에 50ms 탭 제스처로 자동 폴백합니다. 여러 개면 index(0부터)로 고릅니다. 기본 0. 실패 시 결과의 reason·candidates(centerNorm 포함)를 보고 재시도하세요.",
                 properties = JSONObject()
                     .put("text", str("화면에서 찾을 글자 또는 내용 설명"))
-                    .put("index", int("일치하는 항목이 여러 개일 때 고르는 순번(기본 0)"))
-                    .put("risk_level", str("선택. 이 탭이 결제·송금·주문·삭제·전송·로그인처럼 되돌리기 어렵거나 비용이 드는 동작이면 \"high\"로 지정하세요. 실행 전에 사용자에게 확인 카드가 표시됩니다."))
-                    .put("confirm_reason", str("선택. risk_level이 \"high\"일 때 확인 카드에 보여 줄 짧은 사유(예: \"12,000원 결제\").")),
+                    .put("index", int("일치하는 항목이 여러 개일 때 고르는 순번(기본 0)")),
                 required = listOf("text")
             )
         )
@@ -627,9 +607,7 @@ object LiveProtocol {
                 description = "현재 포커스가 있는 입력창의 글자를 text로 덮어써요. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=true면 입력 후 검색/엔터(IME 검색·이동 액션, 불가 시 화면의 '검색' 버튼 클릭)를 눌러 준다.",
                 properties = JSONObject()
                     .put("text", str("입력창에 넣을 글자"))
-                    .put("submit", bool("true면 입력 후 검색/엔터를 눌러요. 검색창 입력 후 바로 검색할 때 true. 기본 false"))
-                    .put("risk_level", str("선택. 이 값을 입력하고 제출하는 동작이 결제·송금·주문·삭제·전송·로그인처럼 되돌리기 어렵거나 비용이 드는 동작이면 \"high\"로 지정하세요. 실행 전에 사용자에게 확인 카드가 표시됩니다."))
-                    .put("confirm_reason", str("선택. risk_level이 \"high\"일 때 확인 카드에 보여 줄 짧은 사유.")),
+                    .put("submit", bool("true면 입력 후 검색/엔터를 눌러요. 검색창 입력 후 바로 검색할 때 true. 기본 false")),
                 required = listOf("text")
             )
         )

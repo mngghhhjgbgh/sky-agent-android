@@ -91,56 +91,7 @@ object L {
             s.contains("error") || s.contains("fail") || s.contains("stopped")
     }
 
-    // ---------------------------------------------------------------- v1.2.0 안전 가드레일 · 세션 재개 문구
-
-    fun guardPasswordStatus(): String = t("비밀번호 입력 화면 보호 중", "Protected: password field")
-
-    fun guardPasswordBadge(): String =
-        t("🛡 비밀번호 입력 화면 보호 중 · 직접 입력해 주세요", "🛡 Protected: password field · type it yourself")
-
-    fun guardSensitiveStatus(appLabel: String): String =
-        t("민감한 앱 보호 중 · $appLabel", "Protected app · $appLabel")
-
-    fun guardSensitiveBadge(appLabel: String): String =
-        t("🛡 민감한 앱 보호 중 · $appLabel", "🛡 Sensitive app protected · $appLabel")
-
-    fun guardBlockedPasswordMessage(): String = t(
-        "비밀번호 입력 화면은 보호 중이라 자동으로 조작할 수 없어요. 사용자가 직접 입력해야 합니다.",
-        "This is a protected password field, so Sky cannot automate it. Please type it yourself."
-    )
-
-    fun guardBlockedSensitiveMessage(appLabel: String): String = t(
-        "민감한 앱($appLabel)은 보호 중이라 자동으로 조작할 수 없어요.",
-        "The protected app ($appLabel) cannot be automated while safety guardrails are on."
-    )
-
-    fun guardBlockedHint(): String = t(
-        "사용자가 직접 조작해야 합니다. 같은 동작을 다시 시도하지 말고 지금 보호 중이라고 짧게 안내하세요.",
-        "The user must do this step themselves. Don't retry — briefly tell them it's protected."
-    )
-
-    fun confirmTitle(): String = t("고위험 동작 확인", "Confirm high-risk action")
-
-    fun confirmMessage(detail: String): String = t(
-        "다음 동작을 실행하려고 해요:\n\n$detail\n\n정말 진행할까요?",
-        "Sky is about to do this:\n\n$detail\n\nDo you want to allow it?"
-    )
-
-    fun confirmApprove(): String = t("승인", "Approve")
-
-    fun confirmCancel(): String = t("취소", "Cancel")
-
-    fun confirmTimeoutNotice(): String =
-        t("확인 시간이 초과되어 안전하게 취소했어요.", "Timed out — the action was safely cancelled.")
-
-    fun confirmDeniedNotice(): String = t("동작을 취소했어요.", "Action cancelled.")
-
-    fun confirmApprovedNotice(): String = t("동작을 승인했어요.", "Action approved.")
-
-    fun confirmVoicePrompt(): String = t(
-        "고위험 동작입니다. 화면의 확인 카드에서 승인 또는 취소를 눌러 주세요.",
-        "This is a high-risk action. Please tap Approve or Cancel on the confirmation card."
-    )
+    // ---------------------------------------------------------------- v1.2.0 세션 재개 문구
 
     fun sessionResumedNotice(): String = t("세션을 이어서 연결했어요", "Session resumed seamlessly")
 

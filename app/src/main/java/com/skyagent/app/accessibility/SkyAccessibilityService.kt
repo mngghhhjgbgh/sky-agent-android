@@ -8,19 +8,11 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
-import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.skyagent.app.AgentState
-import com.skyagent.app.GuardStatus
 import com.skyagent.app.capture.ScreenMetrics
-import com.skyagent.app.guard.GuardrailPolicy
-import com.skyagent.app.guard.GuardrailRuntime
-import com.skyagent.app.i18n.L
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -56,59 +48,11 @@ class SkyAccessibilityService : AccessibilityService() {
 
     private val gestureMutex = Mutex()
 
-    // ---- v1.2.0: 안전 가드레일 판정 (비밀번호 입력창 · 민감 앱)
-    private val guardHandler = Handler(Looper.getMainLooper())
-    private var guardEvalScheduled = false
-    private var guardRecheckScheduled = false
-    private var lastGuardEvalAt = 0L
-
-    @Volatile
-    private var lastEventWindowPackage: String = ""
-
-    private val guardEvalRunnable = Runnable {
-        guardEvalScheduled = false
-        try {
-            evaluateGuardNow()
-        } catch (t: Throwable) {
-            Log.w(TAG, "guard evaluate failed", t)
-        }
-    }
-
-    private val guardRecheckRunnable = Runnable {
-        guardRecheckScheduled = false
-        try {
-            // evaluateGuardNow 가 여전히 보호 중이면 스스로 다음 재확인을 예약한다.
-            evaluateGuardNow()
-        } catch (t: Throwable) {
-            Log.w(TAG, "guard recheck failed", t)
-        }
-    }
-
-    /** v1.2.0: 세션이 실행 중일 때만 가벼운 주기 점검 — 이벤트 없이 드러나는 비밀번호 입력창까지 놓치지 않는다. */
-    private val guardPollRunnable = object : Runnable {
-        override fun run() {
-            try {
-                if (SkyForegroundService.instance?.isSessionRunning == true) {
-                    scheduleGuardEval(0L)
-                }
-            } catch (_: Throwable) {
-            }
-            guardHandler.postDelayed(this, GUARD_POLL_MS)
-        }
-    }
-
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         AgentState.accessibilityConnected.value = true
         Log.i(TAG, "Accessibility service connected")
-        try {
-            GuardrailPolicy.reload(this)
-        } catch (_: Throwable) {
-        }
-        guardHandler.removeCallbacks(guardPollRunnable)
-        guardHandler.postDelayed(guardPollRunnable, GUARD_POLL_MS)
-        requestGuardEvaluation()
         // v1.0.6: 이제 오버레이 창을 이 서비스의 WindowManager(TYPE_ACCESSIBILITY_OVERLAY 신뢰 창)로
         // 만들 수 있으므로, 세션 중이면 오버레이를 신뢰 창으로 다시 붙인다.
         notifyOverlayHostChanged()
@@ -121,48 +65,12 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /**
-     * v1.2.0: 화면 변화 이벤트로 가드레일 상태를 갱신한다.
-     *  - 다른 앱 창이 바뀌거나 포커스·내용이 변하면 잠깐(80ms) 뒤 비밀번호 입력창/민감 앱을 판정한다.
-     *  - 빈번한 contentChanged 이벤트는 최소 [GUARD_EVAL_MIN_INTERVAL_MS] 간격으로 조절한다.
-     *  - 우리 앱(오버레이 채팅 입력창 등)의 이벤트는 보호 판정 대상이 아니다.
-     */
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        try {
-            val ev = event ?: return
-            val pkg = ev.packageName?.toString().orEmpty()
-            if (pkg.isNotEmpty() && pkg != packageName) lastEventWindowPackage = pkg
-            val type = ev.eventType
-            if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                type == AccessibilityEvent.TYPE_VIEW_FOCUSED
-            ) {
-                if (pkg == packageName) return
-                val now = SystemClock.uptimeMillis()
-                val delayMs = if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                    20L
-                } else {
-                    (GUARD_EVAL_MIN_INTERVAL_MS - (now - lastGuardEvalAt)).coerceAtLeast(0L)
-                }
-                scheduleGuardEval(delayMs)
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     override fun onInterrupt() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         AgentState.accessibilityConnected.value = false
-        guardHandler.removeCallbacksAndMessages(null)
-        guardEvalScheduled = false
-        guardRecheckScheduled = false
-        try {
-            GuardrailRuntime.clear()
-        } catch (_: Throwable) {
-        }
         // 접근성 창은 서비스 해제와 함께 시스템이 제거하므로, 일반 오버레이 창으로 다시 붙이게 알린다.
         notifyOverlayHostChanged()
         return super.onUnbind(intent)
@@ -171,268 +79,8 @@ class SkyAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (instance === this) instance = null
         AgentState.accessibilityConnected.value = false
-        guardHandler.removeCallbacksAndMessages(null)
-        guardEvalScheduled = false
-        guardRecheckScheduled = false
         notifyOverlayHostChanged()
         super.onDestroy()
-    }
-
-    // ---------------------------------------------------------------- v1.2.0 안전 가드레일 판정
-
-    private fun scheduleGuardEval(delayMs: Long) {
-        if (guardEvalScheduled) return
-        guardEvalScheduled = true
-        guardHandler.postDelayed(guardEvalRunnable, delayMs.coerceAtLeast(0L))
-    }
-
-    private fun scheduleGuardRecheck() {
-        if (guardRecheckScheduled) return
-        guardRecheckScheduled = true
-        guardHandler.postDelayed(guardRecheckRunnable, GUARD_RECHECK_MS)
-    }
-
-    private fun cancelGuardRecheck() {
-        guardRecheckScheduled = false
-        guardHandler.removeCallbacks(guardRecheckRunnable)
-    }
-
-    /** v1.2.0: 설정 변경·세션 시작 등에서 즉시 보호 상태를 다시 판정한다. */
-    fun requestGuardEvaluation() {
-        guardHandler.post {
-            try {
-                evaluateGuardNow()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    /**
-     * v1.2.0: 지금 화면 기준으로 안전 가드레일 상태를 다시 판정한다.
-     *  - 포커스되었거나 화면에 보이는 isPassword 입력창이 있으면 비밀번호 보호
-     *  - 보호 대상 금융·인증 앱이 포그라운드면 민감 앱 보호
-     * 결과는 AgentState.guardStatus 에 반영되고 SkyForegroundService 가 캡처 정지·배지·상태를 갱신한다.
-     */
-    fun evaluateGuardNow(): GuardStatus {
-        lastGuardEvalAt = SystemClock.uptimeMillis()
-        try {
-            GuardrailPolicy.ensureLoaded(this)
-            if (!GuardrailPolicy.guardrailsEnabled(this)) {
-                GuardrailRuntime.setEvalResult(false, "", "")
-                cancelGuardRecheck()
-                return AgentState.guardStatus.value
-            }
-            val fgPkg = currentForegroundPackage()
-            var sensitivePkg = ""
-            var sensitiveLabel = ""
-            if (GuardrailPolicy.sensitiveAppGuardEnabled(this) &&
-                fgPkg.isNotEmpty() &&
-                GuardrailPolicy.isSensitivePackage(fgPkg, this)
-            ) {
-                sensitivePkg = fgPkg
-                sensitiveLabel = GuardrailPolicy.sensitiveLabel(this, fgPkg)
-            }
-            val password = if (sensitivePkg.isEmpty()) detectPasswordField() else false
-            GuardrailRuntime.setEvalResult(password, sensitivePkg, sensitiveLabel)
-            val blocked = password || sensitivePkg.isNotEmpty()
-            if (blocked) scheduleGuardRecheck() else cancelGuardRecheck()
-            return AgentState.guardStatus.value
-        } catch (t: Throwable) {
-            Log.w(TAG, "evaluateGuardNow failed", t)
-            return AgentState.guardStatus.value
-        }
-    }
-
-    /** 현재 포그라운드 앱의 패키지명(우리 앱 오버레이 제외). 모르면 빈 문자열. */
-    private fun currentForegroundPackage(): String {
-        try {
-            val active = rootInActiveWindow
-            val p = active?.packageName?.toString().orEmpty()
-            if (p.isNotEmpty() && p != packageName) return p
-        } catch (_: Throwable) {
-        }
-        try {
-            val wins = windows
-            if (wins != null) {
-                for (w in wins) {
-                    try {
-                        if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
-                            val p = w.root?.packageName?.toString().orEmpty()
-                            if (p.isNotEmpty() && p != packageName) return p
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        } catch (_: Throwable) {
-        }
-        val last = lastEventWindowPackage
-        return if (last.isNotEmpty() && last != packageName) last else ""
-    }
-
-    /**
-     * v1.2.0: 비밀번호 입력창 감지.
-     *  1) 포커스된 입력 노드가 isPassword
-     *  2) 화면에 보이는(visibleToUser) 노드 중 isPassword 인 입력창이 있음
-     */
-    private fun detectPasswordField(): Boolean {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return false
-        for (root in roots) {
-            try {
-                val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                if (focused != null && focused.isPassword) return true
-            } catch (_: Throwable) {
-            }
-        }
-        val counter = intArrayOf(0)
-        for (root in roots) {
-            if (scanPasswordNode(root, 0, counter)) return true
-        }
-        return false
-    }
-
-    private fun scanPasswordNode(node: AccessibilityNodeInfo?, depth: Int, counter: IntArray): Boolean {
-        if (node == null || depth > 30 || counter[0] >= MAX_GUARD_SCAN_NODES) return false
-        counter[0]++
-        try {
-            if (node.isPassword && node.isVisibleToUser) return true
-        } catch (_: Throwable) {
-        }
-        val count = try {
-            node.childCount
-        } catch (_: Throwable) {
-            0
-        }
-        for (i in 0 until count) {
-            if (counter[0] >= MAX_GUARD_SCAN_NODES) break
-            val child = try {
-                node.getChild(i)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            if (scanPasswordNode(child, depth + 1, counter)) return true
-        }
-        return false
-    }
-
-    /**
-     * v1.2.0: 0~1000 정규화 좌표 (nx, ny)에 있는 UI 요소의 글자·설명 목록.
-     * 확인 카드(고위험 동작) 판별용 — tap 좌표가 어느 버튼을 누르는지 로컬에서 확인한다.
-     */
-    fun targetLabelsAtNormalized(nx: Float, ny: Float): List<String> {
-        val (w, h) = screenSize()
-        if (w <= 0 || h <= 0) return emptyList()
-        val px = normToPx(nx.coerceIn(0f, 1000f), w)
-        val py = normToPx(ny.coerceIn(0f, 1000f), h)
-        val roots = collectWindowRoots()
-        val out = ArrayList<String>()
-        val counter = intArrayOf(0)
-        for (root in roots) {
-            collectLabelsAtPoint(root, px, py, out, 0, counter)
-            if (out.size >= 24) break
-        }
-        return out.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(24)
-    }
-
-    private fun collectLabelsAtPoint(
-        node: AccessibilityNodeInfo?,
-        px: Int,
-        py: Int,
-        out: MutableList<String>,
-        depth: Int,
-        counter: IntArray
-    ) {
-        if (node == null || depth > 32 || counter[0] >= MAX_GUARD_SCAN_NODES || out.size >= 24) return
-        counter[0]++
-        try {
-            if (node.isVisibleToUser) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0 && rect.contains(px, py)) {
-                    node.text?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-                    node.contentDescription?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-                }
-            }
-        } catch (_: Throwable) {
-        }
-        val count = try {
-            node.childCount
-        } catch (_: Throwable) {
-            0
-        }
-        for (i in 0 until count) {
-            if (counter[0] >= MAX_GUARD_SCAN_NODES || out.size >= 24) break
-            val child = try {
-                node.getChild(i)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            collectLabelsAtPoint(child, px, py, out, depth + 1, counter)
-        }
-    }
-
-    /** v1.2.0: 포커스된 입력창(또는 첫 입력창)의 힌트·설명·주변 라벨. type_text 위험 판별용. */
-    fun focusedInputLabels(): List<String> {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return emptyList()
-        var target: AccessibilityNodeInfo? = null
-        for (root in roots) {
-            val focused = try {
-                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            } catch (_: Throwable) {
-                null
-            }
-            if (focused != null && focused.isEditable) {
-                target = focused
-                break
-            }
-            val first = findFirstEditable(root, 0)
-            if (first != null) {
-                target = first
-                break
-            }
-        }
-        val node = target ?: return emptyList()
-        val out = ArrayList<String>()
-        try {
-            node.hintText?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-            node.text?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-            node.contentDescription?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-            var p = try {
-                node.parent
-            } catch (_: Throwable) {
-                null
-            }
-            var depth = 0
-            while (p != null && depth < 3) {
-                p.text?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-                p.contentDescription?.toString()?.let { if (it.isNotBlank()) out.add(it) }
-                p = try {
-                    p.parent
-                } catch (_: Throwable) {
-                    null
-                }
-                depth++
-            }
-        } catch (_: Throwable) {
-        }
-        return out.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(12)
-    }
-
-    /** v1.2.0: 비밀번호 입력창/민감 앱 보호 중이면 도구 실행을 막는 공통 응답을 돌려준다. */
-    private fun guardBlockedJson(): JSONObject? {
-        val g = AgentState.guardStatus.value
-        if (!g.blocked) return null
-        val reason = if (g.passwordProtected) "guardrail_password" else "guardrail_sensitive_app"
-        val msg = if (g.passwordProtected) L.guardBlockedPasswordMessage()
-        else L.guardBlockedSensitiveMessage(g.sensitiveAppLabel.ifBlank { g.sensitivePackage })
-        return errorJson(msg, retryable = false)
-            .put("status", "blocked")
-            .put("guardrail", true)
-            .put("reason", reason)
-            .put("hint", L.guardBlockedHint())
-            .put("next_step_hint", L.guardBlockedHint())
     }
 
     // ---------------------------------------------------------------- 화면 크기 · 좌표 변환
@@ -461,12 +109,10 @@ class SkyAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------- 전역 동작
 
     fun performBack(): Boolean {
-        if (AgentState.guardStatus.value.blocked || GuardrailRuntime.isConfirmPending) return false
         return performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
     }
 
     fun performHome(): Boolean {
-        if (AgentState.guardStatus.value.blocked || GuardrailRuntime.isConfirmPending) return false
         return performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
     }
 
@@ -498,7 +144,6 @@ class SkyAccessibilityService : AccessibilityService() {
      * 결과 JSON에는 실제 픽셀 좌표(x, y)와 사용한 정규화 좌표(normalizedX/Y), 실패 시 원인(reason)이 담긴다.
      */
     suspend fun tapNormalized(nx: Float, ny: Float, durationMs: Long = DEFAULT_TAP_MS): JSONObject {
-        guardBlockedJson()?.let { return it }
         val (w, h) = screenSize()
         val wasClamped = nx < 0f || nx > 1000f || ny < 0f || ny > 1000f
         val cx = nx.coerceIn(0f, 1000f)
@@ -548,7 +193,6 @@ class SkyAccessibilityService : AccessibilityService() {
         y2: Float,
         durationMs: Long = 300L
     ): JSONObject {
-        guardBlockedJson()?.let { return it }
         val (w, h) = screenSize()
         val wasClamped = x1 < 0f || x1 > 1000f || y1 < 0f || y1 > 1000f ||
             x2 < 0f || x2 > 1000f || y2 < 0f || y2 > 1000f
@@ -613,20 +257,6 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     private suspend fun dispatchPath(path: Path, durationMs: Long): GestureOutcome {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
-        // v1.2.0: 사용자 확인 카드 대기 중이거나 보호(비밀번호·민감 앱) 상태면 AI 제스처를 하드 차단한다.
-        // (확인 카드 버튼을 AI 가 스스로 누르는 것도 여기서 막힌다 — ui_elements 제외와 이중 방어)
-        if (GuardrailRuntime.isConfirmPending) {
-            return GestureOutcome(
-                false,
-                L.t("사용자 확인 카드 대기 중이라 자동 조작을 멈췄어요", "Automated touch is paused while waiting for user confirmation")
-            )
-        }
-        if (GuardrailRuntime.isBlocked) {
-            return GestureOutcome(
-                false,
-                L.t("보호 중인 화면이라 자동 조작을 멈췄어요", "Automated touch is paused on a protected screen")
-            )
-        }
         return gestureMutex.withLock {
             SkyForegroundService.instance?.setAiGesturePassThrough(true)
             val outcome = try {
@@ -722,7 +352,6 @@ class SkyAccessibilityService : AccessibilityService() {
      * 2) 실패하거나 클릭 가능한 부모가 없으면 boundsInScreen 중심 좌표에 dispatchGesture(60ms) 폴백
      */
     suspend fun tapText(query: String, index: Int): JSONObject {
-        guardBlockedJson()?.let { return it }
         val q = query.trim()
         if (q.isEmpty()) return errorJson("tap_text에는 text가 필요해요", retryable = false)
 
@@ -1007,7 +636,6 @@ class SkyAccessibilityService : AccessibilityService() {
      * v1.0.5: submit=true 면 입력 후 검색/엔터(IME 검색·이동 액션, 불가 시 화면의 '검색/검색 버튼' 클릭)를 누른다.
      */
     suspend fun inputText(text: String, submit: Boolean = false): JSONObject {
-        guardBlockedJson()?.let { return it }
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
         var editable: AccessibilityNodeInfo? = null
@@ -1208,8 +836,6 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun uiElementsArray(maxElements: Int = 28): JSONArray {
         val elements = JSONArray()
-        // v1.2.0: 보호(비밀번호 입력창·민감 앱) 상태에서는 UI 요소를 모델·후속 응답에 노출하지 않는다.
-        if (AgentState.guardStatus.value.blocked) return elements
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return elements
         val (w, h) = screenSize()
@@ -1234,7 +860,6 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** get_screen_elements 도구 응답. */
     fun dumpUiElements(maxElements: Int = 24): JSONObject {
-        guardBlockedJson()?.let { return it }
         val roots = collectWindowRoots()
         if (roots.isEmpty()) {
             return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.", retryable = true)
@@ -1398,7 +1023,6 @@ class SkyAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------- get_ui_tree
 
     fun getUiTree(maxNodes: Int): JSONObject {
-        guardBlockedJson()?.let { return it }
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
         val (w, h) = screenSize()
@@ -1508,82 +1132,68 @@ class SkyAccessibilityService : AccessibilityService() {
     // ---------------------------------------------------------------- open_app
 
     fun openApp(appName: String, packageName: String): JSONObject {
-        // v1.2.0: 보호 중인 화면(비밀번호 입력창·민감 앱)에서는 다른 앱 열기도 자동 조작으로 막는다.
-        guardBlockedJson()?.let { return it }
         val pm = packageManager
-        var resolved: String? = null
-        var label = ""
-
-        if (packageName.isNotBlank()) {
-            val pkg = packageName.trim()
-            if (pm.getLaunchIntentForPackage(pkg) != null) {
-                resolved = pkg
-                label = try {
-                    pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                } catch (_: Throwable) {
-                    pkg
-                }
-            }
+        val entries = try {
+            AppLaunchMatcher.collectLaunchable(this)
+        } catch (_: Throwable) {
+            emptyList()
         }
 
-        if (resolved == null && appName.isNotBlank()) {
-            val query = appName.trim().lowercase()
-            val queryCompact = query.replace(" ", "")
-            val apps = try {
-                pm.getInstalledApplications(PackageManager.GET_META_DATA)
-            } catch (_: Throwable) {
-                emptyList<android.content.pm.ApplicationInfo>()
-            }
-            var bestScore = 0
-            for (app in apps) {
-                val pkg = app.packageName
-                val lbl = try {
-                    pm.getApplicationLabel(app).toString()
-                } catch (_: Throwable) {
-                    continue
+        // 1) 패키지명이 주어졌으면 정확/부분 일치하는 설치 앱을 먼저 찾는다.
+        val pkgArg = packageName.trim()
+        if (pkgArg.isNotEmpty()) {
+            val wantLower = pkgArg.lowercase()
+            val wantNorm = AppLaunchMatcher.normalize(pkgArg)
+            val byPkg = entries.firstOrNull { it.packageName.equals(wantLower, ignoreCase = true) }
+                ?: entries.firstOrNull {
+                    val p = it.packageName.lowercase()
+                    p.contains(wantLower) ||
+                        (wantNorm.isNotEmpty() && AppLaunchMatcher.normalize(it.packageName).contains(wantNorm))
                 }
-                val lowerLabel = lbl.lowercase()
-                val lowerPkg = pkg.lowercase()
-                val score = when {
-                    lowerLabel == query || lowerPkg == query -> 3
-                    lowerLabel.contains(query) -> 2
-                    query.contains(lowerLabel) && lowerLabel.length >= 2 -> 2
-                    lowerPkg.contains(queryCompact) -> 1
-                    else -> 0
-                }
-                if (score > bestScore && pm.getLaunchIntentForPackage(pkg) != null) {
-                    bestScore = score
-                    resolved = pkg
-                    label = lbl
-                }
-            }
+            if (byPkg != null) return launchApp(pm, byPkg)
         }
 
-        val pkg = resolved ?: return errorJson(
-            "'${appName.ifBlank { packageName }}' 앱을 찾지 못했어요. 앱 이름을 정확히 말하거나 get_ui_tree로 화면을 확인해 주세요",
-            retryable = false
-        )
-        // v1.2.0: 민감 앱(금융·인증·결제) 보호가 켜져 있으면 보호 대상 앱을 여는 것도 막는다.
-        if (GuardrailPolicy.guardrailsEnabled(this) &&
-            GuardrailPolicy.sensitiveAppGuardEnabled(this) &&
-            GuardrailPolicy.isSensitivePackage(pkg, this)
-        ) {
-            val label = GuardrailPolicy.sensitiveLabel(this, pkg)
-            return errorJson(L.guardBlockedSensitiveMessage(label), retryable = false)
-                .put("status", "blocked")
-                .put("guardrail", true)
-                .put("reason", "guardrail_sensitive_app")
-                .put("hint", L.guardBlockedHint())
-                .put("next_step_hint", L.guardBlockedHint())
+        // 2) 앱 이름(한국어/영어/별칭/부분 일치/오타)으로 유연하게 찾는다.
+        val query = appName.ifBlank { packageName }.trim()
+        if (query.isEmpty()) {
+            return errorJson("열 앱 이름(app_name)이나 패키지명(package_name)이 필요해요", retryable = false)
         }
-        val launch = pm.getLaunchIntentForPackage(pkg)
-            ?: return errorJson("'$label' 앱의 실행 화면을 찾지 못했어요", retryable = false)
+        val result = AppLaunchMatcher.findBest(query, entries)
+        val best = result.best
+        if (best != null) return launchApp(pm, best)
+
+        // 3) 못 찾았으면 비슷한 설치 앱 후보를 돌려줘 모델이 바로 다시 열 수 있게 한다.
+        val candidatesJson = JSONArray()
+        for (c in result.candidates.take(6)) {
+            candidatesJson.put(
+                JSONObject()
+                    .put("app", c.label)
+                    .put("package", c.packageName)
+            )
+        }
+        val message = if (result.candidates.isEmpty()) {
+            "'$query' 앱을 찾지 못했어요. 설치된 앱이 없거나 접근할 수 없어요."
+        } else {
+            "'$query' 앱을 정확히 찾지 못했어요. 비슷한 앱 후보를 확인해 보세요."
+        }
+        return errorJson(message, retryable = false)
+            .put("candidates", candidatesJson)
+            .put(
+                "hint",
+                "candidates의 package 값을 open_app(package_name=...)에 넣으면 바로 열 수 있어요. 사용자가 말한 앱과 같은 것을 고르고, 확실하지 않으면 사용자에게 확인하세요."
+            )
+    }
+
+    /** 매칭된 앱을 실제로 실행한다. */
+    private fun launchApp(pm: PackageManager, app: AppLaunchMatcher.AppEntry): JSONObject {
+        val launch = AppLaunchMatcher.buildLaunchIntent(pm, app)
+            ?: return errorJson("'${app.label}' 앱의 실행 화면을 찾지 못했어요", retryable = false)
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return try {
             startActivity(launch)
-            okJson("'$label' 앱을 열었어요")
-                .put("package", pkg)
-                .put("app", label)
+            okJson("'${app.label}' 앱을 열었어요")
+                .put("package", app.packageName)
+                .put("app", app.label)
         } catch (t: Throwable) {
             errorJson("앱 실행 실패: ${t.message ?: "알 수 없는 오류"}", retryable = true)
         }
@@ -1594,12 +1204,6 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_SCAN_NODES = 600
         private const val MAX_MATCHES = 60
         private const val MAX_ELEMENT_SCAN_NODES = 900
-
-        /** v1.2.0: 안전 가드레일 판정 — 노드 스캔 한도 · 재확인 주기 · 이벤트 판정 최소 간격(ms) */
-        private const val MAX_GUARD_SCAN_NODES = 500
-        private const val GUARD_RECHECK_MS = 600L
-        private const val GUARD_EVAL_MIN_INTERVAL_MS = 300L
-        private const val GUARD_POLL_MS = 1500L
 
         // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
         const val DEFAULT_TAP_MS = 50L

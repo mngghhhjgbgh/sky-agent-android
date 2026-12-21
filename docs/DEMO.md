@@ -4,7 +4,7 @@ The README has a **Demo** placeholder waiting for one 15–25 second clip. Nothi
 
 ## What the clip should show (15–25 s, one take if possible)
 
-1. Say the wake word **"Sky"** from the home screen → edge glow appears.
+1. Open Sky Agent and tap **Start** (accept screen sharing) → edge glow appears.
 2. Give one natural voice command, for example:
    - *"Open YouTube and play the first lofi video."*
    - *"Turn on dark mode in Settings."*
@@ -32,7 +32,7 @@ The script trims to 15 seconds (edit `MAX_SECONDS` to change), scales the width 
 Then replace the Demo blockquote in `README.md` (English and Korean) with:
 
 ```markdown
-<img src="docs/assets/demo.gif" alt="Sky Agent: say the wake word, give a command, and watch it tap and scroll" width="420">
+<img src="docs/assets/demo.gif" alt="Sky Agent: open the app, give a command, and watch it tap and scroll" width="420">
 ```
 
 ## Using the MP4 directly

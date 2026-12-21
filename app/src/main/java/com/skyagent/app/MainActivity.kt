@@ -105,13 +105,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
-import com.skyagent.app.guard.GuardrailPolicy
 import com.skyagent.app.i18n.AppLanguage
 import com.skyagent.app.i18n.L
 import com.skyagent.app.memory.AgentMemoryStore
-import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
-import com.skyagent.app.service.WakeWordService
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
@@ -144,7 +141,6 @@ internal val WarningTint = Color(0x1AF59E0B)  // 10% amber
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleIntent(intent)
         setContent {
             SkyAgentTheme {
                 MainScreen()
@@ -152,45 +148,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIntent(intent)
-    }
-
-    /**
-     * v1.1.3: 알림의 '화면 공유 허용'으로 열리면 MainScreen이 화면 공유 동의 창을 띄우게 한다.
-     * v1.1.4: 웨이크 워드로 열리면 자동 시작 여부·첫 명령·웨이크 워드 여부를 함께 보관한다.
-     */
-    private fun handleIntent(intent: Intent?) {
-        if (intent == null) return
-        if (intent.getBooleanExtra(EXTRA_REQUEST_SCREEN_SHARE, false)) {
-            intent.removeExtra(EXTRA_REQUEST_SCREEN_SHARE)
-            val autoStart = intent.getBooleanExtra(EXTRA_AUTO_START_AFTER_SHARE, false)
-            val initialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty()
-            val fromWake = intent.getBooleanExtra(EXTRA_WAKE_WORD, false)
-            intent.removeExtra(EXTRA_AUTO_START_AFTER_SHARE)
-            intent.removeExtra(EXTRA_INITIAL_TEXT)
-            intent.removeExtra(EXTRA_WAKE_WORD)
-            AgentState.requestScreenShare(autoStart, initialText, fromWake)
-        }
-    }
-
     // v1.0.5: 권한 설정 화면(오버레이·접근성)에서 돌아오면 MainScreen이 권한 상태를 즉시 다시 읽는다.
     override fun onResume() {
         super.onResume()
         AgentState.resumeTick.value = AgentState.resumeTick.value + 1
-    }
-
-    companion object {
-        /** v1.1.3: 알림의 '화면 공유 허용' 액션이 MainActivity에 전달하는 extra */
-        const val EXTRA_REQUEST_SCREEN_SHARE = "request_screen_share"
-        /** v1.1.4: 화면 공유 동의를 받은 즉시 세션을 자동 시작한다(웨이크 워드 경로) */
-        const val EXTRA_AUTO_START_AFTER_SHARE = "auto_start_after_share"
-        /** v1.1.4: 이름 뒤에 이어 말한 첫 명령 */
-        const val EXTRA_INITIAL_TEXT = "initial_text"
-        /** v1.1.4: 웨이크 워드로 시작된 요청인지 */
-        const val EXTRA_WAKE_WORD = "wake_word"
     }
 }
 
@@ -229,37 +190,15 @@ fun MainScreen() {
     var chatText by remember { mutableStateOf("") }
     var showGuide by remember { mutableStateOf(false) }
 
-    // v1.1.3: 상단 ⚙ 설정 창 (호출 이름 · 이름 부르면 바로 시작)
+    // v1.1.3: 상단 ⚙ 설정 창
     var showSettings by remember { mutableStateOf(false) }
     // v1.1.11: 표시 언어 설정 (SYSTEM / KO / EN) — 바꾸면 UI가 즉시 새 언어로 다시 그려진다.
     var appLanguage by remember { mutableStateOf(L.setting) }
-    var wakeWordEnabled by remember { mutableStateOf(settings.wakeWordEnabled) }
-    var wakeWordNames by remember { mutableStateOf(settings.wakeWordNames) }
     // v1.1.4: 영구 메모리 (켜기/끄기 · 저장된 기억 관리 창)
     val memoryStore = remember { AgentMemoryStore.get(context) }
     var memoryEnabled by remember { mutableStateOf(settings.memoryEnabled) }
     var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
-    // v1.2.0: 안전 가드레일 설정 (전체 토글 · 민감 앱 보호 토글 · 사용자 해제/추가 목록)
-    var guardrailsEnabled by remember { mutableStateOf(settings.guardrailsEnabled) }
-    var sensitiveGuardEnabled by remember { mutableStateOf(settings.sensitiveAppGuardEnabled) }
-    var sensitiveDisabledApps by remember { mutableStateOf(settings.sensitiveAppsDisabled) }
-    var sensitiveExtraApps by remember { mutableStateOf(settings.sensitiveAppsExtra) }
-    val notifyGuardSettingsChanged: () -> Unit = {
-        try {
-            GuardrailPolicy.reload(context)
-        } catch (_: Throwable) {
-        }
-        try {
-            SkyAccessibilityService.instance?.requestGuardEvaluation()
-        } catch (_: Throwable) {
-        }
-        try {
-            SkyForegroundService.instance?.onGuardStatusChanged()
-        } catch (_: Throwable) {
-        }
-    }
-    val wakeWordListening by AgentState.wakeWordListening.collectAsState()
     // v1.1.11: 할당량 초과로 서비스가 모델을 자동 전환하면 UI에도 즉시 반영한다.
     val activeModel by AgentState.activeModel.collectAsState()
     LaunchedEffect(activeModel) {
@@ -270,11 +209,6 @@ fun MainScreen() {
             modelMenuExpanded = false
         }
     }
-    val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
-    val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
-    // v1.1.4: 같은 화면 공유 요청 tick으로 동의 창을 중복으로 띄우지 않는다.
-    var handledShareTick by remember { mutableStateOf(0) }
-
     var micGranted by remember { mutableStateOf(false) }
     var notifGranted by remember { mutableStateOf(false) }
     var overlayGranted by remember { mutableStateOf(false) }
@@ -304,67 +238,22 @@ fun MainScreen() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
-        // v1.1.4: 화면 공유 동의 결과가 오면 웨이크 워드 폴백 알림은 정리한다.
-        WakeWordService.cancelConsentNotification(context)
-        // v1.1.4: 웨이크 워드로 요청된 화면 공유 동의인지 확인하고 값은 한 번만 쓴다.
-        val autoStart = AgentState.autoStartAfterShare
-        val initialText = AgentState.pendingInitialText
-        val fromWakeWord = AgentState.pendingFromWakeWord
-        AgentState.autoStartAfterShare = false
-        AgentState.pendingInitialText = ""
-        AgentState.pendingFromWakeWord = false
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            // v1.1.3: 아직 쓰지 않은 화면 공유 동의를 보관해 둔다(웨이크 워드 시작 시 활용).
-            PendingProjectionHolder.offer(result.resultCode, data)
-            val runningSvc = SkyForegroundService.instance
-            if (runningSvc != null && runningSvc.isSessionRunning) {
-                // v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션에 화면 공유를 덧붙인다.
-                val attached = runningSvc.attachMediaProjection(result.resultCode, data)
-                if (attached && autoStart && initialText.isNotBlank()) {
-                    runningSvc.sendUserText(initialText)
-                }
-                message = if (attached) {
-                    L.t("화면 공유를 연결했어요.", "Screen sharing connected.")
-                } else {
-                    L.t(
-                        "화면 공유를 연결하지 못했어요. 다시 시도해 주세요.",
-                        "Couldn't connect screen sharing. Please try again."
-                    )
-                }
-            } else {
-                val intent = Intent(context, SkyForegroundService::class.java)
-                    .setAction(SkyForegroundService.ACTION_START)
-                    .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, result.resultCode)
-                    .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, data)
-                if (initialText.isNotBlank()) {
-                    intent.putExtra(SkyForegroundService.EXTRA_INITIAL_TEXT, initialText)
-                }
-                if (fromWakeWord) {
-                    intent.putExtra(SkyForegroundService.EXTRA_WAKE_WORD, true)
-                }
-                try {
-                    ContextCompat.startForegroundService(context, intent)
-                    message = if (autoStart && initialText.isNotBlank()) {
-                        L.t(
-                            "화면 공유로 시작했어요: \"${initialText.take(30)}\"",
-                            "Started with screen sharing: \"${initialText.take(30)}\""
-                        )
-                    } else {
-                        L.t(
-                            "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요.",
-                            "Screen sharing started. Switch to another app and just talk."
-                        )
-                    }
-                } catch (t: Throwable) {
-                    message = L.t("시작 실패: ${t.message ?: ""}", "Start failed: ${t.message ?: ""}")
-                }
+            val intent = Intent(context, SkyForegroundService::class.java)
+                .setAction(SkyForegroundService.ACTION_START)
+                .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, result.resultCode)
+                .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, data)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+                message = L.t(
+                    "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요.",
+                    "Screen sharing started. Switch to another app and just talk."
+                )
+            } catch (t: Throwable) {
+                message = L.t("시작 실패: ${t.message ?: ""}", "Start failed: ${t.message ?: ""}")
             }
         } else {
             message = L.t("화면 공유 권한이 거부되어 시작하지 않았어요.", "Screen sharing permission was denied, so nothing started.")
-            // v1.1.3: 동의를 받던 중 취소됐고 호출 이름 대기가 켜져 있으면 다시 듣게 한다.
-            if (settings.wakeWordEnabled && SkyForegroundService.instance?.isSessionRunning != true) {
-                WakeWordService.start(context)
-            }
         }
     }
 
@@ -409,18 +298,6 @@ fun MainScreen() {
     val runtimePermissionsGranted = micGranted && notifGranted
     val allPermissionsGranted = runtimePermissionsGranted && overlayGranted && accessibilityOn
 
-    // v1.1.4: 알림의 '화면 공유 허용'이나 웨이크 워드 요청으로 앱이 열리면 화면 공유 동의 창을 바로 띄운다.
-    LaunchedEffect(screenShareRequestTick, permissionsChecked, allPermissionsGranted) {
-        if (screenShareRequestTick > 0 &&
-            screenShareRequestTick != handledShareTick &&
-            permissionsChecked &&
-            (allPermissionsGranted || AgentState.autoStartAfterShare)
-        ) {
-            handledShareTick = screenShareRequestTick
-            requestProjectionConsent()
-        }
-    }
-
     // v1.0.5: 첫 실행 자동 권한 유도.
     //  1) 런타임 권한(마이크 + Android 13+ 알림)이 없으면 시스템 권한 팝업을 바로 띄운다.
     //  2) 런타임 권한이 모두 허용되면 미허용 특수 권한(다른 앱 위에 표시 → 접근성) 설정 화면을 차례로 연다.
@@ -459,8 +336,6 @@ fun MainScreen() {
                 settings.apiKey = apiKey
                 settings.modelId = modelId
                 message = ""
-                // v1.1.3: 호출 이름 대기 서비스가 마이크를 잡고 있으면 잠시 놓게 한다. (동의를 취소하면 다시 켜진다)
-                WakeWordService.stop(context)
                 requestProjectionConsent()
             }
         }
@@ -515,7 +390,7 @@ fun MainScreen() {
                 }
                 StatusBadge(running = running)
                 Spacer(Modifier.width(8.dp))
-                // v1.1.3: 상단 우측 ⚙ 설정 버튼 (호출 이름 · 이름 부르면 바로 시작 · 영구 메모리)
+                // v1.1.3: 상단 우측 ⚙ 설정 버튼 (영구 메모리 · 언어)
                 SettingsButton(onClick = {
                     memoryCount = memoryStore.totalCount()
                     showSettings = true
@@ -600,33 +475,6 @@ fun MainScreen() {
                                 GlyphIcon(glyph = Glyph.STOP, tint = Danger, size = 15.dp)
                                 Spacer(Modifier.width(6.dp))
                                 Text(L.t("중지", "Stop"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-
-                    // v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션 — 탭 한 번으로 화면 공유를 덧붙인다.
-                    if (!screenCaptureActive) {
-                        PressScale(modifier = Modifier.fillMaxWidth()) { interactionSource ->
-                            Button(
-                                onClick = { requestProjectionConsent() },
-                                interactionSource = interactionSource,
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Surface2,
-                                    contentColor = TextPrimary
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp)
-                            ) {
-                                GlyphIcon(glyph = Glyph.PLAY, tint = TextPrimary, size = 14.dp)
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    L.t("화면 공유 허용 (화면 캡처 켜기)", "Allow screen sharing (turn on capture)"),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
                             }
                         }
                     }
@@ -1100,16 +948,8 @@ fun MainScreen() {
         // v1.1.3: 상단 우측 ⚙ 설정 창
         if (showSettings) {
             SettingsDialog(
-                wakeEnabled = wakeWordEnabled,
-                wakeNames = wakeWordNames,
-                wakeListening = wakeWordListening,
-                micGranted = micGranted,
                 memoryEnabled = memoryEnabled,
                 memoryCount = memoryCount,
-                guardrailsEnabled = guardrailsEnabled,
-                sensitiveGuardEnabled = sensitiveGuardEnabled,
-                sensitiveDisabledApps = sensitiveDisabledApps,
-                sensitiveExtraApps = sensitiveExtraApps,
                 appLanguage = appLanguage,
                 onLanguageChange = { lang ->
                     appLanguage = lang
@@ -1118,19 +958,6 @@ fun MainScreen() {
                     try {
                         SkyForegroundService.instance?.onLanguageChanged()
                     } catch (_: Throwable) {
-                    }
-                },
-                onWakeNamesChange = { value ->
-                    wakeWordNames = value
-                    settings.wakeWordNames = value
-                },
-                onWakeEnabledChange = { enabled ->
-                    if (enabled && !micGranted) {
-                        message = L.t("호출 이름을 들으려면 마이크 권한을 먼저 허용해 주세요.", "Allow microphone permission to listen for the wake word.")
-                    } else {
-                        wakeWordEnabled = enabled
-                        settings.wakeWordEnabled = enabled
-                        if (enabled) WakeWordService.start(context) else WakeWordService.stop(context)
                     }
                 },
                 onMemoryEnabledChange = { enabled ->
@@ -1142,36 +969,6 @@ fun MainScreen() {
                     memoryCount = memoryStore.totalCount()
                     showSettings = false
                     showMemoryDialog = true
-                },
-                onGuardrailsEnabledChange = { enabled ->
-                    guardrailsEnabled = enabled
-                    settings.guardrailsEnabled = enabled
-                    notifyGuardSettingsChanged()
-                },
-                onSensitiveGuardEnabledChange = { enabled ->
-                    sensitiveGuardEnabled = enabled
-                    settings.sensitiveAppGuardEnabled = enabled
-                    notifyGuardSettingsChanged()
-                },
-                onSensitiveAppToggle = { pkg, protectedOn ->
-                    val cur = GuardrailPolicy.splitPackages(sensitiveDisabledApps).toMutableSet()
-                    if (protectedOn) cur.remove(pkg) else cur.add(pkg)
-                    val joined = GuardrailPolicy.joinPackages(cur)
-                    sensitiveDisabledApps = joined
-                    settings.sensitiveAppsDisabled = joined
-                    notifyGuardSettingsChanged()
-                },
-                onSensitiveExtraAppsChange = { raw ->
-                    sensitiveExtraApps = raw
-                    settings.sensitiveAppsExtra = raw
-                    notifyGuardSettingsChanged()
-                },
-                onResetSensitiveApps = {
-                    sensitiveDisabledApps = ""
-                    settings.sensitiveAppsDisabled = ""
-                    sensitiveExtraApps = ""
-                    settings.sensitiveAppsExtra = ""
-                    notifyGuardSettingsChanged()
                 },
                 onDismiss = { showSettings = false }
             )
@@ -1213,30 +1010,14 @@ private fun SettingsButton(onClick: () -> Unit) {
 
 @Composable
 private fun SettingsDialog(
-    wakeEnabled: Boolean,
-    wakeNames: String,
-    wakeListening: Boolean,
-    micGranted: Boolean,
     memoryEnabled: Boolean,
     memoryCount: Int,
-    guardrailsEnabled: Boolean,
-    sensitiveGuardEnabled: Boolean,
-    sensitiveDisabledApps: String,
-    sensitiveExtraApps: String,
     appLanguage: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
-    onWakeNamesChange: (String) -> Unit,
-    onWakeEnabledChange: (Boolean) -> Unit,
     onMemoryEnabledChange: (Boolean) -> Unit,
     onOpenMemory: () -> Unit,
-    onGuardrailsEnabledChange: (Boolean) -> Unit,
-    onSensitiveGuardEnabledChange: (Boolean) -> Unit,
-    onSensitiveAppToggle: (String, Boolean) -> Unit,
-    onSensitiveExtraAppsChange: (String) -> Unit,
-    onResetSensitiveApps: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val namesList = SecureSettings.parseWakeNames(wakeNames)
     // v1.1.12: 펼침형 언어 선택창 상태 — 설정 창을 열면 접힌 상태로 시작한다.
     var languageMenuExpanded by remember { mutableStateOf(false) }
     val languageChevronRotation by animateFloatAsState(
@@ -1280,106 +1061,6 @@ private fun SettingsDialog(
                     .verticalScroll(settingsScrollState),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Text(
-                    L.t("호출 이름 (웨이크 워드)", "Wake word"),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
-                )
-                OutlinedTextField(
-                    value = wakeNames,
-                    onValueChange = onWakeNamesChange,
-                    placeholder = { Text(L.t("예: 스카이, 구름아", "e.g. Sky, Jarvis"), color = TextTertiary, fontSize = 13.sp) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = skyTextFieldColors(),
-                    supportingText = {
-                        Text(
-                            L.t("기본값: 스카이 · 쉼표로 여러 이름을 넣을 수 있어요. 이름 뒤에 야·아·이·님을 붙여 불러도 인식합니다.", "Default: Sky · Separate several names with commas. In Korean, particles like 야/아/이/님 after a name are also recognized."),
-                            color = TextTertiary,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            L.t("이름 부르면 바로 시작", "Start when I call its name"),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = TextPrimary
-                        )
-                        Text(
-                            L.t("백그라운드에서 호출 이름을 듣고 있다가 이름을 부르면 에이전트를 바로 시작해요.", "Listens for the wake word in the background and starts the agent as soon as you call it."),
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = TextSecondary
-                        )
-                    }
-                    Spacer(Modifier.width(10.dp))
-                    Switch(
-                        checked = wakeEnabled,
-                        onCheckedChange = onWakeEnabledChange,
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = AccentLive,
-                            checkedBorderColor = AccentLive,
-                            uncheckedThumbColor = TextSecondary,
-                            uncheckedTrackColor = Surface3,
-                            uncheckedBorderColor = BorderSubtle
-                        )
-                    )
-                }
-                if (wakeEnabled) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(6.dp)
-                                .background(if (wakeListening) Success else Warning, CircleShape)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            if (wakeListening) {
-                                L.t(
-                                    "대기 중 · '${namesList.joinToString(", ")}' 부르면 시작해요",
-                                    "Listening · say \"${namesList.joinToString(", ")}\" to start"
-                                )
-                            } else {
-                                L.t("대기 서비스 시작 준비 중…", "Preparing wake word listener…")
-                            },
-                            fontSize = 12.sp,
-                            color = if (wakeListening) Success else Warning
-                        )
-                    }
-                }
-                Text(
-                    L.t(
-                        "화면 캡처(MediaProjection) 권한은 안드로이드 보안상 앱 최초 1회 시작 시 허용이 필요합니다. " +
-                            "대기 서비스가 켜져 있으면 이름을 부를 때 화면 캡처 없이 음성·접근성으로 즉시 시작되고, " +
-                            "실행 중 앱이나 알림의 '화면 공유 허용'을 누르면 화면 캡처도 함께 켜집니다.",
-                        "Android requires you to allow screen capture (MediaProjection) once per app launch. " +
-                            "With the wake word listener on, calling the name starts instantly with voice and accessibility only; " +
-                            "tap 'Allow screen sharing' in the running app or notification to add screen capture."
-                    ),
-                    fontSize = 11.sp,
-                    lineHeight = 16.sp,
-                    color = TextTertiary
-                )
-                if (!micGranted) {
-                    Text(
-                        L.t("마이크 권한이 허용되어야 호출 이름을 들을 수 있어요.", "Microphone permission is needed to listen for the wake word."),
-                        fontSize = 11.sp,
-                        color = Warning
-                    )
-                }
-
-                HorizontalDivider(color = DividerHairline)
-
                 // v1.1.4: 영구 메모리 섹션
                 Text(
                     L.t("영구 메모리", "Persistent memory"),
@@ -1423,135 +1104,6 @@ private fun SettingsDialog(
                     label = L.t("저장된 기억 보기 (${memoryCount}개)", "View saved memories (${memoryCount})"),
                     onClick = onOpenMemory
                 )
-
-                HorizontalDivider(color = DividerHairline)
-
-                // v1.2.0: 안전 가드레일 — 확인 카드 · 비밀번호 입력창 보호 · 민감 앱 보호 설정
-                Text(
-                    L.t("안전 가드레일", "Safety guardrails"),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary
-                )
-                GuardSwitchRow(
-                    title = L.t("안전 가드레일 켜기", "Turn on guardrails"),
-                    description = L.t(
-                        "결제·송금·삭제 같은 위험한 동작 전에 승인/취소 확인 카드를 띄우고, 비밀번호 입력창에서는 화면 전송과 자동 조작을 멈춥니다.",
-                        "Shows an Approve / Cancel card before risky actions like payments, transfers and deletions, and pauses screen sharing and automation on password fields."
-                    ),
-                    checked = guardrailsEnabled,
-                    onCheckedChange = onGuardrailsEnabledChange
-                )
-                if (guardrailsEnabled) {
-                    GuardSwitchRow(
-                        title = L.t("민감한 앱 보호", "Protect sensitive apps"),
-                        description = L.t(
-                            "은행·카드·간편결제·인증 앱이 화면에 있으면 화면 전송과 자동 조작을 멈춥니다.",
-                            "Pauses screen sharing and automation while banking, card, payment and authentication apps are on screen."
-                        ),
-                        checked = sensitiveGuardEnabled,
-                        onCheckedChange = onSensitiveGuardEnabledChange
-                    )
-                    if (sensitiveGuardEnabled) {
-                        val disabledSet = GuardrailPolicy.splitPackages(sensitiveDisabledApps).toSet()
-                        val extraList = GuardrailPolicy.splitPackages(sensitiveExtraApps)
-                        val protectedCount = GuardrailPolicy.DEFAULT_PROTECTED_APPS.count { it.pkg !in disabledSet } + extraList.size
-                        var guardListExpanded by remember { mutableStateOf(false) }
-                        val guardChevronRotation by animateFloatAsState(
-                            targetValue = if (guardListExpanded) 180f else 0f,
-                            animationSpec = tween(220),
-                            label = "guardChevron"
-                        )
-                        val guardShape = RoundedCornerShape(12.dp)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(guardShape)
-                                .background(Surface2)
-                                .border(1.dp, if (guardListExpanded) BorderFocus else BorderSubtle, guardShape)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { guardListExpanded = !guardListExpanded }
-                                    .padding(horizontal = 14.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(Modifier.size(6.dp).background(AccentLive, CircleShape))
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    L.t("보호 중인 민감 앱 ${protectedCount}개", "Protected apps ($protectedCount)"),
-                                    color = TextPrimary,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                GlyphIcon(
-                                    glyph = Glyph.CHEVRON,
-                                    tint = TextSecondary,
-                                    size = 16.dp,
-                                    modifier = Modifier.graphicsLayer { rotationZ = guardChevronRotation }
-                                )
-                            }
-                            AnimatedVisibility(
-                                visible = guardListExpanded,
-                                enter = expandVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
-                                exit = shrinkVertically(animationSpec = tween(200, easing = FastOutSlowInEasing)) + fadeOut(tween(150))
-                            ) {
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    Box(Modifier.fillMaxWidth().height(0.5.dp).background(DividerHairline))
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                                    ) {
-                                        GuardrailPolicy.DEFAULT_PROTECTED_APPS.forEach { app ->
-                                            val appProtected = app.pkg !in disabledSet
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 3.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(app.label(), color = TextPrimary, fontSize = 13.sp)
-                                                    Text(app.pkg, color = TextTertiary, fontSize = 10.sp)
-                                                }
-                                                Switch(
-                                                    checked = appProtected,
-                                                    onCheckedChange = { onSensitiveAppToggle(app.pkg, it) },
-                                                    colors = guardSwitchColors()
-                                                )
-                                            }
-                                        }
-                                        Spacer(Modifier.height(8.dp))
-                                        Text(
-                                            L.t("추가로 보호할 앱 패키지명 (쉼표로 구분)", "Add package names to protect (comma-separated)"),
-                                            color = TextSecondary,
-                                            fontSize = 12.sp
-                                        )
-                                        OutlinedTextField(
-                                            value = sensitiveExtraApps,
-                                            onValueChange = onSensitiveExtraAppsChange,
-                                            placeholder = { Text("com.example.bank, com.example.pay", color = TextTertiary, fontSize = 12.sp) },
-                                            singleLine = true,
-                                            shape = RoundedCornerShape(10.dp),
-                                            colors = skyTextFieldColors(),
-                                            modifier = Modifier.fillMaxWidth()
-                                        )
-                                        if (disabledSet.isNotEmpty() || extraList.isNotEmpty()) {
-                                            Spacer(Modifier.height(6.dp))
-                                            MemoryManageButton(
-                                                label = L.t("기본 보호 목록으로 되돌리기", "Reset to default list"),
-                                                onClick = onResetSensitiveApps
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
                 HorizontalDivider(color = DividerHairline)
 
@@ -1668,50 +1220,6 @@ private fun SettingsDialog(
         }
     )
 }
-
-@Composable
-private fun GuardSwitchRow(
-    title: String,
-    description: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = TextPrimary
-            )
-            Text(
-                description,
-                fontSize = 11.sp,
-                lineHeight = 15.sp,
-                color = TextSecondary
-            )
-        }
-        Spacer(Modifier.width(10.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = guardSwitchColors()
-        )
-    }
-}
-
-@Composable
-private fun guardSwitchColors(): SwitchColors = SwitchDefaults.colors(
-    checkedThumbColor = Color.White,
-    checkedTrackColor = AccentLive,
-    checkedBorderColor = AccentLive,
-    uncheckedThumbColor = TextSecondary,
-    uncheckedTrackColor = Surface3,
-    uncheckedBorderColor = BorderSubtle
-)
 
 @Composable
 private fun MemoryManageButton(label: String, onClick: () -> Unit) {

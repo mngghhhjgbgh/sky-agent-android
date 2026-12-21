@@ -4,7 +4,6 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.util.Log
-import com.skyagent.app.guard.GuardrailPolicy
 import com.skyagent.app.i18n.L
 import java.io.File
 import java.text.SimpleDateFormat
@@ -16,11 +15,6 @@ class SkyAgentApp : Application() {
         super.onCreate()
         instance = this
         L.init(this)
-        // v1.2.0: 안전 가드레일 설정(가드레일 토글·민감 앱 보호 목록) 캐시 초기화
-        try {
-            GuardrailPolicy.reload(this)
-        } catch (_: Throwable) {
-        }
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
             val channel = NotificationChannel(

@@ -15,39 +15,6 @@ data class DialogTurn(
 )
 
 /**
- * v1.2.0: 안전 가드레일 상태.
- *  - passwordProtected: 비밀번호 입력창이 보여 화면 전송·자동 조작을 멈춘 상태
- *  - sensitivePackage: 보호 중인 금융·인증 앱 패키지(비어 있지 않으면 보호 중)
- *  - confirmPending: 고위험 동작 확인 카드를 띄우고 사용자의 승인/취소를 기다리는 상태
- */
-data class GuardStatus(
-    val passwordProtected: Boolean = false,
-    val sensitivePackage: String = "",
-    val sensitiveAppLabel: String = "",
-    val confirmPending: Boolean = false,
-    val confirmReason: String = ""
-) {
-    /** 화면 캡처·자동 조작을 멈춰야 하는 상태 */
-    val blocked: Boolean get() = passwordProtected || sensitivePackage.isNotEmpty()
-
-    val active: Boolean get() = blocked || confirmPending
-
-    /** 화면 상단 보호 배지 문구 (보호 중이 아니면 null) */
-    fun badgeText(): String? = when {
-        passwordProtected -> L.guardPasswordBadge()
-        sensitivePackage.isNotEmpty() -> L.guardSensitiveBadge(sensitiveAppLabel.ifBlank { sensitivePackage })
-        else -> null
-    }
-
-    /** 상태 카드·알림에 표시할 짧은 보호 상태 문구 */
-    fun statusText(): String? = when {
-        passwordProtected -> L.guardPasswordStatus()
-        sensitivePackage.isNotEmpty() -> L.guardSensitiveStatus(sensitiveAppLabel.ifBlank { sensitivePackage })
-        else -> null
-    }
-}
-
-/**
  * 서비스(세션)와 Compose UI · 오버레이가 상태를 공유하는 전역 홀더.
  *
  * 자막 규칙:
@@ -73,36 +40,8 @@ object AgentState {
     /** v1.0.5: MainActivity가 onResume될 때마다 증가 — 권한 설정 화면에서 돌아오면 상태를 즉시 갱신한다. */
     val resumeTick = MutableStateFlow(0)
 
-    /** v1.2.0: 안전 가드레일 상태 (비밀번호 입력창 보호 · 민감 앱 보호 · 확인 카드 대기) */
-    val guardStatus = MutableStateFlow(GuardStatus())
-
-    /** v1.1.3: 웨이크 워드 대기 서비스가 호출 이름을 듣고 있는지 */
-    val wakeWordListening = MutableStateFlow(false)
-
     /** v1.1.3: 현재 세션에 화면 공유(MediaProjection) 캡처가 붙어 있는지 */
     val screenCaptureActive = MutableStateFlow(false)
-
-    /** v1.1.3: 알림의 '화면 공유 허용'을 눌러 MainActivity에 화면 공유 동의 요청이 들어오면 증가한다. */
-    val screenShareRequestTick = MutableStateFlow(0)
-
-    /** v1.1.4: 웨이크 워드로 화면 공유 동의 창을 띄울 때 — 동의 즉시 자동 시작 여부·첫 명령·웨이크 워드 여부 */
-    @Volatile
-    var autoStartAfterShare: Boolean = false
-
-    @Volatile
-    var pendingInitialText: String = ""
-
-    @Volatile
-    var pendingFromWakeWord: Boolean = false
-
-    /** v1.1.4: MainActivity에 화면 공유 동의 요청을 보관하고 tick을 올린다. */
-    @Synchronized
-    fun requestScreenShare(autoStart: Boolean, initialText: String, fromWakeWord: Boolean) {
-        autoStartAfterShare = autoStart
-        pendingInitialText = initialText.trim()
-        pendingFromWakeWord = fromWakeWord
-        screenShareRequestTick.value = screenShareRequestTick.value + 1
-    }
 
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
@@ -231,7 +170,7 @@ object AgentState {
     }
 
     /**
-     * v1.2.0: 시스템 안내(세션 재개·확인 카드 결과 등)를 자막용 새 턴으로 끼워 넣는다.
+     * v1.2.0: 시스템 안내(세션 재개 안내 등)를 자막용 새 턴으로 끼워 넣는다.
      * 직전 대화 답변을 덮어쓰지 않도록 항상 새 턴을 만들고 닫는다.
      */
     @Synchronized

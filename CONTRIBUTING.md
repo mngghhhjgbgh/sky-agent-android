@@ -26,7 +26,7 @@ Install `app/build/outputs/apk/debug/app-debug.apk` on a phone (Android 8.0+) an
 | Path | What lives there |
 |---|---|
 | `app/src/main/java/com/skyagent/app/MainActivity.kt` | App UI: permission guide, API key, model picker, settings, memory manager |
-| `.../service/SkyForegroundService.kt` | Session lifecycle, wake word service, notifications |
+| `.../service/SkyForegroundService.kt` | Session lifecycle, notifications |
 | `.../live/` | Gemini Live WebSocket client and protocol messages |
 | `.../capture/` | Screen capture and frame streaming |
 | `.../audio/` | Microphone capture and audio playback |
@@ -40,7 +40,7 @@ Install `app/build/outputs/apk/debug/app-debug.apk` on a phone (Android 8.0+) an
 
 1. **Test on a real device** when you can, and say which Android version you used.
 2. **UI changes** need a screenshot or short screen recording in the PR.
-3. **Keep the user in control** — new automation must never silently tap through sensitive screens (passwords, payments, permission prompts) without telling the user.
+3. **Keep the user in control** — new automation must never silently tap through destructive actions or permission prompts without telling the user.
 4. **No new proprietary dependencies or trackers** (no Firebase, Play Services, ads or analytics SDKs).
 5. **Never commit secrets** — no API keys, keystores or `keystore.properties`.
 6. **User-facing changes** — update `README.md` in both the English and Korean sections when needed.
@@ -49,7 +49,7 @@ Install `app/build/outputs/apk/debug/app-debug.apk` on a phone (Android 8.0+) an
 ## Style
 
 - Kotlin: 4-space indentation, match the surrounding style, keep functions focused.
-- Commit messages: short imperative summary, e.g. `fix: keep chat bar above keyboard` or `feat: add wake-word setting`.
+- Commit messages: short imperative summary, e.g. `fix: keep chat bar above keyboard` or `feat: add app matching`.
 - Comments and UI text: plain language; the app UI is currently Korean, with English on the roadmap.
 
 ## Reporting security issues

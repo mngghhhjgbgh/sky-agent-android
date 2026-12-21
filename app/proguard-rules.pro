@@ -15,20 +15,16 @@
 # Several places depend on stable runtime class names (for example MainActivity
 # compares SkyAccessibilityService::class.java.simpleName with the enabled
 # accessibility service list), and Android instantiates manifest components
-# (SkyAgentApp, MainActivity, ScreenShareConsentActivity, SkyForegroundService,
-# WakeWordService, SkyAccessibilityService) by their class names.
+# (SkyAgentApp, MainActivity, SkyForegroundService, SkyAccessibilityService)
+# by their class names.
 # ---------------------------------------------------------------------------
 -keep class com.skyagent.app.** { *; }
 
 # Explicit keeps for manifest components and reflection/class-name sensitive classes.
 -keep class com.skyagent.app.SkyAgentApp { *; }
 -keep class com.skyagent.app.MainActivity { *; }
--keep class com.skyagent.app.ScreenShareConsentActivity { *; }
 -keep class com.skyagent.app.service.SkyForegroundService { *; }
--keep class com.skyagent.app.service.WakeWordService { *; }
 -keep class com.skyagent.app.accessibility.SkyAccessibilityService { *; }
--keep class com.skyagent.app.service.PendingProjectionHolder { *; }
--keep class com.skyagent.app.service.WakeWordMatcher { *; }
 -keep class com.skyagent.app.AgentState { *; }
 -keep class com.skyagent.app.TranscriptSanitizer { *; }
 -keep class com.skyagent.app.overlay.OverlayController { *; }

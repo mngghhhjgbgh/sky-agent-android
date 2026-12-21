@@ -49,7 +49,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.skyagent.app.AgentState
 import com.skyagent.app.R
 import com.skyagent.app.DialogTurn
 import com.skyagent.app.TranscriptSanitizer
@@ -264,13 +263,6 @@ class OverlayController(
     }
     private val highlights = ArrayList<HighlightEntry>(MAX_HIGHLIGHTS)
 
-    // ---- v1.2.0 안전 가드레일: 상단 보호 배지(비밀번호/민감 앱) + 고위험 동작 확인 카드
-    private var guardBadgeView: TextView? = null
-    private var guardBadgeParams: WindowManager.LayoutParams? = null
-    private var confirmRoot: FrameLayout? = null
-    private var confirmParams: WindowManager.LayoutParams? = null
-    private var confirmResultCallback: ((Boolean) -> Unit)? = null
-
     private var muted: Boolean = false
 
     private val hideCheckRunnable = Runnable {
@@ -418,8 +410,6 @@ class OverlayController(
         addCursorOverlayLocked()
         addSubtitleWindowLocked()
         addAiBadgeLocked()
-        // v1.2.0: 호스트(창 타입)가 바뀔 때도 보호 중이면 상단 가드레일 배지를 다시 올린다.
-        refreshGuardBadgeLocked()
     }
 
     private fun removeAllOverlaysLocked() {
@@ -459,10 +449,6 @@ class OverlayController(
         cornerGlowViews.clear()
         cornerGlowParams.clear()
         clearHighlightsLocked()
-
-        // v1.2.0: 보호 배지·확인 카드 창 정리
-        hideGuardBadgeLocked()
-        hideConfirmCardLocked()
 
         val cv = cursorView
         cursorView = null
@@ -1718,274 +1704,8 @@ class OverlayController(
                 chatInput?.hint = L.t("Gemini에게 말하기…", "Talk to Gemini…")
                 chatSend?.contentDescription = L.t("보내기", "Send")
                 chatClose?.contentDescription = L.t("닫기", "Close")
-                refreshGuardBadgeLocked()
             } catch (_: Throwable) {
             }
-        }
-    }
-
-    // ---------------------------------------------------------------- v1.2.0 안전 가드레일 배지 · 확인 카드
-
-    /**
-     * v1.2.0: 화면 상단 중앙에 보호 상태 배지("비밀번호 입력 화면 보호 중" · "민감한 앱 보호 중" 등)를
-     * 표시하거나 숨긴다. text = null 이면 숨김. 사용자 터치를 막지 않는다(FLAG_NOT_TOUCHABLE).
-     */
-    fun setGuardBadge(text: String?) {
-        postSafe {
-            try {
-                hideGuardBadgeLocked()
-                val t = text?.trim().orEmpty()
-                if (t.isEmpty() || !sessionShown) return@postSafe
-                showGuardBadgeLocked(t)
-            } catch (t: Throwable) {
-                Log.w(TAG, "guard badge update failed", t)
-            }
-        }
-    }
-
-    private fun showGuardBadgeLocked(text: String) {
-        val (sw, _) = ScreenMetrics.displaySize(appContext)
-        val tv = TextView(hostContext).apply {
-            this.text = text
-            setTextColor(COLOR_GUARD_TEXT)
-            textSize = 12f
-            maxLines = 2
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(7), dp(14), dp(7))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(COLOR_GUARD_SURFACE)
-                cornerRadius = dpf(999f)
-                setStroke(dp(1f).coerceAtLeast(1), COLOR_GUARD_BORDER)
-            }
-            maxWidth = (sw - dp(40)).coerceAtLeast(dp(160))
-        }
-        val lp = baseLp(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            "SkyAgentGuardBadge"
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = systemBarTopInsetPx() + dp(10)
-        }
-        try {
-            hostWm.addView(tv, lp)
-            guardBadgeView = tv
-            guardBadgeParams = lp
-        } catch (t: Throwable) {
-            Log.w(TAG, "guard badge add failed", t)
-        }
-    }
-
-    private fun hideGuardBadgeLocked() {
-        val v = guardBadgeView
-        guardBadgeView = null
-        guardBadgeParams = null
-        if (v != null) {
-            try {
-                hostWm.removeView(v)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun refreshGuardBadgeLocked() {
-        val text = try {
-            AgentState.guardStatus.value.badgeText()
-        } catch (_: Throwable) {
-            null
-        }
-        hideGuardBadgeLocked()
-        if (!text.isNullOrBlank() && sessionShown) {
-            showGuardBadgeLocked(text)
-        }
-    }
-
-    /**
-     * v1.2.0: 고위험 동작(결제·송금·주문·삭제·전송·로그인 등) 직전에 사용자 승인을 받는 확인 카드를 띄운다.
-     *  - FLAG_NOT_TOUCHABLE 을 걸지 않아 사용자가 [승인] / [취소]를 직접 누를 수 있다. (alpha 1f, 포커스는 받지 않음)
-     *  - 이 창은 우리 앱(com.skyagent.app) 오버레이 창이라 ui_elements · tap_text · AI 제스처 대상에서 제외된다.
-     *    또 대기 중에는 SkyAccessibilityService.dispatchPath 가 AI 제스처 자체를 막는다.
-     *  - 결과는 onResult( true = 승인 / false = 취소 )로 한 번만 전달한다. (시간 초과는 서비스가 처리)
-     * @return 카드가 실제로 떴으면 true
-     */
-    fun showConfirmCard(
-        title: String,
-        message: String,
-        approveText: String,
-        cancelText: String,
-        onResult: (Boolean) -> Unit
-    ): Boolean {
-        val showAction = Runnable {
-            try {
-                if (!sessionShown) {
-                    safeInvokeConfirm(onResult, false)
-                    return@Runnable
-                }
-                hideConfirmCardLocked()
-                val (sw, _) = ScreenMetrics.displaySize(appContext)
-                val widthPx = min(sw - dp(36), dp(380)).coerceAtLeast(dp(220))
-                val card = LinearLayout(hostContext).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(20), dp(18), dp(20), dp(16))
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        setColor(COLOR_CONFIRM_SURFACE)
-                        cornerRadius = dpf(18f)
-                        setStroke(dp(1.5f).coerceAtLeast(1), COLOR_CONFIRM_BORDER)
-                    }
-                    isClickable = true
-                    isFocusable = false
-                }
-                val titleView = TextView(hostContext).apply {
-                    text = "🛡 $title"
-                    setTextColor(COLOR_CONFIRM_TITLE)
-                    textSize = 15f
-                    setTypeface(typeface, Typeface.BOLD)
-                    includeFontPadding = false
-                }
-                card.addView(titleView)
-                val msgView = TextView(hostContext).apply {
-                    text = message
-                    setTextColor(COLOR_CONFIRM_BODY)
-                    textSize = 13.5f
-                    setLineSpacing(dpf(4f), 1f)
-                    includeFontPadding = false
-                    setPadding(0, dp(10), 0, dp(16))
-                }
-                card.addView(msgView)
-                val buttonRow = LinearLayout(hostContext).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                val cancelBtn = TextView(hostContext).apply {
-                    text = cancelText
-                    setTextColor(COLOR_CONFIRM_CANCEL_TEXT)
-                    textSize = 14f
-                    gravity = Gravity.CENTER
-                    setPadding(dp(10), dp(11), dp(10), dp(11))
-                    includeFontPadding = false
-                    isClickable = true
-                    isFocusable = false
-                    contentDescription = cancelText
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        setColor(COLOR_CONFIRM_CANCEL_BG)
-                        cornerRadius = dpf(12f)
-                        setStroke(dp(1f).coerceAtLeast(1), COLOR_BORDER)
-                    }
-                    setOnClickListener { resolveConfirmCard(false) }
-                }
-                val approveBtn = TextView(hostContext).apply {
-                    text = approveText
-                    setTextColor(COLOR_CONFIRM_APPROVE_TEXT)
-                    textSize = 14f
-                    setTypeface(typeface, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(10), dp(11), dp(10), dp(11))
-                    includeFontPadding = false
-                    isClickable = true
-                    isFocusable = false
-                    contentDescription = approveText
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.RECTANGLE
-                        setColor(COLOR_CONFIRM_APPROVE_BG)
-                        cornerRadius = dpf(12f)
-                    }
-                    setOnClickListener { resolveConfirmCard(true) }
-                }
-                buttonRow.addView(cancelBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                buttonRow.addView(android.view.View(hostContext), LinearLayout.LayoutParams(dp(10), 1))
-                buttonRow.addView(approveBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                card.addView(buttonRow)
-                val root = FrameLayout(hostContext).apply {
-                    addView(
-                        card,
-                        FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
-                    )
-                }
-                val lp = baseLp(widthPx, WindowManager.LayoutParams.WRAP_CONTENT, "SkyAgentConfirmCard").apply {
-                    gravity = Gravity.CENTER
-                    x = 0
-                    y = 0
-                    // 사용자가 직접 누를 수 있어야 하므로 FLAG_NOT_TOUCHABLE 만 뗀다. (FLAG_NOT_FOCUSABLE 은 유지 → 키보드/IME 방해 없음)
-                    flags = flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                    alpha = 1f
-                }
-                hostWm.addView(root, lp)
-                confirmRoot = root
-                confirmParams = lp
-                confirmResultCallback = onResult
-            } catch (t: Throwable) {
-                Log.w(TAG, "confirm card add failed", t)
-                hideConfirmCardLocked()
-                safeInvokeConfirm(onResult, false)
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            showAction.run()
-        } else {
-            val latch = CountDownLatch(1)
-            mainHandler.post {
-                try {
-                    showAction.run()
-                } catch (_: Throwable) {
-                } finally {
-                    latch.countDown()
-                }
-            }
-            try {
-                latch.await(400, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-            }
-        }
-        return confirmRoot != null
-    }
-
-    /** v1.2.0: 확인 카드를 지운다. (버튼 결과 콜백은 호출하지 않는다 — 서비스가 결과를 처리) */
-    fun hideConfirmCard() {
-        val action = Runnable {
-            hideConfirmCardLocked()
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            action.run()
-        } else {
-            mainHandler.post {
-                try {
-                    action.run()
-                } catch (_: Throwable) {
-                }
-            }
-        }
-    }
-
-    private fun hideConfirmCardLocked() {
-        val root = confirmRoot
-        confirmRoot = null
-        confirmParams = null
-        confirmResultCallback = null
-        if (root != null) {
-            try {
-                hostWm.removeView(root)
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun resolveConfirmCard(approved: Boolean) {
-        val cb = confirmResultCallback
-        confirmResultCallback = null
-        hideConfirmCardLocked()
-        if (cb != null) safeInvokeConfirm(cb, approved)
-    }
-
-    private fun safeInvokeConfirm(cb: (Boolean) -> Unit, approved: Boolean) {
-        try {
-            cb(approved)
-        } catch (t: Throwable) {
-            Log.w(TAG, "confirm callback failed", t)
         }
     }
 
@@ -3054,19 +2774,6 @@ class OverlayController(
         private val COLOR_TEXT_PRIMARY = 0xFFE4E4E7.toInt()
         private val COLOR_TEXT_SECONDARY = 0xFF9AA3B2.toInt()
         private val COLOR_TEXT_TERTIARY = 0xFF7A8291.toInt()
-
-        /** v1.2.0: 보호 배지·확인 카드 팔레트 (다크 서페이스 + 앰버 경계, 승인은 그린) */
-        private val COLOR_GUARD_SURFACE = 0xFF1C1917.toInt()
-        private val COLOR_GUARD_BORDER = 0xFFF59E0B.toInt()
-        private val COLOR_GUARD_TEXT = 0xFFFDE68A.toInt()
-        private val COLOR_CONFIRM_SURFACE = 0xFF141820.toInt()
-        private val COLOR_CONFIRM_BORDER = 0xFFF59E0B.toInt()
-        private val COLOR_CONFIRM_TITLE = 0xFFFDE68A.toInt()
-        private val COLOR_CONFIRM_BODY = 0xFFE4E4E7.toInt()
-        private val COLOR_CONFIRM_APPROVE_BG = 0xFF10B981.toInt()
-        private val COLOR_CONFIRM_APPROVE_TEXT = 0xFF052E1B.toInt()
-        private val COLOR_CONFIRM_CANCEL_BG = 0xFF232B3A.toInt()
-        private val COLOR_CONFIRM_CANCEL_TEXT = 0xFFE4E4E7.toInt()
 
         /** v1.1.7: 자막 줄 수(나 4줄 · Sky 6줄)에 들어가는 최대 글자 수 — 뒤쪽(최신) 글자를 남긴다. */
         private const val SUBTITLE_USER_MAX_CHARS = 96

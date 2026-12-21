@@ -9,8 +9,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- v1.1.4: 웨이크 워드 시 화면 공유 동의 창이 백그라운드에서 막힌 경우 고우선순위 알림(fullScreenIntent)으로 띄운다 -->
-    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -19,14 +17,6 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <!-- v1.1.3: 웨이크 워드(호출 이름) 대기의 SpeechRecognizer(인식 서비스) 조회 -->
-        <intent>
-            <action android:name="android.speech.RecognitionService" />
-        </intent>
-        <!-- v1.2.0: 안전 가드레일 확인 카드·보호 안내 음성(TTS 엔진) 조회 -->
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 
@@ -48,25 +38,10 @@
             </intent-filter>
         </activity>
 
-        <!-- v1.1.7: 호출 이름으로 시작할 때 앱 화면 없이 화면 공유 동의 팝업만 띄우는 투명 액티비티 -->
-        <activity
-            android:name=".ScreenShareConsentActivity"
-            android:exported="false"
-            android:excludeFromRecents="true"
-            android:noHistory="true"
-            android:taskAffinity=""
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
-
         <service
             android:name=".service.SkyForegroundService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone" />
-
-        <!-- v1.1.3: 호출 이름(웨이크 워드) 대기 서비스 — 조용한 마이크 포그라운드 서비스 -->
-        <service
-            android:name=".service.WakeWordService"
-            android:exported="false"
-            android:foregroundServiceType="microphone" />
 
         <service
             android:name=".accessibility.SkyAccessibilityService"

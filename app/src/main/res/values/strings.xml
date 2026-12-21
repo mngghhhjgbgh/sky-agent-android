@@ -1,13 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- v1.1.11: 기본(영어) 리소스 — 한국어 기기에서는 values-ko/strings.xml 이 적용된다.
-     앱 내부 UI 문구는 설정된 앱 언어에 즉시 따르도록 Localization 헬퍼(L.t)를 사용한다.
-     v1.2.0: 안전 가드레일(비밀번호 입력창·민감 앱 보호·확인 카드) 문구 추가. -->
+     앱 내부 UI 문구는 설정된 앱 언어에 즉시 따르도록 Localization 헬퍼(L.t)를 사용한다. -->
 <resources>
     <string name="app_name">Sky Agent</string>
     <string name="accessibility_label">Sky Agent screen control</string>
-    <string name="accessibility_description">Lets Sky Agent read buttons and input fields on screen and tap, type and swipe to carry out your voice commands for you. It pauses screen sharing and automation on password fields and protected banking or authentication apps.</string>
-    <string name="guard_password_badge">Protected: password field</string>
-    <string name="guard_sensitive_badge">Protected app</string>
-    <string name="guard_confirm_approve">Approve</string>
-    <string name="guard_confirm_cancel">Cancel</string>
+    <string name="accessibility_description">Lets Sky Agent read buttons and input fields on screen and tap, type and swipe to carry out your voice commands for you.</string>
 </resources>

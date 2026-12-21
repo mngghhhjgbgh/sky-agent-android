@@ -2,9 +2,5 @@
 <resources>
     <string name="app_name">Sky Agent</string>
     <string name="accessibility_label">Sky Agent 화면 제어</string>
-    <string name="accessibility_description">Sky Agent가 화면의 버튼과 입력창을 읽고 탭·입력·스와이프로 사용자의 음성 명령을 대신 실행할 수 있게 해요. 비밀번호 입력창과 보호된 금융·인증 앱에서는 화면 공유와 자동 조작을 멈춥니다.</string>
-    <string name="guard_password_badge">비밀번호 입력 화면 보호 중</string>
-    <string name="guard_sensitive_badge">민감한 앱 보호 중</string>
-    <string name="guard_confirm_approve">승인</string>
-    <string name="guard_confirm_cancel">취소</string>
+    <string name="accessibility_description">Sky Agent가 화면의 버튼과 입력창을 읽고 탭·입력·스와이프로 사용자의 음성 명령을 대신 실행할 수 있게 해요.</string>
 </resources>

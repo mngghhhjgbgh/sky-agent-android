@@ -1,11 +1,8 @@
 package com.skyagent.app.tools
 
 import android.util.Log
-import com.skyagent.app.AgentState
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.accessibility.SkyAccessibilityService
-import com.skyagent.app.guard.GuardrailPolicy
-import com.skyagent.app.i18n.L
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.CoroutineScope
@@ -17,7 +14,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -40,9 +36,7 @@ class ToolExecutor(
     private val onToolStarted: (name: String) -> Unit,
     private val onToolFinished: (name: String, summary: String) -> Unit,
     /** v1.0.5: 도구 실행 후 최신 화면 프레임 1장을 Live API로 보내고 전송 완료를 기다린다. (성공 시 true) */
-    private val onFreshFrame: suspend (toolName: String) -> Boolean = { false },
-    /** v1.2.0: 고위험 동작(결제·송금·삭제·전송·로그인 등) 실행 전에 사용자 확인 카드를 띄우고 승인을 기다린다. */
-    private val onConfirmRequired: suspend (detail: String) -> Boolean = { false }
+    private val onFreshFrame: suspend (toolName: String) -> Boolean = { false }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -54,32 +48,9 @@ class ToolExecutor(
             onToolStarted(name)
             val response = try {
                 actionMutex.withLock {
-                    // v1.2.0: 1) 비밀번호 입력창·민감 앱 보호 중이면 화면 도구를 하드 차단한다.
-                    val blocked = guardBlockedResponse(name)
-                    if (blocked != null) {
-                        blocked
-                    } else {
-                        // 2) 고위험 동작으로 판별되면 실행 전에 사용자 확인 카드(승인/취소)를 띄운다.
-                        val risk = assessRisk(name, args)
-                        if (risk != null) {
-                            val approved = try {
-                                onConfirmRequired(risk)
-                            } catch (t: Throwable) {
-                                Log.w(TAG, "confirmation failed", t)
-                                false
-                            }
-                            if (approved) {
-                                val result = execute(name, args)
-                                postProcess(name, args, result)
-                            } else {
-                                deniedResponse()
-                            }
-                        } else {
-                            val result = execute(name, args)
-                            // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
-                            postProcess(name, args, result)
-                        }
-                    }
+                    val result = execute(name, args)
+                    // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
+                    postProcess(name, args, result)
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "tool $name failed", t)
@@ -234,149 +205,6 @@ class ToolExecutor(
         }
     }
 
-    // ---------------------------------------------------------------- v1.2.0 안전 가드레일
-
-    private fun canonicalName(name: String): String = when (name) {
-        "click_text" -> "tap_text"
-        "type_text" -> "input_text"
-        "back" -> "press_back"
-        "home" -> "press_home"
-        else -> name
-    }
-
-    private fun isScreenTool(canonical: String): Boolean = when (canonical) {
-        "open_app", "tap", "tap_text", "swipe", "input_text",
-        "press_back", "press_home", "get_ui_tree", "get_screen_elements" -> true
-        else -> false
-    }
-
-    /**
-     * v1.2.0: 비밀번호 입력창·민감 앱 보호 중인지 지금 시점의 화면으로 다시 판정하고
-     * 보호 중이면 도구 실행을 막는 응답(status="blocked")을 돌려준다.
-     */
-    private suspend fun guardBlockedResponse(name: String): JSONObject? {
-        val ctx = SkyAgentApp.instance
-        try {
-            GuardrailPolicy.ensureLoaded(ctx)
-        } catch (_: Throwable) {
-        }
-        if (!GuardrailPolicy.guardrailsEnabled(ctx)) return null
-        val canonical = canonicalName(name)
-        if (!isScreenTool(canonical)) return null
-        val service = SkyAccessibilityService.instance
-        if (service != null) {
-            try {
-                withContext(Dispatchers.Main.immediate) { service.evaluateGuardNow() }
-            } catch (_: Throwable) {
-            }
-        }
-        val g = AgentState.guardStatus.value
-        if (!g.blocked) return null
-        val reason = if (g.passwordProtected) "guardrail_password" else "guardrail_sensitive_app"
-        val message = if (g.passwordProtected) L.guardBlockedPasswordMessage()
-        else L.guardBlockedSensitiveMessage(g.sensitiveAppLabel.ifBlank { g.sensitivePackage })
-        return JSONObject()
-            .put("status", "blocked")
-            .put("retryable", false)
-            .put("guardrail", true)
-            .put("reason", reason)
-            .put("message", message)
-            .put("hint", L.guardBlockedHint())
-            .put("next_step_hint", L.guardBlockedHint())
-    }
-
-    /**
-     * v1.2.0: 고위험 동작 판별.
-     *  - 모델이 도구 인자에 risk_level="high" / confirm_reason 을 넣었거나
-     *  - 로컬 휴리스틱: 누르려는 대상(tap 좌표의 UI 요소, tap_text 대상, 입력창 주변 라벨)에
-     *    결제·송금·주문·구매·삭제·전송·탈퇴·로그인 같은 고위험 키워드가 있을 때.
-     * 확인 카드에 표시할 사유 문자열을 돌려주고, 고위험이 아니면 null.
-     */
-    private suspend fun assessRisk(name: String, args: JSONObject): String? {
-        val ctx = SkyAgentApp.instance
-        try {
-            GuardrailPolicy.ensureLoaded(ctx)
-        } catch (_: Throwable) {
-        }
-        if (!GuardrailPolicy.guardrailsEnabled(ctx)) return null
-        val canonical = canonicalName(name)
-        if (canonical != "tap" && canonical != "tap_text" && canonical != "input_text") return null
-
-        val riskLevel = args.optString("risk_level", "").trim().lowercase()
-        val confirmReason = args.optString("confirm_reason", "").trim().take(120)
-        val explicit = riskLevel in RISK_HIGH_LEVELS || confirmReason.isNotEmpty()
-
-        val labels = ArrayList<String>()
-        val service = SkyAccessibilityService.instance
-        when (canonical) {
-            "tap_text" -> {
-                args.optString("text", "").let { if (it.isNotBlank()) labels.add(it.trim()) }
-            }
-            "tap" -> {
-                val nx = args.optDouble("x", Double.NaN)
-                val ny = args.optDouble("y", Double.NaN)
-                if (service != null && !nx.isNaN() && !ny.isNaN()) {
-                    try {
-                        labels.addAll(
-                            withContext(Dispatchers.Main.immediate) {
-                                service.targetLabelsAtNormalized(nx.toFloat(), ny.toFloat())
-                            }
-                        )
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-            "input_text" -> {
-                args.optString("text", "").let { if (it.isNotBlank()) labels.add(it.trim()) }
-                if (service != null) {
-                    try {
-                        labels.addAll(withContext(Dispatchers.Main.immediate) { service.focusedInputLabels() })
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
-
-        if (explicit) {
-            val target = labels.firstOrNull { it.isNotBlank() }?.trim()?.take(60).orEmpty()
-            return when {
-                confirmReason.isNotEmpty() && target.isNotEmpty() -> "$confirmReason — $target"
-                confirmReason.isNotEmpty() -> confirmReason
-                target.isNotEmpty() -> target
-                else -> L.t("고위험 동작", "High-risk action")
-            }
-        }
-
-        for (raw in labels) {
-            val label = raw.trim()
-            if (label.isEmpty()) continue
-            val hit = GuardrailPolicy.matchRiskKeyword(label) ?: continue
-            val shown = label.take(60)
-            return L.t("\u2018$shown\u2019 (위험 키워드: $hit)", "\u201c$shown\u201d (risk keyword: $hit)")
-        }
-        return null
-    }
-
-    /** v1.2.0: 사용자가 확인 카드에서 승인하지 않았을 때의 응답. */
-    private fun deniedResponse(): JSONObject = JSONObject()
-        .put("status", "cancelled")
-        .put("retryable", false)
-        .put("reason", "user_not_approved")
-        .put(
-            "message",
-            L.t(
-                "사용자가 확인 카드에서 승인하지 않아 실행하지 않았어요. 다시 시도하지 말고 사용자에게 알려 주세요.",
-                "The user did not approve, so the action was not executed. Don't retry; let the user know."
-            )
-        )
-        .put(
-            "next_step_hint",
-            L.t(
-                "실행하지 않았어요. 같은 동작을 다시 시도하지 말고 지금 멈춘 상태를 사용자에게 짧게 알려 주세요.",
-                "Nothing was executed. Don't retry; briefly tell the user it was stopped."
-            )
-        )
-
     /**
      * v1.0.10: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시한다.
      *  - shape: "circle"(동그라미/타원 링) · "box"(둥근 박스) · "underline"(밑줄 바) · "dot"(작은 포인터 점)
@@ -501,9 +329,8 @@ class ToolExecutor(
             }
             // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소(상위 14개)를 toolResponse에 함께 넣어
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
-            // v1.2.0: 보호(비밀번호 입력창·민감 앱) 중에는 ui_elements를 노출하지 않는다.
             // (get_screen_elements·get_ui_tree 는 자기 결과를 그대로 돌려주므로 중복으로 붙이지 않는다)
-            if (name != "get_screen_elements" && name != "get_ui_tree" && !AgentState.guardStatus.value.blocked) {
+            if (name != "get_screen_elements" && name != "get_ui_tree") {
                 try {
                     val elements = SkyAccessibilityService.instance?.uiElementsArray(14)
                     if (elements != null && elements.length() > 0) {
@@ -543,8 +370,5 @@ class ToolExecutor(
 
     companion object {
         private const val TAG = "SkyToolExecutor"
-
-        /** v1.2.0: 모델이 넘긴 risk_level 값 중 고위험으로 인정하는 값 */
-        private val RISK_HIGH_LEVELS = setOf("high", "critical", "danger", "risky", "confirm")
     }
 }
