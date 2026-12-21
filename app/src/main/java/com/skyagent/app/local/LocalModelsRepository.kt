@@ -362,11 +362,10 @@ class LocalModelsRepository private constructor(context: Context) {
         }
 
         // 2) 실행 중인 로컬 세션이 이 모델을 쓰고 있으면 먼저 중지해 네이티브 핸들을 놓는다.
-        if (wasSelected) {
-            try {
-                SkyForegroundService.instance?.onLocalModelDeleted(finalFile.absolutePath)
-            } catch (_: Throwable) {
-            }
+        //    (선택된 모델과 다르더라도 그 모델로 세션이 돌고 있으면 서비스가 activeLocalModelPath 로 판별한다)
+        try {
+            SkyForegroundService.instance?.onLocalModelDeleted(finalFile.absolutePath)
+        } catch (_: Throwable) {
         }
 
         // 3) 선택 해제 (UI 가 삭제된 파일을 가리키지 않게 먼저 비운다)

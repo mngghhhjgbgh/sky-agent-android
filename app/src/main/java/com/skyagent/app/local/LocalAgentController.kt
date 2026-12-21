@@ -810,7 +810,9 @@ class LocalAgentController(
     }
 
     private fun finishTurnAndResume() {
-        if (!speechDone.compareAndSet(false, true)) return
+        // v1.1.2: TTS 가 시작되지 않은 경우(빈 응답·음소거·TTS 불가)에도 반드시 턴을 끝내고
+        // 다시 듣기/대기 상태로 돌아간다. (speechDone 게이트 때문에 busy 가 풀리지 않던 버그 수정)
+        speechDone.set(true)
         mainHandler.post {
             if (destroyed) return@post
             ttsSpeaking = false

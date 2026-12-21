@@ -110,6 +110,10 @@ class SkyForegroundService : Service() {
     private var liveSetupCompleted: Boolean = false
     private var thinkingFallbackTried: Boolean = false
 
+    /** v1.1.2: 현재 로컬 세션이 사용 중인 모델 파일 경로 (삭제 시 세션 중지 판단용) */
+    @Volatile
+    private var activeLocalModelPath: String = ""
+
     @Volatile
     private var currentToolName: String? = null
 
@@ -452,6 +456,7 @@ class SkyForegroundService : Service() {
      */
     private fun startLocalSession() {
         val settings = SecureSettings(this)
+        activeLocalModelPath = settings.localModelPath
         val controller = LocalAgentController(
             context = this,
             modelPath = settings.localModelPath,
@@ -731,7 +736,9 @@ class SkyForegroundService : Service() {
             } catch (_: Throwable) {
                 ""
             }
-            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM && selected == path) {
+            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM &&
+                (selected == path || activeLocalModelPath == path)
+            ) {
                 Log.i(TAG, "local model deleted while in use — stopping local session")
                 stopAgent()
             }
@@ -986,6 +993,7 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         localController = null
+        activeLocalModelPath = ""
         latestJpeg = null
 
         try {
