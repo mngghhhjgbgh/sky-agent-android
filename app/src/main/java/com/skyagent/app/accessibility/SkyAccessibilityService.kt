@@ -850,7 +850,7 @@ class SkyAccessibilityService : AccessibilityService() {
             w to h
         }
         val response = okJson(
-            "화면의 주요 조작 가능 UI 요소 ${elements.length()}개를 찾았어요. 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
+            "화면의 주요 조작 가능 UI 요소 ${elements.length()}개를 찾았어요. 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. w·h는 그 요소 바운딩 박스의 0~1000 정규화 너비·높이이고, rect [left, top, right, bottom]도 0~1000 정규화 좌표입니다. highlight_screen으로 표시할 때는 center [x, y]와 w·h를 그대로 width·height에 넣으면 요소에 딱 맞게 그려집니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
         )
         response.put("package", activePkg)
         response.put("screenWidth", w)
@@ -955,6 +955,18 @@ class SkyAccessibilityService : AccessibilityService() {
                         if (editable) o.put("editable", true)
                         o.put("center", JSONArray().put(nx).put(ny))
                         o.put("centerNorm", JSONArray().put(nx).put(ny))
+                        // v1.0.10: 0~1000 정규화 바운딩 박스 크기(w·h)와 rect [l, t, r, b].
+                        // 모델이 highlight_screen의 width·height에 그대로 넣어 대상 크기에 딱 맞게 표시할 수 있다.
+                        // (x축은 화면 가로, y축은 화면 세로 기준으로 각각 정규화한다.)
+                        val lNorm = pxToNorm(rect.left.toFloat(), screenW)
+                        val tNorm = pxToNorm(rect.top.toFloat(), screenH)
+                        val rNorm = pxToNorm(rect.right.toFloat(), screenW)
+                        val bNorm = pxToNorm(rect.bottom.toFloat(), screenH)
+                        val wNorm = ((rect.width().toFloat() / screenW.coerceAtLeast(1)) * 1000f).roundToInt().coerceIn(1, 1000)
+                        val hNorm = ((rect.height().toFloat() / screenH.coerceAtLeast(1)) * 1000f).roundToInt().coerceIn(1, 1000)
+                        o.put("w", wNorm)
+                        o.put("h", hNorm)
+                        o.put("rect", JSONArray().put(lNorm).put(tNorm).put(rNorm).put(bNorm))
                         o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
                         out.put(o)
                     }

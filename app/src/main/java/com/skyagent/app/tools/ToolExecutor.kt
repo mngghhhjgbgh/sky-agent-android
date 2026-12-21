@@ -153,9 +153,11 @@ class ToolExecutor(
     }
 
     /**
-     * v1.0.8: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시한다.
+     * v1.0.10: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시한다.
      *  - shape: "circle"(동그라미/타원 링) · "box"(둥근 박스) · "underline"(밑줄 바) · "dot"(작은 포인터 점)
-     *  - width·height 는 0~1000 정규화 크기 그대로 반영(아주 작게도 가능, 최소 12dp만 보장).
+     *  - (x, y)는 항상 표시 도형의 중심(0~1000 정규화). width·height 는 0~1000 정규화 크기 그대로 반영한다.
+     *    · ui_elements의 center [x, y]와 w·h를 그대로 넣으면 요소에 딱 맞는다.
+     *    · circle·dot 은 하나만 주면 화면 픽셀 기준 정원(세로로 늘어나지 않음), 둘 다 주면 타원/박스 크기.
      *  - clear_previous(기본 false): 기존 표시를 유지한 채 최대 6개까지 동시에 쌓는다. true 면 기존 표시를 모두 지우고 새로 표시.
      *  - 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표. duration_ms 후 자동 사라짐(기본 5초, 최대 15초).
      */
@@ -170,7 +172,7 @@ class ToolExecutor(
                 retryable = true
             )
         }
-        // v1.0.8: 세밀한 크기 지정 — 20 하한을 없애고 0보다 큰 값이면 그대로 반영한다. (화면 px 변환·최소 12dp 보장은 OverlayController)
+        // v1.0.10: 세밀한 크기 지정 — 0보다 큰 값이면 그대로 반영한다. (화면 px 변환·모양별 정원/타원·최소 8dp 보장은 OverlayController)
         val widthNorm = args.optDouble("width", Double.NaN)
             .takeIf { !it.isNaN() && it > 0.0 }?.toFloat()?.coerceIn(0.5f, 1000f)
         val heightNorm = args.optDouble("height", Double.NaN)
@@ -193,7 +195,7 @@ class ToolExecutor(
         val keepNote = if (clearPrevious) "기존 표시는 지우고 새로 표시했어요."
             else "기존 표시는 유지되며, 최대 6개까지 동시에 표시할 수 있어요."
         val result = ok(
-            "화면 ($nx, $ny) 위치에 ${shape} 하이라이트를 ${durationMs}ms 동안 표시했어요. $keepNote"
+            "화면 ($nx, $ny) 위치를 중심으로 ${shape} 하이라이트를 ${durationMs}ms 동안 표시했어요. $keepNote"
         )
             .put("x", x.toInt())
             .put("y", y.toInt())
@@ -201,7 +203,7 @@ class ToolExecutor(
             .put("label", label)
             .put("duration_ms", durationMs)
             .put("clear_previous", clearPrevious)
-            .put("hint", "사라질 때까지 기다리지 말고 바로 사용자에게 어디를 표시했는지 짧게 말해 주세요. 더 표시할 곳이 있으면 clear_previous=false로 highlight_screen을 연달아 호출하세요. 모두 지우려면 clear_highlights를 쓰세요.")
+            .put("hint", "사라질 때까지 기다리지 말고 바로 사용자에게 어디를 표시했는지 짧게 말해 주세요. 크기를 다시 조절할 필요가 없으면 ui_elements의 center [x, y]와 w·h를 그대로 width·height에 넣으세요. 더 표시할 곳이 있으면 clear_previous=false로 highlight_screen을 연달아 호출하세요. 모두 지우려면 clear_highlights를 쓰세요.")
         if (widthNorm != null) result.put("width", widthNorm.toInt())
         if (heightNorm != null) result.put("height", heightNorm.toInt())
         return result

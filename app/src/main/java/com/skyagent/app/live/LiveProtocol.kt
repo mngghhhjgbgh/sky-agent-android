@@ -127,19 +127,23 @@ object LiveProtocol {
         - wait(duration_ms): 화면 로딩·전환을 기다린 뒤 최신 화면을 다시 받는다.
         - press_back(): 뒤로 가기. press_home(): 홈으로.
         - get_ui_tree(max_nodes): 현재 화면의 UI 노드(텍스트·설명·버튼 여부·bounds·center·centerNorm)와 현재 화면 크기(screenWidth/screenHeight, captureWidth/captureHeight)를 JSON으로 읽는다.
-        - get_screen_elements(max_elements): 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 정확한 0~1000 정규화 중심 좌표 center [x, y]와 text/desc/type(button·input·text)을 돌려준다. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하라.
-        - highlight_screen(x, y, width, height, shape, label, duration_ms, clear_previous): 누르지 않고 화면의 특정 버튼·위치·항목을 빛나는 도형으로 표시한다. 좌표는 tap과 같은 0~1000 정규화 좌표이며 (x, y)가 표시의 중심이다. width·height는 표시 영역 크기(0~1000 정규화)로 아주 작게(예: 10~30)도 지정할 수 있고, 생략 시 기본값이 쓰인다.
-          · shape="circle"(기본): 동그라미/타원 링. width·height를 둘 다 주면 타원이 된다. 생략 시 140.
-          · shape="box": 둥근 네모 박스. 생략 시 가로 400×세로 140.
-          · shape="underline": 글자·항목 바로 아래에 그리는 빛나는 밑줄 바. (x, y)가 밑줄의 중심, width가 밑줄 길이(생략 시 280), height는 밑줄 글로우 두께(생략 시 8dp 상당).
-          · shape="dot": 아주 작은 포인터 점(밝은 코어 + 부드러운 링). 생략 시 22.
+        - get_screen_elements(max_elements): 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 정확한 0~1000 정규화 중심 좌표 center [x, y], 바운딩 박스 크기 w·h(0~1000 정규화 너비·높이), rect [left, top, right, bottom]과 text/desc/type(button·input·text)을 돌려준다. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하라.
+        - highlight_screen(x, y, width, height, shape, label, duration_ms, clear_previous): 누르지 않고 화면의 특정 버튼·위치·항목을 빛나는 도형으로 표시한다. 좌표는 tap과 같은 0~1000 정규화 좌표이며 (x, y)는 항상 표시 도형의 중심이다. width·height는 표시 영역의 0~1000 정규화 크기(가로는 화면 가로, 세로는 화면 세로 기준)로, ui_elements의 w·h를 그대로 넣으면 대상에 딱 맞게 그려진다.
+          · shape="circle"(기본): 동그라미/타원 링. width·height를 둘 다 주면 그 박스에 맞는 타원, 하나만 주면 그 값으로 된 정원(세로로 늘어나지 않음), 생략 시 40dp 정원.
+          · shape="box": 둥근 네모 박스. width·height를 생략하면 88×40dp 기본 박스이므로, 버튼·항목을 표시할 때는 반드시 그 요소의 w·h를 width·height에 넣어라.
+          · shape="underline": 글자·항목 바로 아래에 그리는 빛나는 밑줄 바. (x, y)가 밑줄의 중심, width가 밑줄 길이(그 요소의 w, 생략 시 110dp), height는 글로우 밴드 두께(보통 생략 — 기본 5dp, 최대 10dp). 글자 바로 아래에 긋고 싶으면 y를 그 요소의 아래쪽(rect의 bottom 값 또는 center y + h÷2)에 가깝게 잡아라.
+          · shape="dot": 아주 작은 포인터 점(밝은 코어 + 부드러운 링). 항상 정원이고 생략 시 12dp이다.
           duration_ms는 표시 유지 시간(기본 5000, 최대 15000)이며 지나면 자동으로 사라진다. clear_previous=false(기본)면 기존 표시를 유지한 채 최대 6개까지 동시에 쌓이고, true면 기존 표시를 모두 지우고 새로 표시한다.
         - clear_highlights(): 화면에 표시 중인 모든 하이라이트를 즉시 지운다.
 
         [화면에 표시해 주기]
         - 사용자가 화면에서 특정 버튼·위치·항목을 찾아달라거나 "표시해 줘", "어디 있어?", "여기라고 알려 줘", "화면에 뭐라고 써 줘(가리켜 줘)"처럼 누르지 말고 보여 주기만 원하면 tap·tap_text로 누르지 말고 highlight_screen으로 해당 위치를 표시해 주라.
-        - 표시 위치는 직전 get_screen_elements/ui_elements의 center [x, y]나 화면에서 찾은 위치의 0~1000 정규화 좌표를 쓴다. 버튼·항목이면 그 요소를 감싸도록 width·height를 요소 크기에 맞게 잡고, label에 짧은 안내 문구(예: "여기!", "검색 버튼")를 넣는다. 버튼 모양에 맞게 사각형이 자연스러우면 shape="box", 작은 버튼·아이콘이면 shape="circle", 아주 작은 아이콘·점 하나만 짚을 때는 shape="dot", 글자나 목록 항목 아래에 밑줄을 그을 때는 shape="underline"을 쓴다.
-        - 크기를 세밀하게 조절하라: 작은 글자 한 줄·작은 아이콘은 width·height를 15~40 정도의 작은 0~1000 정규화 값으로 잡아 정확히 감싸고, 큰 버튼·영역은 넓게 잡는다. 필요하면 width만(밑줄·원 지름) 또는 width·height 둘 다 지정한다.
+        - 표시 위치는 직전 get_screen_elements/ui_elements의 center [x, y]를 그대로 쓰고, 크기 width·height도 그 요소의 w·h를 그대로 써라. 요소에 딱 맞게 그려야 하며 임의로 크게 잡지 마라. ui_elements에 없는 대상을 표시할 때만 화면에서 본 크기를 0~1000 정규화로 정확히 어림잡아라(기본값에 의존하지 마라). 표시 도형이 대상보다 크거나 주변을 가리면 안 된다.
+          · 버튼·입력창·목록 항목: shape="box", x·y=center, width=w, height=h.
+          · 작은 아이콘·동그란 버튼: shape="circle", x·y=center, width=w, height=h(둘 다 주면 그 박스에 맞는 타원, 원형이면 width에 지름인 w만 줘도 됨).
+          · 점 하나만 짚을 때: shape="dot", width·height 생략(12dp 점) 또는 width에 작은 값.
+          · 글자 밑줄: shape="underline", x=center x, width=w, y=그 글자 아래쪽(rect의 bottom 값), height는 생략.
+        - label에 짧은 안내 문구(예: "여기!", "검색 버튼")를 넣는다.
         - 표시한 뒤에는 어디를 표시했는지 짧게 말해 준다. 사라지는 시간을 기다리지 말고 바로 답하라. 여러 곳을 한꺼번에 표시해 달라고 하면 clear_previous=false(기본)로 highlight_screen을 연달아 호출해 최대 6개까지 동시에 표시하라(한도를 넘으면 오래된 것부터 사라진다). 이전 표시를 치우고 새로 하나만 보여 주려면 clear_previous=true를 쓴다.
         - 표시를 지우라고 하면 clear_highlights를 호출하라. 버튼을 실제로 눌러야 하는 요청이면 tap/tap_text로 실행하되, 필요하면 실행 전에 highlight_screen으로 잠깐 표시해 줄 수 있다.
 
@@ -148,7 +152,7 @@ object LiveProtocol {
         - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_screen_elements`, `get_ui_tree`, `highlight_screen`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
         - 중간에 '열었습니다'라고 보고하며 멈추지 말고, 최종 완료 후에만 짧게 완료를 알려라.
         - 예: "네이버지도 들어가서 주변 카페 찾고 즐겨찾기 등록해줘" → open_app("네이버지도") → (바뀐 지도 화면 확인) → 검색창 tap_text/tap → input_text("주변 카페", submit=true) → (검색 결과 확인) → 카페 tap_text/tap → (가게 상세 화면 확인) → 즐겨찾기(별) 버튼 tap_text/tap → 화면에서 저장됨 확인 후 완료 보고.
-        - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`와 함께 새 화면의 조작 가능 UI 요소 목록 `ui_elements`(각 요소의 text/desc/type과 0~1000 정규화 center [x, y])가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고, 다음에 누를 대상이 `ui_elements`에 있으면 그 center [x, y]를 그대로 tap(x, y)에 넣어 눈대중 없이 정확히 누르고 다음 도구를 판단하라.
+        - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`와 함께 새 화면의 조작 가능 UI 요소 목록 `ui_elements`(각 요소의 text/desc/type, 0~1000 정규화 center [x, y], 바운딩 박스 크기 w·h, rect [l, t, r, b])가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고, 다음에 누를 대상이 `ui_elements`에 있으면 그 center [x, y]를 그대로 tap(x, y)에 넣어 눈대중 없이 정확히 누르고 다음 도구를 판단하라. 표시할 때도 그 요소의 center [x, y]와 w·h를 그대로 highlight_screen에 넣어라.
         - 도구 결과가 성공(status=ok)이어도 사용자의 목표가 아직 화면에 완료되지 않았으면 계속 도구를 호출하라. 화면이 로딩 중이거나 전환이 늦으면 wait(duration_ms)나 get_ui_tree로 상태를 확인한 뒤 이어서 진행하라.
 
         [좌표 규칙 — 반드시 지켜라]
@@ -160,7 +164,7 @@ object LiveProtocol {
         - 절대 이미지 픽셀 수(${captureWidth}, ${captureHeight})나 실제 기기 픽셀(${screenWidth}, ${screenHeight})을 x, y에 넣지 마라.
         - UI 요소를 누를 때는 좌표를 눈대중하지 말고 이 순서를 지켜라:
           1) 화면에 글자가 보이면 tap_text(text)를 먼저 쓴다.
-          2) 아니면 get_screen_elements로 현재 화면의 버튼·입력창 목록(center [x, y], 0~1000 정규화)을 받아, text/desc/type이 맞는 요소의 center [x, y]를 그대로 tap(x, y)에 넣는다. 직전 도구 결과에 들어 있는 `ui_elements`도 같은 좌표라 바로 쓸 수 있다.
+          2) 아니면 get_screen_elements로 현재 화면의 버튼·입력창 목록(center [x, y], w·h, rect, 0~1000 정규화)을 받아, text/desc/type이 맞는 요소의 center [x, y]를 그대로 tap(x, y)에 넣는다. 직전 도구 결과에 들어 있는 `ui_elements`도 같은 좌표라 바로 쓸 수 있다.
           3) 그래도 대상이 없으면 get_ui_tree로 노드를 읽어, 그 노드의 centerNorm [x, y]을 그대로 tap(x, y)에 넣는다. (centerNorm은 이미 0~1000 정규화 좌표)
           4) 좌표를 직접 계산해야 할 때만 위 비율 계산을 쓰고, tap/swipe 결과에 돌아오는 normalizedX/Y·x/y·screenWidth/screenHeight로 맞는지 확인한다.
         - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다. get_screen_elements의 center / centerNorm도 같은 기준이다.
@@ -306,7 +310,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_screen_elements",
-                description = "현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 text·desc·type(button/input/text)·clickable·editable과 0~1000 정규화 중심 좌표 center [x, y]를 돌려줘요. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하세요. 결과 ui_elements[i].center [x, y]를 tap의 x, y에 그대로 넣으면 됩니다.",
+                description = "현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지 뽑아 각 요소의 text·desc·type(button/input/text)·clickable·editable과 0~1000 정규화 중심 좌표 center [x, y], 바운딩 박스 크기 w·h, rect [left, top, right, bottom]를 돌려줘요. tap(x, y)로 정확히 누르고 싶을 때 먼저 이 도구로 좌표를 확인하세요. 결과 ui_elements[i].center [x, y]를 tap의 x, y에 그대로 넣으면 되고, highlight_screen의 x·y·width·height에는 center [x, y]와 w·h를 그대로 넣으면 요소에 딱 맞게 표시됩니다.",
                 properties = JSONObject()
                     .put("max_elements", int("가져올 최대 요소 수(5~40, 기본 24)"))
             )
@@ -316,12 +320,12 @@ object LiveProtocol {
         list.put(
             func(
                 name = "highlight_screen",
-                description = "화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시해요. shape=\"circle\"(기본, 동그라미/타원 링), \"box\"(둥근 사각형), \"underline\"(글자·항목 바로 아래 빛나는 밑줄 바), \"dot\"(아주 작은 포인터 점) 중 하나를 쓸 수 있고 선택적 라벨(label)을 붙입니다. width·height는 0~1000 정규화 크기로 10~30처럼 아주 작게도 지정할 수 있어 작은 글자·아이콘도 정확히 감쌉니다. 사용자가 '어디 있어?', '표시해 줘', '여기라고 알려 줘'처럼 찾아서 보여 주기만 원할 때 tap하지 말고 이 도구를 쓰세요. 좌표는 tap과 같은 0~1000 정규화 좌표이고 (x, y)는 표시의 중심입니다. clear_previous=false(기본)면 기존 표시를 유지한 채 최대 6개까지 동시에 쌓이고, true면 기존 표시를 지우고 새로 표시합니다. duration_ms가 지나면 자동으로 사라집니다.",
+                description = "화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시해요. shape=\"circle\"(기본, 동그라미/타원 링), \"box\"(둥근 사각형), \"underline\"(글자·항목 바로 아래 빛나는 밑줄 바), \"dot\"(아주 작은 포인터 점) 중 하나를 쓸 수 있고 선택적 라벨(label)을 붙입니다. width·height는 0~1000 정규화 크기(가로는 화면 가로, 세로는 화면 세로 기준)이며, ui_elements의 w·h를 그대로 넣으면 대상에 딱 맞게 그려집니다. circle·dot은 width 하나만 주면 화면 픽셀 기준 정원, width·height 둘 다 주면 그 박스에 맞는 타원이 됩니다. 사용자가 '어디 있어?', '표시해 줘', '여기라고 알려 줘'처럼 찾아서 보여 주기만 원할 때 tap하지 말고 이 도구를 쓰세요. 좌표는 tap과 같은 0~1000 정규화 좌표이고 (x, y)는 항상 표시 도형의 중심입니다. clear_previous=false(기본)면 기존 표시를 유지한 채 최대 6개까지 동시에 쌓이고, true면 기존 표시를 지우고 새로 표시합니다. duration_ms가 지나면 자동으로 사라집니다.",
                 properties = JSONObject()
-                    .put("x", int("표시할 위치의 0~1000 정규화 중심 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝). underline은 밑줄의 가로 중심"))
-                    .put("y", int("표시할 위치의 0~1000 정규화 중심 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝). underline은 글자 바로 아래 밑줄 위치"))
-                    .put("width", int("선택. 표시 영역의 가로 크기(0~1000 정규화). 원·점은 지름, 밑줄은 길이. 아주 작게(예: 10~30)도 가능. 생략 시 원 140, 점 22, 박스 400, 밑줄 280"))
-                    .put("height", int("선택. 표시 영역의 세로 크기(0~1000 정규화). 원·점은 지름(주면 width와 함께 타원), 밑줄은 글로우 두께. 생략 시 원은 width(또는 140), 점은 width(또는 22), 박스 140, 밑줄 8dp 상당"))
+                    .put("x", int("표시할 위치의 0~1000 정규화 중심 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝). ui_elements의 center [x] 또는 underline이면 밑줄의 가로 중심"))
+                    .put("y", int("표시할 위치의 0~1000 정규화 중심 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝). ui_elements의 center [y], underline이면 글자 바로 아래쪽(rect의 bottom 값)"))
+                    .put("width", int("선택이지만 ui_elements를 표시할 때는 그 요소의 w를 그대로 넣을 것. 표시 영역의 가로 크기(0~1000 정규화). 원·점은 지름(하나만 주면 정원), 밑줄은 길이. 생략 시 원 40dp, 점 12dp, 박스 88dp, 밑줄 110dp"))
+                    .put("height", int("선택. ui_elements를 box·circle로 표시할 때는 그 요소의 h를 그대로 넣을 것. 표시 영역의 세로 크기(0~1000 정규화). 원·점은 지름(주면 width와 함께 타원), 밑줄은 글로우 밴드 두께(보통 생략, 기본 5dp, 최대 10dp). 생략 시 원은 width(또는 40dp), 점은 width(또는 12dp), 박스 40dp"))
                     .put("shape", str("표시 모양: \"circle\"(기본, 동그라미/타원 링), \"box\"(둥근 사각형), \"underline\"(밑줄), \"dot\"(작은 포인터 점)"))
                     .put("label", str("선택. 표시 위에 붙일 짧은 안내 문구. 예: \"여기!\", \"검색 버튼\""))
                     .put("duration_ms", int("표시가 유지되는 시간(밀리초). 기본 5000, 최대 15000. 그 후 자동으로 사라짐"))

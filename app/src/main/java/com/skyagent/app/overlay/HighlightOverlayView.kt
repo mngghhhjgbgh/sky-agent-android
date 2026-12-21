@@ -16,19 +16,23 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * v1.0.8: "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 도형으로 강조하는 오버레이 뷰.
+ * v1.0.10: "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 도형으로 강조하는 오버레이 뷰.
  *
- *  - 전체 화면을 덮지 않는다. [configure] 로 받은 강조 영역(region) 크기 + 글로우 여백 + 선택적 라벨 영역만큼의
- *    작은 오버레이 창으로 띄운다. ([OverlayController.showHighlight] 가 measuredWidth/Height 로 창 크기를 잡는다)
+ * v1.0.10 위치·크기 정밀 수정:
+ *  - [configure] 로 강조 영역(region)의 크기와 "라벨을 위/아래 어디에 그릴지", 좌우 추가 여백, 라벨 가로 이동량을 받는다.
+ *    → 컨트롤러가 강조 영역의 중심을 0~1000 정규화 좌표의 대상 픽셀에 정확히 맞추고, 라벨이 화면 밖으로
+ *      나가지 않도록 라벨만 따로 안쪽으로 밀 수 있다. (강조 영역 자체는 절대 밀리지 않음)
+ *  - 바깥 여백(PADDING_DP)은 4dp 로 줄여 창이 불필요하게 커지지 않게 했다. 강조 영역 바깥으로 그리는 픽셀은 없다.
+ *  - 글로우 두께(MIN/기본 스트로크)와 박스 모서리 반경을 줄여 대상에 밀착되게 그린다.
+ *
  *  - 지원 모양([Shape]):
  *      · CIRCLE  — 동그라미/타원 링 (작은 아이콘부터 큰 영역까지. width·height 로 타원 지정 가능)
  *      · BOX     — 둥근 네모 박스
- *      · UNDERLINE — 글자/항목 바로 아래 빛나는 밑줄 바 (region 가로 = 밑줄 길이, 세로 = 글로우 두께)
+ *      · UNDERLINE — 글자/항목 바로 아래 빛나는 밑줄 바 (region 가로 = 밑줄 길이, 세로 = 글로우 밴드 두께)
  *      · DOT     — 아주 작은 포인터 점(밝은 코어 + 부드러운 링)
- *  - 크기는 12dp 부터 아주 작게 잡을 수 있고, 작은 도형에서는 스트로크 두께가 영역 크기에 맞춰 자동으로 얇아진다.
  *  - 디자인: 앱 톤의 스카이블루~시안(#38BDF8~#3B82F6) 그라디언트, 화면 외곽에서 안쪽으로 부드럽게 번지는
  *    다단계 알파 감쇠, View.alpha 하드웨어 속성만 쓰는 은은한 펄스 애니메이션.
- *  - label 이 있으면 강조 영역 위쪽에 다크 옵시디언 필 라벨(자막 버블과 같은 톤)을 그린다.
+ *  - label 이 있으면 강조 영역 위쪽(공간이 없으면 아래쪽)에 다크 옵시디언 필 라벨을 그린다.
  *  - 터치 이벤트는 받지 않는다. (창 LayoutParams 는 FLAG_NOT_TOUCHABLE 등 + alpha 0.75, 컨트롤러의 baseLp)
  */
 class HighlightOverlayView(context: Context) : View(context) {
@@ -42,8 +46,15 @@ class HighlightOverlayView(context: Context) : View(context) {
     private var regionW: Int = 0
     private var regionH: Int = 0
     private var label: String = ""
+    private var labelBelow: Boolean = false
 
-    /** 링/박스 바깥 글로우가 창 밖으로 잘리지 않게 두는 여백(px). */
+    /** 라벨을 화면 안쪽으로 밀기 위한 좌우 추가 여백(px)과 라벨 이동량(px). */
+    private var extraLeft: Float = 0f
+    private var extraRight: Float = 0f
+    private var labelShiftX: Float = 0f
+    private var contentW: Float = 0f
+
+    /** 링/박스 안쪽에만 그리므로 가장자리 안티앨리어싱 여유만 둔다. (px) */
     private val pad = dpf(PADDING_DP)
 
     /** 가장 선명한 안쪽 링 두께(px)의 기준값. 바깥 글로우는 이 값의 배수로 두껍게 그린다. */
@@ -55,12 +66,12 @@ class HighlightOverlayView(context: Context) : View(context) {
     private val labelMinStroke = dpf(1f).coerceAtLeast(1f)
 
     /** 바깥(넓고 흐린) → 안쪽(좁고 선명한) 글로우 레이어. 값은 안쪽 스트로크 두께에 대한 배수. */
-    private val layerFracs = floatArrayOf(3.0f, 1.9f, 1.0f)
-    private val layerAlphas = floatArrayOf(0.16f, 0.30f, 0.95f)
+    private val layerFracs = floatArrayOf(2.2f, 1.4f, 1.0f)
+    private val layerAlphas = floatArrayOf(0.16f, 0.36f, 0.95f)
 
     /** 밑줄 전용: region 높이에 대한 레이어 두께 비율(바깥 흐림 → 안쪽 밝은 코어). */
-    private val underlineFracs = floatArrayOf(1.0f, 0.68f, 0.38f, 0.16f)
-    private val underlineAlphas = floatArrayOf(0.14f, 0.24f, 0.46f, 0.98f)
+    private val underlineFracs = floatArrayOf(1.0f, 0.80f, 0.55f, 0.30f)
+    private val underlineAlphas = floatArrayOf(0.16f, 0.28f, 0.50f, 0.98f)
 
     private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -93,12 +104,30 @@ class HighlightOverlayView(context: Context) : View(context) {
     /**
      * 강조할 영역 크기(px)와 모양·라벨을 설정한다. 호출 후 measure() 하면 창 크기(measuredWidth/Height)와
      * 뷰 안에서 강조 영역의 위치([regionOffsetX]/[regionOffsetY])가 정해진다.
+     *
+     * @param below 라벨을 강조 영역 아래에 그릴지 여부(위쪽 공간이 없을 때 컨트롤러가 true 로 넘긴다)
+     * @param extraLeftPx  라벨을 왼쪽으로 밀기 위해 뷰 왼쪽에 더하는 여백(px)
+     * @param extraRightPx 라벨을 오른쪽으로 밀기 위해 뷰 오른쪽에 더하는 여백(px)
+     * @param shiftX       라벨 필을 중앙에서 좌우로 옮길 픽셀(음수=왼쪽, 양수=오른쪽)
      */
-    fun configure(shape: Shape, regionWPx: Int, regionHPx: Int, labelText: String) {
+    fun configure(
+        shape: Shape,
+        regionWPx: Int,
+        regionHPx: Int,
+        labelText: String,
+        below: Boolean = false,
+        extraLeftPx: Int = 0,
+        extraRightPx: Int = 0,
+        shiftX: Float = 0f
+    ) {
         this.shape = shape
         this.regionW = regionWPx.coerceAtLeast(1)
         this.regionH = regionHPx.coerceAtLeast(1)
         this.label = labelText.trim().take(MAX_LABEL_CHARS)
+        this.labelBelow = below
+        this.extraLeft = extraLeftPx.coerceAtLeast(0).toFloat()
+        this.extraRight = extraRightPx.coerceAtLeast(0).toFloat()
+        this.labelShiftX = shiftX
         labelWidthPx = if (this.label.isEmpty()) 0f else labelTextPaint.measureText(this.label)
         requestLayout()
         invalidate()
@@ -110,16 +139,20 @@ class HighlightOverlayView(context: Context) : View(context) {
     /** 이 뷰 안에서 강조 영역(링/박스 바깥 경계)의 위쪽 오프셋(px). */
     val regionOffsetY: Int get() = regionTop.roundToInt()
 
+    /** 라벨 필의 전체 가로 길이(px). 라벨이 없으면 0. */
+    val labelPillWidthPx: Float get() = if (label.isEmpty()) 0f else (labelWidthPx + labelHPad * 2f)
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val labelW = if (label.isEmpty()) 0f else (labelWidthPx + labelHPad * 2f)
-        val w = max(regionW + pad * 2f, labelW + pad * 2f)
+        val pillW = if (label.isEmpty()) 0f else (labelWidthPx + labelHPad * 2f)
         val labelBlock = if (label.isEmpty()) 0f else (labelHeight + labelGap)
-        val h = regionH + pad * 2f + labelBlock
-        val wPx = w.roundToInt().coerceAtLeast(1)
-        val hPx = h.roundToInt().coerceAtLeast(1)
+        val baseW = max(regionW + pad * 2f, pillW + pad * 2f)
+        contentW = baseW
+        val wPx = (baseW + extraLeft + extraRight).roundToInt().coerceAtLeast(1)
+        val hPx = (regionH + pad * 2f + labelBlock).roundToInt().coerceAtLeast(1)
         setMeasuredDimension(wPx, hPx)
-        regionLeft = ((wPx - regionW) / 2f).coerceAtLeast(0f)
-        regionTop = labelBlock + pad
+        // 강조 영역은 추가 여백을 뺀 콘텐츠 폭의 정중앙에 둔다. → 추가 여백은 라벨 이동용으로만 쓰인다.
+        regionLeft = extraLeft + ((baseW - regionW) / 2f).coerceAtLeast(0f)
+        regionTop = if (label.isNotEmpty() && labelBelow) pad else labelBlock + pad
         if (regionTop + regionH > hPx) {
             regionTop = (hPx - regionH).toFloat().coerceAtLeast(0f)
         }
@@ -211,13 +244,15 @@ class HighlightOverlayView(context: Context) : View(context) {
             Shape.DOT -> drawDot(canvas, l, t, r, b)
         }
 
-        // 선택적 다크 필 라벨 (강조 영역 위쪽)
+        // 선택적 다크 필 라벨 (강조 영역 위쪽, 공간이 없으면 아래쪽)
         if (label.isNotEmpty()) {
-            val pillW = (labelWidthPx + labelHPad * 2f).coerceAtMost(width.toFloat())
-            val pillLeft = (width - pillW) / 2f
-            val pillTop = 0f
+            val totalW = extraLeft + contentW + extraRight
+            val pillW = labelPillWidthPx.coerceAtMost(totalW)
+            val pillLeft = (extraLeft + (contentW - pillW) / 2f + labelShiftX)
+                .coerceIn(0f, (totalW - pillW).coerceAtLeast(0f))
+            val pillTop = if (labelBelow) regionTop + regionH + labelGap else 0f
             val pillRight = pillLeft + pillW
-            val pillBottom = labelHeight
+            val pillBottom = pillTop + labelHeight
             val rad = labelHeight / 2f
             labelBgPaint.color = Color.parseColor("#E60D0D10")
             canvas.drawRoundRect(pillLeft, pillTop, pillRight, pillBottom, rad, rad, labelBgPaint)
@@ -225,13 +260,13 @@ class HighlightOverlayView(context: Context) : View(context) {
             canvas.drawRoundRect(pillLeft, pillTop, pillRight, pillBottom, rad, rad, labelStrokePaint)
             val fm = labelTextPaint.fontMetrics
             val baseline = pillTop + (labelHeight - (fm.descent - fm.ascent)) / 2f - fm.ascent
-            canvas.drawText(label, width / 2f, baseline, labelTextPaint)
+            canvas.drawText(label, pillLeft + pillW / 2f, baseline, labelTextPaint)
         }
     }
 
     /** 작은 도형에서도 선이 영역을 넘지 않도록 안쪽 스트로크 두께를 영역 크기에 맞춰 조절한다. */
     private fun adaptiveCoreStroke(minRegionPx: Float): Float {
-        return strokeW.coerceAtMost((minRegionPx * 0.22f).coerceAtLeast(1f)).coerceAtLeast(1f)
+        return strokeW.coerceAtMost((minRegionPx * 0.20f).coerceAtLeast(1f)).coerceAtLeast(1f)
     }
 
     /** circle: 정원이면 원, width·height 가 다르면 타원 링. */
@@ -261,7 +296,7 @@ class HighlightOverlayView(context: Context) : View(context) {
         val rw = r - l
         val rh = b - t
         val core = adaptiveCoreStroke(min(rw, rh))
-        val corner = boxCorner.coerceAtMost(min(rw, rh) * 0.28f).coerceAtLeast(1f)
+        val corner = boxCorner.coerceAtMost(min(rw, rh) * 0.25f).coerceAtLeast(1f)
         val fillInset = core * layerFracs[0]
         if (rw > fillInset * 2f && rh > fillInset * 2f) {
             tmpRect.set(l + fillInset, t + fillInset, r - fillInset, b - fillInset)
@@ -335,12 +370,14 @@ class HighlightOverlayView(context: Context) : View(context) {
     private fun dpf(value: Float): Float = value * density
 
     companion object {
-        private const val PADDING_DP = 11f
-        private const val STROKE_DP = 3.2f
-        private const val LABEL_HEIGHT_DP = 24f
-        private const val LABEL_GAP_DP = 5f
-        private const val LABEL_HPAD_DP = 10f
-        private const val BOX_CORNER_DP = 16f
+        /** 강조 영역 바깥 가장자리 여유(px). 강조 도형은 이 여백 안(=region)에만 그린다. */
+        const val PADDING_DP = 4f
+        const val LABEL_HEIGHT_DP = 24f
+        const val LABEL_GAP_DP = 5f
+
+        private const val STROKE_DP = 2.6f
+        private const val LABEL_HPAD_DP = 9f
+        private const val BOX_CORNER_DP = 12f
         private const val FILL_ALPHA = 0.14f
         private const val PULSE_PERIOD_MS = 1150L
         private const val PULSE_MIN_ALPHA = 0.62f

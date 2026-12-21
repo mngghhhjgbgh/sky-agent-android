@@ -29,6 +29,7 @@ import android.widget.TextView
 import com.skyagent.app.DialogTurn
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -954,17 +955,26 @@ class OverlayController(
         a.start()
     }
 
-    // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.8: 세밀 크기 · 밑줄 · 점 · 다중 표시)
+    // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.10: 정밀 위치·크기)
 
     /**
      * "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 도형으로 표시한다.
      *  - shape: "circle"(동그라미/타원 링) · "box"(둥근 박스) · "underline"(밑줄 바) · "dot"(작은 포인터 점)
-     *  - width·height 는 0~1000 정규화 크기 그대로 반영하되, 화면에서 사라지지 않을 최소 크기(12dp, 밑줄 두께 5dp)만 보장한다.
-     *    → 작은 글자·작은 아이콘도 정확히 감싼다.
+     *  - (xNorm, yNorm)은 항상 표시 도형의 중심(0~1000 정규화). tap 과 같은 식 `norm/1000*(화면px-1)` 로 픽셀 중심을 구한다.
+     *  - width·height 는 0~1000 정규화 크기(가로는 화면 가로, 세로는 화면 세로 기준).
+     *      · circle: width·height 둘 다 주면 그 박스에 맞는 타원, 하나만 주면 그 값으로 "정원", 생략 시 40dp 정원.
+     *        (v1.0.10 — 예전에는 같은 정규화 값을 가로·세로에 각각 적용해 세로로 2배 이상 늘어난 타원이 됐다)
+     *      · dot: 항상 정원(지름), 생략 시 12dp.   · box: 생략 시 88×40dp.
+     *      · underline: width=밑줄 길이(생략 시 110dp), height=글로우 밴드 두께(생략 시 5dp, 3.5~10dp 로 제한).
+     *  - v1.0.10 위치 수정: 창 위치를 "강조 영역"이 목표 픽셀에 정확히 오도록 맞추고(내부 패딩·라벨 높이·좌우 여백을
+     *    regionOffset 으로 빼 줌), 화면 가장자리에서도 강조 영역을 밀지 않는다(FLAG_LAYOUT_NO_LIMITS 로 창은 화면 밖까지 갈 수 있음).
+     *    대신 라벨은 위 공간이 없으면 아래로 뒤집고, 좌우로 넘치면 라벨 필만 화면 안쪽으로 민다.
+     *    또 창이 실제로 배치된 뒤 getLocationOnScreen 으로 시스템 인셋(상태바·컷아웃)에 의한 밀림이 있으면
+     *    차이만큼 lp.x/lp.y 를 보정해 강조 영역이 정확한 픽셀에 오게 한다.
      *  - clearPrevious=true 면 기존 하이라이트를 모두 지우고 새로 표시한다. false(기본)면 기존 표시를 유지한 채
      *    최대 [MAX_HIGHLIGHTS](6)개까지 동시에 쌓인다. 한도를 넘으면 가장 오래된 것부터 지운다.
      *  - 각 하이라이트는 [durationMs] (300ms~15000ms) 뒤 자동 페이드 아웃하며 제거된다.
-     *  - 전체 화면 창이 아니라 [강조 영역 + 글로우 여백 + 선택적 라벨] 크기만큼의 작은 오버레이 창을 띄운다.
+     *  - 전체 화면 창이 아니라 [강조 영역 + 소량의 패딩 + 선택적 라벨] 크기만큼의 작은 오버레이 창을 띄운다.
      *    (터치 통과: baseLp → TYPE_ACCESSIBILITY_OVERLAY 우선 / TYPE_APPLICATION_OVERLAY + FLAG_NOT_TOUCHABLE 등 + alpha 0.75)
      */
     fun showHighlight(
@@ -989,38 +999,73 @@ class OverlayController(
                     "dot", "point", "pointer" -> HighlightOverlayView.Shape.DOT
                     else -> HighlightOverlayView.Shape.CIRCLE
                 }
-                val minSizePx = dp(MIN_HIGHLIGHT_DP).coerceAtLeast(1)
+                val den = if (density > 0f) density else 1f
+                fun dpPx(v: Float): Int = (v * den).roundToInt().coerceAtLeast(1)
+                fun spanX(n: Float): Int = (n.coerceIn(0f, 1000f) / 1000f * sw).roundToInt().coerceAtLeast(1)
+                fun spanY(n: Float): Int = (n.coerceIn(0f, 1000f) / 1000f * sh).roundToInt().coerceAtLeast(1)
+                val minSizePx = dpPx(MIN_HIGHLIGHT_DP.toFloat())
+
                 val regionW: Int
                 val regionH: Int
                 when (shapeEnum) {
-                    HighlightOverlayView.Shape.CIRCLE, HighlightOverlayView.Shape.DOT -> {
-                        val defNorm = if (shapeEnum == HighlightOverlayView.Shape.DOT) DEFAULT_DOT_SIZE_NORM else DEFAULT_CIRCLE_SIZE_NORM
-                        val wNorm = widthNorm ?: heightNorm ?: defNorm
-                        val hNorm = heightNorm ?: widthNorm ?: defNorm
-                        regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(minSizePx, sw)
-                        regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(minSizePx, sh)
+                    HighlightOverlayView.Shape.CIRCLE -> {
+                        when {
+                            widthNorm != null && heightNorm != null -> {
+                                // 둘 다 주면 그 박스에 꼭 맞는 타원
+                                regionW = spanX(widthNorm)
+                                regionH = spanY(heightNorm)
+                            }
+                            widthNorm != null -> {
+                                // 하나만 주면 화면 픽셀 기준 정원 (세로로 늘어나지 않는다)
+                                val d = spanX(widthNorm)
+                                regionW = d
+                                regionH = d
+                            }
+                            heightNorm != null -> {
+                                val d = spanY(heightNorm)
+                                regionW = d
+                                regionH = d
+                            }
+                            else -> {
+                                val d = dpPx(DEFAULT_CIRCLE_DIAMETER_DP)
+                                regionW = d
+                                regionH = d
+                            }
+                        }
+                    }
+                    HighlightOverlayView.Shape.DOT -> {
+                        val d = when {
+                            widthNorm != null -> spanX(widthNorm)
+                            heightNorm != null -> spanY(heightNorm)
+                            else -> dpPx(DEFAULT_DOT_DIAMETER_DP)
+                        }
+                        regionW = d
+                        regionH = d
                     }
                     HighlightOverlayView.Shape.BOX -> {
-                        val wNorm = widthNorm ?: DEFAULT_BOX_WIDTH_NORM
-                        val hNorm = heightNorm ?: DEFAULT_BOX_HEIGHT_NORM
-                        regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(minSizePx, sw)
-                        regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(minSizePx, sh)
+                        regionW = widthNorm?.let { spanX(it) } ?: dpPx(DEFAULT_BOX_WIDTH_DP)
+                        regionH = heightNorm?.let { spanY(it) } ?: dpPx(DEFAULT_BOX_HEIGHT_DP)
                     }
                     HighlightOverlayView.Shape.UNDERLINE -> {
-                        val lenNorm = widthNorm ?: DEFAULT_UNDERLINE_WIDTH_NORM
-                        regionW = (lenNorm / 1000f * sw).roundToInt().coerceIn(dp(MIN_HIGHLIGHT_DP), sw)
-                        val thickPx = if (heightNorm != null) {
-                            (heightNorm / 1000f * sh).roundToInt()
-                        } else {
-                            dp(DEFAULT_UNDERLINE_THICKNESS_DP)
-                        }
-                        regionH = thickPx.coerceIn(dp(MIN_UNDERLINE_THICKNESS_DP), dp(MAX_UNDERLINE_THICKNESS_DP))
+                        regionW = widthNorm?.let { spanX(it) } ?: dpPx(DEFAULT_UNDERLINE_WIDTH_DP)
+                        val thick = heightNorm?.let { spanY(it) } ?: dpPx(DEFAULT_UNDERLINE_THICKNESS_DP)
+                        regionH = thick.coerceIn(
+                            dpPx(MIN_UNDERLINE_THICKNESS_DP),
+                            dpPx(MAX_UNDERLINE_THICKNESS_DP).coerceAtLeast(dpPx(MIN_UNDERLINE_THICKNESS_DP))
+                        )
                     }
                 }
-                val cx = (xNorm.coerceIn(0f, 1000f) / 1000f * sw).roundToInt()
-                val cy = (yNorm.coerceIn(0f, 1000f) / 1000f * sh).roundToInt()
-                val regionLeftPx = (cx - regionW / 2).coerceIn(0, (sw - regionW).coerceAtLeast(0))
-                val regionTopPx = (cy - regionH / 2).coerceIn(0, (sh - regionH).coerceAtLeast(0))
+                val wPx = regionW.coerceIn(minSizePx, sw)
+                val hPx = if (shapeEnum == HighlightOverlayView.Shape.UNDERLINE) {
+                    regionH.coerceIn(1, sh)
+                } else {
+                    regionH.coerceIn(minSizePx, sh)
+                }
+                // tap 과 같은 0~1000 정규화 → 픽셀 변환식 (size-1 기준)
+                val cx = (xNorm.coerceIn(0f, 1000f) / 1000f * (sw - 1).coerceAtLeast(1)).roundToInt()
+                val cy = (yNorm.coerceIn(0f, 1000f) / 1000f * (sh - 1).coerceAtLeast(1)).roundToInt()
+                val regionLeftPx = (cx - wPx / 2).coerceIn(0, (sw - wPx).coerceAtLeast(0))
+                val regionTopPx = (cy - hPx / 2).coerceIn(0, (sh - hPx).coerceAtLeast(0))
 
                 // 최대 6개: 한도를 넘으면 가장 오래된 것부터 정리한다.
                 while (highlights.size >= MAX_HIGHLIGHTS) {
@@ -1028,13 +1073,44 @@ class OverlayController(
                 }
 
                 val view = HighlightOverlayView(hostContext)
-                view.configure(shapeEnum, regionW, regionH, label)
+                val labelText = label.trim().take(24)
+                val labelBlockPx = if (labelText.isEmpty()) 0f else
+                    dpf(HighlightOverlayView.LABEL_HEIGHT_DP + HighlightOverlayView.LABEL_GAP_DP)
+                val padPx = dpf(HighlightOverlayView.PADDING_DP)
+                // 위쪽에 라벨 공간이 없고 아래쪽에 공간이 있으면 라벨을 강조 영역 아래에 그린다.
+                val labelBelow = labelText.isNotEmpty() &&
+                    regionTopPx < labelBlockPx + padPx &&
+                    (sh - (regionTopPx + hPx)) >= labelBlockPx + padPx
+
                 val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+                view.configure(shapeEnum, wPx, hPx, labelText, labelBelow)
                 view.measure(unspec, unspec)
-                val vw = view.measuredWidth.coerceAtLeast(1)
-                val vh = view.measuredHeight.coerceAtLeast(1)
-                val winX = (regionLeftPx - view.regionOffsetX).coerceIn(0, (sw - vw).coerceAtLeast(0))
-                val winY = (regionTopPx - view.regionOffsetY).coerceIn(0, (sh - vh).coerceAtLeast(0))
+                var vw = view.measuredWidth.coerceAtLeast(1)
+                var vh = view.measuredHeight.coerceAtLeast(1)
+                // 창 좌표는 음수도 허용한다(FLAG_LAYOUT_NO_LIMITS). 강조 영역(region)이 정확히 regionLeftPx/TopPx 에 오도록
+                // 패딩·라벨 높이만큼만 빼고, 창 자체를 화면 안으로 밀어 넣어 강조 영역이 어긋나게 하지 않는다.
+                var winX = regionLeftPx - view.regionOffsetX
+                val winY = regionTopPx - view.regionOffsetY
+
+                // 라벨 필이 화면 좌우로 넘치면 라벨 필만 화면 안쪽으로 민다. (강조 영역 위치는 그대로 유지)
+                val pillW = view.labelPillWidthPx
+                if (pillW > 0f && pillW <= sw) {
+                    val currentLeftScreen = winX + (vw - pillW) / 2f
+                    val wantLeftScreen = (regionLeftPx + wPx / 2f - pillW / 2f).coerceIn(0f, sw - pillW)
+                    val shift = wantLeftScreen - currentLeftScreen
+                    if (abs(shift) > 0.5f) {
+                        val exL = max(0f, -shift).roundToInt()
+                        val exR = max(0f, shift).roundToInt()
+                        if (exL > 0 || exR > 0) {
+                            view.configure(shapeEnum, wPx, hPx, labelText, labelBelow, exL, exR, shift)
+                            view.measure(unspec, unspec)
+                            vw = view.measuredWidth.coerceAtLeast(1)
+                            vh = view.measuredHeight.coerceAtLeast(1)
+                            winX = regionLeftPx - view.regionOffsetX
+                        }
+                    }
+                }
+
                 val lp = baseLp(vw, vh, "SkyAgentHighlight").apply {
                     x = winX
                     y = winY
@@ -1042,6 +1118,7 @@ class OverlayController(
                 hostWm.addView(view, lp)
                 val entry = HighlightEntry(view, lp)
                 highlights.add(entry)
+                attachHighlightPositionCorrection(view, lp, winX, winY)
                 val runnable = Runnable {
                     try {
                         fadeOutHighlightLocked(entry)
@@ -1055,6 +1132,49 @@ class OverlayController(
                 Log.w(TAG, "highlight overlay add failed", t)
             }
         }
+    }
+
+    /**
+     * v1.0.10: 창이 실제로 배치된 뒤 getLocationOnScreen 으로 실제 화면상 위치를 확인해, 시스템 인셋(상태바·컷아웃 등)이나
+     * 벤더 정책으로 창이 목표(winX, winY)에서 밀려 배치됐다면 그 차이만큼 lp.x/lp.y 를 보정한다. (최대 2회)
+     */
+    private fun attachHighlightPositionCorrection(
+        view: HighlightOverlayView,
+        lp: WindowManager.LayoutParams,
+        targetX: Int,
+        targetY: Int
+    ) {
+        var attempts = 0
+        val listener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View,
+                left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+            ) {
+                try {
+                    val loc = IntArray(2)
+                    v.getLocationOnScreen(loc)
+                    val dx = targetX - loc[0]
+                    val dy = targetY - loc[1]
+                    if (dx != 0 || dy != 0) {
+                        if (attempts >= 2) {
+                            v.removeOnLayoutChangeListener(this)
+                            return
+                        }
+                        attempts++
+                        lp.x += dx
+                        lp.y += dy
+                        hostWm.updateViewLayout(v, lp)
+                    } else {
+                        v.removeOnLayoutChangeListener(this)
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "highlight position correction failed", t)
+                    v.removeOnLayoutChangeListener(this)
+                }
+            }
+        }
+        view.addOnLayoutChangeListener(listener)
     }
 
     /** 표시 중인 하이라이트를 모두 즉시 지운다. (clear_highlights 도구·세션 종료 시) */
@@ -1270,18 +1390,18 @@ class OverlayController(
         private const val ACTIVE_PERIOD_MS = 1050L
         private const val PULSE_MS = 680L
 
-        /** highlight_screen 기본 크기(0~1000 정규화): 원 지름 / 점 지름 / 박스 가로·세로 / 밑줄 길이 */
-        private const val DEFAULT_CIRCLE_SIZE_NORM = 140f
-        private const val DEFAULT_DOT_SIZE_NORM = 22f
-        private const val DEFAULT_BOX_WIDTH_NORM = 400f
-        private const val DEFAULT_BOX_HEIGHT_NORM = 140f
-        private const val DEFAULT_UNDERLINE_WIDTH_NORM = 280f
+        /** highlight_screen 기본 크기(dp): 원 지름 / 점 지름 / 박스 가로·세로 / 밑줄 길이 (v1.0.10 — 작게 밀착) */
+        private const val DEFAULT_CIRCLE_DIAMETER_DP = 40f
+        private const val DEFAULT_DOT_DIAMETER_DP = 12f
+        private const val DEFAULT_BOX_WIDTH_DP = 88f
+        private const val DEFAULT_BOX_HEIGHT_DP = 40f
+        private const val DEFAULT_UNDERLINE_WIDTH_DP = 110f
 
-        /** highlight_screen 최소 크기(dp) — 아주 작게 세밀하게 그릴 수 있도록 하한을 대폭 낮췄다. */
-        private const val MIN_HIGHLIGHT_DP = 12
-        private const val MIN_UNDERLINE_THICKNESS_DP = 5
-        private const val DEFAULT_UNDERLINE_THICKNESS_DP = 8
-        private const val MAX_UNDERLINE_THICKNESS_DP = 24
+        /** highlight_screen 최소 크기(dp)와 밑줄 글로우 밴드 두께 한계(dp). */
+        private const val MIN_HIGHLIGHT_DP = 8
+        private const val MIN_UNDERLINE_THICKNESS_DP = 3.5f
+        private const val DEFAULT_UNDERLINE_THICKNESS_DP = 5f
+        private const val MAX_UNDERLINE_THICKNESS_DP = 10f
 
         /** 동시에 유지되는 하이라이트 최대 개수. */
         private const val MAX_HIGHLIGHTS = 6
