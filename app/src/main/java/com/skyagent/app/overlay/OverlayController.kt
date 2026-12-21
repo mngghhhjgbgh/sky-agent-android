@@ -233,7 +233,7 @@ class OverlayController(
     private var subtitleFollowPosted: Boolean = false
     private var cachedScreenW: Int = 0
     private var cachedScreenH: Int = 0
-    private val subtitleFollowRunnable = Runnable {
+    private val subtitleFollowRunnable: Runnable = Runnable {
         subtitleFollowPosted = false
         try {
             syncSubtitlePositionLocked()
