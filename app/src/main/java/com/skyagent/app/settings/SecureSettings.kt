@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.skyagent.app.i18n.AppLanguage
+import com.skyagent.app.i18n.L
 
 /**
  * Gemini API 키와 모델 ID, 그리고 웨이크 워드·영구 메모리 설정을
@@ -55,15 +57,28 @@ class SecureSettings(context: Context) {
             prefs.edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
         }
 
-    /** 호출 이름 목록 원문 (쉼표로 구분, 기본값 "스카이") */
+    /** 호출 이름 목록 원문 (쉼표로 구분, 기본값: 한국어 UI "스카이" / English UI "Sky") */
     var wakeWordNames: String
         get() {
-            val stored = prefs.getString(KEY_WAKE_NAMES, DEFAULT_WAKE_NAMES) ?: DEFAULT_WAKE_NAMES
-            return stored.trim().ifBlank { DEFAULT_WAKE_NAMES }
+            val fallback = defaultWakeNames()
+            val stored = prefs.getString(KEY_WAKE_NAMES, fallback) ?: fallback
+            return stored.trim().ifBlank { fallback }
         }
         set(value) {
-            prefs.edit().putString(KEY_WAKE_NAMES, value.trim().ifBlank { DEFAULT_WAKE_NAMES }).apply()
+            prefs.edit().putString(KEY_WAKE_NAMES, value.trim().ifBlank { defaultWakeNames() }).apply()
         }
+
+    // ---------------------------------------------------------------- v1.1.11 표시 언어
+
+    /** 앱 표시 언어 설정 (SYSTEM / KO / EN). 기본값 SYSTEM. */
+    var appLanguage: AppLanguage
+        get() = AppLanguage.fromKey(prefs.getString(KEY_APP_LANGUAGE, AppLanguage.SYSTEM.key))
+        set(value) {
+            prefs.edit().putString(KEY_APP_LANGUAGE, value.key).apply()
+        }
+
+    /** 언어 설정에 맞는 기본 호출 이름. 사용자가 직접 저장한 이름이 없을 때만 쓰인다. */
+    fun defaultWakeNames(): String = if (L.isKo) DEFAULT_WAKE_NAMES else "Sky"
 
     // ---------------------------------------------------------------- v1.1.4 영구 메모리
 
@@ -92,5 +107,6 @@ class SecureSettings(context: Context) {
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_NAMES = "wake_word_names"
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
+        private const val KEY_APP_LANGUAGE = "app_language"
     }
 }

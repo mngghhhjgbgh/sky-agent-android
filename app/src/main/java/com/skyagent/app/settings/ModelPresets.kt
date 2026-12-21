@@ -1,0 +1,32 @@
+package com.skyagent.app.settings
+
+import com.skyagent.app.i18n.L
+
+/**
+ * v1.1.11: 모델 선택 UI 와 할당량 초과 시 자동 모델 전환이 함께 쓰는 프리셋 모델 목록.
+ * 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
+ */
+data class PresetModel(
+    val id: String,
+    val descKo: String,
+    val descEn: String
+) {
+    /** 현재 앱 언어에 맞는 짧은 설명 */
+    fun desc(): String = L.t(descKo, descEn)
+}
+
+object ModelPresets {
+    /** 권장 · 기본 = gemini-live-1. 할당량 초과 시 자동 전환은 이 순서대로 아직 시도하지 않은 모델을 고른다. */
+    val ALL: List<PresetModel> = listOf(
+        PresetModel("gemini-live-1", "권장 · 최신", "Recommended · Latest"),
+        PresetModel("gemini-4-live", "빠른 응답", "Fast response"),
+        PresetModel("gemini-3.8-live", "초저지연", "Ultra-low latency"),
+        PresetModel("gemini-3.8-live-extended-thinking", "깊은 추론", "Deep reasoning"),
+        PresetModel("gemini-3.1-flash-live-preview", "구형 프리뷰", "Older preview"),
+        PresetModel("gemini-2.5-flash-native-audio-preview-12-2025", "2.5 네이티브 오디오", "2.5 native audio")
+    )
+
+    val IDS: List<String> = ALL.map { it.id }
+
+    fun normalize(id: String): String = id.trim().removePrefix("models/").lowercase()
+}

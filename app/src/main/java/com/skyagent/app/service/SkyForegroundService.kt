@@ -31,10 +31,12 @@ import com.skyagent.app.audio.AudioStreamer
 import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.i18n.L
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
+import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
@@ -99,6 +101,13 @@ class SkyForegroundService : Service() {
 
     @Volatile
     private var reconnectNoticeShown: Boolean = false
+
+    /** v1.1.11: 이번 실행에서 할당량 초과로 확인된 모델들 — 자동 전환 시 아직 시도하지 않은 모델을 고른다. */
+    private val exhaustedModels = LinkedHashSet<String>()
+
+    /** v1.1.11: 모든 프리셋 모델이 할당량 초과로 실패해 더 이상 재연결하지 않는 상태(무한 루프 방지) */
+    @Volatile
+    private var quotaExhaustedAll: Boolean = false
 
     /** v1.1.2: 현재 setup 이 완료됐는지 / thinkingConfig 없이 재시도했는지 */
     @Volatile
@@ -205,9 +214,12 @@ class SkyForegroundService : Service() {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "onStartCommand failed", t)
-            AgentState.recordCrash("서비스 시작 오류", t)
+            AgentState.recordCrash(L.t("서비스 시작 오류", "Service start error"), t)
             try {
-                updateStatus("시작 오류: ${t.message ?: t.javaClass.simpleName}", COLOR_RED)
+                updateStatus(
+                    L.t("시작 오류: ${t.message ?: t.javaClass.simpleName}", "Start error: ${t.message ?: t.javaClass.simpleName}"),
+                    COLOR_RED
+                )
                 stopAgent()
             } catch (_: Throwable) {
             }
@@ -232,9 +244,16 @@ class SkyForegroundService : Service() {
         val settings = SecureSettings(this)
         apiKey = settings.apiKey.trim()
         modelId = settings.modelId
+        AgentState.activeModel.value = modelId
         if (apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
-            AgentState.recordErrorMessage("시작", "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.")
+            AgentState.recordErrorMessage(
+                L.t("시작", "Start"),
+                L.t(
+                    "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.",
+                    "The Gemini API key is empty. Enter and save it in the app."
+                )
+            )
             resumeWakeWordIfEnabled()
             stopSelf()
             return
@@ -253,7 +272,7 @@ class SkyForegroundService : Service() {
         }
         val hasProjection = projCode != 0 && projData != null
         if (!hasProjection && !allowVoiceOnly) {
-            updateStatus("화면 공유 권한을 받지 못했어요", COLOR_RED)
+            updateStatus(L.t("화면 공유 권한을 받지 못했어요", "Screen sharing permission was not granted"), COLOR_RED)
             resumeWakeWordIfEnabled()
             stopSelf()
             return
@@ -286,6 +305,8 @@ class SkyForegroundService : Service() {
         stopWakeWordServiceInternal()
 
         running = true
+        exhaustedModels.clear()
+        quotaExhaustedAll = false
         reconnectAttempts = 0
         thinkingFallbackTried = false
         liveSetupCompleted = false
@@ -308,9 +329,12 @@ class SkyForegroundService : Service() {
             startSessionComponents(projCode, projData, hasProjection)
         } catch (t: Throwable) {
             Log.e(TAG, "startAgent failed", t)
-            AgentState.recordCrash("시작 중 오류", t)
+            AgentState.recordCrash(L.t("시작 중 오류", "Error while starting"), t)
             try {
-                updateStatus("시작 중 오류: ${t.message ?: t.javaClass.simpleName}", COLOR_RED)
+                updateStatus(
+                    L.t("시작 중 오류: ${t.message ?: t.javaClass.simpleName}", "Error while starting: ${t.message ?: t.javaClass.simpleName}"),
+                    COLOR_RED
+                )
             } catch (_: Throwable) {
             }
             stopAgent()
@@ -323,7 +347,7 @@ class SkyForegroundService : Service() {
      */
     private fun startForegroundSafely(fgType: Int): Boolean {
         val custom = try {
-            buildNotification("세션 준비 중…")
+            buildNotification(L.t("세션 준비 중…", "Preparing session…"))
         } catch (t: Throwable) {
             Log.e(TAG, "buildNotification(custom) failed", t)
             null
@@ -340,15 +364,18 @@ class SkyForegroundService : Service() {
             ServiceCompat.startForeground(
                 this,
                 SkyAgentApp.NOTIF_ID,
-                buildSimpleNotification("세션 준비 중…"),
+                buildSimpleNotification(L.t("세션 준비 중…", "Preparing session…")),
                 fgType
             )
             true
         } catch (t: Throwable) {
             Log.e(TAG, "startForeground(simple notification) failed", t)
-            AgentState.recordCrash("포그라운드 시작 실패", t)
+            AgentState.recordCrash(L.t("포그라운드 시작 실패", "Foreground start failed"), t)
             try {
-                updateStatus("포그라운드 시작 실패: ${t.message ?: ""}", COLOR_RED)
+                updateStatus(
+                    L.t("포그라운드 시작 실패: ${t.message ?: ""}", "Foreground start failed: ${t.message ?: ""}"),
+                    COLOR_RED
+                )
             } catch (_: Throwable) {
             }
             false
@@ -371,13 +398,13 @@ class SkyForegroundService : Service() {
             PendingProjectionHolder.clear()
             if (projection == null) {
                 if (!startedByWakeWord) {
-                    updateStatus("화면 공유 권한을 받지 못했어요", COLOR_RED)
+                    updateStatus(L.t("화면 공유 권한을 받지 못했어요", "Screen sharing permission was not granted"), COLOR_RED)
                     stopAgent()
                     return
                 }
                 // 웨이크 워드 시작: 동의 토큰이 만료됐으면 화면 캡처 없이 계속 진행한다.
                 hasProjection = false
-                AgentState.addToolLog("화면 공유 동의가 만료되어 화면 캡처 없이 시작")
+                AgentState.addToolLog(L.t("화면 공유 동의가 만료되어 화면 캡처 없이 시작", "Started without screen capture (consent expired)"))
             }
         }
         val activeProjection = if (hasProjection) projection else null
@@ -387,7 +414,7 @@ class SkyForegroundService : Service() {
                 override fun onStop() {
                     Log.i(TAG, "MediaProjection stopped")
                     if (running) {
-                        updateStatus("화면 공유가 종료됐어요", COLOR_ORANGE)
+                        updateStatus(L.t("화면 공유가 종료됐어요", "Screen sharing ended"), COLOR_ORANGE)
                         stopAgent()
                     }
                 }
@@ -425,7 +452,7 @@ class SkyForegroundService : Service() {
         val player = AudioPlayer()
         audioPlayer = player
         if (!player.start()) {
-            updateStatus("오디오 출력 초기화 실패", COLOR_RED)
+            updateStatus(L.t("오디오 출력 초기화 실패", "Failed to initialize audio output"), COLOR_RED)
             stopAgent()
             return
         }
@@ -449,7 +476,7 @@ class SkyForegroundService : Service() {
         )
         audioStreamer = streamer
         if (!streamer.start()) {
-            updateStatus("마이크를 열지 못했어요", COLOR_RED)
+            updateStatus(L.t("마이크를 열지 못했어요", "Couldn't open the microphone"), COLOR_RED)
             stopAgent()
             return
         }
@@ -457,13 +484,13 @@ class SkyForegroundService : Service() {
         // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
         if (activeProjection != null) {
             if (startScreenCapturer(activeProjection, sw, sh, densityDpi) == null) {
-                updateStatus("화면 캡처를 시작하지 못했어요", COLOR_RED)
+                updateStatus(L.t("화면 캡처를 시작하지 못했어요", "Couldn't start screen capture"), COLOR_RED)
                 stopAgent()
                 return
             }
         } else {
             AgentState.screenCaptureActive.value = false
-            AgentState.addToolLog("화면 캡처 없이 시작 (음성 + 접근성)")
+            AgentState.addToolLog(L.t("화면 캡처 없이 시작 (음성 + 접근성)", "Started without screen capture (voice + accessibility)"))
         }
 
         // 6) 도구 실행기 + Live API 연결
@@ -471,21 +498,21 @@ class SkyForegroundService : Service() {
             onToolResult = { id, name, response -> liveClient?.sendToolResponse(id, name, response) },
             onToolStarted = { name ->
                 currentToolName = name
-                updateStatus("실행 중: $name", COLOR_BLUE)
+                updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
             },
             onToolFinished = { name, summary ->
                 if (currentToolName == name) currentToolName = null
                 AgentState.addToolLog("$name → $summary")
                 noteMemoryToolFinished(name, summary)
                 if (running) {
-                    updateStatus("듣는 중", COLOR_GREEN)
+                    updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 }
             },
             // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
             onFreshFrame = { sendFreshScreenFrame() }
         )
 
-        updateStatus("연결 중…", COLOR_YELLOW)
+        updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
         connectLive()
     }
 
@@ -535,9 +562,9 @@ class SkyForegroundService : Service() {
         if (reconnectNoticeShown) return
         reconnectNoticeShown = true
         try {
-            AgentState.setAgentText("📶 연결이 끊겨 자동으로 다시 연결하고 있어요…")
+            AgentState.setAgentText(L.t("📶 연결이 끊겨 자동으로 다시 연결하고 있어요…", "📶 Connection lost — reconnecting automatically…"))
             overlay.updateTranscript(AgentState.turns.value)
-            AgentState.addToolLog("연결 끊김 · 자동 재연결 중")
+            AgentState.addToolLog(L.t("연결 끊김 · 자동 재연결 중", "Disconnected · auto-reconnecting"))
         } catch (_: Throwable) {
         }
     }
@@ -576,7 +603,7 @@ class SkyForegroundService : Service() {
                     screenCapturer = null
                     mediaProjection = null
                     AgentState.screenCaptureActive.value = false
-                    updateStatus("화면 공유 종료됨 · 음성 모드 계속", COLOR_ORANGE)
+                    updateStatus(L.t("화면 공유 종료됨 · 음성 모드 계속", "Screen sharing ended · voice mode continues"), COLOR_ORANGE)
                 }
 
                 override fun onCapturedContentResize(width: Int, height: Int) {
@@ -601,12 +628,12 @@ class SkyForegroundService : Service() {
                 }
                 return false
             }
-            AgentState.addToolLog("화면 공유 연결됨")
-            updateStatus("듣는 중", COLOR_GREEN)
+            AgentState.addToolLog(L.t("화면 공유 연결됨", "Screen sharing connected"))
+            updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
             true
         } catch (t: Throwable) {
             Log.e(TAG, "attachMediaProjection failed", t)
-            AgentState.recordCrash("화면 공유 연결", t)
+            AgentState.recordCrash(L.t("화면 공유 연결", "Screen share attach"), t)
             false
         }
     }
@@ -689,13 +716,14 @@ class SkyForegroundService : Service() {
             connectLiveInternal()
         } catch (t: Throwable) {
             Log.e(TAG, "connectLive failed", t)
-            AgentState.recordCrash("Live 연결 오류", t)
-            updateStatus("연결 오류 · 재연결 중…", COLOR_ORANGE)
+            AgentState.recordCrash(L.t("Live 연결 오류", "Live connection error"), t)
+            updateStatus(L.t("연결 오류 · 재연결 중…", "Connection error · reconnecting…"), COLOR_ORANGE)
             scheduleReconnect(2000L)
         }
     }
 
     private fun connectLiveInternal() {
+        if (quotaExhaustedAll) return
         val old = liveClient
         liveClient = null
         try {
@@ -731,7 +759,7 @@ class SkyForegroundService : Service() {
 
             override fun onOpen() {
                 if (!isCurrent()) return
-                updateStatus("연결 중…", COLOR_YELLOW)
+                updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
             }
 
             override fun onSetupComplete() {
@@ -740,10 +768,11 @@ class SkyForegroundService : Service() {
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 updateStatus(
-                    if (screenCapturer != null) "듣는 중" else "듣는 중 · 화면 캡처 없음",
+                    if (screenCapturer != null) L.t("듣는 중", "Listening")
+                    else L.t("듣는 중 · 화면 캡처 없음", "Listening · no screen capture"),
                     COLOR_GREEN
                 )
-                AgentState.addToolLog("세션 연결됨")
+                AgentState.addToolLog(L.t("세션 연결됨", "Session connected"))
                 // 세션이 정상 연결됐으니 이전에 남아 있던 크래시 안내는 지운다.
                 AgentState.clearCrash()
                 // v1.1.3: 웨이크 워드 뒤에 이어 말한 명령("스카이, 카메라 열어")이 있으면 첫 명령으로 보낸다.
@@ -760,7 +789,7 @@ class SkyForegroundService : Service() {
                 audioPlayer?.enqueue(pcm)
                 if (!speakingNotified) {
                     speakingNotified = true
-                    updateStatus("말하는 중", COLOR_GREEN)
+                    updateStatus(L.t("말하는 중", "Speaking"), COLOR_GREEN)
                 }
             }
 
@@ -771,12 +800,12 @@ class SkyForegroundService : Service() {
                 audioPlayer?.flush()
                 speakingNotified = false
                 // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
-                recordMemoryTurn(prefixOverride = "중단됨")
+                recordMemoryTurn(prefixOverride = L.t("중단됨", "Interrupted"))
                 synchronized(memoryLock) { memoryAwaitingUser = true }
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
-                if (running && currentToolName == null) updateStatus("듣는 중", COLOR_GREEN)
+                if (running && currentToolName == null) updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
             }
 
             override fun onTurnComplete() {
@@ -790,7 +819,7 @@ class SkyForegroundService : Service() {
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
                 if (running && currentToolName == null) {
-                    updateStatus("듣는 중", COLOR_GREEN)
+                    updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 }
             }
 
@@ -829,12 +858,17 @@ class SkyForegroundService : Service() {
 
             override fun onGoAway(timeLeft: String) {
                 if (!isCurrent()) return
-                updateStatus("세션 전환 예고 ($timeLeft)", COLOR_ORANGE)
+                updateStatus(L.t("세션 전환 예고 ($timeLeft)", "Session ending soon ($timeLeft)"), COLOR_ORANGE)
             }
 
             override fun onClosed(code: Int, reason: String) {
                 if (!isCurrent() || !running) return
                 Log.w(TAG, "Live closed code=$code reason=${reason.take(300)}")
+                // v1.1.11: 할당량 초과(1008/1011 quota, 429 등)면 다음 프리셋 모델로 자동 전환한다.
+                if (isQuotaClosed(code, reason)) {
+                    handleQuotaExceeded("code=$code reason=${reason.take(160)}")
+                    return
+                }
                 // v1.1.4: 1011 Internal Error — 서버 reason 기록 + 조기 1회 안전 재연결
                 if (code == 1011) {
                     handleLiveServer1011(reason)
@@ -845,7 +879,7 @@ class SkyForegroundService : Service() {
                     return
                 }
                 // v1.1.5: 비정상 종료(1006 등)·일시 단절은 짧은 백오프로 자동 재연결 + 자막 안내
-                updateStatus("연결 끊김 ($code) · 자동 재연결 중…", COLOR_ORANGE)
+                updateStatus(L.t("연결 끊김 ($code) · 자동 재연결 중…", "Disconnected ($code) · reconnecting…"), COLOR_ORANGE)
                 showReconnectNotice()
                 scheduleReconnect(nextBackoffMs())
             }
@@ -853,6 +887,11 @@ class SkyForegroundService : Service() {
             override fun onFailure(t: Throwable) {
                 if (!isCurrent() || !running) return
                 Log.w(TAG, "Live failure: ${t.message}", t)
+                // v1.1.11: HTTP 429 / RESOURCE_EXHAUSTED / quota 초과면 다음 프리셋 모델로 자동 전환한다.
+                if (isQuotaFailure(t)) {
+                    handleQuotaExceeded(t.message ?: "quota")
+                    return
+                }
                 if (is1011Failure(t)) {
                     handleLiveServer1011(t.message ?: "Internal error")
                     return
@@ -863,10 +902,13 @@ class SkyForegroundService : Service() {
                 }
                 // v1.1.5: IOException·1006 등 네트워크 일시 단절 — 짧은 백오프로 자동 재연결
                 try {
-                    AgentState.recordErrorMessage("Gemini Live 오류", (t.message ?: t.javaClass.simpleName).take(200))
+                    AgentState.recordErrorMessage(
+                        L.t("Gemini Live 오류", "Gemini Live error"),
+                        (t.message ?: t.javaClass.simpleName).take(200)
+                    )
                 } catch (_: Throwable) {
                 }
-                updateStatus("연결 오류 · 자동 재연결 중…", COLOR_ORANGE)
+                updateStatus(L.t("연결 오류 · 자동 재연결 중…", "Connection error · auto-reconnecting…"), COLOR_ORANGE)
                 showReconnectNotice()
                 scheduleReconnect(nextBackoffMs())
             }
@@ -879,9 +921,9 @@ class SkyForegroundService : Service() {
     }
 
     private fun scheduleReconnect(delayMs: Long) {
-        if (!running) return
+        if (!running || quotaExhaustedAll) return
         if (reconnectAttempts >= MAX_RECONNECTS) {
-            updateStatus("연결 실패 · 중지됨", COLOR_RED)
+            updateStatus(L.t("연결 실패 · 중지됨", "Connection failed · stopped"), COLOR_RED)
             return
         }
         reconnectAttempts++
@@ -934,7 +976,7 @@ class SkyForegroundService : Service() {
 
     /** v1.1.4: 서버 오류(reason 포함)를 로그·자막·최근 오류 카드에 정확히 남긴다. */
     private fun recordLiveServerError(where: String, message: String) {
-        val clean = message.trim().ifBlank { "사유 없음" }.take(220)
+        val clean = message.trim().ifBlank { L.t("사유 없음", "No reason given") }.take(220)
         try {
             AgentState.recordErrorMessage(where, clean)
         } catch (_: Throwable) {
@@ -953,7 +995,7 @@ class SkyForegroundService : Service() {
      *  - 그 뒤에도 1011이 나면 일시적 Google 서버 장애로 보고 다른 모델을 안내한다.
      */
     private fun handleLiveServer1011(reason: String) {
-        val cleanReason = reason.trim().replace(Regex("\\s+"), " ").ifBlank { "서버 내부 오류 (사유 없음)" }.take(220)
+        val cleanReason = reason.trim().replace(Regex("\\s+"), " ").ifBlank { L.t("서버 내부 오류 (사유 없음)", "Server internal error (no reason)") }.take(220)
         Log.e(TAG, "Gemini Live 1011 Internal Error: reason=$reason")
         val early = !liveGotResponse ||
             (liveConnectStartedAt > 0L && SystemClock.elapsedRealtime() - liveConnectStartedAt <= 15_000L)
@@ -964,22 +1006,149 @@ class SkyForegroundService : Service() {
             Log.i(TAG, "1011 early fallback — safe setup without thinkingConfig rebuilt=$rebuilt")
             recordLiveServerError(
                 "Gemini 1011",
-                "Gemini 서버 내부 오류(1011): $cleanReason" +
-                    if (rebuilt) " — thinking을 끈 안전 설정으로 자동 재연결합니다"
-                    else " — 자동 재연결을 시도합니다"
+                L.t(
+                    "Gemini 서버 내부 오류(1011): $cleanReason" +
+                        if (rebuilt) " — thinking을 끈 안전 설정으로 자동 재연결합니다"
+                        else " — 자동 재연결을 시도합니다",
+                    "Gemini server internal error (1011): $cleanReason" +
+                        if (rebuilt) " — reconnecting automatically with a safe setup (thinking off)"
+                        else " — trying to reconnect automatically"
+                )
             )
             liveSetupCompleted = false
             reconnectAttempts = 0
-            updateStatus("서버 오류(1011) · 안전 모드로 재연결 중…", COLOR_ORANGE)
+            updateStatus(L.t("서버 오류(1011) · 안전 모드로 재연결 중…", "Server error (1011) · reconnecting in safe mode…"), COLOR_ORANGE)
             scheduleReconnect(300L)
             return
         }
         recordLiveServerError(
             "Gemini 1011",
-            "Gemini 서버 일시 오류(1011) — 다른 모델(gemini-live-1 / gemini-3.8-live)로 시도해 보세요 (사유: $cleanReason)"
+            L.t(
+                "Gemini 서버 일시 오류(1011) — 다른 모델(gemini-live-1 / gemini-3.8-live)로 시도해 보세요 (사유: $cleanReason)",
+                "Gemini server temporary error (1011) — try another model (gemini-live-1 / gemini-3.8-live) (reason: $cleanReason)"
+            )
         )
-        updateStatus("Gemini 서버 오류(1011) · 재연결 중…", COLOR_ORANGE)
+        updateStatus(L.t("Gemini 서버 오류(1011) · 재연결 중…", "Gemini server error (1011) · reconnecting…"), COLOR_ORANGE)
         scheduleReconnect(1500L)
+    }
+
+    // ---------------------------------------------------------------- v1.1.11 할당량 초과 시 자동 모델 전환
+
+    /** 할당량 초과를 뜻하는 문구가 포함됐는지 (quota / RESOURCE_EXHAUSTED / HTTP 429 등). */
+    private fun containsQuotaSignal(text: String): Boolean {
+        val s = text.lowercase()
+        return s.contains("quota") || s.contains("resource_exhausted") ||
+            s.contains("resource exhausted") || s.contains("too many requests") ||
+            s.contains("429") || s.contains("rate limit")
+    }
+
+    /** WebSocket close code·reason 이 할당량 초과인지: 429 이거나, 1008/1011 등 reason 에 quota 신호가 있을 때. */
+    private fun isQuotaClosed(code: Int, reason: String): Boolean =
+        code == 429 || containsQuotaSignal(reason)
+
+    /** 예외 message·cause 체인 어디든 429/quota 신호가 있는지. */
+    private fun isQuotaFailure(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (containsQuotaSignal(cur.message.orEmpty())) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /** 이번 실행에서 아직 할당량 초과로 실패하지 않은 다음 프리셋 모델. 없으면 null. */
+    private fun nextUntriedModel(): String? {
+        for (id in ModelPresets.IDS) {
+            if (ModelPresets.normalize(id) !in exhaustedModels) return id
+        }
+        return null
+    }
+
+    /**
+     * v1.1.11: 현재 모델의 할당량 초과를 기록하고 아직 시도하지 않은 다음 프리셋 모델로 즉시 전환한다.
+     *  - 전환 시 자막·상태·알림에 "할당량 초과 → {model}로 자동 전환" / "Quota reached — switched to {model}" 안내
+     *  - 선택 모델을 SecureSettings 와 AgentState.activeModel 에도 반영해 UI에서 확인할 수 있게 한다.
+     *  - 프리셋 6종을 모두 시도했으면 최종 안내 후 재연결을 멈춘다(무한 루프 방지).
+     */
+    private fun handleQuotaExceeded(detail: String) {
+        val failed = modelId
+        exhaustedModels.add(ModelPresets.normalize(failed))
+        Log.w(TAG, "Quota exceeded for $failed ($detail)")
+        mainHandler.removeCallbacks(reconnectRunnable)
+
+        val next = nextUntriedModel()
+        if (next == null) {
+            quotaExhaustedAll = true
+            val msg = L.t(
+                "모든 모델의 무료 API 할당량을 다 썼어요. 다른 API 키를 입력해 주세요",
+                "All preset models exceeded quota. Please switch your API key."
+            )
+            try {
+                AgentState.recordErrorMessage(L.t("할당량 초과", "Quota exceeded"), msg)
+            } catch (_: Throwable) {
+            }
+            try {
+                AgentState.setAgentText("⚠ $msg")
+                AgentState.closeTurn()
+                overlay.updateTranscript(AgentState.turns.value)
+                overlay.onTurnComplete()
+                AgentState.addToolLog(msg)
+            } catch (_: Throwable) {
+            }
+            updateStatus(msg, COLOR_RED)
+            return
+        }
+
+        // 다음 모델로 전환하고 선택 상태를 저장한다. (UI·다음 실행에도 반영)
+        modelId = next
+        try {
+            SecureSettings(this).modelId = next
+        } catch (_: Throwable) {
+        }
+        AgentState.activeModel.value = next
+        thinkingFallbackTried = false
+        live1011FallbackTried = false
+        liveSetupCompleted = false
+        liveGotResponse = false
+        reconnectAttempts = 0
+        reconnectNoticeShown = false
+
+        if (screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0) {
+            try {
+                setupMessage = LiveProtocol.buildSetupMessage(
+                    next,
+                    screenWidth, screenHeight, captureWidth, captureHeight,
+                    includeThinkingConfig = true,
+                    memorySection = currentMemorySection()
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "rebuild setupMessage after quota switch failed", t)
+            }
+        }
+
+        val notice = L.t("할당량 초과 → ${next}로 자동 전환", "Quota reached — switched to $next")
+        try {
+            AgentState.recordErrorMessage(
+                L.t("할당량 초과", "Quota exceeded"),
+                L.t(
+                    "무료 API 할당량 초과 — 다른 API 키를 입력하거나 모델을 변경해 주세요 ($failed → $next)",
+                    "Free API quota exceeded — switch your API key or model ($failed → $next)"
+                )
+            )
+        } catch (_: Throwable) {
+        }
+        try {
+            AgentState.setAgentText("⚠ $notice")
+            AgentState.closeTurn()
+            overlay.updateTranscript(AgentState.turns.value)
+            overlay.updateAiBadge(next)
+            AgentState.addToolLog(notice)
+        } catch (_: Throwable) {
+        }
+        updateStatus(notice, COLOR_ORANGE)
+        scheduleReconnect(250L)
     }
 
     // ---------------------------------------------------------------- v1.1.4 영구 메모리 (자동 작업 기록)
@@ -1073,8 +1242,9 @@ class SkyForegroundService : Service() {
             val output = memoryTurnOutput.toString().replace(Regex("\\s+"), " ").trim()
             val flow = memoryTurnTools.joinToString(" → ").take(90)
             success = !memoryTurnHadError
-            val statusWord = prefixOverride ?: if (success) "완료" else "실패"
-            val detail = if (output.isNotEmpty()) output.take(80) else "도구 ${memoryTurnTools.size}단계 실행"
+            val statusWord = prefixOverride ?: if (success) L.t("완료", "Done") else L.t("실패", "Failed")
+            val detail = if (output.isNotEmpty()) output.take(80)
+            else L.t("도구 ${memoryTurnTools.size}단계 실행", "Ran ${memoryTurnTools.size} tool step(s)")
             result = buildString {
                 append(statusWord)
                 append(" · ").append(detail)
@@ -1181,7 +1351,7 @@ class SkyForegroundService : Service() {
         }
         return try {
             val ok = liveClient?.sendTextMessage(t) ?: false
-            if (!ok) updateStatus("연결 대기 중… (채팅 메시지 대기)", COLOR_YELLOW)
+            if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok
         } catch (t2: Throwable) {
             Log.w(TAG, "sendUserText failed", t2)
@@ -1210,9 +1380,9 @@ class SkyForegroundService : Service() {
         overlay.setMuted(newMuted)
         if (newMuted) {
             liveClient?.sendAudioStreamEnd()
-            updateStatus("음소거됨", COLOR_ORANGE)
+            updateStatus(L.t("음소거됨", "Muted"), COLOR_ORANGE)
         } else {
-            updateStatus("듣는 중", COLOR_GREEN)
+            updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
         }
     }
 
@@ -1278,8 +1448,8 @@ class SkyForegroundService : Service() {
         projectionAttachedLater = false
         pendingInitialText = ""
         reconnectNoticeShown = false
-        if (wasRunning) AgentState.status.value = "대기 중"
-        overlay.updateStatus("대기 중", COLOR_GRAY)
+        if (wasRunning) AgentState.status.value = L.t("대기 중", "Idle")
+        overlay.updateStatus(L.t("대기 중", "Idle"), COLOR_GRAY)
 
         if (instance === this) instance = null
         try {
@@ -1308,6 +1478,18 @@ class SkyForegroundService : Service() {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
             ) return
             WakeWordService.start(this)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.1.11: 앱 언어가 바뀌면 오버레이 배지·채팅 문구와 알림을 즉시 새 언어로 갱신한다. */
+    fun onLanguageChanged() {
+        try {
+            overlay.refreshLanguage()
+        } catch (_: Throwable) {
+        }
+        try {
+            refreshNotification()
         } catch (_: Throwable) {
         }
     }
@@ -1363,17 +1545,19 @@ class SkyForegroundService : Service() {
 
         // 상태 서브텍스트와 상태 점 색상
         val subStatus = when {
-            muted -> "마이크 음소거됨"
-            statusText == "듣는 중" || statusText == "말하는 중" -> "화면 보며 대화 중"
+            muted -> L.t("마이크 음소거됨", "Microphone muted")
+            statusText == L.t("듣는 중", "Listening") || statusText == L.t("말하는 중", "Speaking") ->
+                L.t("화면 보며 대화 중", "Talking with screen view")
             else -> statusText
         }
+        val lowerStatus = statusText.lowercase()
         val dotRes = when {
             muted -> R.drawable.dot_notif_muted
-            statusText.startsWith("실행 중") || statusText.contains("말하는") -> R.drawable.dot_notif_active
-            statusText.contains("오류") || statusText.contains("실패") ||
-                statusText.contains("끊김") || statusText.contains("종료") -> R.drawable.dot_notif_error
-            statusText.contains("연결 중") || statusText.contains("준비 중") ||
-                statusText.contains("전환") || statusText.contains("음소거") -> R.drawable.dot_notif_warn
+            L.isActiveStatus(statusText) -> R.drawable.dot_notif_active
+            statusText.contains("끊김") || statusText.contains("종료") ||
+                lowerStatus.contains("disconnect") || lowerStatus.contains("ended") ||
+                L.isErrorStatus(statusText) -> R.drawable.dot_notif_error
+            L.isWarnStatus(statusText) -> R.drawable.dot_notif_warn
             else -> R.drawable.dot_notif_running
         }
 
@@ -1386,6 +1570,9 @@ class SkyForegroundService : Service() {
             RemoteViews(packageName, R.layout.notification_sky_agent).apply {
                 setOnClickPendingIntent(R.id.notif_root, pendingIntent)
                 setTextViewText(R.id.notif_status, subStatus)
+                setTextViewText(R.id.notif_btn_mute, L.t("마이크 끄기", "Mute mic"))
+                setTextViewText(R.id.notif_btn_mute_muted, L.t("마이크 켜기", "Unmute mic"))
+                setTextViewText(R.id.notif_btn_stop, L.t("중지", "Stop"))
                 setImageViewResource(R.id.notif_dot, dotRes)
                 setViewVisibility(R.id.notif_btn_mute, if (muted) View.GONE else View.VISIBLE)
                 setViewVisibility(R.id.notif_btn_mute_muted, if (muted) View.VISIBLE else View.GONE)
@@ -1429,11 +1616,11 @@ class SkyForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag
             )
             val remoteInput = RemoteInput.Builder(KEY_REPLY_TEXT)
-                .setLabel("메시지 보내기…")
+                .setLabel(L.t("메시지 보내기…", "Send a message…"))
                 .build()
             val replyAction = NotificationCompat.Action.Builder(
                 R.drawable.ic_notification,
-                "💬 메시지 보내기",
+                L.t("💬 메시지 보내기", "💬 Send message"),
                 replyPendingIntent
             )
                 .addRemoteInput(remoteInput)
@@ -1458,7 +1645,7 @@ class SkyForegroundService : Service() {
                     shareIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
-                builder.addAction(R.drawable.ic_notification, "화면 공유 허용", sharePI)
+                builder.addAction(R.drawable.ic_notification, L.t("화면 공유 허용", "Allow screen sharing"), sharePI)
             } catch (t: Throwable) {
                 Log.w(TAG, "screen share action add failed", t)
             }

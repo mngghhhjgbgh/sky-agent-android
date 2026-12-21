@@ -44,6 +44,7 @@
 - **Live subtitles** — captions show what you and Sky said, and stay above the chat bar and keyboard.
 - **Persistent memory** — saved on-device across sessions. Manage it in **Settings → Saved memories**.
 - **Auto-reconnect** — reconnects by itself when the connection drops.
+- **Auto model switch** — if a model's free quota runs out, Sky Agent automatically switches to the next Gemini Live model.
 - **Bring your own key** — uses your own Gemini API key, stored encrypted on your phone.
 
 ## Quick start
@@ -52,9 +53,9 @@
 2. **Allow the permissions** the app walks you through: microphone + notifications, **Display over other apps**, and the **Sky Agent screen control** accessibility service.
 3. **Paste your Gemini API key** and pick a model — `gemini-live-1` is recommended.
 4. Tap **Start** and accept the screen-sharing prompt. Switch to any app and just talk.
-5. *(Optional)* Open **⚙ Settings** to change the wake word and turn on **Start when I call its name** — or tap the **Gemini pill** to type instead.
+5. *(Optional)* Open **⚙ Settings** to change the wake word, pick the language (System default / 한국어 / English) and turn on **Start when I call its name** — or tap the **Gemini pill** to type instead.
 
-> **Tip:** wired or Bluetooth earphones give the cleanest speech recognition. The in-app interface is currently in Korean; English UI is on the way.
+> **Tip:** wired or Bluetooth earphones give the cleanest speech recognition. The app supports **Korean and English** — switch anytime in **⚙ Settings → Language** (System default, 한국어, English).
 
 ## Good to know
 
@@ -109,7 +110,7 @@ Pull requests, bug reports and ideas are welcome!
 
 ## Roadmap
 
-- [ ] English UI
+- [x] English UI
 - [ ] On-device local model support
 - [ ] Demo video on this page
 
@@ -159,6 +160,7 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 - **실시간 자막** — 나와 Sky가 한 말을 자막으로 보여 주며, 입력창과 키보드 위에 유지됩니다.
 - **영구 메모리** — 폰 안에 저장해 앱을 껐다 켜도 이어집니다. **⚙ 설정 → 저장된 기억 보기**에서 관리합니다.
 - **자동 재연결** — 연결이 끊기면 스스로 다시 연결합니다.
+- **자동 모델 전환** — 사용한 모델의 무료 할당량이 끝나면 다음 Gemini Live 모델로 자동 전환합니다.
 - **내 API 키 사용** — 내 Gemini API 키를 암호화해 폰 안에 저장합니다.
 
 ## 빠른 시작
@@ -167,9 +169,9 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 2. **권한 허용** — 앱이 안내하는 순서대로 마이크·알림 → **다른 앱 위에 표시** → **Sky Agent 화면 제어** 접근성 서비스를 허용합니다.
 3. **Gemini API 키를 붙여넣고** 모델을 고릅니다 — `gemini-live-1`을 권장합니다.
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
-5. *(선택)* **⚙ 설정**에서 호출 이름을 바꾸고 **이름 부르면 바로 시작**을 켜거나, **Gemini 배지**를 눌러 글로 보낼 수 있습니다.
+5. *(선택)* **⚙ 설정**에서 호출 이름과 언어(시스템 기본 · 한국어 · English)를 바꾸고 **이름 부르면 바로 시작**을 켜거나, **Gemini 배지**를 눌러 글로 보낼 수 있습니다.
 
-> **팁:** 유선 또는 블루투스 이어폰을 쓰면 음성 인식이 더 깨끗합니다. 앱 화면은 아직 한국어만 지원하며, 영어 UI는 준비 중입니다.
+> **팁:** 유선 또는 블루투스 이어폰을 쓰면 음성 인식이 더 깨끗합니다. 앱은 **한국어와 영어**를 지원합니다 — **⚙ 설정 → 언어**에서 언제든 바꿀 수 있어요 (시스템 기본 · 한국어 · English).
 
 ## 알아 두면 좋아요
 
@@ -224,7 +226,7 @@ PR과 버그 리포트, 아이디어 모두 환영합니다!
 
 ## 로드맵
 
-- [ ] 영어 UI
+- [x] 영어 UI
 - [ ] 온디바이스 로컬 모델 지원
 - [ ] 이 페이지에 데모 영상
 

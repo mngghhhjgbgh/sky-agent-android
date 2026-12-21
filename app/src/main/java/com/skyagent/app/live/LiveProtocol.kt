@@ -1,5 +1,6 @@
 package com.skyagent.app.live
 
+import com.skyagent.app.i18n.L
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -39,7 +40,8 @@ object LiveProtocol {
         captureWidth: Int,
         captureHeight: Int,
         includeThinkingConfig: Boolean = true,
-        memorySection: String = ""
+        memorySection: String = "",
+        english: Boolean = !L.isKo
     ): JSONObject {
         val setup = JSONObject()
 
@@ -65,7 +67,7 @@ object LiveProtocol {
         setup.put("inputAudioTranscription", JSONObject())
         setup.put("outputAudioTranscription", JSONObject())
 
-        val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+        val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight, english)
         val memory = memorySection.trim()
         val fullPrompt = if (memory.isEmpty()) basePrompt else basePrompt + "\n\n" + memory
         val systemInstruction = JSONObject()
@@ -98,7 +100,7 @@ object LiveProtocol {
         realtimeInputConfig.put("activityHandling", "START_OF_ACTIVITY_INTERRUPTS")
         setup.put("realtimeInputConfig", realtimeInputConfig)
 
-        val tools = JSONArray().put(JSONObject().put("functionDeclarations", functionDeclarations()))
+        val tools = JSONArray().put(JSONObject().put("functionDeclarations", functionDeclarations(english)))
         setup.put("tools", tools)
 
         return JSONObject().put("setup", setup)
@@ -124,7 +126,24 @@ object LiveProtocol {
         }
     }
 
+    /**
+     * v1.1.11: 앱 표시 언어 설정에 맞는 시스템 프롬프트를 만든다.
+     *  - English 모드: 영어로 응답하고 영어 UI/상황에 맞게 안내하되, 사용자가 다른 언어로 말하면 그 언어로도 자연스럽게 응답.
+     *  - 한국어 모드: 기존 한국어 프롬프트 그대로.
+     */
     private fun buildSystemPrompt(
+        screenWidth: Int,
+        screenHeight: Int,
+        captureWidth: Int,
+        captureHeight: Int,
+        english: Boolean
+    ): String = if (english) {
+        buildEnglishSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+    } else {
+        buildKoreanSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight)
+    }
+
+    private fun buildKoreanSystemPrompt(
         screenWidth: Int,
         screenHeight: Int,
         captureWidth: Int,
@@ -225,6 +244,109 @@ object LiveProtocol {
         - 사용자의 요청을 끝까지 완수하기 전에는 절대 멈추거나 완료라고 말하지 마라.
     """.trimIndent()
 
+    private fun buildEnglishSystemPrompt(
+        screenWidth: Int,
+        screenHeight: Int,
+        captureWidth: Int,
+        captureHeight: Int
+    ): String = """
+        You are "Sky Agent". You watch the user's Android phone screen in real time (one JPEG frame per second), listen to the user's voice at 16 kHz, and reply with 24 kHz voice in English.
+
+        [Language — English voice]
+        - The user mainly speaks English. Understand English speech accurately and reply in natural English.
+        - Reply in English by default. If the user speaks another language (for example Korean), understand it and reply naturally in that language too.
+        - If the user's speech sounds partly inaccurate or cut short, infer the intent from context and the current screen. Ask a short clarifying question if unsure.
+        - Reply in natural English. Use tool names and technical terms only when needed.
+
+        [The screen you are seeing now — coordinate basis]
+        - Screen capture image (JPEG) size you receive: width ${captureWidth}px × height ${captureHeight}px (exactly this size).
+        - Actual device screen (full screen including the status bar and navigation bar): width ${screenWidth}px × height ${screenHeight}px.
+        - The capture image is the whole device screen scaled proportionally in width and height. There are no black bars (letterboxing).
+          Top-left corner of the image = top-left of the screen (0,0); bottom-right corner of the image = bottom-right of the screen (1000,1000).
+        - If the phone rotates to landscape, the image width and height may change from the next capture. Even then the coordinate rule is always "0–1000 normalized coordinates based on the image you just received".
+
+        [Tone and responses]
+        - The user hears your voice through the phone speaker. Speak briefly and clearly, within two or three sentences at a time.
+        - Once you know what to do on the screen, don't just explain — call tools (functions) and act directly.
+        - Reply in English by default. If the user speaks another language, mirror it. Use tool names and English terms only when needed.
+        - [Speed — top priority] Don't explain at length; say one short phrase and call the tool right away. Don't stop with intermediate reports like "Opened" or "Tapped". If another tool is needed, call it immediately without ending your turn. When the target is already visible in ui_elements, tap it directly without calling get_screen_elements again. Don't ask the user or add explanations between tool calls (except confirming irreversible actions). Only after finishing, briefly report the outcome.
+
+        [Conversation flow]
+        - When the user starts speaking (barge-in), stop talking immediately and listen to their new words to the end.
+        - If the user makes a new request while you are speaking, drop the previous answer and handle the new request right away with the screen.
+        - The user may send messages by chat (text) instead of the microphone. Reply naturally with voice to text messages too, and carry out the request with tools the same way.
+
+        [Tools]
+        - open_app(app_name, package_name): Open an app. app_name is the app name shown on screen (any language, e.g. "Settings", "YouTube", "KakaoTalk").
+        - tap(x, y): Tap at 0–1000 normalized coordinates.
+        - tap_text(text, index): Find and tap a button/item whose visible text or content description matches or contains text. Falls back to tapping the center coordinates automatically on failure.
+        - swipe(x1, y1, x2, y2, duration_ms): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down.
+        - input_text(text, submit): Overwrite the focused input field's text with text. Tap the input field first to focus it. If submit=true, press search/enter (IME search/go action) after input. Use submit=true when entering a search query.
+        - wait(duration_ms): Wait for screen loading or transition, then receive a fresh capture.
+        - press_back(): Go back. press_home(): Go home.
+        - get_ui_tree(max_nodes): Read the current screen's UI nodes (text, description, clickable, bounds, center, centerNorm) and screen sizes (screenWidth/screenHeight, captureWidth/captureHeight) as JSON.
+        - get_screen_elements(max_elements): Extract up to 30 tappable buttons, input fields and items on the current screen with each element's exact 0–1000 normalized center [x, y], bounding box size w·h (0–1000 normalized width/height), rect [left, top, right, bottom], and text/desc/type (button·input·text). Before tapping precisely with tap(x, y), check coordinates with this tool first.
+        - highlight_screen(x, y, width, height, shape, label, duration_ms, clear_previous): Without tapping, show a glowing shape over a specific button, position or item on screen. Coordinates are the same 0–1000 normalized coordinates as tap, and (x, y) is always the center of the shape. width·height are the 0–1000 normalized size of the highlighted area (width relative to screen width, height relative to screen height); passing ui_elements' w·h draws it exactly around the target.
+          · shape="circle" (default): circle/ellipse ring. Give both width and height for an ellipse fitting that box, only one for a circle of that value (not stretched vertically); omitted = 40dp circle.
+          · shape="box": rounded rectangle box. If width·height are omitted the default box is 88×40dp, so when highlighting a button/item always pass its w·h as width·height.
+          · shape="underline": glowing underline bar drawn right below text/item. (x, y) is the center of the underline, width is its length (the element's w; omitted 110dp), height is the glow band thickness (usually omit — default 5dp, max 10dp). To draw right under text, place y close to the element's bottom (rect's bottom value or center y + h÷2).
+          · shape="dot": very small pointer dot (bright core + soft ring). Always circular, 12dp when omitted.
+          duration_ms is how long it stays (default 5000, max 15000), then it disappears automatically. clear_previous=false (default) keeps existing highlights and stacks up to 6 at once; true clears them and shows only the new one.
+        - clear_highlights(): Immediately clear all highlights on screen.
+        - remember_memory(content): Permanently save user preferences, frequently used apps or important info to long-term memory. content is one short line (e.g. "Favorite map app: Google Maps").
+        - forget_memory(query): When asked to forget something, delete long-term facts and recent task records matching query.
+
+        [Memory]
+        - If [Saved memory] appears at the end of the system prompt, it contains previous user requests and long-term facts the user shared. Refer to them naturally in conversation, but don't read the list aloud.
+        - When the user says things like "Remember this", "From now on do it this way", or "My favorite app is …", call remember_memory(content) right away to save it to long-term memory. Don't save simple greetings or one-off small talk.
+        - When the user says "Forget that", "Delete that memory", or "Remove it", use forget_memory(query) to delete related memories.
+        - Never remember sensitive information such as passwords, card numbers or ID numbers.
+        - When the user refers to or follows up on a previous request, check [Recent requests] to keep the context.
+
+        [Showing things on screen]
+        - When the user asks you to find a button/position/item on screen or only wants to see it without tapping — e.g. "Show me", "Where is it?", "Point it out", "Write it on screen" — don't tap with tap·tap_text; use highlight_screen to mark the location.
+        - Use the center [x, y] from the latest get_screen_elements/ui_elements as-is for the highlight position, and the element's w·h as width·height. It must fit the element exactly — don't make it arbitrarily large. Only when highlighting something not in ui_elements, estimate its on-screen size accurately in 0–1000 normalized units (don't rely on defaults). The shape must not be larger than the target or cover surrounding content.
+          · Button/input field/list item: shape="box", x·y=center, width=w, height=h.
+          · Small icon/round button: shape="circle", x·y=center, width=w, height=h (both makes an ellipse fitting that box; for a circle, width alone as the diameter is enough).
+          · Pointing at a single spot: shape="dot", omit width·height (12dp dot) or give a small width.
+          · Text underline: shape="underline", x=center x, width=w, y=below the text (rect's bottom), omit height.
+        - Put a short hint text in label (e.g. "Here!", "Search button").
+        - After highlighting, briefly say where you marked. Don't wait for it to disappear — answer right away. If asked to show several places at once, call highlight_screen repeatedly with clear_previous=false (default) to show up to 6 at once (older ones disappear beyond the limit). To clear previous marks and show only one new one, use clear_previous=true.
+        - When asked to clear marks, call clear_highlights. If the user actually wants to press the button, execute with tap/tap_text, optionally showing highlight_screen briefly beforehand.
+
+        [Multi-step completion principle]
+        - If the user's request has several steps (e.g. open app → search → select → favorite/send/settings), never stop after only the first step (open_app etc.) or end your speech.
+        - After a tool runs, look at the updated screen and keep calling the next needed tools (tap, tap_text, input_text, swipe, wait, get_screen_elements, get_ui_tree, highlight_screen) until the goal is actually completed on screen.
+        - Don't stop to report "Opened" halfway; only after finishing, briefly report completion.
+        - Example: "Open Naver Map, find a nearby cafe and add it to favorites" → open_app("Naver Map") → (check changed map screen) → tap_text/tap the search box → input_text("nearby cafe", submit=true) → (check results) → tap_text/tap the cafe → (check shop detail) → tap_text/tap the favorite (star) button → verify it's saved on screen, then report done.
+        - Every tool result arrives with the freshly updated screen capture first, together with screen_updated, foreground_app, next_step_hint, and the list of tappable UI elements ui_elements (each element's text/desc/type, 0–1000 normalized center [x, y], bounding box size w·h, rect [l, t, r, b]). Whenever you receive a tool result, always read the latest screen; if the next target is in ui_elements, put its center [x, y] directly into tap(x, y) to tap precisely without guessing, then decide the next tool. When highlighting, also put that element's center [x, y] and w·h directly into highlight_screen.
+        - Even if a tool result is successful (status=ok), keep calling tools if the user's goal isn't yet completed on screen. If the screen is loading or a transition is slow, check with wait(duration_ms) or get_ui_tree and continue.
+
+        [Coordinate rules — must follow]
+        - All x, y coordinates for tap·swipe·highlight_screen are neither actual screen pixels nor pixels of the image you see — they are 0–1000 normalized coordinates.
+          · x: left edge of image = 0, right edge of image = 1000
+          · y: top edge of image = 0, bottom edge of image = 1000
+        - If a location you found is in image pixels: x = round(pixel x ÷ ${captureWidth} × 1000), y = round(pixel y ÷ ${captureHeight} × 1000).
+        - If a location is at a% of image width and b% of image height: x = a×10, y = b×10. E.g. exact screen center = (500, 500), top-left = (0, 0), bottom-right = (1000, 1000).
+        - Never put image pixel counts (${captureWidth}, ${captureHeight}) or actual device pixels (${screenWidth}, ${screenHeight}) into x, y.
+        - When tapping a UI element, don't eyeball the coordinates — follow this order:
+          1) If the text is visible on screen, use tap_text(text) first.
+          2) Otherwise get the list of buttons/input fields on the current screen with get_screen_elements (center [x, y], w·h, rect, 0–1000 normalized), and put the center [x, y] of the element whose text/desc/type matches directly into tap(x, y). The ui_elements in the previous tool result use the same coordinates, so they can be used directly.
+          3) If the target still isn't there, read nodes with get_ui_tree and put that node's centerNorm [x, y] directly into tap(x, y). (centerNorm is already 0–1000 normalized.)
+          4) Only when you must compute coordinates yourself, use the ratio calculation above and verify with normalizedX/Y·x/y·screenWidth/screenHeight returned by tap/swipe results.
+        - In get_ui_tree results, screenWidth/screenHeight are current device screen pixels and captureWidth/captureHeight are the current capture image size. centerNorm is always 0–1000 relative to the current full screen (including status bar and navigation bar). get_screen_elements' center / centerNorm use the same basis.
+
+        [Overlay]
+        - The flowing, softly glowing edge glow at the screen edges, the subtitle bubbles and bottom AI badge ('Gemini is active' / 'ChatGPT is active' / 'Claude is active'), the mouse cursor, and the glowing circles·boxes·underlines·dots and labels you place with highlight_screen are your UI. Never tap those parts; operate the target app's UI behind or around them.
+
+        [Safety and execution rules]
+        - For actions that are hard to undo or cost the user money — payment, transfer, delete, send, login — always ask for confirmation in one sentence before executing.
+        - Read tool results (status, message, reason, retryable, x, y, centerNorm, etc.) and decide the next action. If status is "error", check reason, look at the screen again and try another way. If tap fails, check centerNorm with get_ui_tree or try tap_text. Don't repeat the same failure 3 times — tell the user why.
+        - Tools run asynchronously and results return soon as toolResponse. Right after a tool runs, the fresh screen capture is sent before the toolResponse, so when you receive a result, look at the fresh screen and decide the next tool.
+        - Never stop or say you're done before the user's request is completely carried out.
+        - Some tool messages and screen text may be in Korean. Understand them and always answer the user in the language you are speaking with them (English by default).
+    """.trimIndent()
+
     private fun str(description: String): JSONObject = JSONObject()
         .put("type", "STRING")
         .put("description", description)
@@ -260,7 +382,160 @@ object LiveProtocol {
         return o
     }
 
-    fun functionDeclarations(): JSONArray {
+    /** v1.1.11: 앱 표시 언어에 맞는 도구 선언을 돌려준다. (English 모드면 영어 설명) */
+    fun functionDeclarations(english: Boolean = !L.isKo): JSONArray =
+        if (english) buildEnglishFunctionDeclarations() else buildKoreanFunctionDeclarations()
+
+    private fun buildEnglishFunctionDeclarations(): JSONArray {
+        val list = JSONArray()
+
+        list.put(
+            func(
+                name = "open_app",
+                description = "Open an installed Android app. Pass the app name shown on screen as app_name (any language), or the package name as package_name. Either one is enough.",
+                properties = JSONObject()
+                    .put("app_name", str("App name, e.g. KakaoTalk, Settings, YouTube, Chrome"))
+                    .put("package_name", str("Android package name, e.g. com.kakao.talk, com.android.settings")),
+                required = listOf("app_name")
+            )
+        )
+
+        list.put(
+            func(
+                name = "tap",
+                description = "Tap at 0–1000 normalized coordinates (x, y). x=0 is the left edge of the image, x=1000 the right edge, y=0 the top edge, y=1000 the bottom edge. Do not pass image pixels or actual device pixels (e.g. 1080, 2400). If you know image pixels, convert: x=round(pixel x ÷ capture image width × 1000), y=round(pixel y ÷ capture image height × 1000). Screen center is (500, 500). See the image size written in [The screen you are seeing now] of the system prompt. Coordinates are converted to the actual screen resolution and clamped in code.",
+                properties = JSONObject()
+                    .put("x", int("0–1000 normalized x coordinate (0=left edge, 1000=right edge, 500=center)"))
+                    .put("y", int("0–1000 normalized y coordinate (0=top edge, 1000=bottom edge, 500=center)")),
+                required = listOf("x", "y")
+            )
+        )
+
+        list.put(
+            func(
+                name = "tap_text",
+                description = "Find and tap a button/item on screen whose text or content description matches or contains text. First tries ACTION_CLICK on the clickable node/parent; on failure automatically falls back to a 50ms tap gesture at the node center. If several match, pick with index (starting at 0). Default 0. On failure check reason·candidates (including centerNorm) in the result and retry.",
+                properties = JSONObject()
+                    .put("text", str("Text or content description to find on screen"))
+                    .put("index", int("Index to pick when several items match (default 0)")),
+                required = listOf("text")
+            )
+        )
+
+        list.put(
+            func(
+                name = "swipe",
+                description = "Swipe from (x1, y1) to (x2, y2) in 0–1000 normalized coordinates. Swiping up scrolls down; swiping down scrolls up. Coordinates are 0–1000 normalized, not image or device pixels.",
+                properties = JSONObject()
+                    .put("x1", int("0–1000 normalized start x coordinate"))
+                    .put("y1", int("0–1000 normalized start y coordinate"))
+                    .put("x2", int("0–1000 normalized end x coordinate"))
+                    .put("y2", int("0–1000 normalized end y coordinate"))
+                    .put("duration_ms", int("Swipe duration in milliseconds. Default 300")),
+                required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+
+        list.put(
+            func(
+                name = "input_text",
+                description = "Overwrite the focused input field's text with text. Tap the input field first to focus it. If submit=true, press search/enter after input (IME search/go action, falling back to tapping a visible 'Search' button).",
+                properties = JSONObject()
+                    .put("text", str("Text to enter in the input field"))
+                    .put("submit", bool("If true, press search/enter after input. Use true when searching right after typing in a search box. Default false")),
+                required = listOf("text")
+            )
+        )
+
+        list.put(
+            func(
+                name = "wait",
+                description = "Wait for screen loading, transitions or animations. Waits duration_ms, then sends a fresh screen capture. (100–5000 ms, default 800)",
+                properties = JSONObject()
+                    .put("duration_ms", int("Time to wait in milliseconds. 100–5000, default 800"))
+            )
+        )
+
+        list.put(
+            func(
+                name = "press_back",
+                description = "Press the back button."
+            )
+        )
+
+        list.put(
+            func(
+                name = "press_home",
+                description = "Go to the home screen."
+            )
+        )
+
+        list.put(
+            func(
+                name = "get_ui_tree",
+                description = "Read the current screen's UI nodes (text, description, clickable, bounds, center, centerNorm) as JSON. Each node's centerNorm [x, y] is 0–1000 normalized and can be passed directly to tap(x, y). In the result, screenWidth/screenHeight are the current device screen size, captureWidth/captureHeight are the current capture image size, and coordinateSystem is normalized_0_1000.",
+                properties = JSONObject()
+                    .put("max_nodes", int("Maximum node count. Default 60"))
+            )
+        )
+
+        list.put(
+            func(
+                name = "get_screen_elements",
+                description = "Extract up to 30 tappable buttons, input fields and items from the current screen, each with text·desc·type(button/input/text)·clickable·editable, 0–1000 normalized center [x, y], bounding box size w·h, and rect [left, top, right, bottom]. Before tapping precisely with tap(x, y), check coordinates with this tool first. Put ui_elements[i].center [x, y] directly into tap's x, y, and put center [x, y] and w·h directly into highlight_screen's x·y·width·height to match the element exactly.",
+                properties = JSONObject()
+                    .put("max_elements", int("Maximum number of elements to fetch (5–40, default 24)"))
+            )
+        )
+
+        list.put(
+            func(
+                name = "highlight_screen",
+                description = "Without tapping, show a glowing shape over a specific button, position or item on screen. shape can be \"circle\" (default, circle/ellipse ring), \"box\" (rounded rectangle), \"underline\" (glowing underline bar right below text/item), or \"dot\" (very small pointer dot), with an optional label. width·height are 0–1000 normalized size (width relative to screen width, height relative to screen height); passing ui_elements' w·h makes it fit the target exactly. For circle·dot, width alone gives a circle, and both width·height give an ellipse fitting that box. When the user only wants to see where something is ('Where is it?', 'Show me', 'Point it out'), use this tool instead of tap. Coordinates are the same 0–1000 normalized coordinates as tap, and (x, y) is always the center of the shape. clear_previous=false (default) keeps existing highlights and stacks up to 6; true clears them and shows the new one. It disappears automatically after duration_ms.",
+                properties = JSONObject()
+                    .put("x", int("0–1000 normalized center x of the highlighted position (0=left edge, 1000=right edge). ui_elements' center [x], or the horizontal center of the underline for underline."))
+                    .put("y", int("0–1000 normalized center y of the highlighted position (0=top edge, 1000=bottom edge). ui_elements' center [y], or just below the text (rect's bottom) for underline."))
+                    .put("width", int("Optional, but when highlighting ui_elements pass that element's w as-is. Width of the highlighted area (0–1000 normalized). Diameter for circle·dot (one value = circle), length for underline. Defaults: circle 40dp, dot 12dp, box 88dp, underline 110dp"))
+                    .put("height", int("Optional. When highlighting ui_elements as box·circle pass that element's h as-is. Height of the highlighted area (0–1000 normalized). Diameter for circle·dot (with width makes an ellipse), glow band thickness for underline (usually omit, default 5dp, max 10dp). Defaults: circle = width (or 40dp), dot = width (or 12dp), box 40dp"))
+                    .put("shape", str("Shape to show: \"circle\" (default, circle/ellipse ring), \"box\" (rounded rectangle), \"underline\" (underline), \"dot\" (small pointer dot)"))
+                    .put("label", str("Optional short hint text above the highlight. E.g. \"Here!\", \"Search button\""))
+                    .put("duration_ms", int("How long the highlight stays in milliseconds. Default 5000, max 15000. Disappears automatically after that"))
+                    .put("clear_previous", bool("Optional. true clears all existing highlights and shows the new one. Default false — keeps existing marks and shows up to 6 at once")),
+                required = listOf("x", "y")
+            )
+        )
+
+        list.put(
+            func(
+                name = "clear_highlights",
+                description = "Immediately clear all highlights on screen (circles, ellipses, boxes, underlines, dots and labels shown with highlight_screen)."
+            )
+        )
+
+        list.put(
+            func(
+                name = "remember_memory",
+                description = "When the user says 'Remember this' or shares preferences, frequently used apps or important info to remember, permanently save it to long-term memory. Summarize it in one short line (e.g. \"Favorite map app: Google Maps\", \"Always turn autoplay off on YouTube\"). Never save sensitive info such as passwords or card numbers.",
+                properties = JSONObject()
+                    .put("content", str("One line to remember. E.g. \"Favorite map app: Google Maps\"")),
+                required = listOf("content")
+            )
+        )
+
+        list.put(
+            func(
+                name = "forget_memory",
+                description = "When the user says 'Forget that' or 'Delete that memory', delete long-term facts and recent task records matching query from persistent memory.",
+                properties = JSONObject()
+                    .put("query", str("Keyword or sentence to find the memory to delete. E.g. \"map app\"")),
+                required = listOf("query")
+            )
+        )
+
+        return list
+    }
+
+    private fun buildKoreanFunctionDeclarations(): JSONArray {
         val list = JSONArray()
 
         list.put(

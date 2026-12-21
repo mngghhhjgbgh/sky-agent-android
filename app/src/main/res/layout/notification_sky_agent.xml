@@ -57,7 +57,7 @@
             android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="화면 보며 대화 중"
+            android:text="Talking with screen view"
             android:textColor="@color/notif_status"
             android:textSize="12sp" />
     </LinearLayout>
@@ -75,7 +75,7 @@
         android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="8dp"
-        android:text="마이크 끄기"
+        android:text="Mute mic"
         android:textColor="#60A5FA"
         android:textSize="12sp"
         android:textStyle="bold" />
@@ -93,7 +93,7 @@
         android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="8dp"
-        android:text="마이크 켜기"
+        android:text="Unmute mic"
         android:textColor="#F87171"
         android:textSize="12sp"
         android:textStyle="bold"
@@ -112,7 +112,7 @@
         android:paddingEnd="12dp"
         android:paddingTop="8dp"
         android:paddingBottom="8dp"
-        android:text="중지"
+        android:text="Stop"
         android:textColor="#F87171"
         android:textSize="12sp"
         android:textStyle="bold" />

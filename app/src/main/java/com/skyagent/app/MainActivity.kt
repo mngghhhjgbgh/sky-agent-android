@@ -103,10 +103,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.i18n.AppLanguage
+import com.skyagent.app.i18n.L
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.service.WakeWordService
+import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -133,20 +136,6 @@ internal val Danger = Color(0xFFEF4444)
 internal val DangerTint = Color(0x1AEF4444)   // 10% red
 internal val Warning = Color(0xFFF59E0B)
 internal val WarningTint = Color(0x1AF59E0B)  // 10% amber
-
-// v1.0.11: 제미나이 무료 API에서 쓸 수 있는 Live 모델 전체 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
-// 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
-private data class PresetModel(val id: String, val desc: String)
-
-private val PRESET_MODELS = listOf(
-    PresetModel("gemini-live-1", "권장 · 최신"),
-    PresetModel("gemini-4-live", "빠른 응답"),
-    PresetModel("gemini-3.8-live", "초저지연"),
-    PresetModel("gemini-3.8-live-extended-thinking", "깊은 추론"),
-    PresetModel("gemini-3.1-flash-live-preview", "구형 프리뷰"),
-    PresetModel("gemini-2.5-flash-native-audio-preview-12-2025", "2.5 네이티브 오디오")
-)
-private val PRESET_MODEL_IDS = PRESET_MODELS.map { it.id }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -227,9 +216,9 @@ fun MainScreen() {
     var modelId by remember { mutableStateOf(settings.modelId) }
     // v1.0.9: 접힌 1줄 모델 선택 박스 — 탭하면 인라인으로 부드럽게 펼쳐진다.
     var modelMenuExpanded by remember { mutableStateOf(false) }
-    var customModel by remember { mutableStateOf(settings.modelId !in PRESET_MODEL_IDS) }
+    var customModel by remember { mutableStateOf(settings.modelId !in ModelPresets.IDS) }
     var customModelText by remember {
-        mutableStateOf(if (settings.modelId !in PRESET_MODEL_IDS) settings.modelId else "")
+        mutableStateOf(if (settings.modelId !in ModelPresets.IDS) settings.modelId else "")
     }
     var message by remember { mutableStateOf("") }
     // v1.0.6: 말을 못 하는 상황을 대비해 채팅으로도 명령을 보낼 수 있는 입력창
@@ -238,6 +227,8 @@ fun MainScreen() {
 
     // v1.1.3: 상단 ⚙ 설정 창 (호출 이름 · 이름 부르면 바로 시작)
     var showSettings by remember { mutableStateOf(false) }
+    // v1.1.11: 표시 언어 설정 (SYSTEM / KO / EN) — 바꾸면 UI가 즉시 새 언어로 다시 그려진다.
+    var appLanguage by remember { mutableStateOf(L.setting) }
     var wakeWordEnabled by remember { mutableStateOf(settings.wakeWordEnabled) }
     var wakeWordNames by remember { mutableStateOf(settings.wakeWordNames) }
     // v1.1.4: 영구 메모리 (켜기/끄기 · 저장된 기억 관리 창)
@@ -246,6 +237,16 @@ fun MainScreen() {
     var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
     val wakeWordListening by AgentState.wakeWordListening.collectAsState()
+    // v1.1.11: 할당량 초과로 서비스가 모델을 자동 전환하면 UI에도 즉시 반영한다.
+    val activeModel by AgentState.activeModel.collectAsState()
+    LaunchedEffect(activeModel) {
+        if (activeModel.isNotBlank() && activeModel != modelId) {
+            modelId = activeModel
+            customModel = modelId !in ModelPresets.IDS
+            customModelText = if (customModel) modelId else ""
+            modelMenuExpanded = false
+        }
+    }
     val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
     val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
     // v1.1.4: 같은 화면 공유 요청 tick으로 동의 창을 중복으로 띄우지 않는다.
@@ -300,9 +301,12 @@ fun MainScreen() {
                     runningSvc.sendUserText(initialText)
                 }
                 message = if (attached) {
-                    "화면 공유를 연결했어요."
+                    L.t("화면 공유를 연결했어요.", "Screen sharing connected.")
                 } else {
-                    "화면 공유를 연결하지 못했어요. 다시 시도해 주세요."
+                    L.t(
+                        "화면 공유를 연결하지 못했어요. 다시 시도해 주세요.",
+                        "Couldn't connect screen sharing. Please try again."
+                    )
                 }
             } else {
                 val intent = Intent(context, SkyForegroundService::class.java)
@@ -318,16 +322,22 @@ fun MainScreen() {
                 try {
                     ContextCompat.startForegroundService(context, intent)
                     message = if (autoStart && initialText.isNotBlank()) {
-                        "화면 공유로 시작했어요: \"${initialText.take(30)}\""
+                        L.t(
+                            "화면 공유로 시작했어요: \"${initialText.take(30)}\"",
+                            "Started with screen sharing: \"${initialText.take(30)}\""
+                        )
                     } else {
-                        "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요."
+                        L.t(
+                            "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요.",
+                            "Screen sharing started. Switch to another app and just talk."
+                        )
                     }
                 } catch (t: Throwable) {
-                    message = "시작 실패: ${t.message ?: ""}"
+                    message = L.t("시작 실패: ${t.message ?: ""}", "Start failed: ${t.message ?: ""}")
                 }
             }
         } else {
-            message = "화면 공유 권한이 거부되어 시작하지 않았어요."
+            message = L.t("화면 공유 권한이 거부되어 시작하지 않았어요.", "Screen sharing permission was denied, so nothing started.")
             // v1.1.3: 동의를 받던 중 취소됐고 호출 이름 대기가 켜져 있으면 다시 듣게 한다.
             if (settings.wakeWordEnabled && SkyForegroundService.instance?.isSessionRunning != true) {
                 WakeWordService.start(context)
@@ -347,7 +357,7 @@ fun MainScreen() {
             }
             projectionLauncher.launch(captureIntent)
         } catch (t: Throwable) {
-            message = "화면 공유 요청 실패: ${t.message ?: ""}"
+            message = L.t("화면 공유 요청 실패: ${t.message ?: ""}", "Screen share request failed: ${t.message ?: ""}")
         }
     }
 
@@ -417,11 +427,11 @@ fun MainScreen() {
 
     val startSession: () -> Unit = {
         when {
-            apiKey.isBlank() -> message = "Gemini API 키를 입력하고 저장해 주세요."
-            !micGranted -> message = "마이크 권한을 먼저 허용해 주세요."
-            !notifGranted -> message = "알림 권한을 먼저 허용해 주세요."
-            !overlayGranted -> message = "다른 앱 위에 표시(오버레이) 권한을 먼저 켜 주세요."
-            !accessibilityOn -> message = "접근성 서비스(Sky Agent 화면 제어)를 먼저 켜 주세요."
+            apiKey.isBlank() -> message = L.t("Gemini API 키를 입력하고 저장해 주세요.", "Enter and save your Gemini API key.")
+            !micGranted -> message = L.t("마이크 권한을 먼저 허용해 주세요.", "Please allow microphone permission first.")
+            !notifGranted -> message = L.t("알림 권한을 먼저 허용해 주세요.", "Please allow notification permission first.")
+            !overlayGranted -> message = L.t("다른 앱 위에 표시(오버레이) 권한을 먼저 켜 주세요.", "Please turn on Display over other apps permission first.")
+            !accessibilityOn -> message = L.t("접근성 서비스(Sky Agent 화면 제어)를 먼저 켜 주세요.", "Please turn on the accessibility service (Sky Agent screen control) first.")
             else -> {
                 settings.apiKey = apiKey
                 settings.modelId = modelId
@@ -435,7 +445,7 @@ fun MainScreen() {
 
     val statusColor = when {
         running -> AccentLive
-        status.contains("실패") || status.contains("오류") -> Danger
+        L.isErrorStatus(status) -> Danger
         else -> TextTertiary
     }
 
@@ -475,7 +485,7 @@ fun MainScreen() {
                         color = TextPrimary
                     )
                     Text(
-                        "실시간 화면 공유 · 음성 제어",
+                        L.t("실시간 화면 공유 · 음성 제어", "Live screen sharing · voice control"),
                         fontSize = 13.sp,
                         color = TextSecondary
                     )
@@ -536,7 +546,7 @@ fun MainScreen() {
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    if (muted) "음소거 해제" else "음소거",
+                                    if (muted) L.t("음소거 해제", "Unmute") else L.t("음소거", "Mute"),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -551,7 +561,7 @@ fun MainScreen() {
                                     } else {
                                         startServiceAction(context, SkyForegroundService.ACTION_STOP)
                                     }
-                                    message = "중지했어요."
+                                    message = L.t("중지했어요.", "Stopped.")
                                 },
                                 interactionSource = interactionSource,
                                 shape = RoundedCornerShape(12.dp),
@@ -566,7 +576,7 @@ fun MainScreen() {
                             ) {
                                 GlyphIcon(glyph = Glyph.STOP, tint = Danger, size = 15.dp)
                                 Spacer(Modifier.width(6.dp))
-                                Text("중지", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(L.t("중지", "Stop"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -590,7 +600,7 @@ fun MainScreen() {
                                 GlyphIcon(glyph = Glyph.PLAY, tint = TextPrimary, size = 14.dp)
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    "화면 공유 허용 (화면 캡처 켜기)",
+                                    L.t("화면 공유 허용 (화면 캡처 켜기)", "Allow screen sharing (turn on capture)"),
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -608,7 +618,7 @@ fun MainScreen() {
                             value = chatText,
                             onValueChange = { chatText = it },
                             placeholder = {
-                                Text("메시지 입력…", color = TextTertiary, fontSize = 13.sp)
+                                Text(L.t("메시지 입력…", "Type a message…"), color = TextTertiary, fontSize = 13.sp)
                             },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
@@ -639,7 +649,7 @@ fun MainScreen() {
                                             chatText = ""
                                             message = ""
                                         } else {
-                                            message = "메시지를 보내지 못했어요. 연결 상태를 확인해 주세요."
+                                            message = L.t("메시지를 보내지 못했어요. 연결 상태를 확인해 주세요.", "Couldn't send the message. Check the connection.")
                                         }
                                     }
                                 },
@@ -652,7 +662,7 @@ fun MainScreen() {
                                 ),
                                 modifier = Modifier.height(52.dp)
                             ) {
-                                Text("보내기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(L.t("보내기", "Send"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -664,7 +674,7 @@ fun MainScreen() {
             if (lastCrash.isNotBlank()) {
                 SurfaceCard {
                     Text(
-                        "최근 오류",
+                        L.t("최근 오류", "Recent error"),
                         fontWeight = FontWeight.SemiBold,
                         color = Danger,
                         fontSize = 13.sp
@@ -681,7 +691,7 @@ fun MainScreen() {
             // ---------------- 설정 카드 (Gemini Live)
             SurfaceCard {
                 Text(
-                    "API 키와 모델",
+                    L.t("API 키와 모델", "API key & model"),
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary,
                     fontSize = 14.sp
@@ -689,7 +699,7 @@ fun MainScreen() {
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
-                    label = { Text("Gemini API 키") },
+                    label = { Text(L.t("Gemini API 키", "Gemini API key")) },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     shape = RoundedCornerShape(12.dp),
@@ -699,14 +709,14 @@ fun MainScreen() {
                 // v1.0.9: 펼침형 모델 선택창 — 평소에는 현재 모델 1줄 박스만 보이고,
                 // 탭하면 AnimatedVisibility로 부드럽게 펼쳐지는 인라인 선택 목록.
                 Text(
-                    "모델",
+                    L.t("모델", "Model"),
                     fontWeight = FontWeight.Medium,
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
                 val dropdownShape = RoundedCornerShape(12.dp)
                 val selectedModelLabel = if (customModel) {
-                    customModelText.trim().ifBlank { "직접 입력" }
+                    customModelText.trim().ifBlank { L.t("직접 입력", "Custom") }
                 } else {
                     modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }
                 }
@@ -805,10 +815,10 @@ fun MainScreen() {
                                     .verticalScroll(listScrollState),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                PRESET_MODELS.forEachIndexed { index, preset ->
+                                ModelPresets.ALL.forEachIndexed { index, preset ->
                                     ModelOptionRow(
                                         label = preset.id,
-                                        description = preset.desc,
+                                        description = preset.desc(),
                                         highlightDescription = index == 0,
                                         selected = !customModel && modelId == preset.id
                                     ) {
@@ -819,8 +829,8 @@ fun MainScreen() {
                                     }
                                 }
                                 ModelOptionRow(
-                                    label = "직접 입력",
-                                    description = "원하는 모델 ID",
+                                    label = L.t("직접 입력", "Custom"),
+                                    description = L.t("원하는 모델 ID", "Enter any model ID"),
                                     selected = customModel
                                 ) {
                                     customModel = true
@@ -840,14 +850,14 @@ fun MainScreen() {
                             modelId = it.trim()
                             if (modelId.isNotBlank()) settings.modelId = modelId
                         },
-                        label = { Text("모델 ID 직접 입력") },
-                        placeholder = { Text("예: gemini-live-1") },
+                        label = { Text(L.t("모델 ID 직접 입력", "Enter model ID")) },
+                        placeholder = { Text(L.t("예: gemini-live-1", "e.g. gemini-live-1")) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = skyTextFieldColors(),
                         supportingText = {
                             Text(
-                                "원하는 Gemini Live 모델 ID를 그대로 입력하세요",
+                                L.t("원하는 Gemini Live 모델 ID를 그대로 입력하세요", "Type any Gemini Live model ID"),
                                 color = TextTertiary
                             )
                         },
@@ -855,7 +865,7 @@ fun MainScreen() {
                     )
                 }
                 Text(
-                    "선택한 모델: ${modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }}",
+                    L.t("선택한 모델: ${modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }}", "Selected model: ${modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }}"),
                     color = TextTertiary,
                     fontSize = 11.sp
                 )
@@ -868,15 +878,15 @@ fun MainScreen() {
                             onClick = {
                                 val chosen = modelId.trim()
                                 if (customModel && chosen.isEmpty()) {
-                                    message = "직접 입력할 모델 ID를 입력하거나 프리셋을 선택해 주세요."
+                                    message = L.t("직접 입력할 모델 ID를 입력하거나 프리셋을 선택해 주세요.", "Enter a custom model ID or pick a preset.")
                                 } else {
                                     settings.apiKey = apiKey
                                     settings.modelId = chosen
                                     apiKey = settings.apiKey
                                     modelId = settings.modelId
-                                    customModel = modelId !in PRESET_MODEL_IDS
+                                    customModel = modelId !in ModelPresets.IDS
                                     customModelText = if (customModel) modelId else ""
-                                    message = "API 키와 모델을 암호화 저장했어요."
+                                    message = L.t("API 키와 모델을 암호화 저장했어요.", "API key and model saved securely.")
                                 }
                             },
                             interactionSource = interactionSource,
@@ -888,7 +898,7 @@ fun MainScreen() {
                             ),
                             modifier = Modifier.height(42.dp)
                         ) {
-                            Text("저장", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(L.t("저장", "Save"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
@@ -898,41 +908,41 @@ fun MainScreen() {
             if (!allPermissionsGranted) {
             SurfaceCard {
                 Text(
-                    "권한",
+                    L.t("권한", "Permissions"),
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary,
                     fontSize = 14.sp
                 )
 
                 PermissionRow(
-                    title = "마이크 · 알림",
-                    desc = "16kHz 음성 듣기, 실행 알림",
+                    title = L.t("마이크 · 알림", "Microphone · Notifications"),
+                    desc = L.t("16kHz 음성 듣기, 실행 알림", "16 kHz voice input, run notification"),
                     granted = micGranted && notifGranted,
-                    actionLabel = "허용",
+                    actionLabel = L.t("허용", "Allow"),
                     onAction = { micLauncher.launch(runtimePermissionArray()) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
-                    title = "다른 앱 위에 표시",
-                    desc = "엣지 글로우 · 커서 · 발화 자막 · AI 배지",
+                    title = L.t("다른 앱 위에 표시", "Display over other apps"),
+                    desc = L.t("엣지 글로우 · 커서 · 발화 자막 · AI 배지", "Edge glow · cursor · captions · AI badge"),
                     granted = overlayGranted,
-                    actionLabel = "설정",
+                    actionLabel = L.t("설정", "Settings"),
                     onAction = { openOverlaySettings(context) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
-                    title = "접근성 서비스",
-                    desc = "탭 · 스와이프 · 입력 · 앱 열기",
+                    title = L.t("접근성 서비스", "Accessibility service"),
+                    desc = L.t("탭 · 스와이프 · 입력 · 앱 열기", "Tap · swipe · type · open apps"),
                     granted = accessibilityOn,
-                    actionLabel = "설정",
+                    actionLabel = L.t("설정", "Settings"),
                     onAction = { openAccessibilitySettings(context) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
-                    title = "화면 공유",
-                    desc = "1 FPS JPEG 실시간 화면 전송",
+                    title = L.t("화면 공유", "Screen sharing"),
+                    desc = L.t("1 FPS JPEG 실시간 화면 전송", "Live 1 FPS JPEG screen stream"),
                     granted = running,
-                    actionLabel = "시작",
+                    actionLabel = L.t("시작", "Start"),
                     onAction = { startSession() }
                 )
             }
@@ -964,11 +974,11 @@ fun MainScreen() {
                             trackColor = Color.Transparent
                         )
                         Spacer(Modifier.width(8.dp))
-                        Text("실행 중", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text(L.t("실행 중", "Running"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     } else {
                         GlyphIcon(glyph = Glyph.PLAY, tint = Background, size = 16.dp)
                         Spacer(Modifier.width(8.dp))
-                        Text("시작하기", fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text(L.t("시작하기", "Start"), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1012,7 +1022,7 @@ fun MainScreen() {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        "사용 방법",
+                        L.t("사용 방법", "How to use"),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
                         color = TextSecondary,
@@ -1028,18 +1038,32 @@ fun MainScreen() {
                 if (showGuide) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "처음 실행하면 마이크·알림 권한 팝업 → 다른 앱 위에 표시 → 접근성 서비스 설정 화면이 차례로 열리고, " +
-                            "네 가지 권한을 모두 허용하면 이 안내와 권한 카드가 사라지고 API 설정과 시작 버튼만 남습니다.\n" +
-                            "시작하면 화면 공유를 허용하세요. 실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
-                            "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
-                            "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
-                            "화면 하단에는 현재 사용 중인 AI(Gemini) 배지가 항상 표시되고, 배지를 누르면 오버레이 채팅 입력창이 열려 글로도 메시지를 보낼 수 있어요. " +
-                            "AI 사용 중에도 화면 터치는 그대로 동작합니다. " +
-                            "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
-                            "말을 못 하는 상황에서는 실행 중인 이 화면의 채팅 입력창(‘메시지 입력…’)에 글자를 써서 보내거나 알림창의 답장으로도 AI에게 말할 수 있어요. " +
-                            "화면 중앙의 마우스 커서가 탭·스와이프 위치로 미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
-                            "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
-                            "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
+                        L.t(
+                            "처음 실행하면 마이크·알림 권한 팝업 → 다른 앱 위에 표시 → 접근성 서비스 설정 화면이 차례로 열리고, " +
+                                "네 가지 권한을 모두 허용하면 이 안내와 권한 카드가 사라지고 API 설정과 시작 버튼만 남습니다.\n" +
+                                "시작하면 화면 공유를 허용하세요. 실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
+                                "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
+                                "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
+                                "화면 하단에는 현재 사용 중인 AI(Gemini) 배지가 항상 표시되고, 배지를 누르면 오버레이 채팅 입력창이 열려 글로도 메시지를 보낼 수 있어요. " +
+                                "AI 사용 중에도 화면 터치는 그대로 동작합니다. " +
+                                "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
+                                "말을 못 하는 상황에서는 실행 중인 이 화면의 채팅 입력창(‘메시지 입력…’)에 글자를 써서 보내거나 알림창의 답장으로도 AI에게 말할 수 있어요. " +
+                                "화면 중앙의 마우스 커서가 탭·스와이프 위치로 미끄러져 이동한 뒤 클릭/드래그를 보여 줍니다. " +
+                                "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
+                                "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
+                            "On first launch, the microphone & notification prompt → Display over other apps → Accessibility settings open in order. " +
+                                "Once all four permissions are allowed, this guide and the permissions card disappear, leaving only API settings and the Start button.\n" +
+                                "When you start, allow screen sharing. While running, the screen edges glow softly based on the state (gently while idle or listening, " +
+                                "brighter and faster while the AI speaks or runs taps and tools), and captions appear at the bottom only while someone is speaking, " +
+                                "fading out about 2 seconds after speech ends. " +
+                                "The active AI (Gemini) badge is always shown at the bottom; tap it to open an overlay chat input and send messages by text. " +
+                                "Touch on the screen keeps working while the AI is active. " +
+                                "Mute/unmute and stop are available from the notification buttons or this app screen. " +
+                                "If you can't speak, type in the chat box on this screen (‘Type a message…’) or reply from the notification. " +
+                                "A cursor glides to tap and swipe positions and shows the click/drag. " +
+                                "You can interrupt the AI while it speaks, and your words are handled on the next turn. " +
+                                "Earphones reduce speaker echo and improve recognition."
+                        ),
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = TextTertiary
@@ -1059,13 +1083,23 @@ fun MainScreen() {
                 micGranted = micGranted,
                 memoryEnabled = memoryEnabled,
                 memoryCount = memoryCount,
+                appLanguage = appLanguage,
+                onLanguageChange = { lang ->
+                    appLanguage = lang
+                    L.apply(context, lang)
+                    // 실행 중이면 오버레이 배지·알림 문구도 즉시 새 언어로 갱신한다.
+                    try {
+                        SkyForegroundService.instance?.onLanguageChanged()
+                    } catch (_: Throwable) {
+                    }
+                },
                 onWakeNamesChange = { value ->
                     wakeWordNames = value
                     settings.wakeWordNames = value
                 },
                 onWakeEnabledChange = { enabled ->
                     if (enabled && !micGranted) {
-                        message = "호출 이름을 들으려면 마이크 권한을 먼저 허용해 주세요."
+                        message = L.t("호출 이름을 들으려면 마이크 권한을 먼저 허용해 주세요.", "Allow microphone permission to listen for the wake word.")
                     } else {
                         wakeWordEnabled = enabled
                         settings.wakeWordEnabled = enabled
@@ -1128,6 +1162,8 @@ private fun SettingsDialog(
     micGranted: Boolean,
     memoryEnabled: Boolean,
     memoryCount: Int,
+    appLanguage: AppLanguage,
+    onLanguageChange: (AppLanguage) -> Unit,
     onWakeNamesChange: (String) -> Unit,
     onWakeEnabledChange: (Boolean) -> Unit,
     onMemoryEnabledChange: (Boolean) -> Unit,
@@ -1142,7 +1178,7 @@ private fun SettingsDialog(
         shape = RoundedCornerShape(20.dp),
         title = {
             Text(
-                "설정",
+                L.t("설정", "Settings"),
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = TextPrimary
@@ -1156,7 +1192,7 @@ private fun SettingsDialog(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
-                    "호출 이름 (웨이크 워드)",
+                    L.t("호출 이름 (웨이크 워드)", "Wake word"),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
@@ -1164,13 +1200,13 @@ private fun SettingsDialog(
                 OutlinedTextField(
                     value = wakeNames,
                     onValueChange = onWakeNamesChange,
-                    placeholder = { Text("예: 스카이, 구름아", color = TextTertiary, fontSize = 13.sp) },
+                    placeholder = { Text(L.t("예: 스카이, 구름아", "e.g. Sky, Jarvis"), color = TextTertiary, fontSize = 13.sp) },
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     colors = skyTextFieldColors(),
                     supportingText = {
                         Text(
-                            "기본값: 스카이 · 쉼표로 여러 이름을 넣을 수 있어요. 이름 뒤에 야·아·이·님을 붙여 불러도 인식합니다.",
+                            L.t("기본값: 스카이 · 쉼표로 여러 이름을 넣을 수 있어요. 이름 뒤에 야·아·이·님을 붙여 불러도 인식합니다.", "Default: Sky · Separate several names with commas. In Korean, particles like 야/아/이/님 after a name are also recognized."),
                             color = TextTertiary,
                             fontSize = 11.sp,
                             lineHeight = 15.sp
@@ -1184,13 +1220,13 @@ private fun SettingsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "이름 부르면 바로 시작",
+                            L.t("이름 부르면 바로 시작", "Start when I call its name"),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = TextPrimary
                         )
                         Text(
-                            "백그라운드에서 호출 이름을 듣고 있다가 이름을 부르면 에이전트를 바로 시작해요.",
+                            L.t("백그라운드에서 호출 이름을 듣고 있다가 이름을 부르면 에이전트를 바로 시작해요.", "Listens for the wake word in the background and starts the agent as soon as you call it."),
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
                             color = TextSecondary
@@ -1220,9 +1256,12 @@ private fun SettingsDialog(
                         Spacer(Modifier.width(8.dp))
                         Text(
                             if (wakeListening) {
-                                "대기 중 · '${namesList.joinToString(", ")}' 부르면 시작해요"
+                                L.t(
+                                    "대기 중 · '${namesList.joinToString(", ")}' 부르면 시작해요",
+                                    "Listening · say \"${namesList.joinToString(", ")}\" to start"
+                                )
                             } else {
-                                "대기 서비스 시작 준비 중…"
+                                L.t("대기 서비스 시작 준비 중…", "Preparing wake word listener…")
                             },
                             fontSize = 12.sp,
                             color = if (wakeListening) Success else Warning
@@ -1230,16 +1269,21 @@ private fun SettingsDialog(
                     }
                 }
                 Text(
-                    "화면 캡처(MediaProjection) 권한은 안드로이드 보안상 앱 최초 1회 시작 시 허용이 필요합니다. " +
-                        "대기 서비스가 켜져 있으면 이름을 부를 때 화면 캡처 없이 음성·접근성으로 즉시 시작되고, " +
-                        "실행 중 앱이나 알림의 '화면 공유 허용'을 누르면 화면 캡처도 함께 켜집니다.",
+                    L.t(
+                        "화면 캡처(MediaProjection) 권한은 안드로이드 보안상 앱 최초 1회 시작 시 허용이 필요합니다. " +
+                            "대기 서비스가 켜져 있으면 이름을 부를 때 화면 캡처 없이 음성·접근성으로 즉시 시작되고, " +
+                            "실행 중 앱이나 알림의 '화면 공유 허용'을 누르면 화면 캡처도 함께 켜집니다.",
+                        "Android requires you to allow screen capture (MediaProjection) once per app launch. " +
+                            "With the wake word listener on, calling the name starts instantly with voice and accessibility only; " +
+                            "tap 'Allow screen sharing' in the running app or notification to add screen capture."
+                    ),
                     fontSize = 11.sp,
                     lineHeight = 16.sp,
                     color = TextTertiary
                 )
                 if (!micGranted) {
                     Text(
-                        "마이크 권한이 허용되어야 호출 이름을 들을 수 있어요.",
+                        L.t("마이크 권한이 허용되어야 호출 이름을 들을 수 있어요.", "Microphone permission is needed to listen for the wake word."),
                         fontSize = 11.sp,
                         color = Warning
                     )
@@ -1249,7 +1293,7 @@ private fun SettingsDialog(
 
                 // v1.1.4: 영구 메모리 섹션
                 Text(
-                    "영구 메모리",
+                    L.t("영구 메모리", "Persistent memory"),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
@@ -1260,13 +1304,13 @@ private fun SettingsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "기억 켜기",
+                            L.t("기억 켜기", "Turn on memory"),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
                             color = TextPrimary
                         )
                         Text(
-                            "시킨 일과 취향·중요 정보를 저장해 두고, 앱을 껐다 켜도 다음 대화에서 이어서 기억해요.",
+                            L.t("시킨 일과 취향·중요 정보를 저장해 두고, 앱을 껐다 켜도 다음 대화에서 이어서 기억해요.", "Saves your requests, preferences and important details, and remembers them in the next conversation even after restarting the app."),
                             fontSize = 11.sp,
                             lineHeight = 15.sp,
                             color = TextSecondary
@@ -1287,9 +1331,50 @@ private fun SettingsDialog(
                     )
                 }
                 MemoryManageButton(
-                    label = "저장된 기억 보기 (${memoryCount}개)",
+                    label = L.t("저장된 기억 보기 (${memoryCount}개)", "View saved memories (${memoryCount})"),
                     onClick = onOpenMemory
                 )
+
+                HorizontalDivider(color = DividerHairline)
+
+                // v1.1.11: 언어 / Language 선택 (시스템 기본 · 한국어 · English) — 변경 즉시 UI 반영
+                Text(
+                    L.t("언어", "Language"),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AppLanguage.entries.forEach { option ->
+                        val selected = appLanguage == option
+                        val rowShape = RoundedCornerShape(10.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(rowShape)
+                                .background(if (selected) Color(0x1F3B82F6) else Surface2)
+                                .border(
+                                    1.dp,
+                                    if (selected) AccentLive else BorderSubtle,
+                                    rowShape
+                                )
+                                .clickable { onLanguageChange(option) }
+                                .padding(horizontal = 12.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                L.languageLabel(option),
+                                fontSize = 13.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) TextPrimary else TextBody,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selected) {
+                                GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -1304,7 +1389,7 @@ private fun SettingsDialog(
                     ),
                     modifier = Modifier.height(40.dp)
                 ) {
-                    Text("닫기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(L.t("닫기", "Close"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1356,14 +1441,14 @@ private fun MemoryDialog(
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "저장된 기억",
+                    L.t("저장된 기억", "Saved memories"),
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    "${snapshot.totalCount}개",
+                    L.t("${snapshot.totalCount}개", "${snapshot.totalCount} items"),
                     fontSize = 12.sp,
                     color = TextSecondary
                 )
@@ -1378,7 +1463,7 @@ private fun MemoryDialog(
             ) {
                 if (!memoryEnabled) {
                     Text(
-                        "영구 메모리가 꺼져 있어요. 새 기억은 저장되지 않고 다음 대화에도 불러오지 않아요. (설정에서 켤 수 있어요)",
+                        L.t("영구 메모리가 꺼져 있어요. 새 기억은 저장되지 않고 다음 대화에도 불러오지 않아요. (설정에서 켤 수 있어요)", "Persistent memory is off. New memories aren't saved or loaded in the next conversation. (You can turn it on in Settings.)"),
                         fontSize = 11.sp,
                         lineHeight = 15.sp,
                         color = Warning
@@ -1393,7 +1478,7 @@ private fun MemoryDialog(
                                 addMessage = ""
                             },
                             placeholder = {
-                                Text("예: 자주 쓰는 지도 앱: 네이버지도", color = TextTertiary, fontSize = 13.sp)
+                                Text(L.t("예: 자주 쓰는 지도 앱: 네이버지도", "e.g. Favorite map app: Naver Map"), color = TextTertiary, fontSize = 13.sp)
                             },
                             shape = RoundedCornerShape(12.dp),
                             colors = skyTextFieldColors(),
@@ -1406,7 +1491,7 @@ private fun MemoryDialog(
                             Button(
                                 onClick = {
                                     if (newContent.isBlank()) {
-                                        addMessage = "기억할 내용을 입력해 주세요."
+                                        addMessage = L.t("기억할 내용을 입력해 주세요.", "Enter something to remember.")
                                     } else {
                                         val saved = store.rememberFact(newContent)
                                         if (saved != null) {
@@ -1416,7 +1501,7 @@ private fun MemoryDialog(
                                             snapshot = store.snapshot()
                                             confirmClear = false
                                         } else {
-                                            addMessage = "저장하지 못했어요. 잠시 후 다시 시도해 주세요."
+                                            addMessage = L.t("저장하지 못했어요. 잠시 후 다시 시도해 주세요.", "Couldn't save. Please try again in a moment.")
                                         }
                                     }
                                 },
@@ -1428,7 +1513,7 @@ private fun MemoryDialog(
                                 ),
                                 modifier = Modifier.height(36.dp)
                             ) {
-                                Text("추가", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(L.t("추가", "Add"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                             Button(
                                 onClick = {
@@ -1444,7 +1529,7 @@ private fun MemoryDialog(
                                 ),
                                 modifier = Modifier.height(36.dp)
                             ) {
-                                Text("취소", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(L.t("취소", "Cancel"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         if (addMessage.isNotEmpty()) {
@@ -1452,7 +1537,7 @@ private fun MemoryDialog(
                         }
                     } else {
                         MemoryManageButton(
-                            label = "+ 직접 추가",
+                            label = L.t("+ 직접 추가", "+ Add manually"),
                             onClick = { showAdd = true }
                         )
                     }
@@ -1460,7 +1545,7 @@ private fun MemoryDialog(
 
                 if (snapshot.facts.isNotEmpty()) {
                     Text(
-                        "장기 기억 (${snapshot.facts.size})",
+                        L.t("장기 기억 (${snapshot.facts.size})", "Long-term facts (${snapshot.facts.size})"),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TextSecondary
@@ -1479,7 +1564,7 @@ private fun MemoryDialog(
 
                 if (snapshot.tasks.isNotEmpty()) {
                     Text(
-                        "최근 시킨 일 (${snapshot.tasks.size})",
+                        L.t("최근 시킨 일 (${snapshot.tasks.size})", "Recent requests (${snapshot.tasks.size})"),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TextSecondary
@@ -1501,7 +1586,7 @@ private fun MemoryDialog(
 
                 if (snapshot.totalCount == 0) {
                     Text(
-                        "아직 저장된 기억이 없어요.\n무언가 시키면 여기에 자동으로 기록되고, \"이거 기억해 둬\"라고 하면 장기 기억에 저장돼요.",
+                        L.t("아직 저장된 기억이 없어요.\n무언가 시키면 여기에 자동으로 기록되고, \"이거 기억해 둬\"라고 하면 장기 기억에 저장돼요.", "No saved memories yet.\nRequests are recorded here automatically, and saying \"Remember this\" saves it as a long-term fact."),
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = TextTertiary
@@ -1530,7 +1615,7 @@ private fun MemoryDialog(
                     modifier = Modifier.height(40.dp)
                 ) {
                     Text(
-                        if (confirmClear) "한 번 더 누르면 전체 삭제" else "전체 비우기",
+                        if (confirmClear) L.t("한 번 더 누르면 전체 삭제", "Tap again to clear all") else L.t("전체 비우기", "Clear all"),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1549,7 +1634,7 @@ private fun MemoryDialog(
                     ),
                     modifier = Modifier.height(40.dp)
                 ) {
-                    Text("닫기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Text(L.t("닫기", "Close"), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

@@ -27,6 +27,7 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
 import com.skyagent.app.ScreenShareConsentActivity
+import com.skyagent.app.i18n.L
 import com.skyagent.app.settings.SecureSettings
 
 /**
@@ -78,7 +79,13 @@ class WakeWordService : Service() {
             startWakeLoop()
         } catch (t: Throwable) {
             Log.e(TAG, "onStartCommand failed", t)
-            AgentState.recordErrorMessage("웨이크 워드", "호출 대기 중 오류: ${t.message ?: t.javaClass.simpleName}")
+            AgentState.recordErrorMessage(
+                L.t("웨이크 워드", "Wake word"),
+                L.t(
+                    "호출 대기 중 오류: ${t.message ?: t.javaClass.simpleName}",
+                    "Error while waiting for the wake word: ${t.message ?: t.javaClass.simpleName}"
+                )
+            )
             stopSelf()
             return START_NOT_STICKY
         }
@@ -108,7 +115,13 @@ class WakeWordService : Service() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            AgentState.recordErrorMessage("웨이크 워드", "마이크 권한이 없어 호출 이름 듣기를 시작할 수 없어요.")
+            AgentState.recordErrorMessage(
+                L.t("웨이크 워드", "Wake word"),
+                L.t(
+                    "마이크 권한이 없어 호출 이름 듣기를 시작할 수 없어요.",
+                    "Microphone permission is missing, so the wake word listener can't start."
+                )
+            )
             stopSelf()
             return
         }
@@ -128,10 +141,13 @@ class WakeWordService : Service() {
             if (nm != null && nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
-                    "Sky Agent 웨이크 워드",
+                    L.t("Sky Agent 웨이크 워드", "Sky Agent Wake Word"),
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "호출 이름을 듣고 있는 동안 표시되는 조용한 알림"
+                    description = L.t(
+                        "호출 이름을 듣고 있는 동안 표시되는 조용한 알림",
+                        "Quiet notification shown while listening for the wake word"
+                    )
                     setShowBadge(false)
                     setSound(null, null)
                 }
@@ -147,8 +163,11 @@ class WakeWordService : Service() {
         } catch (t: Throwable) {
             Log.e(TAG, "wake-word foreground start failed", t)
             AgentState.recordErrorMessage(
-                "웨이크 워드",
-                "백그라운드 호출 대기를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}"
+                L.t("웨이크 워드", "Wake word"),
+                L.t(
+                    "백그라운드 호출 대기를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}",
+                    "Couldn't start the background wake word listener: ${t.message ?: t.javaClass.simpleName}"
+                )
             )
             false
         }
@@ -173,15 +192,15 @@ class WakeWordService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Sky Agent 웨이크 워드")
-            .setContentText("'$names' 부르면 바로 시작해요")
+            .setContentTitle(L.t("Sky Agent 웨이크 워드", "Sky Agent Wake Word"))
+            .setContentText(L.t("'$names' 부르면 바로 시작해요", "Say \"$names\" to start right away"))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setShowWhen(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(contentPI)
-            .addAction(0, "대기 끄기", stopPI)
+            .addAction(0, L.t("대기 끄기", "Turn off listening"), stopPI)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
@@ -285,8 +304,9 @@ class WakeWordService : Service() {
         }
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            if (!langFallbackTried) putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "ko-KR")
+            val recLang = if (L.isKo) "ko-KR" else "en-US"
+            if (!langFallbackTried) putExtra(RecognizerIntent.EXTRA_LANGUAGE, recLang)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, recLang)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
@@ -314,7 +334,13 @@ class WakeWordService : Service() {
                 scheduleListening(200L)
             }
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                AgentState.recordErrorMessage("웨이크 워드", "마이크 권한이 없어 호출 이름 듣기를 멈췄어요.")
+                AgentState.recordErrorMessage(
+                    L.t("웨이크 워드", "Wake word"),
+                    L.t(
+                        "마이크 권한이 없어 호출 이름 듣기를 멈췄어요.",
+                        "Stopped listening for the wake word because microphone permission is missing."
+                    )
+                )
                 stopSelf()
             }
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
@@ -396,7 +422,12 @@ class WakeWordService : Service() {
 
         val settings = SecureSettings(this)
         if (settings.apiKey.isBlank()) {
-            alertAndResume("Gemini API 키가 설정되지 않아 시작할 수 없어요.")
+            alertAndResume(
+                L.t(
+                    "Gemini API 키가 설정되지 않아 시작할 수 없어요.",
+                    "Can't start because the Gemini API key isn't set."
+                )
+            )
             return
         }
 
@@ -418,7 +449,12 @@ class WakeWordService : Service() {
             ContextCompat.startForegroundService(this, intent)
         } catch (t: Throwable) {
             Log.e(TAG, "failed to start agent from wake word", t)
-            alertAndResume("에이전트를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}")
+            alertAndResume(
+                L.t(
+                    "에이전트를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}",
+                    "Couldn't start the agent: ${t.message ?: t.javaClass.simpleName}"
+                )
+            )
             return
         }
         // 에이전트가 시작되면 이 대기 서비스는 마이크를 비켜 주고 내려간다.
@@ -472,10 +508,13 @@ class WakeWordService : Service() {
             if (nm.getNotificationChannel(CONSENT_CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CONSENT_CHANNEL_ID,
-                    "Sky Agent 화면 공유 시작",
+                    L.t("Sky Agent 화면 공유 시작", "Sky Agent screen share request"),
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "호출 이름을 부르면 화면 공유 동의 창을 띄우는 알림"
+                    description = L.t(
+                        "호출 이름을 부르면 화면 공유 동의 창을 띄우는 알림",
+                        "Notification that opens the screen sharing consent dialog when the wake word is called"
+                    )
                     setShowBadge(true)
                     setSound(null, null)
                 }
@@ -485,8 +524,8 @@ class WakeWordService : Service() {
             val openPI = PendingIntent.getActivity(this, REQ_CONSENT, openIntent, flags)
             val notif = NotificationCompat.Builder(this, CONSENT_CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("Sky Agent 시작")
-                .setContentText("화면 공유를 허용하면 바로 시작해요")
+                .setContentTitle(L.t("Sky Agent 시작", "Start Sky Agent"))
+                .setContentText(L.t("화면 공유를 허용하면 바로 시작해요", "Allow screen sharing to start right away"))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_CALL)
                 .setAutoCancel(true)
@@ -503,7 +542,7 @@ class WakeWordService : Service() {
     /** 시작하지 못했음을 조용히 알리고 잠시 뒤 다시 듣기로 돌아간다. */
     private fun alertAndResume(message: String) {
         try {
-            AgentState.recordErrorMessage("웨이크 워드", message)
+            AgentState.recordErrorMessage(L.t("웨이크 워드", "Wake word"), message)
             val nm = getSystemService(NotificationManager::class.java)
             val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -516,7 +555,7 @@ class WakeWordService : Service() {
             )
             val notif = NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("Sky Agent 웨이크 워드")
+                .setContentTitle(L.t("Sky Agent 웨이크 워드", "Sky Agent Wake Word"))
                 .setContentText(message)
                 .setAutoCancel(true)
                 .setContentIntent(contentPI)
@@ -560,8 +599,11 @@ class WakeWordService : Service() {
             } catch (t: Throwable) {
                 Log.w(TAG, "WakeWordService.start failed", t)
                 AgentState.recordErrorMessage(
-                    "웨이크 워드",
-                    "호출 대기를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}"
+                    L.t("웨이크 워드", "Wake word"),
+                    L.t(
+                        "호출 대기를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}",
+                        "Couldn't start listening for the wake word: ${t.message ?: t.javaClass.simpleName}"
+                    )
                 )
             }
         }

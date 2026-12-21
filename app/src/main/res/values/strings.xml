@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- v1.1.11: 기본(영어) 리소스 — 한국어 기기에서는 values-ko/strings.xml 이 적용된다.
+     앱 내부 UI 문구는 설정된 앱 언어에 즉시 따르도록 Localization 헬퍼(L.t)를 사용한다. -->
 <resources>
     <string name="app_name">Sky Agent</string>
-    <string name="accessibility_label">Sky Agent 화면 제어</string>
-    <string name="accessibility_description">Sky Agent가 화면의 버튼과 입력창을 읽고 탭·입력·스와이프로 사용자의 음성 명령을 대신 실행할 수 있게 해요.</string>
+    <string name="accessibility_label">Sky Agent screen control</string>
+    <string name="accessibility_description">Lets Sky Agent read buttons and input fields on screen and tap, type and swipe to carry out your voice commands for you.</string>
 </resources>

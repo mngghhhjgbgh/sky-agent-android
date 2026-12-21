@@ -4,6 +4,7 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.util.Log
+import com.skyagent.app.i18n.L
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -13,14 +14,18 @@ class SkyAgentApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        L.init(this)
         val nm = getSystemService(NotificationManager::class.java)
         if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
             val channel = NotificationChannel(
                 NOTIF_CHANNEL_ID,
-                "Sky Agent 실행 상태",
+                L.t("Sky Agent 실행 상태", "Sky Agent status"),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Sky Agent가 화면 공유와 마이크를 사용하는 동안 표시되는 알림"
+                description = L.t(
+                    "Sky Agent가 화면 공유와 마이크를 사용하는 동안 표시되는 알림",
+                    "Notification shown while Sky Agent uses screen sharing and the microphone"
+                )
                 setShowBadge(false)
             }
             nm.createNotificationChannel(channel)
@@ -56,7 +61,7 @@ class SkyAgentApp : Application() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                AgentState.recordCrash("치명적 오류", throwable)
+                AgentState.recordCrash(L.t("치명적 오류", "Fatal error"), throwable)
                 val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.KOREA).format(Date())
                 val text = buildString {
                     append(stamp).append('\n')

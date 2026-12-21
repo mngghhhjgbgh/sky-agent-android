@@ -11,6 +11,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import com.skyagent.app.i18n.L
 import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.service.WakeWordService
@@ -52,8 +53,11 @@ class ScreenShareConsentActivity : ComponentActivity() {
             } catch (t: Throwable) {
                 Log.e(TAG, "failed to start agent after consent", t)
                 AgentState.recordErrorMessage(
-                    "화면 공유",
-                    "에이전트를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}"
+                    L.t("화면 공유", "Screen share"),
+                    L.t(
+                        "에이전트를 시작하지 못했어요: ${t.message ?: t.javaClass.simpleName}",
+                        "Couldn't start the agent: ${t.message ?: t.javaClass.simpleName}"
+                    )
                 )
             }
         } else {
@@ -85,8 +89,11 @@ class ScreenShareConsentActivity : ComponentActivity() {
         } catch (t: Throwable) {
             Log.e(TAG, "screen capture consent launch failed", t)
             AgentState.recordErrorMessage(
-                "화면 공유",
-                "화면 공유 동의 창을 띄우지 못했어요: ${t.message ?: t.javaClass.simpleName}"
+                L.t("화면 공유", "Screen share"),
+                L.t(
+                    "화면 공유 동의 창을 띄우지 못했어요: ${t.message ?: t.javaClass.simpleName}",
+                    "Couldn't open the screen sharing consent dialog: ${t.message ?: t.javaClass.simpleName}"
+                )
             )
             finishWithoutAnimation()
         }

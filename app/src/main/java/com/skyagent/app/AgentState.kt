@@ -1,5 +1,6 @@
 package com.skyagent.app
 
+import com.skyagent.app.i18n.L
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
@@ -25,7 +26,10 @@ data class DialogTurn(
 object AgentState {
     val running = MutableStateFlow(false)
     val muted = MutableStateFlow(false)
-    val status = MutableStateFlow("대기 중")
+    val status = MutableStateFlow(L.t("대기 중", "Idle"))
+
+    /** v1.1.11: 현재 활성 모델 ID. 할당량 초과로 자동 전환되면 즉시 갱신되어 UI에 보인다. */
+    val activeModel = MutableStateFlow("")
     val turns = MutableStateFlow<List<DialogTurn>>(emptyList())
     val toolLog = MutableStateFlow<List<String>>(emptyList())
     val accessibilityConnected = MutableStateFlow(false)

@@ -54,6 +54,7 @@ import com.skyagent.app.DialogTurn
 import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.i18n.L
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -207,6 +208,7 @@ class OverlayController(
     private var chatBar: LinearLayout? = null
     private var chatInput: EditText? = null
     private var chatSend: ImageView? = null
+    private var chatClose: ImageView? = null
     private var chatPanelDrawable: GradientDrawable? = null
     /** 펼침/접힘 목표 상태와 애니메이션 상태 */
     private var chatExpanded: Boolean = false
@@ -488,6 +490,7 @@ class OverlayController(
         badgeParams = null
         chatBar = null
         chatInput = null
+        chatClose = null
         chatSend = null
         chatPanelDrawable = null
         chatExpanded = false
@@ -724,7 +727,7 @@ class OverlayController(
             val userShown = tailTrim(curUser, SUBTITLE_USER_MAX_CHARS)
             val agentShown = tailTrim(curAgent, SUBTITLE_AGENT_MAX_CHARS)
             userLine?.apply {
-                text = if (userShown.isNotEmpty()) "나 · $userShown" else ""
+                text = if (userShown.isNotEmpty()) "${L.t("나", "You")} · $userShown" else ""
                 visibility = if (userShown.isNotEmpty()) View.VISIBLE else View.GONE
             }
             agentLine?.apply {
@@ -885,7 +888,7 @@ class OverlayController(
                 background = badgeBackground()
                 isClickable = true
                 isFocusable = false
-                contentDescription = "Sky Agent 채팅 입력 열기"
+                contentDescription = L.t("Sky Agent 채팅 입력 열기", "Open Sky Agent chat input")
                 setOnClickListener { onBadgeTapped() }
             }
             val label = TextView(hostContext).apply {
@@ -919,11 +922,11 @@ class OverlayController(
                 alpha = 0f
                 isClickable = true
                 isFocusable = false
-                contentDescription = "Gemini에게 메시지 입력"
+                contentDescription = L.t("Gemini에게 메시지 입력", "Message Gemini")
             }
 
             val input = EditText(hostContext).apply {
-                hint = "Gemini에게 말하기…"
+                hint = L.t("Gemini에게 말하기…", "Talk to Gemini…")
                 setHintTextColor(COLOR_TEXT_TERTIARY)
                 setTextColor(COLOR_TEXT_PRIMARY)
                 textSize = 14.5f
@@ -957,7 +960,7 @@ class OverlayController(
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 background = sendButtonBackground()
-                contentDescription = "보내기"
+                contentDescription = L.t("보내기", "Send")
                 isClickable = true
                 alpha = 0.35f
                 setOnClickListener { sendChatInputLocked() }
@@ -973,7 +976,7 @@ class OverlayController(
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 background = iconButtonBackground()
-                contentDescription = "닫기"
+                contentDescription = L.t("닫기", "Close")
                 isClickable = true
                 setOnClickListener { collapseChatLocked() }
             }
@@ -981,6 +984,7 @@ class OverlayController(
                 close,
                 LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginStart = dp(2) }
             )
+            chatClose = close
 
             root.addView(
                 bar,
@@ -1686,6 +1690,22 @@ class OverlayController(
             if (!sessionShown) return@postSafe
             badgeLabel?.text = usageBadgeLabel(modelName)
             badgeLabel?.setTextColor(COLOR_TEXT_PRIMARY)
+        }
+    }
+
+    /** v1.1.11: 앱 언어가 바뀌면 배지·채팅 입력창 문구를 즉시 새 언어로 갱신한다. */
+    fun refreshLanguage() {
+        postSafe {
+            try {
+                if (!sessionShown) return@postSafe
+                badgePill?.contentDescription = L.t("Sky Agent 채팅 입력 열기", "Open Sky Agent chat input")
+                badgeLabel?.text = usageBadgeLabel(modelNameProvider())
+                chatBar?.contentDescription = L.t("Gemini에게 메시지 입력", "Message Gemini")
+                chatInput?.hint = L.t("Gemini에게 말하기…", "Talk to Gemini…")
+                chatSend?.contentDescription = L.t("보내기", "Send")
+                chatClose?.contentDescription = L.t("닫기", "Close")
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -2613,8 +2633,7 @@ class OverlayController(
         }
     }
 
-    private fun isActiveStatus(text: String): Boolean =
-        text.contains("말하는") || text.startsWith("실행 중")
+    private fun isActiveStatus(text: String): Boolean = L.isActiveStatus(text)
 
     fun setGlowActive(active: Boolean) {
         lastStatusActive = active
@@ -2766,9 +2785,11 @@ class OverlayController(
         fun usageBadgeLabel(modelName: String): String {
             val name = modelName.trim().lowercase()
             return when {
-                name.contains("gpt") || name.contains("openai") || name.contains("chatgpt") -> "ChatGPT가 사용 중"
-                name.contains("claude") || name.contains("anthropic") -> "Claude가 사용 중"
-                else -> "Gemini가 사용 중"
+                name.contains("gpt") || name.contains("openai") || name.contains("chatgpt") ->
+                    L.t("ChatGPT가 사용 중", "ChatGPT is active")
+                name.contains("claude") || name.contains("anthropic") ->
+                    L.t("Claude가 사용 중", "Claude is active")
+                else -> L.t("Gemini가 사용 중", "Gemini is active")
             }
         }
     }

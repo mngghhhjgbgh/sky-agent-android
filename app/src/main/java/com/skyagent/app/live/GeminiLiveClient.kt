@@ -97,7 +97,19 @@ class GeminiLiveClient(private val listener: Listener) {
                 closed = true
                 ready = false
                 try {
-                    listener.onFailure(t)
+                    // v1.1.11: WebSocket 업그레이드가 HTTP 오류(예: 429 Too Many Requests — 할당량 초과)로 실패하면
+                    // 응답 코드를 예외 메시지에 남겨 서비스가 할당량 초과를 정확히 판별하고 다음 모델로 전환할 수 있게 한다.
+                    val httpCode = try {
+                        response?.code
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    val failure = if (httpCode != null) {
+                        RuntimeException("HTTP $httpCode: ${t.message ?: ""}", t)
+                    } else {
+                        t
+                    }
+                    listener.onFailure(failure)
                 } catch (_: Throwable) {
                 }
             }

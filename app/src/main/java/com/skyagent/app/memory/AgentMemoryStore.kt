@@ -2,6 +2,7 @@ package com.skyagent.app.memory
 
 import android.content.Context
 import android.util.Log
+import com.skyagent.app.i18n.L
 import com.skyagent.app.settings.SecureSettings
 import org.json.JSONArray
 import org.json.JSONObject
@@ -25,7 +26,9 @@ data class TaskMemory(
     /** 목록·프롬프트에 쓰는 한 줄 표시: "[12/21 15:20] 유튜브에서 XXX 검색 -> 완료 · ..." */
     fun displayLine(): String {
         val stamp = SimpleDateFormat("MM/dd HH:mm", Locale.KOREA).format(Date(timestamp))
-        val res = result.trim().ifBlank { if (success) "완료" else "실패" }
+        val res = result.trim().ifBlank {
+            if (success) L.t("완료", "Done") else L.t("실패", "Failed")
+        }
         return "[$stamp] $request -> $res"
     }
 }
@@ -225,7 +228,9 @@ class AgentMemoryStore private constructor(context: Context) {
         if (!enabled()) return null
         val req = cleanInline(request, MAX_TASK_REQUEST_LEN)
         if (req.isEmpty()) return null
-        val res = cleanInline(result, MAX_TASK_RESULT_LEN).ifBlank { if (success) "완료" else "실패" }
+        val res = cleanInline(result, MAX_TASK_RESULT_LEN).ifBlank {
+            if (success) L.t("완료", "Done") else L.t("실패", "Failed")
+        }
         synchronized(lock) {
             ensureLoadedLocked()
             val idx = tasks.indexOfFirst { sameTaskRequest(it.request, req) }
@@ -366,16 +371,33 @@ class AgentMemoryStore private constructor(context: Context) {
         val snap = snapshot()
         if (snap.tasks.isEmpty() && snap.facts.isEmpty()) return ""
         val sb = StringBuilder()
-        sb.append("[기억하고 있는 내용]\n")
-        sb.append("아래는 이전에 사용자가 시킨 일과 알려 준 정보를 저장해 둔 것이다. 대화에 자연스럽게 참고하되 목록을 그대로 읽어 주지 마라.\n")
+        if (L.isKo) {
+            sb.append("[기억하고 있는 내용]\n")
+            sb.append("아래는 이전에 사용자가 시킨 일과 알려 준 정보를 저장해 둔 것이다. 대화에 자연스럽게 참고하되 목록을 그대로 읽어 주지 마라.\n")
+            if (snap.facts.isNotEmpty()) {
+                sb.append("[장기 기억]\n")
+                for (f in snap.facts.take(maxFacts)) {
+                    sb.append("- ").append(f.content.take(140)).append('\n')
+                }
+            }
+            if (snap.tasks.isNotEmpty()) {
+                sb.append("[최근 시킨 일]\n")
+                for (t in snap.tasks.take(maxTasks)) {
+                    sb.append("- ").append(t.displayLine().take(180)).append('\n')
+                }
+            }
+            return sb.toString().trimEnd()
+        }
+        sb.append("[Saved memory]\n")
+        sb.append("Below are previous user requests and facts the user shared. Use them naturally in conversation, but do not read the list aloud.\n")
         if (snap.facts.isNotEmpty()) {
-            sb.append("[장기 기억]\n")
+            sb.append("[Long-term facts]\n")
             for (f in snap.facts.take(maxFacts)) {
                 sb.append("- ").append(f.content.take(140)).append('\n')
             }
         }
         if (snap.tasks.isNotEmpty()) {
-            sb.append("[최근 시킨 일]\n")
+            sb.append("[Recent requests]\n")
             for (t in snap.tasks.take(maxTasks)) {
                 sb.append("- ").append(t.displayLine().take(180)).append('\n')
             }
