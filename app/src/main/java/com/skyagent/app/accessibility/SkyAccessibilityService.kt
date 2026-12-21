@@ -16,6 +16,7 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -251,14 +252,14 @@ class SkyAccessibilityService : AccessibilityService() {
     /**
      * 경로 그대로 GestureDescription을 만들어 dispatchGesture하고 onCompleted/onCancelled를 기다린다.
      * - 제스처를 Mutex로 직렬화해 AI 제스처끼리 동시 dispatch로 인한 취소를 방지한다. (사용자 터치와는 별개)
-     * - 사용자 터치를 막지 않는다: 오버레이는 항상 FLAG_NOT_TOUCHABLE + alpha 0.75f 이고,
-     *   setOverlayTouchThrough는 호환용 no-op이다.
+     * - v1.1.7: 하단 AI 배지·채팅 입력창은 사용자 터치를 받는 창이 됐으므로, AI 제스처 직전에
+     *   setAiGesturePassThrough(true) 로 두 창에 FLAG_NOT_TOUCHABLE 을 즉시 걸어(sync) AI 가 배지를
+     *   누를 수 없게 하고 터치가 100% 뒤쪽 앱 화면으로 통과하게 한다. 제스처 완료 150~200ms 뒤 복원한다.
      */
     private suspend fun dispatchPath(path: Path, durationMs: Long): GestureOutcome {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
         return gestureMutex.withLock {
-            // 호환용(모든 오버레이 창이 이미 항상 터치 통과 상태라 실제로 바꾸는 것은 없다).
-            SkyForegroundService.instance?.setOverlayTouchThrough(true)
+            SkyForegroundService.instance?.setAiGesturePassThrough(true)
             val outcome = try {
                 val result = withContext(Dispatchers.Main.immediate) {
                     dispatchGestureAndAwait(path, strokeMs)
@@ -269,7 +270,14 @@ class SkyAccessibilityService : AccessibilityService() {
                 }
                 result
             } finally {
-                SkyForegroundService.instance?.setOverlayTouchThrough(false)
+                // 제스처 완료 뒤 잠깐(총 ACTION_SETTLE_MS + HOLD ≈ 180ms) 더 통과 상태를 유지한 뒤 복원한다.
+                withContext(NonCancellable) {
+                    try {
+                        delay(GESTURE_PASS_THROUGH_HOLD_MS)
+                    } catch (_: Throwable) {
+                    }
+                }
+                SkyForegroundService.instance?.setAiGesturePassThrough(false)
             }
             outcome
         }
@@ -485,7 +493,12 @@ class SkyAccessibilityService : AccessibilityService() {
     private fun collectWindowRoots(): List<AccessibilityNodeInfo> {
         val roots = mutableListOf<AccessibilityNodeInfo>()
         try {
-            rootInActiveWindow?.let { roots.add(it) }
+            // v1.1.7: 채팅 입력창이 포커스를 받으면 rootInActiveWindow 가 우리 오버레이 창을 가리킬 수 있으므로
+            // 우리 앱의 플로팅 오버레이(배지·채팅 입력창) 루트는 ui_elements / ui_tree / tap_text 대상에서 뺀다.
+            val active = rootInActiveWindow
+            if (active != null && !isOwnOverlayWindowRoot(active)) {
+                roots.add(active)
+            }
         } catch (_: Throwable) {
         }
         try {
@@ -504,13 +517,31 @@ class SkyAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         false
                     }
-                    if (isOwnOverlay) continue
+                    if (isOwnOverlay || isOwnOverlayWindowRoot(root)) continue
                     if (roots.none { it == root }) roots.add(root)
                 }
             }
         } catch (_: Throwable) {
         }
         return roots
+    }
+
+    /** v1.1.7: 이 노드가 우리 앱(com.skyagent.app)의 플로팅 오버레이 창(배지·채팅 입력창 등)의 루트인지. */
+    private fun isOwnOverlayWindowRoot(root: AccessibilityNodeInfo?): Boolean {
+        if (root == null) return false
+        return try {
+            if (root.packageName?.toString() != packageName) return false
+            val wins = windows ?: return false
+            wins.any { w ->
+                try {
+                    w.type != AccessibilityWindowInfo.TYPE_APPLICATION && w.root == root
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun matchScore(node: AccessibilityNodeInfo, query: String): Int {
@@ -1184,6 +1215,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_STROKE_MS = 10_000L
         private const val CALLBACK_TIMEOUT_MS = 1500L
         private const val ACTION_SETTLE_MS = 100L
+        /** v1.1.7: AI 제스처 완료 뒤 터치 통과 상태 유지 시간 (100ms + 80ms = 180ms 뒤 복원) */
+        private const val GESTURE_PASS_THROUGH_HOLD_MS = 80L
 
         @Volatile
         var instance: SkyAccessibilityService? = null

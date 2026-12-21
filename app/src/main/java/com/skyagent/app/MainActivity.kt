@@ -15,16 +15,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -43,7 +40,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -58,9 +54,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -82,7 +75,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,7 +103,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
-import com.skyagent.app.local.LocalModelsRepository
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
@@ -119,7 +110,6 @@ import com.skyagent.app.service.WakeWordService
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -143,9 +133,6 @@ internal val Danger = Color(0xFFEF4444)
 internal val DangerTint = Color(0x1AEF4444)   // 10% red
 internal val Warning = Color(0xFFF59E0B)
 internal val WarningTint = Color(0x1AF59E0B)  // 10% amber
-
-internal const val TAB_AGENT = "agent"
-internal const val TAB_MODELS = "models"
 
 // v1.0.11: 제미나이 무료 API에서 쓸 수 있는 Live 모델 전체 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
 // 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
@@ -266,23 +253,6 @@ fun MainScreen() {
     // v1.1.4: 같은 화면 공유 요청 tick으로 동의 창을 중복으로 띄우지 않는다.
     var handledShareTick by remember { mutableStateOf(0) }
 
-    // v1.1.0: 상단 세그먼트 탭 — '에이전트' 창과 '로컬 모델'(다운로드 관리) 창을 완전히 분리한다.
-    var activeTab by remember { mutableStateOf(TAB_AGENT) }
-    // v1.1.0: 실행 모드 (Gemini Live API / 로컬 LLM 온디바이스) — v1.1.1: 로컬 서버 모드 삭제
-    var runMode by remember { mutableStateOf(settings.runMode) }
-    var localModelPath by remember { mutableStateOf(settings.localModelPath) }
-    var localModelName by remember { mutableStateOf(settings.localModelName) }
-    var localModelBackend by remember { mutableStateOf(settings.localModelBackend) }
-    val uiScope = rememberCoroutineScope()
-
-    // 탭을 옮길 때마다 설정을 다시 읽는다(로컬 모델 창에서 '사용하기'로 바꾼 값 반영).
-    LaunchedEffect(activeTab) {
-        runMode = settings.runMode
-        localModelPath = settings.localModelPath
-        localModelName = settings.localModelName
-        localModelBackend = settings.localModelBackend
-    }
-
     var micGranted by remember { mutableStateOf(false) }
     var notifGranted by remember { mutableStateOf(false) }
     var overlayGranted by remember { mutableStateOf(false) }
@@ -300,10 +270,6 @@ fun MainScreen() {
     val status by AgentState.status.collectAsState()
     val lastCrash by AgentState.lastCrash.collectAsState()
     val resumeTick by AgentState.resumeTick.collectAsState()
-    // v1.1.5: 로컬 모드 음성 인식 진단 (현재 인식 서비스명 · 마지막 오류 코드)
-    val speechService by AgentState.speechService.collectAsState()
-    val lastSpeechError by AgentState.lastSpeechError.collectAsState()
-
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
@@ -453,11 +419,7 @@ fun MainScreen() {
 
     val startSession: () -> Unit = {
         when {
-            runMode == SecureSettings.RUN_MODE_GEMINI && apiKey.isBlank() ->
-                message = "Gemini API 키를 입력하고 저장해 주세요."
-            runMode == SecureSettings.RUN_MODE_LOCAL_LLM &&
-                (localModelPath.isBlank() || !File(localModelPath).exists()) ->
-                message = "로컬 모델 창에서 사용할 모델을 먼저 다운로드하거나 선택해 주세요."
+            apiKey.isBlank() -> message = "Gemini API 키를 입력하고 저장해 주세요."
             !micGranted -> message = "마이크 권한을 먼저 허용해 주세요."
             !notifGranted -> message = "알림 권한을 먼저 허용해 주세요."
             !overlayGranted -> message = "다른 앱 위에 표시(오버레이) 권한을 먼저 켜 주세요."
@@ -465,8 +427,6 @@ fun MainScreen() {
             else -> {
                 settings.apiKey = apiKey
                 settings.modelId = modelId
-                settings.runMode = runMode
-                settings.localModelBackend = localModelBackend
                 message = ""
                 // v1.1.3: 호출 이름 대기 서비스가 마이크를 잡고 있으면 잠시 놓게 한다. (동의를 취소하면 다시 켜진다)
                 WakeWordService.stop(context)
@@ -530,49 +490,6 @@ fun MainScreen() {
                     showSettings = true
                 })
             }
-
-            // ---------------- v1.1.0: 상단 세그먼트 탭 (에이전트 | 로컬 모델)
-            SegmentedTabs(
-                tabs = listOf(TAB_AGENT to "에이전트", TAB_MODELS to "로컬 모델"),
-                selectedId = activeTab,
-                onSelect = { activeTab = it }
-            )
-
-            // v1.1.3: 탭 전환을 부드럽게 — 에이전트 → 로컬 모델은 왼쪽으로, 로컬 모델 → 에이전트는 오른쪽으로 슬라이드 + 페이드
-            AnimatedContent(
-                targetState = activeTab,
-                transitionSpec = {
-                    if (targetState == TAB_MODELS) {
-                        (slideInHorizontally(
-                            animationSpec = tween(260, easing = FastOutSlowInEasing),
-                            initialOffsetX = { fullWidth -> fullWidth }
-                        ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)))
-                            .togetherWith(
-                                slideOutHorizontally(
-                                    animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                    targetOffsetX = { fullWidth -> -fullWidth }
-                                ) + fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing))
-                            )
-                    } else {
-                        (slideInHorizontally(
-                            animationSpec = tween(260, easing = FastOutSlowInEasing),
-                            initialOffsetX = { fullWidth -> -fullWidth }
-                        ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)))
-                            .togetherWith(
-                                slideOutHorizontally(
-                                    animationSpec = tween(260, easing = FastOutSlowInEasing),
-                                    targetOffsetX = { fullWidth -> fullWidth }
-                                ) + fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing))
-                            )
-                    }.using(SizeTransform(clip = false))
-                },
-                label = "tabContent"
-            ) { tab ->
-                if (tab == TAB_AGENT) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-                    ) {
 
             // ---------------- 상태 카드 (v1.0.5: 모든 권한이 허용되면 대기 중에는 숨기고, 실행 중에만 표시)
             if (!allPermissionsGranted || running) {
@@ -760,47 +677,10 @@ fun MainScreen() {
                         lineHeight = 15.sp,
                         color = TextSecondary
                     )
-                    if (speechService.isNotBlank() || lastSpeechError.isNotBlank()) {
-                        Text(
-                            "음성 인식 진단: ${speechService.ifBlank { "서비스 미확인" }} · 마지막 오류 ${lastSpeechError.ifBlank { "없음" }}",
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp,
-                            color = TextTertiary
-                        )
-                    }
                 }
             }
 
-            // ---------------- v1.1.0 실행 모드 카드
-            SurfaceCard {
-                Text(
-                    "실행 모드",
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextPrimary,
-                    fontSize = 14.sp
-                )
-                ModeOptionRow(
-                    title = "Gemini Live (API)",
-                    desc = "클라우드 실시간 음성·화면 에이전트 · Gemini API 키 필요",
-                    selected = runMode == SecureSettings.RUN_MODE_GEMINI
-                ) {
-                    runMode = SecureSettings.RUN_MODE_GEMINI
-                    settings.runMode = runMode
-                    message = ""
-                }
-                ModeOptionRow(
-                    title = "로컬 LLM (온디바이스)",
-                    desc = "폰 안에서 모델 실행 · API 키·인터넷 불필요 · '로컬 모델' 창에서 모델 관리",
-                    selected = runMode == SecureSettings.RUN_MODE_LOCAL_LLM
-                ) {
-                    runMode = SecureSettings.RUN_MODE_LOCAL_LLM
-                    settings.runMode = runMode
-                    message = ""
-                }
-            }
-
-            // ---------------- 설정 카드 (Gemini Live 모드)
-            if (runMode == SecureSettings.RUN_MODE_GEMINI) {
+            // ---------------- 설정 카드 (Gemini Live)
             SurfaceCard {
                 Text(
                     "API 키와 모델",
@@ -1016,101 +896,6 @@ fun MainScreen() {
                 }
             }
 
-            }
-
-            // ---------------- 설정 카드 (로컬 LLM 온디바이스 모드)
-            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM) {
-                SurfaceCard {
-                    Text(
-                        "로컬 LLM (온디바이스)",
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimary,
-                        fontSize = 14.sp
-                    )
-                    val hasModel = localModelPath.isNotBlank() && File(localModelPath).exists()
-                    Text(
-                        if (hasModel) {
-                            "선택한 모델: ${localModelName.ifBlank { File(localModelPath).name }} · ${formatModelSize(File(localModelPath).length())}"
-                        } else {
-                            "선택한 모델이 없어요. '로컬 모델' 창에서 모델을 다운로드하거나 로컬 파일을 선택해 주세요."
-                        },
-                        color = if (hasModel) TextSecondary else Warning,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp
-                    )
-                    PressScale { interactionSource ->
-                        Button(
-                            onClick = { activeTab = TAB_MODELS },
-                            interactionSource = interactionSource,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 16.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Surface3,
-                                contentColor = TextPrimary
-                            ),
-                            modifier = Modifier.height(42.dp)
-                        ) {
-                            Text("로컬 모델 창으로 가기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    Text(
-                        "추론 백엔드",
-                        fontWeight = FontWeight.Medium,
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        listOf("CPU" to "안정적", "GPU" to "빠름 · 지원 기기").forEach { (value, desc) ->
-                            val sel = localModelBackend == value
-                            val chipShape = RoundedCornerShape(10.dp)
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(chipShape)
-                                    .background(if (sel) Color(0x1F3B82F6) else Surface2)
-                                    .border(1.dp, if (sel) AccentLive.copy(alpha = 0.5f) else BorderSubtle, chipShape)
-                                    .clickable {
-                                        localModelBackend = value
-                                        settings.localModelBackend = value
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 9.dp)
-                            ) {
-                                Text(
-                                    value,
-                                    color = if (sel) TextPrimary else TextBody,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                                Text(desc, color = TextTertiary, fontSize = 10.sp)
-                            }
-                        }
-                    }
-                    Text(
-                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. LiteRT-LM .litertlm 모델을 쓰며 기본값 CPU를 권장하고, GPU 로딩이 실패하면 CPU로 자동 재시도합니다. 답변은 음성(TTS) 없이 자막·알림·상태 글로만 보여 주고, 대화 문맥을 이어 가며 Gemma 4는 도구 호출과 화면 이미지(비전)까지 활용합니다. 삭제는 '로컬 모델' 창에서 모델별 '삭제' 버튼으로 바로 할 수 있어요.",
-                        color = TextTertiary,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp
-                    )
-                    // v1.1.5: 음성 인식 진단 — 현재 연결된 인식 서비스명과 마지막 오류 코드
-                    Text(
-                        "음성 인식 진단",
-                        fontWeight = FontWeight.Medium,
-                        color = TextSecondary,
-                        fontSize = 12.sp
-                    )
-                    Text(
-                        "인식 서비스: ${speechService.ifBlank { "아직 연결 전" }}\n마지막 오류: ${lastSpeechError.ifBlank { "없음" }}",
-                        color = TextTertiary,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp
-                    )
-                }
-            }
-
-
             // ---------------- 권한 카드 (v1.0.5: 필수 권한 4가지가 모두 허용되면 카드 전체를 완전히 숨긴다)
             if (!allPermissionsGranted) {
             SurfaceCard {
@@ -1250,7 +1035,7 @@ fun MainScreen() {
                             "시작하면 화면 공유를 허용하세요. 실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
                             "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
                             "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
-                            "화면 하단에는 현재 사용 중인 AI(Gemini / ChatGPT / Claude) 배지가 항상 표시되고, " +
+                            "화면 하단에는 현재 사용 중인 AI(Gemini) 배지가 항상 표시되고, 배지를 누르면 오버레이 채팅 입력창이 열려 글로도 메시지를 보낼 수 있어요. " +
                             "AI 사용 중에도 화면 터치는 그대로 동작합니다. " +
                             "마이크 끄기/켜기와 AI 중지는 상단 알림창의 버튼이나 이 앱 화면에서 제어할 수 있어요. " +
                             "말을 못 하는 상황에서는 실행 중인 이 화면의 채팅 입력창(‘메시지 입력…’)에 글자를 써서 보내거나 알림창의 답장으로도 AI에게 말할 수 있어요. " +
@@ -1263,15 +1048,6 @@ fun MainScreen() {
                     )
                 }
             }
-            }
-                }
-                } else {
-                    // ---------------- v1.1.0: 별도 '로컬 모델' 창 (모델 다운로드·관리 전용)
-                    LocalModelsScreen(
-                        settings = settings,
-                        onUseModel = { activeTab = TAB_AGENT }
-                    )
-                }
             }
             Spacer(Modifier.height(12.dp))
         }
@@ -1328,72 +1104,6 @@ fun MainScreen() {
                     showMemoryDialog = false
                 }
             )
-        }
-    }
-}
-
-// ---------------------------------------------------------------- v1.1.0: 세그먼트 탭 · 실행 모드 선택
-
-@Composable
-private fun SegmentedTabs(
-    tabs: List<Pair<String, String>>,
-    selectedId: String,
-    onSelect: (String) -> Unit
-) {
-    val shape = RoundedCornerShape(12.dp)
-    val selectedIndex = tabs.indexOfFirst { it.first == selectedId }.coerceAtLeast(0)
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(Surface2)
-            .border(1.dp, BorderSubtle, shape)
-            .padding(4.dp)
-    ) {
-        val count = tabs.size.coerceAtLeast(1)
-        val tabHeight = 38.dp
-        val indicatorWidth = maxWidth / count.toFloat()
-        // v1.1.3: 선택된 탭 배경(pill)이 정적으로 툭 바뀌지 않고 좌우로 부드럽게 미끄러진다.
-        val indicatorOffset by animateDpAsState(
-            targetValue = indicatorWidth * selectedIndex.toFloat(),
-            animationSpec = spring(
-                dampingRatio = 0.8f,
-                stiffness = Spring.StiffnessMediumLow
-            ),
-            label = "tabIndicatorOffset"
-        )
-        Box(
-            modifier = Modifier
-                .offset(x = indicatorOffset)
-                .width(indicatorWidth)
-                .height(tabHeight)
-                .clip(RoundedCornerShape(9.dp))
-                .background(Surface3)
-        )
-        Row(modifier = Modifier.fillMaxWidth()) {
-            tabs.forEach { (id, label) ->
-                val selected = id == selectedId
-                val labelColor by animateColorAsState(
-                    targetValue = if (selected) TextPrimary else TextSecondary,
-                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
-                    label = "tabLabelColor_$id"
-                )
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(tabHeight)
-                        .clip(RoundedCornerShape(9.dp))
-                        .clickable { onSelect(id) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        label,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = labelColor
-                    )
-                }
-            }
         }
     }
 }
@@ -1949,51 +1659,6 @@ private fun MemoryItemRow(
                 fontWeight = FontWeight.SemiBold,
                 color = TextSecondary
             )
-        }
-    }
-}
-
-@Composable
-private fun ModeOptionRow(
-    title: String,
-    desc: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(if (selected) Color(0x1F3B82F6) else Surface2)
-            .border(1.dp, if (selected) AccentLive.copy(alpha = 0.5f) else BorderSubtle, shape)
-            .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .background(if (selected) AccentLive else TextTertiary, CircleShape)
-        )
-        Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                title,
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-            )
-            Text(
-                desc,
-                color = if (selected) TextSecondary else TextTertiary,
-                fontSize = 11.sp,
-                lineHeight = 15.sp
-            )
-        }
-        if (selected) {
-            Spacer(Modifier.width(8.dp))
-            GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
         }
     }
 }

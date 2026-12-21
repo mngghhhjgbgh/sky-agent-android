@@ -45,12 +45,6 @@ object AgentState {
     /** v1.1.3: 알림의 '화면 공유 허용'을 눌러 MainActivity에 화면 공유 동의 요청이 들어오면 증가한다. */
     val screenShareRequestTick = MutableStateFlow(0)
 
-    /** v1.1.5: 로컬 모드에서 현재 붙은 음성 인식 서비스명(예: GoogleTTSRecognitionService (com.google.android.tts)) */
-    val speechService = MutableStateFlow("")
-
-    /** v1.1.5: 마지막 음성 인식 오류 코드(예: ERROR_AUDIO(3)) — 상태/최근 오류 카드에 표시 */
-    val lastSpeechError = MutableStateFlow("")
-
     /** v1.1.4: 웨이크 워드로 화면 공유 동의 창을 띄울 때 — 동의 즉시 자동 시작 여부·첫 명령·웨이크 워드 여부 */
     @Volatile
     var autoStartAfterShare: Boolean = false
@@ -102,17 +96,23 @@ object AgentState {
     private var currentTurnClosed: Boolean = false
     private var lastUpdatedAt: Long = 0L
 
-    /** 내 말(inputTranscription) 조각을 현재 턴에 이어 붙인다. 닫힌 턴이면 새 턴을 연다. */
+    /**
+     * 내 말(inputTranscription) 조각을 현재 턴에 이어 붙인다. 닫힌 턴이면 새 턴을 연다.
+     * v1.1.7: 조각에서 제어 토큰·제어문자·깨진 유니코드를 걸러 내고, 영문 조각 사이 공백을 보정한다.
+     */
     @Synchronized
     fun appendUserText(delta: String) {
-        if (delta.isEmpty()) return
+        val clean = TranscriptSanitizer.cleanDelta(delta)
+        if (clean.isEmpty()) return
         val list = turns.value.toMutableList()
         val last = list.lastOrNull()
         if (last == null || currentTurnClosed) {
-            list.add(DialogTurn(id = nextTurnId++, userText = delta.trimStart()))
+            list.add(DialogTurn(id = nextTurnId++, userText = clean.trimStart()))
             currentTurnClosed = false
         } else {
-            list[list.lastIndex] = last.copy(userText = last.userText + delta)
+            list[list.lastIndex] = last.copy(
+                userText = TranscriptSanitizer.joinDelta(last.userText, clean)
+            )
         }
         lastUpdatedAt = System.currentTimeMillis()
         turns.value = list.takeLast(MAX_TURNS)
@@ -136,15 +136,19 @@ object AgentState {
         turns.value = list.takeLast(MAX_TURNS)
     }
 
-    /** 제미나이 답변(outputTranscription) 조각을 현재 턴에 이어 붙인다. */
+    /**
+     * 제미나이 답변(outputTranscription) 조각을 현재 턴에 이어 붙인다.
+     * v1.1.7: 조각에서 제어 토큰·제어문자·깨진 유니코드를 걸러 내고, 영문 조각 사이 공백을 보정한다.
+     */
     @Synchronized
     fun appendAgentText(delta: String) {
-        if (delta.isEmpty()) return
+        val clean = TranscriptSanitizer.cleanDelta(delta)
+        if (clean.isEmpty()) return
         val list = turns.value.toMutableList()
         val last = list.lastOrNull()
         val now = System.currentTimeMillis()
         if (last == null) {
-            list.add(DialogTurn(id = nextTurnId++, agentText = delta.trimStart()))
+            list.add(DialogTurn(id = nextTurnId++, agentText = clean.trimStart()))
             currentTurnClosed = false
         } else if (currentTurnClosed) {
             val continueEmptyAnswer = last.userText.isNotEmpty() &&
@@ -152,14 +156,16 @@ object AgentState {
                 now - lastUpdatedAt <= TURN_MERGE_WINDOW_MS
             if (continueEmptyAnswer) {
                 // 툴 호출로 턴이 닫힌 뒤 돌아온 답변은 같은 턴에 이어 붙인다.
-                list[list.lastIndex] = last.copy(agentText = delta.trimStart())
+                list[list.lastIndex] = last.copy(agentText = clean.trimStart())
                 currentTurnClosed = false
             } else {
-                list.add(DialogTurn(id = nextTurnId++, agentText = delta.trimStart()))
+                list.add(DialogTurn(id = nextTurnId++, agentText = clean.trimStart()))
                 currentTurnClosed = false
             }
         } else {
-            list[list.lastIndex] = last.copy(agentText = last.agentText + delta)
+            list[list.lastIndex] = last.copy(
+                agentText = TranscriptSanitizer.joinDelta(last.agentText, clean)
+            )
         }
         lastUpdatedAt = now
         turns.value = list.takeLast(MAX_TURNS)

@@ -383,48 +383,6 @@ class AgentMemoryStore private constructor(context: Context) {
         return sb.toString().trimEnd()
     }
 
-    /**
-     * 로컬 LLM 프롬프트에 넣을 아주 짧은 기억 줄(최대 maxItems개).
-     * 현재 요청과 단어가 겹치는 기억을 먼저, 나머지는 최신순으로 고른다.
-     */
-    fun buildLocalMemoryLines(userText: String, maxItems: Int): List<String> {
-        if (maxItems <= 0) return emptyList()
-        if (!enabled()) return emptyList()
-        val snap = snapshot()
-        if (snap.tasks.isEmpty() && snap.facts.isEmpty()) return emptyList()
-
-        val tokens = userText.lowercase(Locale.KOREA)
-            .split(Regex("[\\s,.!?~()\\[\\]{}:;\"']+"))
-            .map { it.trim() }
-            .filter { it.length >= 2 }
-            .distinct()
-
-        fun score(text: String): Int {
-            if (tokens.isEmpty()) return 0
-            val norm = text.lowercase(Locale.KOREA)
-            var s = 0
-            for (tok in tokens) if (norm.contains(tok)) s++
-            return s
-        }
-
-        data class Candidate(val text: String, val score: Int, val ts: Long)
-
-        val candidates = ArrayList<Candidate>()
-        for (f in snap.facts) {
-            val text = "기억: ${f.content.take(70)}"
-            candidates.add(Candidate(text, score(f.content) * 2, f.timestamp))
-        }
-        for (t in snap.tasks) {
-            val text = "최근: ${t.request.take(40)} -> ${t.result.take(40)}"
-            candidates.add(Candidate(text, score(t.request + " " + t.result), t.timestamp))
-        }
-        return candidates
-            .sortedWith(compareByDescending<Candidate> { it.score }.thenByDescending { it.ts })
-            .take(maxItems)
-            .map { it.text }
-            .distinct()
-    }
-
     companion object {
         private const val TAG = "AgentMemoryStore"
         private const val FILE_NAME = "agent_memory.json"

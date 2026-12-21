@@ -10,9 +10,8 @@ pluginManagement {
         mavenCentral()
         gradlePluginPortal()
     }
-    // v1.1.5: litertlm-android 0.21.0 클래스가 Java 25(class file major 69) 바이트코드라
-    // AGP 내장 R8 로는 dexing 이 실패한다("Unsupported class file major version 69").
-    // R8 8.13.25(V25/class 69 지원)로 덮어써서 dexing 하도록 한다.
+    // v1.1.5에서 추가한 R8 8.13.25 오버라이드(Java 25/class 69 바이트코드 지원).
+    // v1.1.7에서 로컬 모델(LiteRT-LM) 의존성은 삭제했지만 빌드 도구 구성은 그대로 유지한다.
     buildscript {
         repositories {
             google()

@@ -27,7 +27,6 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
 import com.skyagent.app.settings.SecureSettings
-import java.io.File
 
 /**
  * v1.1.3: 호출 이름(웨이크 워드) 대기 서비스 — 빅스비/시리처럼 이름을 부르면 바로 시작한다.
@@ -38,7 +37,7 @@ import java.io.File
  *  - 이름이 인식되면 즉시 마이크를 놓고(recognizer 해제) 에이전트를 시작한다.
  *      · 아직 소비하지 않은 화면 공유(MediaProjection) 동의 결과가 있으면 화면 캡처까지 함께 시작하고,
  *      · 없으면 v1.1.4부터 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 바로 띄운다.
- *        동의하면 즉시 화면 공유 + 음성/로컬 LLM 풀 기능으로 시작하고, 취소하면 다시 호출 대기로 돌아간다.
+ *        동의하면 즉시 화면 공유 + 음성 풀 기능으로 시작하고, 취소하면 다시 호출 대기로 돌아간다.
  *        (SYSTEM_ALERT_WINDOW가 없어 백그라운드 Activity 시작이 막힐 수 있으면 고우선순위
  *         fullScreenIntent 알림으로 폴백한다 — 탭하면 같은 동의 창이 뜬다)
  *  - 이름 뒤에 남은 말(예: "스카이, 카메라 열어")은 에이전트의 첫 명령으로 이어서 전달된다.
@@ -395,22 +394,14 @@ class WakeWordService : Service() {
         AgentState.wakeWordListening.value = false
 
         val settings = SecureSettings(this)
-        val runMode = settings.runMode
-        if (runMode == SecureSettings.RUN_MODE_GEMINI && settings.apiKey.isBlank()) {
+        if (settings.apiKey.isBlank()) {
             alertAndResume("Gemini API 키가 설정되지 않아 시작할 수 없어요.")
             return
-        }
-        if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM) {
-            val path = settings.localModelPath
-            if (path.isBlank() || !File(path).exists()) {
-                alertAndResume("로컬 모델이 설정되지 않아 시작할 수 없어요.")
-                return
-            }
         }
 
         // ① 아직 소비하지 않은 화면 공유 동의가 살아 있으면 화면 캡처까지 함께 시작한다.
         // ② 없으면 v1.1.4: 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 띄운다.
-        //    동의하면 그 즉시 화면 공유 + 음성/로컬 LLM 풀 기능으로 시작한다.
+        //    동의하면 그 즉시 화면 공유 + 음성 풀 기능으로 시작한다.
         val pending = PendingProjectionHolder.peek()
         if (pending == null) {
             launchScreenShareConsent(match.remainder)

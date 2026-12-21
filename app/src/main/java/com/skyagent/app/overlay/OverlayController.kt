@@ -16,11 +16,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Layout
 import android.text.TextUtils
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.RoundedCorner
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -28,12 +30,18 @@ import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.skyagent.app.AgentState
 import com.skyagent.app.DialogTurn
+import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -107,7 +115,9 @@ class OverlayController(
     private val context: Context,
     private val isPlaybackActive: () -> Boolean = { false },
     /** 현재 세션의 모델 ID/프로바이더 이름(예: gemini-live-1, gpt-4o, claude-...). 하단 AI 배지 문구 판별에 쓴다. */
-    private val modelNameProvider: () -> String = { "" }
+    private val modelNameProvider: () -> String = { "" },
+    /** v1.1.7: 하단 AI 배지를 눌러 연 오버레이 채팅 입력창에서 '전송'한 메시지. */
+    private val onChatMessage: (String) -> Unit = {}
 ) {
 
     private val appContext: Context = context
@@ -130,9 +140,6 @@ class OverlayController(
     private var agentLine: TextView? = null
     private var subtitleVisible: Boolean = false
     private var lastSpeechActivityAt: Long = 0L
-
-    /** v1.1.6: 자막 유지 시간(ms). 로컬 모드에서는 글자 수에 비례한 4~8초를 넘긴다. */
-    private var subtitleLingerMs: Long = SUBTITLE_LINGER_MS
 
     // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.8: 유체 흐름 + 모서리별 실제 곡률)
     private val edgeGlowViews = ArrayList<EdgeGlowView>(4)
@@ -181,6 +188,16 @@ class OverlayController(
     // ---- 하단 AI 사용 중 배지
     private var badgeRoot: LinearLayout? = null
     private var badgeLabel: TextView? = null
+    private var badgeParams: WindowManager.LayoutParams? = null
+
+    // ---- v1.1.7: 배지를 누르면 열리는 오버레이 채팅 입력창 (사용자만 사용, AI 제스처 중에는 터치 통과)
+    private var chatRoot: LinearLayout? = null
+    private var chatParams: WindowManager.LayoutParams? = null
+    private var chatInput: EditText? = null
+
+    /** v1.1.7: AI 제스처 실행 중 true — 배지·채팅 입력창에 FLAG_NOT_TOUCHABLE 을 걸어 뒤쪽 앱으로 터치를 통과시킨다. */
+    @Volatile
+    private var aiGesturePassThrough: Boolean = false
 
     // ---- 화면 하이라이트 표시 (v1.0.8): 여러 개 동시 표시(최대 6개) · 강조 영역 + 글로우 여백 + 라벨 크기만큼의 작은 창
     private class HighlightEntry(
@@ -396,9 +413,26 @@ class OverlayController(
             }
         }
 
+        val chat = chatRoot
+        chatRoot = null
+        chatParams = null
+        chatInput = null
+        if (chat != null) {
+            try {
+                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(chat.windowToken, 0)
+            } catch (_: Throwable) {
+            }
+            try {
+                hostWm.removeView(chat)
+            } catch (_: Throwable) {
+            }
+        }
+
         val badge = badgeRoot
         badgeRoot = null
         badgeLabel = null
+        badgeParams = null
         if (badge != null) {
             try {
                 hostWm.removeView(badge)
@@ -466,16 +500,30 @@ class OverlayController(
         }
     }
 
+    /** v1.1.7: 화면 위쪽(상태바/컷아웃) 인셋 px — 채팅 입력창을 그 아래에 띄우는 데 쓴다. */
+    private fun systemBarTopInsetPx(): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return dp(32)
+        return try {
+            val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            wm?.maximumWindowMetrics?.windowInsets
+                ?.getInsets(WindowInsets.Type.systemBars())?.top?.coerceAtLeast(0) ?: dp(32)
+        } catch (_: Throwable) {
+            dp(32)
+        }
+    }
+
     // ---------------------------------------------------------------- 자막 전용 버블
 
     private fun addSubtitleWindowLocked() {
         if (subtitleRoot != null) return
         try {
-            val maxTextWidth = (context.resources.displayMetrics.widthPixels - dp(64)).coerceAtLeast(dp(180))
+            // v1.1.7: 자막 깨짐·잘림 수정 — 창 너비를 화면 폭에 맞춰 고정하고(양옆 16dp 여백),
+            // 줄 수를 넉넉히(나 4줄 · Sky 6줄) 잡아 최신 발화가 잘리지 않게 한다.
+            val bubbleWidth = (context.resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(220))
 
             val container = LinearLayout(hostContext).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(16), dp(10), dp(16), dp(11))
+                setPadding(dp(16), dp(11), dp(16), dp(12))
                 background = subtitleBackground()
                 visibility = View.GONE
                 alpha = 0f
@@ -484,24 +532,34 @@ class OverlayController(
             }
 
             val user = makeSubtitleLine(
-                color = 0xFFA1A1AA.toInt(),
+                color = 0xFFD4D4D8.toInt(),
                 sizeSp = 12f,
-                maxLines = 2,
-                maxWidthPx = maxTextWidth,
-                lineSpacingMult = 1.33f
+                maxLines = 4,
+                lineSpacingMult = 1.35f
             )
             val agent = makeSubtitleLine(
                 color = 0xFFF4F4F5.toInt(),
                 sizeSp = 13f,
-                maxLines = 3,
-                maxWidthPx = maxTextWidth,
-                lineSpacingMult = 1.38f
+                maxLines = 6,
+                lineSpacingMult = 1.4f
             )
-            container.addView(user)
-            container.addView(agent)
+            container.addView(
+                user,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            container.addView(
+                agent,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(3) }
+            )
 
             val lp = baseLp(
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                bubbleWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 "SkyAgentSubtitle"
             ).apply {
@@ -533,15 +591,21 @@ class OverlayController(
         color: Int,
         sizeSp: Float,
         maxLines: Int,
-        maxWidthPx: Int,
         lineSpacingMult: Float = 1f
     ): TextView = TextView(hostContext).apply {
         setTextColor(color)
         textSize = sizeSp
         this.maxLines = maxLines
         ellipsize = TextUtils.TruncateAt.END
-        maxWidth = maxWidthPx
+        includeFontPadding = false
+        setHorizontallyScrolling(false)
+        // v1.1.7: 한국어 줄바꿈이 단어 중간에서 어색하게 끊기지 않게 고품질 줄바꿈 사용
+        breakStrategy = Layout.BREAK_STRATEGY_HIGH_QUALITY
+        hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
         setLineSpacing(0f, lineSpacingMult)
+        setTextIsSelectable(false)
+        isClickable = false
+        isFocusable = false
         visibility = View.GONE
     }
 
@@ -557,26 +621,38 @@ class OverlayController(
                 return@postSafe
             }
             val current = turns.lastOrNull()
-            val curUser = current?.userText?.trim().orEmpty()
-            val curAgent = current?.agentText?.trim().orEmpty()
+            // v1.1.7: 제어문자·<noise>·깨진 유니코드 등이 자막에 그대로 나오지 않게 정리한다.
+            val curUser = TranscriptSanitizer.cleanDisplay(current?.userText.orEmpty())
+            val curAgent = TranscriptSanitizer.cleanDisplay(current?.agentText.orEmpty())
             if (curUser.isEmpty() && curAgent.isEmpty()) {
                 hideSubtitleImmediatelyLocked()
                 return@postSafe
             }
 
+            // 줄 수(나 4줄 · Sky 6줄) 안에 들어가도록 뒤쪽(최신) 글자를 남기고 앞을 줄인다.
+            val userShown = tailTrim(curUser, SUBTITLE_USER_MAX_CHARS)
+            val agentShown = tailTrim(curAgent, SUBTITLE_AGENT_MAX_CHARS)
             userLine?.apply {
-                text = if (curUser.isNotEmpty()) "나 · ${tailTrim(curUser, 140)}" else ""
-                visibility = if (curUser.isNotEmpty()) View.VISIBLE else View.GONE
+                text = if (userShown.isNotEmpty()) "나 · $userShown" else ""
+                visibility = if (userShown.isNotEmpty()) View.VISIBLE else View.GONE
             }
             agentLine?.apply {
-                text = if (curAgent.isNotEmpty()) "Sky · ${tailTrim(curAgent, 260)}" else ""
-                visibility = if (curAgent.isNotEmpty()) View.VISIBLE else View.GONE
+                text = if (agentShown.isNotEmpty()) "Sky · $agentShown" else ""
+                visibility = if (agentShown.isNotEmpty()) View.VISIBLE else View.GONE
+            }
+
+            // v1.1.7: WRAP_CONTENT 높이 창이 글자 변경 뒤 반쯤 잘리지 않도록 즉시 재측정·재배치한다.
+            subtitleRoot?.let { root ->
+                root.requestLayout()
+                try {
+                    subtitleParams?.let { lp -> hostWm.updateViewLayout(root, lp) }
+                } catch (_: Throwable) {
+                }
             }
 
             showSubtitleLocked()
             lastSpeechActivityAt = SystemClock.uptimeMillis()
-            subtitleLingerMs = SUBTITLE_LINGER_MS
-            scheduleHideCheck(subtitleLingerMs)
+            scheduleHideCheck(SUBTITLE_LINGER_MS)
         }
     }
 
@@ -584,12 +660,11 @@ class OverlayController(
      * turnComplete 수신: AI 턴이 끝났음을 알린다.
      * 아직 AudioPlayer 재생이 남아 있으면 재생이 끝난 뒤부터 약 2.0초 뒤에 사라진다.
      */
-    fun onTurnComplete(lingerMs: Long = SUBTITLE_LINGER_MS) {
+    fun onTurnComplete() {
         postSafe {
             if (!subtitleVisible) return@postSafe
             lastSpeechActivityAt = SystemClock.uptimeMillis()
-            subtitleLingerMs = lingerMs.coerceIn(SUBTITLE_LINGER_MS, 15_000L)
-            scheduleHideCheck(subtitleLingerMs)
+            scheduleHideCheck(SUBTITLE_LINGER_MS)
         }
     }
 
@@ -639,10 +714,10 @@ class OverlayController(
             return
         }
         val elapsed = now - lastSpeechActivityAt
-        if (elapsed >= subtitleLingerMs) {
+        if (elapsed >= SUBTITLE_LINGER_MS) {
             fadeOutSubtitleLocked()
         } else {
-            scheduleHideCheck(subtitleLingerMs - elapsed + 30L)
+            scheduleHideCheck(SUBTITLE_LINGER_MS - elapsed + 30L)
         }
     }
 
@@ -695,8 +770,11 @@ class OverlayController(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), dp(6), dp(13), dp(6))
                 background = badgeBackground()
-                isClickable = false
+                // v1.1.7: 사용자가 배지를 누르면 오버레이 채팅 입력창을 연다. (AI 제스처 중엔 터치 통과)
+                isClickable = true
                 isFocusable = false
+                contentDescription = "Sky Agent 채팅 입력 열기"
+                setOnClickListener { onBadgeTapped() }
             }
             val dot = View(hostContext).apply {
                 background = GradientDrawable().apply {
@@ -729,10 +807,17 @@ class OverlayController(
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 x = 0
                 y = dp(BADGE_BOTTOM_MARGIN_DP) + systemBarBottomInsetPx()
+                // v1.1.7: 배지 창만 사용자 터치를 받는다(FLAG_NOT_FOCUSABLE 유지 → 평소 키보드/뒤 앱 방해 없음,
+                // alpha 0.75 유지 → Android 12+ 터치 가림 차단 기준 0.8 미만).
+                flags = flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                if (aiGesturePassThrough) {
+                    flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                }
             }
             hostWm.addView(pill, lp)
             badgeRoot = pill
             badgeLabel = label
+            badgeParams = lp
         } catch (t: Throwable) {
             Log.w(TAG, "AI badge overlay add failed", t)
         }
@@ -743,6 +828,269 @@ class OverlayController(
         cornerRadius = dpf(999f)
         setColor(Color.parseColor("#CC0D0D10"))
         setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
+    }
+
+    // ---------------------------------------------------------------- v1.1.7 배지 탭 → 플로팅 채팅 입력창
+
+    private fun onBadgeTapped() {
+        if (aiGesturePassThrough) return
+        openChatInputLocked()
+    }
+
+    /**
+     * v1.1.7: 배지 아래쪽에 뜨는 오버레이 채팅 입력창(EditText + 전송 + 닫기).
+     * 이 창이 열려 있을 때만 FLAG_NOT_FOCUSABLE 을 풀어 키보드로 입력할 수 있고,
+     * 닫으면 다시 FLAG_NOT_FOCUSABLE 로 돌아간다. 창 alpha 는 0.75 유지(터치 가림 기준 0.8 미만).
+     */
+    private fun openChatInputLocked() {
+        if (!sessionShown) return
+        if (chatRoot != null) {
+            focusChatInputLocked()
+            return
+        }
+        try {
+            val screenW = context.resources.displayMetrics.widthPixels
+            val chatWidth = min(screenW - dp(32), dp(420)).coerceAtLeast(dp(220))
+
+            val container = LinearLayout(hostContext).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = chatPanelBackground()
+                isClickable = true
+                isFocusable = false
+            }
+            val title = TextView(hostContext).apply {
+                text = "Sky에게 메시지"
+                setTextColor(Color.parseColor("#A1A1AA"))
+                textSize = 11f
+                includeFontPadding = false
+                isClickable = false
+                isFocusable = false
+            }
+            container.addView(title)
+
+            val row = LinearLayout(hostContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val input = EditText(hostContext).apply {
+                hint = "메시지 입력…"
+                setHintTextColor(Color.parseColor("#71717A"))
+                setTextColor(Color.parseColor("#F4F4F5"))
+                textSize = 13f
+                setSingleLine(true)
+                includeFontPadding = false
+                background = chatInputBackground()
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                imeOptions = EditorInfo.IME_ACTION_SEND
+                setOnEditorActionListener { _, actionId, event ->
+                    if (actionId == EditorInfo.IME_ACTION_SEND ||
+                        (event != null && event.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                    ) {
+                        sendChatInputLocked()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            row.addView(
+                input,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+
+            val send = TextView(hostContext).apply {
+                text = "전송"
+                setTextColor(Color.White)
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(11), dp(9), dp(11), dp(9))
+                background = chatButtonBackground("#3B82F6")
+                isClickable = true
+                setOnClickListener { sendChatInputLocked() }
+            }
+            row.addView(
+                send,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            )
+
+            val close = TextView(hostContext).apply {
+                text = "닫기"
+                setTextColor(Color.parseColor("#D4D4D8"))
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                setPadding(dp(11), dp(9), dp(11), dp(9))
+                background = chatButtonBackground("#27272A")
+                isClickable = true
+                setOnClickListener { closeChatInputLocked() }
+            }
+            row.addView(
+                close,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(6) }
+            )
+            container.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            )
+
+            val lp = baseLp(chatWidth, WindowManager.LayoutParams.WRAP_CONTENT, "SkyAgentChatInput").apply {
+                // 키보드에 가리지 않도록 화면 위쪽(상태바 아래)에 띄운다.
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+                y = systemBarTopInsetPx() + dp(14)
+                // 이 창이 열려 있는 동안만 터치·포커스를 받는다 (키보드 입력 가능).
+                flags = flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                if (aiGesturePassThrough) {
+                    flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                }
+                softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                alpha = min(OVERLAY_WINDOW_ALPHA, 0.75f)
+            }
+            hostWm.addView(container, lp)
+            chatRoot = container
+            chatParams = lp
+            chatInput = input
+            focusChatInputLocked()
+        } catch (t: Throwable) {
+            Log.w(TAG, "chat input overlay add failed", t)
+        }
+    }
+
+    private fun focusChatInputLocked() {
+        val input = chatInput ?: return
+        try {
+            input.requestFocus()
+            input.post {
+                try {
+                    val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun sendChatInputLocked() {
+        val input = chatInput ?: return
+        val text = input.text?.toString()?.trim().orEmpty()
+        if (text.isEmpty()) return
+        try {
+            onChatMessage(text)
+        } catch (t: Throwable) {
+            Log.w(TAG, "chat send failed", t)
+        }
+        input.setText("")
+        closeChatInputLocked()
+    }
+
+    private fun closeChatInputLocked() {
+        val root = chatRoot
+        val input = chatInput
+        chatRoot = null
+        chatParams = null
+        chatInput = null
+        try {
+            if (input != null) {
+                val imm = hostContext.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(input.windowToken, 0)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            if (root != null) hostWm.removeView(root)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun chatPanelBackground(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(16f)
+        setColor(Color.parseColor("#CC0D0D10"))
+        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#1FFFFFFF"))
+    }
+
+    private fun chatInputBackground(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(10f)
+        setColor(Color.parseColor("#F21A1A1F"))
+        setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#26FFFFFF"))
+    }
+
+    private fun chatButtonBackground(colorHex: String): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dpf(10f)
+        setColor(Color.parseColor(colorHex))
+    }
+
+    /**
+     * v1.1.7: AI 제스처(tap·tap_text·swipe) 실행 직전에 배지·채팅 입력창에 FLAG_NOT_TOUCHABLE 을 걸고
+     * 제스처가 끝나면 복원한다. AI 는 이 배지를 절대 누를 수 없고 터치는 100% 뒤쪽 앱 화면으로 통과한다.
+     * 다른 스레드에서 불려도 메인 스레드에서 즉시 창 플래그를 바꾸고, 끝날 때까지 짧게 기다린다(sync).
+     */
+    fun setAiGesturePassThrough(enabled: Boolean) {
+        val action = Runnable {
+            aiGesturePassThrough = enabled
+            applyBadgeTouchFlagsLocked()
+            applyChatTouchFlagsLocked()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+            return
+        }
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                action.run()
+            } catch (t: Throwable) {
+                Log.w(TAG, "pass-through flag update failed", t)
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(150, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun applyBadgeTouchFlagsLocked() {
+        val lp = badgeParams ?: return
+        val badge = badgeRoot ?: return
+        lp.flags = if (aiGesturePassThrough) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            hostWm.updateViewLayout(badge, lp)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyChatTouchFlagsLocked() {
+        val lp = chatParams ?: return
+        val chat = chatRoot ?: return
+        lp.flags = if (aiGesturePassThrough) {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        try {
+            hostWm.updateViewLayout(chat, lp)
+        } catch (_: Throwable) {
+        }
     }
 
     /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. */
@@ -1694,12 +2042,12 @@ class OverlayController(
     }
 
     /**
-     * v1.0.6: 모든 오버레이 창이 항상 FLAG_NOT_TOUCHABLE 이고, 접근성 신뢰 창(TYPE_ACCESSIBILITY_OVERLAY) 또는
-     * 서로 겹치지 않는 alpha 0.75 소형 창이므로 터치가 항상 통과한다.
-     * SkyAccessibilityService의 제스처 전/후 호출과의 호환을 위해 남겨 둔다.
+     * v1.1.7: SkyAccessibilityService 가 AI 제스처 전/후에 호출한다.
+     * enabled=true 면 배지·채팅 입력창에 FLAG_NOT_TOUCHABLE 을 걸어 AI 터치를 뒤쪽 앱으로 통과시키고,
+     * false 면 배지를 다시 사용자 터치 가능 상태로 복원한다.
      */
     fun setTouchThrough(enabled: Boolean) {
-        // no-op
+        setAiGesturePassThrough(enabled)
     }
 
     fun hide() {
@@ -1789,14 +2137,16 @@ class OverlayController(
         /** 하단 AI 배지 bottomMargin(dp) — 내비게이션 바 위. */
         private const val BADGE_BOTTOM_MARGIN_DP = 28
 
+        /** v1.1.7: 자막 줄 수(나 4줄 · Sky 6줄)에 들어가는 최대 글자 수 — 뒤쪽(최신) 글자를 남긴다. */
+        private const val SUBTITLE_USER_MAX_CHARS = 96
+        private const val SUBTITLE_AGENT_MAX_CHARS = 132
+
         /**
          * 현재 사용 중인 모델명/프로바이더로 하단 배지 문구를 판별한다.
          */
         fun usageBadgeLabel(modelName: String): String {
             val name = modelName.trim().lowercase()
             return when {
-                // v1.1.0: 온디바이스 로컬 LLM 배지 (v1.1.1: 로컬 서버 모드 삭제)
-                name.startsWith("local-llm") || name.contains("local-llm") -> "Local LLM이 사용 중"
                 name.contains("gpt") || name.contains("openai") || name.contains("chatgpt") -> "ChatGPT가 사용 중"
                 name.contains("claude") || name.contains("anthropic") -> "Claude가 사용 중"
                 else -> "Gemini가 사용 중"

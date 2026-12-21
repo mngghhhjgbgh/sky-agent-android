@@ -24,6 +24,7 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
 import com.skyagent.app.SkyAgentApp
+import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.AudioPlayer
 import com.skyagent.app.audio.AudioStreamer
@@ -32,7 +33,6 @@ import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
-import com.skyagent.app.local.LocalAgentController
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.SecureSettings
@@ -67,7 +67,6 @@ class SkyForegroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var liveClient: GeminiLiveClient? = null
-    private var localController: LocalAgentController? = null
     private var audioStreamer: AudioStreamer? = null
     private var audioPlayer: AudioPlayer? = null
     private var audioRouter: FullDuplexAudioRouter? = null
@@ -77,12 +76,7 @@ class SkyForegroundService : Service() {
 
     private var apiKey: String = ""
     private var modelId: String = ""
-    private var runMode: String = SecureSettings.RUN_MODE_GEMINI
     private var setupMessage: JSONObject? = null
-
-    /** v1.1.0: 로컬 서버 비전 모델에 보낼 최신 화면 캡처(JPEG). */
-    @Volatile
-    private var latestJpeg: ByteArray? = null
 
     @Volatile
     private var screenWidth: Int = 0
@@ -127,10 +121,6 @@ class SkyForegroundService : Service() {
     private var liveGotResponse: Boolean = false
     @Volatile
     private var liveConnectStartedAt: Long = 0L
-
-    /** v1.1.2: 현재 로컬 세션이 사용 중인 모델 파일 경로 (삭제 시 세션 중지 판단용) */
-    @Volatile
-    private var activeLocalModelPath: String = ""
 
     /** v1.1.3: 웨이크 워드로 시작된 세션인지 / 화면 공유 동의를 갖고 시작했는지 / 나중에 캡처를 덧붙였는지 */
     @Volatile
@@ -177,8 +167,10 @@ class SkyForegroundService : Service() {
         overlay = OverlayController(
             context = this,
             isPlaybackActive = { (audioPlayer?.isActive() ?: false) || currentToolName != null },
-            // v1.0.5: 하단 AI 배지 문구(Gemini/ChatGPT/Claude · v1.1.0 Local LLM)를 현재 모드·모델 ID로 판별한다.
-            modelNameProvider = { badgeModelName() }
+            // v1.0.5: 하단 AI 배지 문구(Gemini/ChatGPT/Claude)를 현재 모델 ID로 판별한다.
+            modelNameProvider = { badgeModelName() },
+            // v1.1.7: 배지를 눌러 연 오버레이 채팅 입력창에서 전송한 메시지를 Gemini Live로 보낸다.
+            onChatMessage = { text -> sendChatMessage(text) }
         )
     }
 
@@ -261,33 +253,14 @@ class SkyForegroundService : Service() {
         val settings = SecureSettings(this)
         apiKey = settings.apiKey.trim()
         modelId = settings.modelId
-        runMode = settings.runMode
         slowInternetSetting = settings.slowInternetMode
-        if (runMode == SecureSettings.RUN_MODE_GEMINI && apiKey.isBlank()) {
+        if (apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
             AgentState.recordErrorMessage("시작", "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.")
             resumeWakeWordIfEnabled()
             stopSelf()
             return
         }
-        if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM) {
-            val path = settings.localModelPath
-            if (path.isBlank() || !java.io.File(path).exists()) {
-                Log.e(TAG, "Local model not selected")
-                AgentState.recordErrorMessage("로컬 모델", "모델 파일이 없어요. '로컬 모델' 창에서 모델을 내려받고 '사용하기'를 누른 뒤 다시 시작해 주세요.")
-                resumeWakeWordIfEnabled()
-                stopSelf()
-                return
-            }
-            if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                Log.e(TAG, "RECORD_AUDIO not granted in local mode")
-                AgentState.recordErrorMessage("로컬 모드", "마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 시작할 수 없어요. 앱에서 마이크 권한을 허용해 주세요.")
-                resumeWakeWordIfEnabled()
-                stopSelf()
-                return
-            }
-        }
-
         // v1.1.3: 화면 공유(MediaProjection) 동의 결과 정리.
         //  - 아직 쓰지 않은 동의 결과가 보관돼 있으면(웨이크 워드로 시작할 때) 함께 사용한다.
         //  - allowVoiceOnly(ACTION_START_VOICE)이고 동의 결과가 없으면 화면 캡처 없이 음성·접근성 모드로 시작한다.
@@ -464,49 +437,46 @@ class SkyForegroundService : Service() {
         screenHeight = sh
         captureWidth = capW
         captureHeight = capH
-        val isLocal = runMode != SecureSettings.RUN_MODE_GEMINI
-        setupMessage = if (isLocal) null else LiveProtocol.buildSetupMessage(
+        setupMessage = LiveProtocol.buildSetupMessage(
             modelId, sw, sh, capW, capH,
             memorySection = currentMemorySection()
         )
-        Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi mode=$runMode model=$modelId")
+        Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
 
-        if (!isLocal) {
-            // 3) 오디오 출력(24kHz PCM) — Gemini Live 전용
-            //    v1.0.2: AudioManager의 통화 모드(MODE_IN_COMMUNICATION·setCommunicationDevice·isSpeakerphoneOn 등)를
-            //    전혀 건드리지 않는다(MODE_NORMAL 유지). AudioPlayer는 USAGE_MEDIA/CONTENT_TYPE_SPEECH로 재생해
-            //    시스템이 '전화 통화 중'으로 표시하지 않고 통화 대역폭(협대역) 제한도 없다.
-            val player = AudioPlayer()
-            audioPlayer = player
-            if (!player.start()) {
-                updateStatus("오디오 출력 초기화 실패", COLOR_RED)
-                stopAgent()
-                return
-            }
+        // 3) 오디오 출력(24kHz PCM) — Gemini Live 전용
+        //    v1.0.2: AudioManager의 통화 모드(MODE_IN_COMMUNICATION·setCommunicationDevice·isSpeakerphoneOn 등)를
+        //    전혀 건드리지 않는다(MODE_NORMAL 유지). AudioPlayer는 USAGE_MEDIA/CONTENT_TYPE_SPEECH로 재생해
+        //    시스템이 '전화 통화 중'으로 표시하지 않고 통화 대역폭(협대역) 제한도 없다.
+        val player = AudioPlayer()
+        audioPlayer = player
+        if (!player.start()) {
+            updateStatus("오디오 출력 초기화 실패", COLOR_RED)
+            stopAgent()
+            return
+        }
 
-            // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
-            //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
-            //    v1.1.1: AI 발화 중·종료 후 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
-            //    v1.1.4: AEC가 켜져 있으면 게이트를 적용하지 않아 보통 크기 목소리로도 즉시 끼어들 수 있다(바지인 복원).
-            val router = FullDuplexAudioRouter(
-                sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
-                isAiSpeaking = { audioPlayer?.isActive() ?: false },
-                // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
-                //         보통 크기 목소리에서도 즉시 서버로 전달한다.
-                aecActive = { audioStreamer?.aecEnabled == true }
-            )
-            audioRouter = router
-            router.start()
+        // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
+        //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
+        //    v1.1.1: AI 발화 중·종료 후 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
+        //    v1.1.4: AEC가 켜져 있으면 게이트를 적용하지 않아 보통 크기 목소리로도 즉시 끼어들 수 있다(바지인 복원).
+        val router = FullDuplexAudioRouter(
+            sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
+            isAiSpeaking = { audioPlayer?.isActive() ?: false },
+            // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
+            //         보통 크기 목소리에서도 즉시 서버로 전달한다.
+            aecActive = { audioStreamer?.aecEnabled == true }
+        )
+        audioRouter = router
+        router.start()
 
-            val streamer = AudioStreamer(
-                onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) }
-            )
-            audioStreamer = streamer
-            if (!streamer.start()) {
-                updateStatus("마이크를 열지 못했어요", COLOR_RED)
-                stopAgent()
-                return
-            }
+        val streamer = AudioStreamer(
+            onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) }
+        )
+        audioStreamer = streamer
+        if (!streamer.start()) {
+            updateStatus("마이크를 열지 못했어요", COLOR_RED)
+            stopAgent()
+            return
         }
 
         // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
@@ -519,12 +489,6 @@ class SkyForegroundService : Service() {
         } else {
             AgentState.screenCaptureActive.value = false
             AgentState.addToolLog("화면 캡처 없이 시작 (음성 + 접근성)")
-        }
-
-        // 5-b) v1.1.0 로컬 LLM(온디바이스) 모드 (v1.1.1: 로컬 서버 모드 삭제)
-        if (isLocal) {
-            startLocalSession()
-            return
         }
 
         // 6) 도구 실행기 + Live API 연결
@@ -559,9 +523,8 @@ class SkyForegroundService : Service() {
         sh: Int,
         densityDpi: Int
     ): ScreenCapturer? {
-        val isLocal = runMode != SecureSettings.RUN_MODE_GEMINI
         // v1.1.5: '느린 인터넷 절약 모드'가 켜져 있으면 처음부터 저대역폭 프로필로 시작한다.
-        val startSavings = !isLocal && slowInternetSetting
+        val startSavings = slowInternetSetting
         val capturer = ScreenCapturer(
             mediaProjection = projection,
             initialWidth = sw,
@@ -575,13 +538,10 @@ class SkyForegroundService : Service() {
                     captureWidth = cw
                     captureHeight = ch
                 }
-                latestJpeg = jpeg
-                if (!isLocal) {
-                    // v1.1.5: 전송 큐 적체·전송 실패를 감지해 절약 모드로 자동 전환/복귀
-                    updateAdaptiveCapture(SystemClock.elapsedRealtime())
-                    val ok = liveClient?.sendVideoFrame(jpeg) ?: false
-                    if (!ok) lastSendFailureAt = SystemClock.elapsedRealtime()
-                }
+                // v1.1.5: 전송 큐 적체·전송 실패를 감지해 절약 모드로 자동 전환/복귀
+                updateAdaptiveCapture(SystemClock.elapsedRealtime())
+                val ok = liveClient?.sendVideoFrame(jpeg) ?: false
+                if (!ok) lastSendFailureAt = SystemClock.elapsedRealtime()
             },
             onContentSizeChanged = { newSw, newSh, newCw, newCh ->
                 handleContentSizeChanged(newSw, newSh, newCw, newCh)
@@ -601,10 +561,8 @@ class SkyForegroundService : Service() {
             return null
         }
         AgentState.screenCaptureActive.value = true
-        if (!isLocal) {
-            mainHandler.removeCallbacks(networkMonitorRunnable)
-            mainHandler.postDelayed(networkMonitorRunnable, NETWORK_MONITOR_INTERVAL_MS)
-        }
+        mainHandler.removeCallbacks(networkMonitorRunnable)
+        mainHandler.postDelayed(networkMonitorRunnable, NETWORK_MONITOR_INTERVAL_MS)
         return capturer
     }
 
@@ -618,7 +576,6 @@ class SkyForegroundService : Service() {
      *  - 설정의 '느린 인터넷 절약 모드'가 켜져 있으면 회선과 무관하게 항상 절약 모드
      */
     private fun updateAdaptiveCapture(now: Long) {
-        if (runMode != SecureSettings.RUN_MODE_GEMINI) return
         val capturer = screenCapturer ?: return
         val queue = liveClient?.queueSize() ?: 0L
         val failedRecently = lastSendFailureAt > 0L && (now - lastSendFailureAt) < CONGESTION_HOLD_MS
@@ -741,7 +698,7 @@ class SkyForegroundService : Service() {
                 return false
             }
             AgentState.addToolLog("화면 공유 연결됨")
-            if (runMode == SecureSettings.RUN_MODE_GEMINI) updateStatus("듣는 중", COLOR_GREEN)
+            updateStatus("듣는 중", COLOR_GREEN)
             true
         } catch (t: Throwable) {
             Log.e(TAG, "attachMediaProjection failed", t)
@@ -750,46 +707,8 @@ class SkyForegroundService : Service() {
         }
     }
 
-    /**
-     * v1.1.0: API 키 없이 도는 로컬 모드 세션을 시작한다. (v1.1.1: 온디바이스 로컬 LLM 전용)
-     *  - 로컬 LLM(온디바이스) : LiteRT-LM(litertlm-android 0.21.0)으로 .litertlm 모델을 로드해 폰 안에서 추론
-     * 음성 입력은 SpeechRecognizer(부분 인식 포함), 출력은 TTS 없이 자막·알림·상태 글로만 보여 주며,
-     * 화면 조작은 기존 접근성 도구 경로를 쓴다. (v1.1.6)
-     */
-    private fun startLocalSession() {
-        val settings = SecureSettings(this)
-        activeLocalModelPath = settings.localModelPath
-        val controller = LocalAgentController(
-            context = this,
-            modelPath = settings.localModelPath,
-            backend = settings.localModelBackend,
-            updateStatus = { text, color ->
-                if (running) updateStatus(text, color)
-            },
-            refreshTranscript = { overlay.updateTranscript(AgentState.turns.value) },
-            // v1.1.6: 로컬 모드는 글자 수에 비례한 유지 시간(4~8초)을 넘겨준다.
-            onTurnEnded = { lingerMs -> overlay.onTurnComplete(lingerMs) }
-        )
-        localController = controller
-        overlay.updateAiBadge(badgeModelName())
-        updateStatus("로컬 모델 로딩 중…", COLOR_YELLOW)
-        controller.start()
-        // v1.1.3: 웨이크 워드 뒤에 이어 말한 명령이 있으면 로컬 모델이 준비되는 즉시 처리한다.
-        val initial = pendingInitialText
-        if (initial.isNotBlank()) {
-            pendingInitialText = ""
-            controller.sendTextMessage(initial)
-        }
-    }
-
-    /** v1.1.6: 로컬 모드 비전 입력용 — 화면 캡처 스레드가 갱신하는 최신 화면 JPEG. */
-    fun latestScreenJpeg(): ByteArray? = latestJpeg
-
     /** 하단 AI 배지 문구를 판별할 모델 이름/프로바이더 문자열. */
-    private fun badgeModelName(): String = when (runMode) {
-        SecureSettings.RUN_MODE_LOCAL_LLM -> "local-llm"
-        else -> modelId
-    }
+    private fun badgeModelName(): String = modelId
 
     // ---------------------------------------------------------------- 화면 크기 변경
 
@@ -839,17 +758,15 @@ class SkyForegroundService : Service() {
         captureHeight = newCapH
         Log.i(TAG, "Content size changed: screen=${newScreenW}x${newScreenH} capture=${newCapW}x${newCapH}")
         // 다음 재연결에 새 크기가 반영되도록 setup 메시지를 다시 만든다. (현재 세션은 유지)
-        if (runMode == SecureSettings.RUN_MODE_GEMINI) {
-            try {
-                val model = modelId.ifBlank { SecureSettings(this).modelId }
-                setupMessage = LiveProtocol.buildSetupMessage(
-                    model, newScreenW, newScreenH, newCapW, newCapH,
-                    includeThinkingConfig = !thinkingFallbackTried,
-                    memorySection = currentMemorySection()
-                )
-            } catch (t: Throwable) {
-                Log.w(TAG, "rebuild setupMessage failed", t)
-            }
+        try {
+            val model = modelId.ifBlank { SecureSettings(this).modelId }
+            setupMessage = LiveProtocol.buildSetupMessage(
+                model, newScreenW, newScreenH, newCapW, newCapH,
+                includeThinkingConfig = !thinkingFallbackTried,
+                memorySection = currentMemorySection()
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "rebuild setupMessage failed", t)
         }
     }
 
@@ -887,9 +804,7 @@ class SkyForegroundService : Service() {
         synchronized(memoryLock) { resetMemoryTurnLocked() }
 
         // v1.1.4: 재연결 때마다 최신 기억([기억하고 있는 내용])을 setup 시스템 프롬프트에 다시 싣는다.
-        if (runMode == SecureSettings.RUN_MODE_GEMINI &&
-            screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0
-        ) {
+        if (screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0) {
             try {
                 setupMessage = LiveProtocol.buildSetupMessage(
                     modelId.ifBlank { SecureSettings(this).modelId },
@@ -979,17 +894,22 @@ class SkyForegroundService : Service() {
 
             override fun onInputTranscription(text: String) {
                 if (!isCurrent()) return
-                Log.i(TAG, "inputTranscription(+${text.length}): ${text.take(80)}")
-                noteMemoryUserDelta(text)
-                AgentState.appendUserText(text)
+                // v1.1.7: 제어 토큰·제어문자·깨진 유니코드는 자막/기억에 넣기 전에 걸러 낸다.
+                val clean = TranscriptSanitizer.cleanDelta(text)
+                if (clean.isEmpty()) return
+                Log.i(TAG, "inputTranscription(+${clean.length}): ${clean.take(80)}")
+                noteMemoryUserDelta(clean)
+                AgentState.appendUserText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
             }
 
             override fun onOutputTranscription(text: String) {
                 if (!isCurrent()) return
+                val clean = TranscriptSanitizer.cleanDelta(text)
+                if (clean.isEmpty()) return
                 liveGotResponse = true
-                noteMemoryOutput(text)
-                AgentState.appendAgentText(text)
+                noteMemoryOutput(clean)
+                AgentState.appendAgentText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
             }
 
@@ -1162,28 +1082,6 @@ class SkyForegroundService : Service() {
         scheduleReconnect(1500L)
     }
 
-    /**
-     * v1.1.2: 사용자가 로컬 모델을 삭제할 때, 그 모델로 실행 중인 세션이 있으면 먼저 중지해
-     * 네이티브 엔진이 파일 핸들을 놓게 한다. (삭제 후에는 용량도 즉시 반환된다)
-     */
-    fun onLocalModelDeleted(path: String) {
-        val action = Runnable {
-            if (!running) return@Runnable
-            val selected = try {
-                SecureSettings(this).localModelPath
-            } catch (_: Throwable) {
-                ""
-            }
-            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM &&
-                (selected == path || activeLocalModelPath == path)
-            ) {
-                Log.i(TAG, "local model deleted while in use — stopping local session")
-                stopAgent()
-            }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
-    }
-
     // ---------------------------------------------------------------- v1.1.4 영구 메모리 (자동 작업 기록)
 
     private fun currentMemorySection(): String = try {
@@ -1299,6 +1197,11 @@ class SkyForegroundService : Service() {
         overlay.setTouchThrough(enabled)
     }
 
+    /** v1.1.7: AI 제스처 실행 중 배지·채팅 오버레이를 터치 통과(FLAG_NOT_TOUCHABLE)로 전환/복원한다. */
+    fun setAiGesturePassThrough(enabled: Boolean) {
+        overlay.setAiGesturePassThrough(enabled)
+    }
+
     /**
      * v1.0.6: 접근성 서비스 연결/해제로 오버레이 호스트가 바뀌면(신뢰 창 TYPE_ACCESSIBILITY_OVERLAY ↔
      * 일반 오버레이 창 TYPE_APPLICATION_OVERLAY) 오버레이 창들을 새 호스트로 다시 붙인다.
@@ -1357,6 +1260,9 @@ class SkyForegroundService : Service() {
         return true
     }
 
+    /** v1.1.7: 오버레이 채팅 입력창(배지 탭)에서 온 메시지를 Gemini Live로 전달한다. */
+    fun sendChatMessage(text: String): Boolean = sendUserText(text)
+
     /**
      * v1.0.6: 채팅(텍스트)으로 사용자 명령을 보낸다. Gemini Live API 의 clientContent 로 전송하고
      * 자막(오버레이 + AgentState)에도 사용자 말로 잠깐 표시한다. 마이크가 음소거되어 있어도 동작한다.
@@ -1364,14 +1270,11 @@ class SkyForegroundService : Service() {
     fun sendUserText(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty() || !running) return false
-        if (runMode != SecureSettings.RUN_MODE_GEMINI) {
-            // v1.1.0: 로컬 LLM / 로컬 서버 모드 — 같은 로컬 에이전트 루프로 텍스트 명령을 전달한다.
-            val ctrl = localController ?: return false
-            return ctrl.sendTextMessage(t)
-        }
         // v1.1.4: Gemini 모드 텍스트 명령도 새 작업 요청으로 기록한다.
         noteMemoryUserFull(t)
         try {
+            // v1.1.7: 채팅 명령은 새 턴으로 깔끔히 시작한다(이전 턴 자막과 섞이지 않게).
+            AgentState.closeTurn()
             AgentState.appendUserText(t)
             overlay.updateTranscript(AgentState.turns.value)
         } catch (_: Throwable) {
@@ -1405,9 +1308,8 @@ class SkyForegroundService : Service() {
         AgentState.muted.value = newMuted
         audioStreamer?.muted = newMuted
         overlay.setMuted(newMuted)
-        localController?.setMuted(newMuted)
         if (newMuted) {
-            if (runMode == SecureSettings.RUN_MODE_GEMINI) liveClient?.sendAudioStreamEnd()
+            liveClient?.sendAudioStreamEnd()
             updateStatus("음소거됨", COLOR_ORANGE)
         } else {
             updateStatus("듣는 중", COLOR_GREEN)
@@ -1428,14 +1330,6 @@ class SkyForegroundService : Service() {
             client?.disconnect()
         } catch (_: Throwable) {
         }
-
-        try {
-            localController?.stop()
-        } catch (_: Throwable) {
-        }
-        localController = null
-        activeLocalModelPath = ""
-        latestJpeg = null
 
         try {
             screenCapturer?.stop()

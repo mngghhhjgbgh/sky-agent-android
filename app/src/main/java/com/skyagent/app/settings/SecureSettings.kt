@@ -6,9 +6,10 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 /**
- * Gemini API 키와 모델 ID, 그리고 v1.1.0 실행 모드(로컬 LLM 온디바이스) 설정을
+ * Gemini API 키와 모델 ID, 그리고 웨이크 워드·영구 메모리·느린 인터넷 절약 모드 설정을
  * EncryptedSharedPreferences(AES-256)에 저장한다.
- * v1.1.1: 로컬 서버(Ollama / LM Studio) 모드와 그 설정 필드는 완전히 삭제했다.
+ * v1.1.7: 온디바이스 로컬 모델 기능이 임시 삭제되면서 실행 모드·로컬 모델 설정은 제거했다.
+ *         (항상 Gemini Live API 모드로 동작한다)
  */
 class SecureSettings(context: Context) {
 
@@ -43,42 +44,6 @@ class SecureSettings(context: Context) {
         }
         set(value) {
             prefs.edit().putString(KEY_MODEL, value.trim().ifBlank { DEFAULT_MODEL }).apply()
-        }
-
-    // ---------------------------------------------------------------- v1.1.0 실행 모드
-
-    /** "gemini" (Gemini Live API) · "local_llm" (온디바이스 LLM). v1.1.1: 로컬 서버 모드 삭제. */
-    var runMode: String
-        get() {
-            val stored = prefs.getString(KEY_RUN_MODE, RUN_MODE_GEMINI) ?: RUN_MODE_GEMINI
-            return if (stored in RUN_MODES) stored else RUN_MODE_GEMINI
-        }
-        set(value) {
-            prefs.edit().putString(KEY_RUN_MODE, if (value in RUN_MODES) value else RUN_MODE_GEMINI).apply()
-        }
-
-    /** 온디바이스 LLM 모델 파일의 절대 경로 (filesDir/local_models/...) */
-    var localModelPath: String
-        get() = prefs.getString(KEY_LOCAL_MODEL_PATH, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_LOCAL_MODEL_PATH, value.trim()).apply()
-        }
-
-    /** 온디바이스 LLM 모델 표시 이름 */
-    var localModelName: String
-        get() = prefs.getString(KEY_LOCAL_MODEL_NAME, "") ?: ""
-        set(value) {
-            prefs.edit().putString(KEY_LOCAL_MODEL_NAME, value.trim()).apply()
-        }
-
-    /** 온디바이스 추론 백엔드: "CPU" 또는 "GPU" */
-    var localModelBackend: String
-        get() {
-            val stored = prefs.getString(KEY_LOCAL_BACKEND, "CPU") ?: "CPU"
-            return if (stored == "GPU") "GPU" else "CPU"
-        }
-        set(value) {
-            prefs.edit().putString(KEY_LOCAL_BACKEND, if (value == "GPU") "GPU" else "CPU").apply()
         }
 
     // ---------------------------------------------------------------- v1.1.3 웨이크 워드
@@ -124,10 +89,6 @@ class SecureSettings(context: Context) {
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
-        const val RUN_MODE_GEMINI = "gemini"
-        const val RUN_MODE_LOCAL_LLM = "local_llm"
-        val RUN_MODES = setOf(RUN_MODE_GEMINI, RUN_MODE_LOCAL_LLM)
-
         /** v1.1.3: 기본 호출 이름 */
         const val DEFAULT_WAKE_NAMES = "스카이"
 
@@ -140,10 +101,6 @@ class SecureSettings(context: Context) {
 
         private const val KEY_API = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model_id"
-        private const val KEY_RUN_MODE = "run_mode"
-        private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
-        private const val KEY_LOCAL_MODEL_NAME = "local_model_name"
-        private const val KEY_LOCAL_BACKEND = "local_model_backend"
         private const val KEY_WAKE_ENABLED = "wake_word_enabled"
         private const val KEY_WAKE_NAMES = "wake_word_names"
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
