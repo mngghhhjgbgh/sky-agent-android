@@ -33,11 +33,17 @@ object AgentState {
     /** v1.0.4: 마지막으로 잡은 오류/크래시 요약. 메인 화면에 보여 줘 원인을 바로 알 수 있게 한다. */
     val lastCrash = MutableStateFlow("")
 
-    /** v1.1.1: 선제 실행(말이 끝나기 전 즉시 실행)이 동작했음을 자막에 짧게 보여 줄 한 줄. 예: "⚡ 선제 실행: 카메라 열기" */
-    val speculativeLine = MutableStateFlow("")
-
     /** v1.0.5: MainActivity가 onResume될 때마다 증가 — 권한 설정 화면에서 돌아오면 상태를 즉시 갱신한다. */
     val resumeTick = MutableStateFlow(0)
+
+    /** v1.1.3: 웨이크 워드 대기 서비스가 호출 이름을 듣고 있는지 */
+    val wakeWordListening = MutableStateFlow(false)
+
+    /** v1.1.3: 현재 세션에 화면 공유(MediaProjection) 캡처가 붙어 있는지 */
+    val screenCaptureActive = MutableStateFlow(false)
+
+    /** v1.1.3: 알림의 '화면 공유 허용'을 눌러 MainActivity에 화면 공유 동의 요청이 들어오면 증가한다. */
+    val screenShareRequestTick = MutableStateFlow(0)
 
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
@@ -51,11 +57,6 @@ object AgentState {
         val text = message.trim()
         if (text.isEmpty()) return
         lastCrash.value = "[$where] $text"
-    }
-
-    /** v1.1.1: 선제 실행 자막 한 줄을 설정한다. 빈 문자열이면 숨김. */
-    fun setSpeculativeLine(text: String) {
-        speculativeLine.value = text.trim()
     }
 
     @Volatile
@@ -180,7 +181,6 @@ object AgentState {
     fun resetTranscript() {
         turns.value = emptyList()
         toolLog.value = emptyList()
-        speculativeLine.value = ""
         nextTurnId = 1L
         currentTurnClosed = false
         lastUpdatedAt = 0L

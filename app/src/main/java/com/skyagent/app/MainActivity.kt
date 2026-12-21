@@ -15,12 +15,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -39,6 +43,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -48,13 +53,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +73,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -101,7 +112,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.local.LocalModelsRepository
+import com.skyagent.app.service.PendingProjectionHolder
 import com.skyagent.app.service.SkyForegroundService
+import com.skyagent.app.service.WakeWordService
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -147,6 +160,7 @@ private val PRESET_MODEL_IDS = PRESET_MODELS.map { it.id }
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIntent(intent)
         setContent {
             SkyAgentTheme {
                 MainScreen()
@@ -154,10 +168,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIntent(intent)
+    }
+
+    /** v1.1.3: 알림의 '화면 공유 허용'으로 열리면 MainScreen이 화면 공유 동의 창을 띄우게 한다. */
+    private fun handleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_SCREEN_SHARE, false) == true) {
+            intent.removeExtra(EXTRA_REQUEST_SCREEN_SHARE)
+            AgentState.screenShareRequestTick.value = AgentState.screenShareRequestTick.value + 1
+        }
+    }
+
     // v1.0.5: 권한 설정 화면(오버레이·접근성)에서 돌아오면 MainScreen이 권한 상태를 즉시 다시 읽는다.
     override fun onResume() {
         super.onResume()
         AgentState.resumeTick.value = AgentState.resumeTick.value + 1
+    }
+
+    companion object {
+        /** v1.1.3: 알림의 '화면 공유 허용' 액션이 MainActivity에 전달하는 extra */
+        const val EXTRA_REQUEST_SCREEN_SHARE = "request_screen_share"
     }
 }
 
@@ -195,6 +228,14 @@ fun MainScreen() {
     // v1.0.6: 말을 못 하는 상황을 대비해 채팅으로도 명령을 보낼 수 있는 입력창
     var chatText by remember { mutableStateOf("") }
     var showGuide by remember { mutableStateOf(false) }
+
+    // v1.1.3: 상단 ⚙ 설정 창 (호출 이름 · 이름 부르면 바로 시작)
+    var showSettings by remember { mutableStateOf(false) }
+    var wakeWordEnabled by remember { mutableStateOf(settings.wakeWordEnabled) }
+    var wakeWordNames by remember { mutableStateOf(settings.wakeWordNames) }
+    val wakeWordListening by AgentState.wakeWordListening.collectAsState()
+    val screenCaptureActive by AgentState.screenCaptureActive.collectAsState()
+    val screenShareRequestTick by AgentState.screenShareRequestTick.collectAsState()
 
     // v1.1.0: 상단 세그먼트 탭 — '에이전트' 창과 '로컬 모델'(다운로드 관리) 창을 완전히 분리한다.
     var activeTab by remember { mutableStateOf(TAB_AGENT) }
@@ -242,19 +283,53 @@ fun MainScreen() {
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val intent = Intent(context, SkyForegroundService::class.java)
-                .setAction(SkyForegroundService.ACTION_START)
-                .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, result.resultCode)
-                .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, result.data)
-            try {
-                ContextCompat.startForegroundService(context, intent)
-                message = "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요."
-            } catch (t: Throwable) {
-                message = "시작 실패: ${t.message ?: ""}"
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            // v1.1.3: 아직 쓰지 않은 화면 공유 동의를 보관해 둔다(웨이크 워드 시작 시 활용).
+            PendingProjectionHolder.offer(result.resultCode, data)
+            val runningSvc = SkyForegroundService.instance
+            if (runningSvc != null && runningSvc.isSessionRunning) {
+                // v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션에 화면 공유를 덧붙인다.
+                val attached = runningSvc.attachMediaProjection(result.resultCode, data)
+                message = if (attached) {
+                    "화면 공유를 연결했어요."
+                } else {
+                    "화면 공유를 연결하지 못했어요. 다시 시도해 주세요."
+                }
+            } else {
+                val intent = Intent(context, SkyForegroundService::class.java)
+                    .setAction(SkyForegroundService.ACTION_START)
+                    .putExtra(SkyForegroundService.EXTRA_RESULT_CODE, result.resultCode)
+                    .putExtra(SkyForegroundService.EXTRA_PROJECTION_DATA, data)
+                try {
+                    ContextCompat.startForegroundService(context, intent)
+                    message = "화면 공유를 시작했어요. 이제 다른 앱으로 가서 말로 시켜 보세요."
+                } catch (t: Throwable) {
+                    message = "시작 실패: ${t.message ?: ""}"
+                }
             }
         } else {
             message = "화면 공유 권한이 거부되어 시작하지 않았어요."
+            // v1.1.3: 동의를 받던 중 취소됐고 호출 이름 대기가 켜져 있으면 다시 듣게 한다.
+            if (settings.wakeWordEnabled && SkyForegroundService.instance?.isSessionRunning != true) {
+                WakeWordService.start(context)
+            }
+        }
+    }
+
+    // v1.1.3: 화면 공유(MediaProjection) 동의 창을 띄운다. 항상 기본 디스플레이 전체 화면을 캡처하도록 요청한다.
+    val requestProjectionConsent: () -> Unit = {
+        try {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
+                as MediaProjectionManager
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mpm.createScreenCaptureIntent()
+            }
+            projectionLauncher.launch(captureIntent)
+        } catch (t: Throwable) {
+            message = "화면 공유 요청 실패: ${t.message ?: ""}"
         }
     }
 
@@ -282,6 +357,13 @@ fun MainScreen() {
 
     val runtimePermissionsGranted = micGranted && notifGranted
     val allPermissionsGranted = runtimePermissionsGranted && overlayGranted && accessibilityOn
+
+    // v1.1.3: 알림의 '화면 공유 허용'을 눌러 앱이 열리면 화면 공유 동의 창을 바로 띄운다.
+    LaunchedEffect(screenShareRequestTick, permissionsChecked, allPermissionsGranted) {
+        if (screenShareRequestTick > 0 && permissionsChecked && allPermissionsGranted) {
+            requestProjectionConsent()
+        }
+    }
 
     // v1.0.5: 첫 실행 자동 권한 유도.
     //  1) 런타임 권한(마이크 + Android 13+ 알림)이 없으면 시스템 권한 팝업을 바로 띄운다.
@@ -327,20 +409,9 @@ fun MainScreen() {
                 settings.runMode = runMode
                 settings.localModelBackend = localModelBackend
                 message = ""
-                try {
-                    val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
-                        as MediaProjectionManager
-                    // v1.0.1(재빌드): Android 14+에서 '단일 앱 공유'를 고르면 캡처 영역이 화면 전체와 달라져
-                    // 접근성 좌표(getBoundsInScreen)와 어긋난다. 항상 기본 디스플레이 전체 화면을 캡처하도록 요청한다.
-                    val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                    } else {
-                        mpm.createScreenCaptureIntent()
-                    }
-                    projectionLauncher.launch(captureIntent)
-                } catch (t: Throwable) {
-                    message = "화면 공유 요청 실패: ${t.message ?: ""}"
-                }
+                // v1.1.3: 호출 이름 대기 서비스가 마이크를 잡고 있으면 잠시 놓게 한다. (동의를 취소하면 다시 켜진다)
+                WakeWordService.stop(context)
+                requestProjectionConsent()
             }
         }
     }
@@ -393,6 +464,9 @@ fun MainScreen() {
                     )
                 }
                 StatusBadge(running = running)
+                Spacer(Modifier.width(8.dp))
+                // v1.1.3: 상단 우측 ⚙ 설정 버튼 (호출 이름 · 이름 부르면 바로 시작)
+                SettingsButton(onClick = { showSettings = true })
             }
 
             // ---------------- v1.1.0: 상단 세그먼트 탭 (에이전트 | 로컬 모델)
@@ -402,7 +476,41 @@ fun MainScreen() {
                 onSelect = { activeTab = it }
             )
 
-            if (activeTab == TAB_AGENT) {
+            // v1.1.3: 탭 전환을 부드럽게 — 에이전트 → 로컬 모델은 왼쪽으로, 로컬 모델 → 에이전트는 오른쪽으로 슬라이드 + 페이드
+            AnimatedContent(
+                targetState = activeTab,
+                transitionSpec = {
+                    if (targetState == TAB_MODELS) {
+                        (slideInHorizontally(
+                            animationSpec = tween(260, easing = FastOutSlowInEasing),
+                            initialOffsetX = { fullWidth -> fullWidth }
+                        ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)))
+                            .togetherWith(
+                                slideOutHorizontally(
+                                    animationSpec = tween(260, easing = FastOutSlowInEasing),
+                                    targetOffsetX = { fullWidth -> -fullWidth }
+                                ) + fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing))
+                            )
+                    } else {
+                        (slideInHorizontally(
+                            animationSpec = tween(260, easing = FastOutSlowInEasing),
+                            initialOffsetX = { fullWidth -> -fullWidth }
+                        ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)))
+                            .togetherWith(
+                                slideOutHorizontally(
+                                    animationSpec = tween(260, easing = FastOutSlowInEasing),
+                                    targetOffsetX = { fullWidth -> fullWidth }
+                                ) + fadeOut(animationSpec = tween(180, easing = FastOutSlowInEasing))
+                            )
+                    }.using(SizeTransform(clip = false))
+                },
+                label = "tabContent"
+            ) { tab ->
+                if (tab == TAB_AGENT) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
 
             // ---------------- 상태 카드 (v1.0.5: 모든 권한이 허용되면 대기 중에는 숨기고, 실행 중에만 표시)
             if (!allPermissionsGranted || running) {
@@ -482,6 +590,33 @@ fun MainScreen() {
                                 GlyphIcon(glyph = Glyph.STOP, tint = Danger, size = 15.dp)
                                 Spacer(Modifier.width(6.dp))
                                 Text("중지", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    // v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션 — 탭 한 번으로 화면 공유를 덧붙인다.
+                    if (!screenCaptureActive) {
+                        PressScale(modifier = Modifier.fillMaxWidth()) { interactionSource ->
+                            Button(
+                                onClick = { requestProjectionConsent() },
+                                interactionSource = interactionSource,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Surface2,
+                                    contentColor = TextPrimary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(44.dp)
+                            ) {
+                                GlyphIcon(glyph = Glyph.PLAY, tint = TextPrimary, size = 14.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "화면 공유 허용 (화면 캡처 켜기)",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                     }
@@ -1046,15 +1181,40 @@ fun MainScreen() {
                 }
             }
             }
-
-            } else {
-                // ---------------- v1.1.0: 별도 '로컬 모델' 창 (모델 다운로드·관리 전용)
-                LocalModelsScreen(
-                    settings = settings,
-                    onUseModel = { activeTab = TAB_AGENT }
-                )
+                }
+                } else {
+                    // ---------------- v1.1.0: 별도 '로컬 모델' 창 (모델 다운로드·관리 전용)
+                    LocalModelsScreen(
+                        settings = settings,
+                        onUseModel = { activeTab = TAB_AGENT }
+                    )
+                }
             }
             Spacer(Modifier.height(12.dp))
+        }
+
+        // v1.1.3: 상단 우측 ⚙ 설정 창
+        if (showSettings) {
+            SettingsDialog(
+                wakeEnabled = wakeWordEnabled,
+                wakeNames = wakeWordNames,
+                wakeListening = wakeWordListening,
+                micGranted = micGranted,
+                onWakeNamesChange = { value ->
+                    wakeWordNames = value
+                    settings.wakeWordNames = value
+                },
+                onWakeEnabledChange = { enabled ->
+                    if (enabled && !micGranted) {
+                        message = "호출 이름을 들으려면 마이크 권한을 먼저 허용해 주세요."
+                    } else {
+                        wakeWordEnabled = enabled
+                        settings.wakeWordEnabled = enabled
+                        if (enabled) WakeWordService.start(context) else WakeWordService.stop(context)
+                    }
+                },
+                onDismiss = { showSettings = false }
+            )
         }
     }
 }
@@ -1068,35 +1228,217 @@ private fun SegmentedTabs(
     onSelect: (String) -> Unit
 ) {
     val shape = RoundedCornerShape(12.dp)
-    Row(
+    val selectedIndex = tabs.indexOfFirst { it.first == selectedId }.coerceAtLeast(0)
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(Surface2)
             .border(1.dp, BorderSubtle, shape)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(4.dp)
     ) {
-        tabs.forEach { (id, label) ->
-            val selected = id == selectedId
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (selected) Surface3 else Color.Transparent)
-                    .clickable { onSelect(id) }
-                    .padding(vertical = 10.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    label,
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (selected) TextPrimary else TextSecondary
+        val count = tabs.size.coerceAtLeast(1)
+        val tabHeight = 38.dp
+        val indicatorWidth = maxWidth / count.toFloat()
+        // v1.1.3: 선택된 탭 배경(pill)이 정적으로 툭 바뀌지 않고 좌우로 부드럽게 미끄러진다.
+        val indicatorOffset by animateDpAsState(
+            targetValue = indicatorWidth * selectedIndex.toFloat(),
+            animationSpec = spring(
+                dampingRatio = 0.8f,
+                stiffness = Spring.StiffnessMediumLow
+            ),
+            label = "tabIndicatorOffset"
+        )
+        Box(
+            modifier = Modifier
+                .offset(x = indicatorOffset)
+                .width(indicatorWidth)
+                .height(tabHeight)
+                .clip(RoundedCornerShape(9.dp))
+                .background(Surface3)
+        )
+        Row(modifier = Modifier.fillMaxWidth()) {
+            tabs.forEach { (id, label) ->
+                val selected = id == selectedId
+                val labelColor by animateColorAsState(
+                    targetValue = if (selected) TextPrimary else TextSecondary,
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                    label = "tabLabelColor_$id"
                 )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(tabHeight)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { onSelect(id) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = labelColor
+                    )
+                }
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- v1.1.3 설정 버튼 · 설정 창
+
+@Composable
+private fun SettingsButton(onClick: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    PressScale { _ ->
+        Box(
+            modifier = Modifier
+                .size(38.dp)
+                .clip(shape)
+                .background(Surface2)
+                .border(1.dp, BorderSubtle, shape)
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            GlyphIcon(glyph = Glyph.SETTINGS, tint = TextSecondary, size = 18.dp)
+        }
+    }
+}
+
+@Composable
+private fun SettingsDialog(
+    wakeEnabled: Boolean,
+    wakeNames: String,
+    wakeListening: Boolean,
+    micGranted: Boolean,
+    onWakeNamesChange: (String) -> Unit,
+    onWakeEnabledChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val namesList = SecureSettings.parseWakeNames(wakeNames)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface1,
+        tonalElevation = 0.dp,
+        shape = RoundedCornerShape(20.dp),
+        title = {
+            Text(
+                "설정",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Text(
+                    "호출 이름 (웨이크 워드)",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                OutlinedTextField(
+                    value = wakeNames,
+                    onValueChange = onWakeNamesChange,
+                    placeholder = { Text("예: 스카이, 구름아", color = TextTertiary, fontSize = 13.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = skyTextFieldColors(),
+                    supportingText = {
+                        Text(
+                            "기본값: 스카이 · 쉼표로 여러 이름을 넣을 수 있어요. 이름 뒤에 야·아·이·님을 붙여 불러도 인식합니다.",
+                            color = TextTertiary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "이름 부르면 바로 시작",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            "백그라운드에서 호출 이름을 듣고 있다가 이름을 부르면 에이전트를 바로 시작해요.",
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = wakeEnabled,
+                        onCheckedChange = onWakeEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentLive,
+                            checkedBorderColor = AccentLive,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Surface3,
+                            uncheckedBorderColor = BorderSubtle
+                        )
+                    )
+                }
+                if (wakeEnabled) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .background(if (wakeListening) Success else Warning, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (wakeListening) {
+                                "대기 중 · '${namesList.joinToString(", ")}' 부르면 시작해요"
+                            } else {
+                                "대기 서비스 시작 준비 중…"
+                            },
+                            fontSize = 12.sp,
+                            color = if (wakeListening) Success else Warning
+                        )
+                    }
+                }
+                Text(
+                    "화면 캡처(MediaProjection) 권한은 안드로이드 보안상 앱 최초 1회 시작 시 허용이 필요합니다. " +
+                        "대기 서비스가 켜져 있으면 이름을 부를 때 화면 캡처 없이 음성·접근성으로 즉시 시작되고, " +
+                        "실행 중 앱이나 알림의 '화면 공유 허용'을 누르면 화면 캡처도 함께 켜집니다.",
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    color = TextTertiary
+                )
+                if (!micGranted) {
+                    Text(
+                        "마이크 권한이 허용되어야 호출 이름을 들을 수 있어요.",
+                        fontSize = 11.sp,
+                        color = Warning
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            PressScale { _ ->
+                Button(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 18.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Surface3,
+                        contentColor = TextPrimary
+                    ),
+                    modifier = Modifier.height(40.dp)
+                ) {
+                    Text("닫기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1405,7 +1747,7 @@ private fun PermissionRow(
 
 // ---------------------------------------------------------------- 미니멀 벡터 글리프 (이모지 대체)
 
-internal enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON }
+internal enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON, SETTINGS }
 
 @Composable
 internal fun GlyphIcon(
@@ -1502,6 +1844,37 @@ internal fun GlyphIcon(
                     lineTo(w * 0.72f, h * 0.40f)
                 }
                 drawPath(p, tint, style = stroke)
+            }
+            Glyph.SETTINGS -> {
+                // v1.1.3: 톱니바퀴(⚙) — 바깥 링 + 8개 이빨 + 가운데 구명
+                val cx = w * 0.5f
+                val cy = h * 0.5f
+                val ring = w * 0.27f
+                val toothOuter = w * 0.43f
+                for (i in 0 until 8) {
+                    val angle = Math.toRadians((i * 45).toDouble())
+                    val cos = kotlin.math.cos(angle).toFloat()
+                    val sin = kotlin.math.sin(angle).toFloat()
+                    drawLine(
+                        color = tint,
+                        start = Offset(cx + cos * ring, cy + sin * ring),
+                        end = Offset(cx + cos * toothOuter, cy + sin * toothOuter),
+                        strokeWidth = strokeWidth * 1.35f,
+                        cap = StrokeCap.Round
+                    )
+                }
+                drawCircle(
+                    color = tint,
+                    radius = ring,
+                    center = Offset(cx, cy),
+                    style = stroke
+                )
+                drawCircle(
+                    color = tint,
+                    radius = w * 0.085f,
+                    center = Offset(cx, cy),
+                    style = stroke
+                )
             }
         }
     }

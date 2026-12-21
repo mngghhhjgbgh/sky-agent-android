@@ -20,8 +20,6 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.VoiceActivityProbe
 import com.skyagent.app.service.SkyForegroundService
-import com.skyagent.app.tools.SpeculativeAction
-import com.skyagent.app.tools.SpeculativeCommandRunner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -37,11 +35,12 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * v1.1.0 / v1.1.1 / v1.1.2: 온디바이스 로컬 LLM 모드의 에이전트 루프.
+ * v1.1.0 / v1.1.1 / v1.1.2 / v1.1.3: 온디바이스 로컬 LLM 모드의 에이전트 루프.
  *
- *  음성 입력  : Android SpeechRecognizer (ko-KR) — 부분 인식(onPartialResults)으로 말이 끝나기 전
- *               선제 실행(Speculative Early Execution)을 하고, 응답 생성·TTS 중에는 완전히 멈춘다.
- *               TTS 발화 중(onStart~onDone) + 종료 후 400ms 쿨다운 동안에는 절대 듣지 않는다(에코 방지).
+ *  음성 입력  : Android SpeechRecognizer (ko-KR) — 부분 인식(onPartialResults)은 자막에 듣는 중인 말을
+ *               실시간으로 보여 주는 데만 쓰고, 명령 실행은 발화가 끝난 뒤 전체 문장을 받아 처리한다.
+ *               (v1.1.3: 말 끝나기 전 선제 실행 삭제)
+ *               응답 생성·TTS 중에는 완전히 멈춘다. TTS 발화 중(onStart~onDone) + 종료 후 400ms 쿨다운 동안에는 절대 듣지 않는다(에코 방지).
  *               v1.1.2: 연속 3회 실패하면 SpeechRecognizer 를 잠시 포기하고 AudioRecord 기반
  *               VoiceActivityProbe 로 전환해 "음성인식 연결 실패 — 채팅으로 입력 가능"을 명확히 알리고,
  *               채팅/알림 RemoteInput 입력은 로딩 중·오류 상태와 무관하게 항상 로컬 LLM 으로 들어간다.
@@ -61,8 +60,7 @@ class LocalAgentController(
     private val backend: String,
     private val updateStatus: (String, String) -> Unit,
     private val refreshTranscript: () -> Unit,
-    private val onTurnEnded: () -> Unit,
-    private val showSpeculativeBadge: (String) -> Unit = {}
+    private val onTurnEnded: () -> Unit
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -117,13 +115,6 @@ class LocalAgentController(
 
     @Volatile
     private var lastTtsEndAt = 0L
-
-    // ---- v1.1.1 선제 실행 엔진 (부분 인식 → 말 끝나기 전 즉시 실행)
-    private val speculative = SpeculativeCommandRunner(
-        execute = { tool, args -> runSpeculativeTool(tool, args) },
-        onStarted = { action -> onSpeculativeStarted(action) },
-        onFinished = { action, message -> onSpeculativeFinished(action, message) }
-    )
 
     // ================================================================ 생명주기
 
@@ -199,10 +190,6 @@ class LocalAgentController(
         } catch (_: Throwable) {
         }
         try {
-            speculative.shutdown()
-        } catch (_: Throwable) {
-        }
-        try {
             engine.close()
         } catch (_: Throwable) {
         }
@@ -246,7 +233,6 @@ class LocalAgentController(
                 } catch (_: Throwable) {
                 }
                 listening = false
-                speculative.onTurnEnd(clearResults = true)
                 if (busy && !speechDone.get()) {
                     // 말하는 도중 음소거하면 발화를 멈추고 턴을 마친다.
                     try {
@@ -297,7 +283,6 @@ class LocalAgentController(
             listening = false
             // 새 텍스트 명령은 항상 새 턴으로 시작한다.
             AgentState.closeTurn()
-            speculative.onTurnEnd(clearResults = true)
             handleUserUtterance(t)
         }
         return true
@@ -526,13 +511,11 @@ class LocalAgentController(
                     // 우리가 cancel() 한 뒤 늦게 도착한 오류 — 무시한다.
                     return
                 }
-                // 오류로 끝난 발화의 부분 자막/선제 실행 상태를 정리해 다음 발화가 새 턴이 되게 한다.
+                // 오류로 끝난 발화의 부분 자막 상태를 정리해 다음 발화가 새 턴이 되게 한다.
                 try {
                     AgentState.closeTurn()
                 } catch (_: Throwable) {
                 }
-                speculative.onTurnEnd(clearResults = true)
-                AgentState.setSpeculativeLine("")
                 refreshTranscript()
                 onRecognizerError(error)
             }
@@ -571,10 +554,9 @@ class LocalAgentController(
                 // 부분 인식이 계속 들어오면 워치독을 미룬다.
                 armListenWatchdog()
                 consecutiveErrors = 0
-                // 자막에 듣는 중인 말을 실시간 표시하고, 말이 끝나기 전에 선제 실행한다.
+                // 자막에 듣는 중인 말을 실시간 표시한다. (실행은 발화가 끝난 뒤에 한다)
                 AgentState.setUserText(text)
                 refreshTranscript()
-                speculative.onPartialText(text)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -610,7 +592,7 @@ class LocalAgentController(
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             if (!langFallbackTried) putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ko-KR")
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            // v1.1.1: 부분 인식(말이 끝나기 전 자막 + 선제 실행)을 위해 켠다.
+            // 부분 인식으로 말하는 동안 자막에 듣는 중인 말을 실시간 표시한다.
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
@@ -824,66 +806,6 @@ class LocalAgentController(
         }
     }
 
-    // ================================================================ v1.1.1 선제 실행
-
-    private suspend fun runSpeculativeTool(tool: String, args: JSONObject): String {
-        if (tool == SpeculativeCommandRunner.TOOL_SHUTTER) return runShutterSpeculative()
-        val outcome = executeTool(tool, args)
-        if (outcome.settleMs > 0L) delay(outcome.settleMs)
-        return outcome.result
-    }
-
-    private suspend fun runShutterSpeculative(): String {
-        val svc = SkyAccessibilityService.instance ?: return "접근성 서비스가 꺼져 있어 셔터를 누르지 못했어요"
-        val fg = try {
-            svc.foregroundAppInfo()
-        } catch (_: Throwable) {
-            null
-        }
-        val pkg = fg?.first.orEmpty()
-        val appName = fg?.second.orEmpty()
-        if (!pkg.contains("camera", ignoreCase = true) && !appName.contains("카메라")) {
-            return "카메라가 아직 열려 있지 않아 셔터를 누르지 않았어요"
-        }
-        for (q in listOf("촬영", "사진 찍기", "셔터", "Shutter", "Take photo", "Capture")) {
-            val r = svc.tapText(q, 0)
-            if (r.optString("status") == "ok") {
-                delay(250L)
-                return "사진을 찍었어요"
-            }
-        }
-        val r = svc.tapNormalized(500f, 880f)
-        if (r.optString("status") == "ok") {
-            delay(250L)
-            return "셔터 버튼을 눌러 사진을 찍었어요"
-        }
-        return "셔터 버튼을 찾지 못했어요"
-    }
-
-    private fun onSpeculativeStarted(action: SpeculativeAction) {
-        if (destroyed) return
-        val tag = "⚡ 선제 실행: ${action.label}"
-        try {
-            AgentState.setSpeculativeLine(tag)
-            refreshTranscript()
-            showSpeculativeBadge(tag)
-            updateStatus(tag, COLOR_BLUE)
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun onSpeculativeFinished(action: SpeculativeAction, message: String) {
-        if (destroyed) return
-        val line = "⚡ 선제 실행 완료: ${action.label}"
-        try {
-            AgentState.addToolLog("$line → ${message.take(70)}")
-            AgentState.setSpeculativeLine(line)
-            refreshTranscript()
-            if (!busy && !muted) updateStatus("듣는 중", COLOR_GREEN)
-        } catch (_: Throwable) {
-        }
-    }
-
     // ================================================================ 사용자 명령 처리
 
     /** v1.1.2: 모델 로드가 끝날 때까지 기다린다. 로드 실패면 오류 문구를 돌려준다. */
@@ -910,8 +832,6 @@ class LocalAgentController(
         pendingSpeech = null
         AgentState.setUserText(text)
         refreshTranscript()
-        // 발화 턴은 끝났고, 이 턴에 선제 실행된 결과는 로컬 모델 프롬프트에 넣는다.
-        speculative.onTurnEnd(clearResults = false)
         agentJob = scope.launch {
             var finalSay = ""
             try {
@@ -934,9 +854,7 @@ class LocalAgentController(
                     speakAndResume(finalSay)
                     return@launch
                 }
-                speculative.awaitIdle(SPECULATIVE_WAIT_MS)
-                val specResults = speculative.takeResultsForPrompt()
-                finalSay = runAgentLoop(text, specResults)
+                finalSay = runAgentLoop(text)
             } catch (ce: CancellationException) {
                 return@launch
             } catch (t: Throwable) {
@@ -976,14 +894,14 @@ class LocalAgentController(
 
     private data class ToolOutcome(val result: String, val settleMs: Long)
 
-    private suspend fun runAgentLoop(userText: String, speculativeResults: List<String>): String {
+    private suspend fun runAgentLoop(userText: String): String {
         val history = ArrayList<String>()
         var lastSay = ""
         val maxSteps = 8
         for (step in 1..maxSteps) {
             if (destroyed || muted) break
             updateStatus("생각 중…", COLOR_BLUE)
-            val prompt = buildBudgetedPrompt(userText, history, speculativeResults)
+            val prompt = buildBudgetedPrompt(userText, history)
             val raw = try {
                 engine.generate(prompt)
             } catch (ce: CancellationException) {
@@ -1039,8 +957,7 @@ class LocalAgentController(
      */
     private fun buildBudgetedPrompt(
         userText: String,
-        history: List<String>,
-        speculativeResults: List<String>
+        history: List<String>
     ): String {
         val budget = (LocalLlmEngine.DEFAULT_MAX_TOKENS - LocalLlmEngine.OUTPUT_RESERVE_TOKENS).coerceAtLeast(360)
         val attempts = listOf(
@@ -1056,8 +973,7 @@ class LocalAgentController(
             val prompt = SYSTEM_PROMPT + "\n\n" + buildUserPrompt(
                 userText.take(userLimit),
                 state,
-                history.takeLast(histCount),
-                speculativeResults
+                history.takeLast(histCount)
             )
             lastPrompt = prompt
             val estimate = estimateTokens(prompt)
@@ -1135,15 +1051,10 @@ class LocalAgentController(
     private fun buildUserPrompt(
         userText: String,
         state: ScreenState,
-        history: List<String>,
-        speculativeResults: List<String>
+        history: List<String>
     ): String {
         val sb = StringBuilder()
         sb.append("[요청] ").append(userText.take(220)).append('\n')
-        if (speculativeResults.isNotEmpty()) {
-            sb.append("[이미 실행됨] 같은 동작 다시 하지 말고 남은 것만:\n")
-            for (r in speculativeResults.takeLast(3)) sb.append("- ").append(r.take(90)).append('\n')
-        }
         sb.append("[앱] ").append(state.fgName).append(' ')
         sb.append("[요소] 번호|글자|중심x,y|w x h|종류\n")
         sb.append(state.elements.ifBlank { "(없음)" }).append('\n')
@@ -1590,9 +1501,6 @@ class LocalAgentController(
 
         /** TTS 발화 종료 후 다시 듣기까지의 에코 방지 쿨다운(ms). */
         private const val TTS_ECHO_COOLDOWN_MS = 400L
-
-        /** 발화 종료 후 진행 중인 선제 실행을 기다리는 최대 시간(ms). */
-        private const val SPECULATIVE_WAIT_MS = 4500L
 
         /** v1.1.2: 채팅 명령이 모델 로딩을 기다리는 최대 시간(ms). */
         private const val LOAD_WAIT_TIMEOUT_MS = 180_000L

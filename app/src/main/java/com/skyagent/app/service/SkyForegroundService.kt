@@ -18,6 +18,7 @@ import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.app.RemoteInput
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
@@ -33,8 +34,6 @@ import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.local.LocalAgentController
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.SecureSettings
-import com.skyagent.app.tools.SpeculativeAction
-import com.skyagent.app.tools.SpeculativeCommandRunner
 import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -74,9 +73,6 @@ class SkyForegroundService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
 
-    /** v1.1.1: 말이 끝나기 전에 부분 음성 인식으로 앞부분 명령을 즉시 선제 실행하는 엔진. */
-    private var speculativeRunner: SpeculativeCommandRunner? = null
-
     private var apiKey: String = ""
     private var modelId: String = ""
     private var runMode: String = SecureSettings.RUN_MODE_GEMINI
@@ -113,6 +109,18 @@ class SkyForegroundService : Service() {
     /** v1.1.2: 현재 로컬 세션이 사용 중인 모델 파일 경로 (삭제 시 세션 중지 판단용) */
     @Volatile
     private var activeLocalModelPath: String = ""
+
+    /** v1.1.3: 웨이크 워드로 시작된 세션인지 / 화면 공유 동의를 갖고 시작했는지 / 나중에 캡처를 덧붙였는지 */
+    @Volatile
+    private var startedByWakeWord: Boolean = false
+    @Volatile
+    private var sessionStartedWithProjection: Boolean = false
+    @Volatile
+    private var projectionAttachedLater: Boolean = false
+
+    /** v1.1.3: 웨이크 워드 뒤에 이어 말한 첫 명령(세션이 준비되면 전달) */
+    @Volatile
+    private var pendingInitialText: String = ""
 
     @Volatile
     private var currentToolName: String? = null
@@ -162,11 +170,17 @@ class SkyForegroundService : Service() {
                     return START_NOT_STICKY
                 }
 
-                ACTION_START -> {
+                ACTION_START, ACTION_START_VOICE -> {
                     val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
                     @Suppress("DEPRECATION")
                     val data: Intent? = intent.getParcelableExtra(EXTRA_PROJECTION_DATA)
-                    startAgent(resultCode, data)
+                    startedByWakeWord = intent.getBooleanExtra(EXTRA_WAKE_WORD, false)
+                    pendingInitialText = intent.getStringExtra(EXTRA_INITIAL_TEXT).orEmpty().trim()
+                    startAgent(
+                        resultCode,
+                        data,
+                        allowVoiceOnly = intent.action == ACTION_START_VOICE || startedByWakeWord
+                    )
                     return START_NOT_STICKY
                 }
 
@@ -188,13 +202,17 @@ class SkyForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        if (running) stopAgent()
+        if (running) stopAgent(resumeWake = false)
         super.onDestroy()
     }
 
+    /** v1.1.3: 세션이 실행 중인지 (웨이크 워드 대기 서비스가 마이크를 양보할지 판단할 때 쓴다) */
+    val isSessionRunning: Boolean
+        get() = running
+
     // ---------------------------------------------------------------- 세션 시작
 
-    private fun startAgent(resultCode: Int, data: Intent?) {
+    private fun startAgent(resultCode: Int, data: Intent?, allowVoiceOnly: Boolean = false) {
         if (running) return
 
         val settings = SecureSettings(this)
@@ -204,6 +222,7 @@ class SkyForegroundService : Service() {
         if (runMode == SecureSettings.RUN_MODE_GEMINI && apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
             AgentState.recordErrorMessage("시작", "Gemini API 키가 비어 있어요. 앱에서 API 키를 입력하고 저장해 주세요.")
+            resumeWakeWordIfEnabled()
             stopSelf()
             return
         }
@@ -212,48 +231,82 @@ class SkyForegroundService : Service() {
             if (path.isBlank() || !java.io.File(path).exists()) {
                 Log.e(TAG, "Local model not selected")
                 AgentState.recordErrorMessage("로컬 모델", "모델 파일이 없어요. '로컬 모델' 창에서 모델을 내려받고 '사용하기'를 누른 뒤 다시 시작해 주세요.")
+                resumeWakeWordIfEnabled()
                 stopSelf()
                 return
             }
             if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 Log.e(TAG, "RECORD_AUDIO not granted in local mode")
                 AgentState.recordErrorMessage("로컬 모드", "마이크(RECORD_AUDIO) 권한이 없어 음성 인식을 시작할 수 없어요. 앱에서 마이크 권한을 허용해 주세요.")
+                resumeWakeWordIfEnabled()
                 stopSelf()
                 return
             }
         }
 
+        // v1.1.3: 화면 공유(MediaProjection) 동의 결과 정리.
+        //  - 아직 쓰지 않은 동의 결과가 보관돼 있으면(웨이크 워드로 시작할 때) 함께 사용한다.
+        //  - allowVoiceOnly(ACTION_START_VOICE)이고 동의 결과가 없으면 화면 캡처 없이 음성·접근성 모드로 시작한다.
+        var projCode = resultCode
+        var projData = data
+        if (projCode == 0 || projData == null) {
+            val pending = PendingProjectionHolder.peek()
+            if (pending != null) {
+                projCode = pending.first
+                projData = pending.second
+            }
+        }
+        val hasProjection = projCode != 0 && projData != null
+        if (!hasProjection && !allowVoiceOnly) {
+            updateStatus("화면 공유 권한을 받지 못했어요", COLOR_RED)
+            resumeWakeWordIfEnabled()
+            stopSelf()
+            return
+        }
+
         // 1) 포그라운드 승격.
-        //    Android 14+: mediaProjection|microphone 타입 명시 + 화면 공유 동의 결과를 받은 뒤여야 한다.
+        //    Android 14+: mediaProjection 타입은 화면 공유 동의 결과가 있을 때만 넣는다(동의 없이 넣으면 예외).
         val fgType = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                if (hasProjection) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                }
 
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                if (hasProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                else ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
 
             else -> 0
         }
         if (!startForegroundSafely(fgType)) {
+            resumeWakeWordIfEnabled()
             stopSelf()
             return
         }
+
+        // 에이전트가 마이크를 쓰므로 호출 이름 대기 서비스는 내려간다.
+        stopWakeWordServiceInternal()
 
         running = true
         reconnectAttempts = 0
         thinkingFallbackTried = false
         liveSetupCompleted = false
+        sessionStartedWithProjection = hasProjection
+        projectionAttachedLater = false
         instance = this
         AgentState.running.value = true
         AgentState.muted.value = false
+        AgentState.screenCaptureActive.value = false
         AgentState.resetTranscript()
         overlay.show()
         overlay.updateTranscript(emptyList())
         overlay.setMuted(false)
 
         try {
-            startSessionComponents(resultCode, data)
+            startSessionComponents(projCode, projData, hasProjection)
         } catch (t: Throwable) {
             Log.e(TAG, "startAgent failed", t)
             AgentState.recordCrash("시작 중 오류", t)
@@ -304,39 +357,52 @@ class SkyForegroundService : Service() {
     }
 
     /** 포그라운드 승격 뒤 세션 구성요소(MediaProjection·오디오·화면 캡처·Live 연결)를 차례로 시작한다. */
-    private fun startSessionComponents(resultCode: Int, data: Intent?) {
-        // 2) MediaProjection
-        val projection = try {
-            val mpm = getSystemService(MediaProjectionManager::class.java)
-            mpm.getMediaProjection(resultCode, data ?: Intent())
-        } catch (t: Throwable) {
-            Log.e(TAG, "getMediaProjection failed", t)
-            null
-        }
-        if (projection == null) {
-            updateStatus("화면 공유 권한을 받지 못했어요", COLOR_RED)
-            stopAgent()
-            return
-        }
-        mediaProjection = projection
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                Log.i(TAG, "MediaProjection stopped")
-                if (running) {
-                    updateStatus("화면 공유가 종료됐어요", COLOR_ORANGE)
+    private fun startSessionComponents(resultCode: Int, data: Intent?, withProjection: Boolean) {
+        var hasProjection = withProjection
+        // 2) MediaProjection (화면 공유 동의가 있을 때만)
+        var projection: MediaProjection? = null
+        if (hasProjection) {
+            projection = try {
+                val mpm = getSystemService(MediaProjectionManager::class.java)
+                mpm.getMediaProjection(resultCode, data ?: Intent())
+            } catch (t: Throwable) {
+                Log.e(TAG, "getMediaProjection failed", t)
+                null
+            }
+            PendingProjectionHolder.clear()
+            if (projection == null) {
+                if (!startedByWakeWord) {
+                    updateStatus("화면 공유 권한을 받지 못했어요", COLOR_RED)
                     stopAgent()
+                    return
                 }
+                // 웨이크 워드 시작: 동의 토큰이 만료됐으면 화면 캡처 없이 계속 진행한다.
+                hasProjection = false
+                AgentState.addToolLog("화면 공유 동의가 만료되어 화면 캡처 없이 시작")
             }
+        }
+        val activeProjection = if (hasProjection) projection else null
+        if (activeProjection != null) {
+            mediaProjection = activeProjection
+            activeProjection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    Log.i(TAG, "MediaProjection stopped")
+                    if (running) {
+                        updateStatus("화면 공유가 종료됐어요", COLOR_ORANGE)
+                        stopAgent()
+                    }
+                }
 
-            // API 34+: 캡처 영역 크기가 바뀌면(회전 등) 정확한 새 크기를 알려 준다.
-            override fun onCapturedContentResize(width: Int, height: Int) {
-                Log.i(TAG, "onCapturedContentResize ${width}x${height}")
-                if (!running || width <= 0 || height <= 0) return
-                val (capW, capH) = ScreenCapturer.outputSizeFor(width, height)
-                handleContentSizeChanged(width, height, capW, capH)
-                screenCapturer?.requestResize(width, height)
-            }
-        }, mainHandler)
+                // API 34+: 캡처 영역 크기가 바뀌면(회전 등) 정확한 새 크기를 알려 준다.
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    Log.i(TAG, "onCapturedContentResize ${width}x${height}")
+                    if (!running || width <= 0 || height <= 0) return
+                    val (capW, capH) = ScreenCapturer.outputSizeFor(width, height)
+                    handleContentSizeChanged(width, height, capW, capH)
+                    screenCapturer?.requestResize(width, height)
+                }
+            }, mainHandler)
+        }
 
         val metrics = resolveScreenMetrics()
         val sw = metrics.first
@@ -385,33 +451,16 @@ class SkyForegroundService : Service() {
             }
         }
 
-        // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG)
-        //    v1.1.0: 로컬 모드에서는 Live API 전송 대신 최신 JPEG 를 보관해 비전(local server)에 쓴다.
-        val capturer = ScreenCapturer(
-            mediaProjection = projection,
-            initialWidth = sw,
-            initialHeight = sh,
-            densityDpi = densityDpi,
-            maxShortSide = ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
-            jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
-            screenSizeProvider = { ScreenMetrics.displaySize(this) },
-            onFrame = { jpeg, cw, ch ->
-                if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
-                    captureWidth = cw
-                    captureHeight = ch
-                }
-                latestJpeg = jpeg
-                if (!isLocal) liveClient?.sendVideoFrame(jpeg)
-            },
-            onContentSizeChanged = { newSw, newSh, newCw, newCh ->
-                handleContentSizeChanged(newSw, newSh, newCw, newCh)
+        // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
+        if (activeProjection != null) {
+            if (startScreenCapturer(activeProjection, sw, sh, densityDpi) == null) {
+                updateStatus("화면 캡처를 시작하지 못했어요", COLOR_RED)
+                stopAgent()
+                return
             }
-        )
-        screenCapturer = capturer
-        if (!capturer.start()) {
-            updateStatus("화면 캡처를 시작하지 못했어요", COLOR_RED)
-            stopAgent()
-            return
+        } else {
+            AgentState.screenCaptureActive.value = false
+            AgentState.addToolLog("화면 캡처 없이 시작 (음성 + 접근성)")
         }
 
         // 5-b) v1.1.0 로컬 LLM(온디바이스) 모드 (v1.1.1: 로컬 서버 모드 삭제)
@@ -438,15 +487,116 @@ class SkyForegroundService : Service() {
             onFreshFrame = { sendFreshScreenFrame() }
         )
 
-        // 6-b) v1.1.1: 말이 끝나기 전 부분 인식 선제 실행 엔진
-        speculativeRunner = SpeculativeCommandRunner(
-            execute = { tool, args -> runSpeculativeTool(tool, args) },
-            onStarted = { action -> onSpeculativeStarted(action) },
-            onFinished = { action, message -> onSpeculativeFinished(action, message) }
-        )
-
         updateStatus("연결 중…", COLOR_YELLOW)
         connectLive()
+    }
+
+    /**
+     * v1.1.3: 화면 캡처(1 FPS JPEG)를 시작한다. 공유 동의가 있는 세션 시작·나중에 덧붙인 캡처 모두 이 경로를 쓴다.
+     */
+    private fun startScreenCapturer(
+        projection: MediaProjection,
+        sw: Int,
+        sh: Int,
+        densityDpi: Int
+    ): ScreenCapturer? {
+        val isLocal = runMode != SecureSettings.RUN_MODE_GEMINI
+        val capturer = ScreenCapturer(
+            mediaProjection = projection,
+            initialWidth = sw,
+            initialHeight = sh,
+            densityDpi = densityDpi,
+            maxShortSide = ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
+            jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
+            screenSizeProvider = { ScreenMetrics.displaySize(this) },
+            onFrame = { jpeg, cw, ch ->
+                if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
+                    captureWidth = cw
+                    captureHeight = ch
+                }
+                latestJpeg = jpeg
+                if (!isLocal) liveClient?.sendVideoFrame(jpeg)
+            },
+            onContentSizeChanged = { newSw, newSh, newCw, newCh ->
+                handleContentSizeChanged(newSw, newSh, newCw, newCh)
+            }
+        )
+        screenCapturer = capturer
+        if (!capturer.start()) {
+            screenCapturer = null
+            return null
+        }
+        AgentState.screenCaptureActive.value = true
+        return capturer
+    }
+
+    /**
+     * v1.1.3: 웨이크 워드로 화면 캡처 없이 시작한 세션에, 앱/알림에서 받은 화면 공유 동의를 덧붙인다.
+     */
+    fun attachMediaProjection(resultCode: Int, data: Intent?): Boolean {
+        if (!running) return false
+        if (resultCode == 0 || data == null) return false
+        if (screenCapturer != null) return false
+        return try {
+            // Android 14+: MediaProjection을 쓰려면 FGS 타입에 mediaProjection이 포함돼 있어야 한다.
+            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            if (!startForegroundSafely(fgType)) return false
+
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            val projection = mpm.getMediaProjection(resultCode, data) ?: return false
+            PendingProjectionHolder.clear()
+            mediaProjection = projection
+            projectionAttachedLater = true
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    Log.i(TAG, "attached MediaProjection stopped")
+                    if (!running) return
+                    // 나중에 덧붙인 캡처가 끝나면 화면 캡처만 해제하고 음성 세션은 계속한다.
+                    try {
+                        screenCapturer?.stop()
+                    } catch (_: Throwable) {
+                    }
+                    screenCapturer = null
+                    mediaProjection = null
+                    AgentState.screenCaptureActive.value = false
+                    updateStatus("화면 공유 종료됨 · 음성 모드 계속", COLOR_ORANGE)
+                }
+
+                override fun onCapturedContentResize(width: Int, height: Int) {
+                    if (!running || width <= 0 || height <= 0) return
+                    val (capW, capH) = ScreenCapturer.outputSizeFor(width, height)
+                    handleContentSizeChanged(width, height, capW, capH)
+                    screenCapturer?.requestResize(width, height)
+                }
+            }, mainHandler)
+
+            val (sw, sh, dpi) = resolveScreenMetrics()
+            screenWidth = sw
+            screenHeight = sh
+            val (capW, capH) = ScreenCapturer.outputSizeFor(sw, sh)
+            captureWidth = capW
+            captureHeight = capH
+            if (startScreenCapturer(projection, sw, sh, dpi) == null) {
+                mediaProjection = null
+                try {
+                    projection.stop()
+                } catch (_: Throwable) {
+                }
+                return false
+            }
+            AgentState.addToolLog("화면 공유 연결됨")
+            if (runMode == SecureSettings.RUN_MODE_GEMINI) updateStatus("듣는 중", COLOR_GREEN)
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "attachMediaProjection failed", t)
+            AgentState.recordCrash("화면 공유 연결", t)
+            false
+        }
     }
 
     /**
@@ -465,13 +615,18 @@ class SkyForegroundService : Service() {
                 if (running) updateStatus(text, color)
             },
             refreshTranscript = { overlay.updateTranscript(AgentState.turns.value) },
-            onTurnEnded = { overlay.onTurnComplete() },
-            showSpeculativeBadge = { text -> overlay.showSpeculativeBadge(text) }
+            onTurnEnded = { overlay.onTurnComplete() }
         )
         localController = controller
         overlay.updateAiBadge(badgeModelName())
         updateStatus("로컬 모델 로딩 중…", COLOR_YELLOW)
         controller.start()
+        // v1.1.3: 웨이크 워드 뒤에 이어 말한 명령이 있으면 로컬 모델이 준비되는 즉시 처리한다.
+        val initial = pendingInitialText
+        if (initial.isNotBlank()) {
+            pendingInitialText = ""
+            controller.sendTextMessage(initial)
+        }
     }
 
     /** 하단 AI 배지 문구를 판별할 모델 이름/프로바이더 문자열. */
@@ -571,7 +726,6 @@ class SkyForegroundService : Service() {
         }
         audioRouter?.resetForNewSession()
         speakingNotified = false
-        speculativeRunner?.resetAll()
 
         val setup = setupMessage ?: return
         liveSetupCompleted = false
@@ -589,10 +743,19 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 liveSetupCompleted = true
                 reconnectAttempts = 0
-                updateStatus("듣는 중", COLOR_GREEN)
+                updateStatus(
+                    if (screenCapturer != null) "듣는 중" else "듣는 중 · 화면 캡처 없음",
+                    COLOR_GREEN
+                )
                 AgentState.addToolLog("세션 연결됨")
                 // 세션이 정상 연결됐으니 이전에 남아 있던 크래시 안내는 지운다.
                 AgentState.clearCrash()
+                // v1.1.3: 웨이크 워드 뒤에 이어 말한 명령("스카이, 카메라 열어")이 있으면 첫 명령으로 보낸다.
+                val initial = pendingInitialText
+                if (initial.isNotBlank() && isCurrent()) {
+                    pendingInitialText = ""
+                    sendUserText(initial)
+                }
             }
 
             override fun onAudioData(pcm: ByteArray) {
@@ -610,9 +773,6 @@ class SkyForegroundService : Service() {
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
                 speakingNotified = false
-                // v1.1.1: 선제 실행의 발화 턴을 닫고 자막 한 줄도 정리한다.
-                speculativeRunner?.onTurnEnd(clearResults = true)
-                clearSpeculativeLine()
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
@@ -622,9 +782,6 @@ class SkyForegroundService : Service() {
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
-                // v1.1.1: 선제 실행의 발화 턴을 닫고 자막 한 줄을 정리한다.
-                speculativeRunner?.onTurnEnd(clearResults = true)
-                clearSpeculativeLine()
                 // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
                 // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
                 AgentState.closeTurn()
@@ -639,8 +796,6 @@ class SkyForegroundService : Service() {
                 Log.i(TAG, "inputTranscription(+${text.length}): ${text.take(80)}")
                 AgentState.appendUserText(text)
                 overlay.updateTranscript(AgentState.turns.value)
-                // v1.1.1: 말이 끝나기 전에도 완성된 앞부분 절을 곧바로 선제 실행한다.
-                speculativeRunner?.onPartialDelta(text)
             }
 
             override fun onOutputTranscription(text: String) {
@@ -744,113 +899,6 @@ class SkyForegroundService : Service() {
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
-    }
-
-    // ---------------------------------------------------------------- v1.1.1 선제 실행
-
-    /**
-     * 선제 실행 도구 하나를 실행한다. Gemini Live 모드에서는 ToolExecutor.runDirect 로 실행하고
-     * (Mutex 직렬화·화면 반영 대기·최신 프레임 전송 포함), 성공한 동작은 중복 방지 이력에 남긴다.
-     */
-    private suspend fun runSpeculativeTool(tool: String, args: JSONObject): String {
-        val executor = toolExecutor ?: return "도구 실행기가 준비되지 않았어요"
-        if (tool == SpeculativeCommandRunner.TOOL_SHUTTER) return runShutterSpeculative(executor)
-        val resp = executor.runDirect(tool, args)
-        val status = resp.optString("status", "")
-        if (status == "ok") {
-            try {
-                executor.notifySpeculativeExecuted(tool, args)
-            } catch (_: Throwable) {
-            }
-        }
-        return resp.optString("message", "").ifBlank { if (status == "ok") "완료" else "실패($status)" }
-    }
-
-    /** "사진 찍어" 선제 실행: 카메라 앱이 앞에 떠 있을 때만 촬영 버튼을 찾아 누른다. */
-    private suspend fun runShutterSpeculative(executor: ToolExecutor): String {
-        val svc = SkyAccessibilityService.instance ?: return "접근성 서비스가 꺼져 있어 셔터를 누르지 못했어요"
-        val fg = try {
-            svc.foregroundAppInfo()
-        } catch (_: Throwable) {
-            null
-        }
-        val pkg = fg?.first.orEmpty()
-        val appName = fg?.second.orEmpty()
-        if (!pkg.contains("camera", ignoreCase = true) && !appName.contains("카메라")) {
-            return "카메라가 아직 열려 있지 않아 셔터를 누르지 않았어요"
-        }
-        for (q in listOf("촬영", "사진 찍기", "셔터", "Shutter", "Take photo", "Capture")) {
-            val qArgs = JSONObject().put("text", q)
-            val r = executor.runDirect("tap_text", qArgs)
-            if (r.optString("status") == "ok") {
-                try {
-                    executor.notifySpeculativeExecuted("tap_text", qArgs)
-                } catch (_: Throwable) {
-                }
-                return "사진을 찍었어요"
-            }
-        }
-        val tArgs = JSONObject().put("x", 500).put("y", 880)
-        val r = executor.runDirect("tap", tArgs)
-        return if (r.optString("status") == "ok") {
-            try {
-                executor.notifySpeculativeExecuted("tap", tArgs)
-            } catch (_: Throwable) {
-            }
-            "셔터 버튼을 눌러 사진을 찍었어요"
-        } else {
-            "셔터 버튼을 찾지 못했어요"
-        }
-    }
-
-    private fun onSpeculativeStarted(action: SpeculativeAction) {
-        if (!running) return
-        val tag = "⚡ 선제 실행: ${action.label}"
-        AgentState.setSpeculativeLine(tag)
-        overlay.updateTranscript(AgentState.turns.value)
-        overlay.showSpeculativeBadge(tag)
-        updateStatus(tag, COLOR_BLUE)
-    }
-
-    private fun onSpeculativeFinished(action: SpeculativeAction, message: String) {
-        if (!running) return
-        val line = "⚡ 선제 실행 완료: ${action.label}"
-        AgentState.addToolLog("$line → ${message.take(70)}")
-        AgentState.setSpeculativeLine(line)
-        overlay.updateTranscript(AgentState.turns.value)
-        // 본 AI(Gemini Live)에게 이미 실행된 앞부분을 알려 중복 실행을 막고 남은 단계만 잇게 한다.
-        val sent = try {
-            liveClient?.sendSystemContext(buildSpeculativeContext(action, message)) ?: false
-        } catch (_: Throwable) {
-            false
-        }
-        if (!sent) Log.w(TAG, "speculative context not sent (live not ready)")
-        if (currentToolName == null) {
-            val speaking = try {
-                audioPlayer?.isActive() == true
-            } catch (_: Throwable) {
-                false
-            }
-            updateStatus(if (speaking) "말하는 중" else "듣는 중", COLOR_GREEN)
-        }
-    }
-
-    private fun buildSpeculativeContext(action: SpeculativeAction, message: String): String {
-        val argsText = action.args.entries.joinToString(", ") { "${it.key}=${it.value}" }
-        return "[시스템 알림 — 선제 실행 완료] 사용자가 말을 끝내기 전에 앞부분 명령을 먼저 실행했어: " +
-            "${action.tool}($argsText) → $message (사용자 말: \"${action.clause}\"). " +
-            "화면은 이미 이 동작이 반영된 상태다. 이 앞부분을 다시 실행하지 말고, 사용자가 말을 마치면 " +
-            "지금 화면에서 남은 단계만 이어서 실행하라."
-    }
-
-    private fun clearSpeculativeLine() {
-        try {
-            if (AgentState.speculativeLine.value.isNotEmpty()) {
-                AgentState.setSpeculativeLine("")
-                overlay.updateTranscript(AgentState.turns.value)
-            }
-        } catch (_: Throwable) {
-        }
     }
 
     // ---------------------------------------------------------------- 조작
@@ -976,7 +1024,7 @@ class SkyForegroundService : Service() {
         }
     }
 
-    fun stopAgent() {
+    fun stopAgent(resumeWake: Boolean = true) {
         val wasRunning = running
         running = false
         mainHandler.removeCallbacksAndMessages(null)
@@ -1026,13 +1074,6 @@ class SkyForegroundService : Service() {
         }
         toolExecutor = null
 
-        try {
-            speculativeRunner?.shutdown()
-        } catch (_: Throwable) {
-        }
-        speculativeRunner = null
-        AgentState.setSpeculativeLine("")
-
         val projection = mediaProjection
         mediaProjection = null
         try {
@@ -1044,6 +1085,11 @@ class SkyForegroundService : Service() {
         overlay.hide()
         AgentState.running.value = false
         AgentState.muted.value = false
+        AgentState.screenCaptureActive.value = false
+        startedByWakeWord = false
+        sessionStartedWithProjection = false
+        projectionAttachedLater = false
+        pendingInitialText = ""
         if (wasRunning) AgentState.status.value = "대기 중"
         overlay.updateStatus("대기 중", COLOR_GRAY)
 
@@ -1053,6 +1099,29 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         stopSelf()
+        // v1.1.3: 호출 이름 대기가 켜져 있으면 세션이 끝난 뒤 다시 조용히 듣기 시작한다.
+        if (resumeWake) resumeWakeWordIfEnabled()
+    }
+
+    // ---------------------------------------------------------------- v1.1.3 웨이크 워드 연동
+
+    private fun stopWakeWordServiceInternal() {
+        try {
+            stopService(Intent(this, WakeWordService::class.java))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun resumeWakeWordIfEnabled() {
+        try {
+            val s = SecureSettings(this)
+            if (!s.wakeWordEnabled) return
+            if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) return
+            WakeWordService.start(this)
+        } catch (_: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- 보조
@@ -1188,6 +1257,25 @@ class SkyForegroundService : Service() {
             Log.w(TAG, "reply action add failed", t)
         }
 
+        // v1.1.3: 화면 캡처 없이(웨이크 워드로) 시작한 세션에는 알림에서 바로 화면 공유를 허용하는 액션을 붙인다.
+        if (screenCapturer == null) {
+            try {
+                val shareIntent = Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(MainActivity.EXTRA_REQUEST_SCREEN_SHARE, true)
+                }
+                val sharePI = PendingIntent.getActivity(
+                    this,
+                    REQ_SHARE,
+                    shareIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(R.drawable.ic_notification, "화면 공유 허용", sharePI)
+            } catch (t: Throwable) {
+                Log.w(TAG, "screen share action add failed", t)
+            }
+        }
+
         return builder.build()
     }
 
@@ -1224,18 +1312,22 @@ class SkyForegroundService : Service() {
         private const val TAG = "SkyForegroundService"
 
         const val ACTION_START = "com.skyagent.app.action.START"
+        const val ACTION_START_VOICE = "com.skyagent.app.action.START_VOICE"
         const val ACTION_STOP = "com.skyagent.app.action.STOP"
         const val ACTION_TOGGLE_MUTE = "com.skyagent.app.action.TOGGLE_MUTE"
         const val ACTION_SEND_TEXT = "com.skyagent.app.action.SEND_TEXT"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_PROJECTION_DATA = "projection_data"
         const val EXTRA_TEXT = "text"
+        const val EXTRA_WAKE_WORD = "wake_word"
+        const val EXTRA_INITIAL_TEXT = "initial_text"
         const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 5
         private const val REQ_MUTE = 11
         private const val REQ_STOP = 12
         private const val REQ_REPLY = 13
+        private const val REQ_SHARE = 14
 
         private const val COLOR_GREEN = "#10B981"
         private const val COLOR_YELLOW = "#F59E0B"

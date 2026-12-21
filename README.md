@@ -14,7 +14,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## Why Sky Agent?
 
-- **It acts while you're still talking.** Say "Open the camera and take a photo, then send it on Instagram" — the camera starts opening the moment "Open the camera" is recognized, before you finish the sentence.
+- **Just call its name.** Like Bixby or Siri, say your wake word (default **"스카이"**, changeable to anything else in Settings) and Sky starts right away — no need to open the app or tap anything.
 - **It finishes the job.** Multi-step requests (open app → search → pick → save) are carried out step by step against the live screen — quickly: tools run back-to-back with minimal waiting and the lowest-latency thinking mode, and the fresh screen is sent the moment an action lands.
 - **Cloud or fully local.** Gemini Live for real-time voice and screen streaming, or an on-device model with no API key and no internet.
 - **It stays out of your way.** Touch-through overlays, no phone-call mode.
@@ -23,7 +23,8 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 ## Features
 
 - **Real-time voice** — talk naturally and interrupt anytime with Gemini Live, or use Android speech recognition with Korean TTS in local mode.
-- **Speculative early execution** — while you're still speaking, completed commands like "Open the camera", "Open Instagram", "Go back", "Scroll up", "Tap the search bar" or "Take a photo" run immediately, and Sky continues with the rest of your sentence.
+- **Wake word** — open the ⚙ settings button at the top right, type the name you want to call Sky (for example `스카이`, `구름아` — several names separated by commas are allowed, and particles like 야/아/이/님 are matched automatically), and turn on *이름 부르면 바로 시작*. A lightweight background service listens quietly; say the name and Sky starts immediately, even without a screen-sharing dialog (voice + accessibility mode — tap **화면 공유 허용** in the app or notification to add screen capture). When a session ends, it returns to waiting automatically.
+- **Smooth tab transitions** — the **에이전트 | 로컬 모델** tabs slide and cross-fade smoothly when you switch.
 - **Live screen awareness** — Sky reads what's on your screen in real time through the Accessibility Service.
 - **Phone control** — open apps, tap, type, scroll, swipe, and navigate back or home in any app.
 - **On-device LLM** — MediaPipe LLM Inference with `.task` / `.litertlm` models, a built-in model downloader, live loading status, CPU (default) / GPU backends with automatic CPU fallback, and one-tap model deletion. You can also type commands in chat or from the notification at any time.
@@ -37,6 +38,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
    - **Gemini Live (API)** — paste a Gemini API key and pick a model (`gemini-live-1` is recommended).
    - **로컬 LLM (온디바이스)** — open the **로컬 모델** tab, download a model (Qwen2.5 0.5B `.task` is recommended to start), tap **사용하기**, and choose CPU or GPU.
 4. Tap **시작하기** and accept the screen-sharing dialog. Switch to any app and just talk.
+5. *(Optional)* **Wake word** — tap the ⚙ button at the top right, enter a name to call Sky, and enable *이름 부르면 바로 시작*.
 
 > Tip: wired or Bluetooth earphones give the cleanest speech recognition.
 
@@ -48,8 +50,8 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 │  Microphone (16 kHz PCM)            ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
-│   (or) Local LLM   ◄─ MediaPipe ──►   ├─ Speculative runner │
-│                                        ├─ ToolExecutor       │
+│   (or) Local LLM   ◄─ MediaPipe ──►   ├─ ToolExecutor       │
+│                                        └─ Overlays           │
 │  Voice + Tool calls ◄─────────────────┘        │            │
 │                                                ▼            │
 │   AudioPlayer / TTS   SkyAccessibilityService (tap, swipe,  │
@@ -110,7 +112,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 왜 Sky Agent인가요?
 
-- **말이 끝나기 전에 먼저 움직입니다.** "카메라 틀어서 사진 한 장 찍고 인스타로 보내줘"라고 하면 "카메라 틀어서"가 인식되는 순간 카메라가 바로 열립니다.
+- **이름만 부르면 바로 시작합니다.** 빅스비·시리처럼 호출 이름(기본 **"스카이"**, 설정에서 `구름아`·`자비스` 등으로 변경 가능)을 부르면 앱을 열거나 누를 필요 없이 바로 에이전트가 시작됩니다.
 - **끝까지 해냅니다.** 앱 열기 → 검색 → 선택 → 저장 같은 여러 단계 요청을 현재 화면을 보며 이어서 실행합니다.
 - **클라우드든, 완전 로컬이든.** Gemini Live의 양방향 음성·화면 스트리밍을 쓰거나, API 키·인터넷 없이 폰 안의 모델로 돌릴 수 있습니다.
 - **사용자를 방해하지 않습니다.** 터치는 항상 통과되고, 통화 모드도 없습니다.
@@ -119,7 +121,8 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 ## 주요 기능
 
 - **실시간 음성** — Gemini Live로 자연스럽게 대화하고 언제든 끼어들 수 있으며, 로컬 모드에서는 Android 음성 인식과 한국어 TTS를 사용합니다. 음성 인식이 연결되지 않으면 채팅·알림 입력으로 바로 이어집니다.
-- **말 끝나기 전 선제 실행** — 말하는 도중에도 "카메라 틀어서", "인스타 열어", "뒤로 가", "위로 올려", "검색창 눌러", "사진 찍어" 같은 명령이 인식되면 즉시 실행하고, 남은 문장은 이어서 처리합니다.
+- **호출 이름(웨이크 워드)** — 상단 오른쪽 ⚙ 설정에서 호출 이름(기본 `스카이`, `구름아`처럼 쉼표로 여러 개, 야·아·이·님 조사 자동 매칭)을 정하고 *이름 부르면 바로 시작*을 켜면, 경량 백그라운드 서비스가 조용히 듣고 있다가 이름을 부를 때 즉시 시작합니다. 화면 공유 동의 창 없이도 음성·접근성 모드로 바로 시작되고, 실행 중 앱·알림의 **화면 공유 허용**으로 화면 캡처를 덧붙일 수 있습니다. 세션이 끝나면 자동으로 다시 대기합니다.
+- **부드러운 탭 전환** — **에이전트 | 로컬 모델** 탭을 바꿀 때 선택 표시가 미끄러지고 본문이 슬라이드·페이드로 자연스럽게 전환됩니다.
 - **실시간 화면 인식** — 접근성 서비스로 화면 내용을 실시간으로 읽습니다.
 - **폰 제어** — 어떤 앱에서든 앱 열기, 탭, 입력, 스크롤, 스와이프, 뒤로 가기·홈 이동을 해냅니다. 동작이 끝나면 바로 다음 화면을 전달해 연속 동작이 지체 없이 이어집니다.
 - **온디바이스 LLM** — MediaPipe LLM Inference로 `.task` / `.litertlm` 모델을 실행합니다. 내장 모델 다운로더, 로딩 진행 상태 표시, CPU(기본)/GPU 백엔드와 CPU 자동 폴백, 모델 삭제를 지원합니다.
@@ -133,6 +136,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
    - **Gemini Live (API)** — Gemini API 키를 붙여넣고 모델을 고릅니다(`gemini-live-1` 권장).
    - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 모델을 내려받고(Qwen2.5 0.5B `.task` 권장) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
+5. *(선택)* **웨이크 워드** — 상단 오른쪽 ⚙ 버튼에서 호출 이름을 입력하고 *이름 부르면 바로 시작*을 켜요.
 
 > 팁: 유선 또는 블루투스 이어폰을 쓰면 음성 인식이 더 깨끗합니다.
 
@@ -144,8 +148,8 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 │  마이크 (16 kHz PCM)                ───┤                    │
 │                                        ▼                    │
 │   Gemini Live API  ◄─ WebSocket ─►  SkyForegroundService    │
-│   (또는) 로컬 LLM  ◄─ MediaPipe ──►   ├─ 선제 실행 엔진    │
-│                                        ├─ ToolExecutor       │
+│   (또는) 로컬 LLM  ◄─ MediaPipe ──►   ├─ ToolExecutor       │
+│                                        └─ 오버레이           │
 │  음성 + 도구 호출 ◄────────────────────┘        │            │
 │                                                ▼            │
 │   AudioPlayer / TTS   SkyAccessibilityService (탭·스와이프) │

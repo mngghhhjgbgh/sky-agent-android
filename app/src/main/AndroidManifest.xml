@@ -50,6 +50,12 @@
             android:exported="false"
             android:foregroundServiceType="mediaProjection|microphone" />
 
+        <!-- v1.1.3: 호출 이름(웨이크 워드) 대기 서비스 — 조용한 마이크 포그라운드 서비스 -->
+        <service
+            android:name=".service.WakeWordService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
         <service
             android:name=".accessibility.SkyAccessibilityService"
             android:exported="true"

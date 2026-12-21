@@ -81,6 +81,25 @@ class SecureSettings(context: Context) {
             prefs.edit().putString(KEY_LOCAL_BACKEND, if (value == "GPU") "GPU" else "CPU").apply()
         }
 
+    // ---------------------------------------------------------------- v1.1.3 웨이크 워드
+
+    /** 호출 이름이 인식되면 에이전트를 바로 시작할지 (웨이크 워드 대기 켜기/끄기) */
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WAKE_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_WAKE_ENABLED, value).apply()
+        }
+
+    /** 호출 이름 목록 원문 (쉼표로 구분, 기본값 "스카이") */
+    var wakeWordNames: String
+        get() {
+            val stored = prefs.getString(KEY_WAKE_NAMES, DEFAULT_WAKE_NAMES) ?: DEFAULT_WAKE_NAMES
+            return stored.trim().ifBlank { DEFAULT_WAKE_NAMES }
+        }
+        set(value) {
+            prefs.edit().putString(KEY_WAKE_NAMES, value.trim().ifBlank { DEFAULT_WAKE_NAMES }).apply()
+        }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
@@ -88,11 +107,23 @@ class SecureSettings(context: Context) {
         const val RUN_MODE_LOCAL_LLM = "local_llm"
         val RUN_MODES = setOf(RUN_MODE_GEMINI, RUN_MODE_LOCAL_LLM)
 
+        /** v1.1.3: 기본 호출 이름 */
+        const val DEFAULT_WAKE_NAMES = "스카이"
+
+        /** "스카이, 구름아" 처럼 쉼표·줄바꿈으로 구분된 호출 이름을 목록으로 바꾼다. */
+        fun parseWakeNames(raw: String): List<String> =
+            raw.split(',', '，', ';', '\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
         private const val KEY_API = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model_id"
         private const val KEY_RUN_MODE = "run_mode"
         private const val KEY_LOCAL_MODEL_PATH = "local_model_path"
         private const val KEY_LOCAL_MODEL_NAME = "local_model_name"
         private const val KEY_LOCAL_BACKEND = "local_model_backend"
+        private const val KEY_WAKE_ENABLED = "wake_word_enabled"
+        private const val KEY_WAKE_NAMES = "wake_word_names"
     }
 }

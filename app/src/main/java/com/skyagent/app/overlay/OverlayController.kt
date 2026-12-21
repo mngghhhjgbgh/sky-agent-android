@@ -126,12 +126,10 @@ class OverlayController(
     // ---- 순수 자막 버블
     private var subtitleRoot: LinearLayout? = null
     private var subtitleParams: WindowManager.LayoutParams? = null
-    private var specLine: TextView? = null
     private var userLine: TextView? = null
     private var agentLine: TextView? = null
     private var subtitleVisible: Boolean = false
     private var lastSpeechActivityAt: Long = 0L
-    private var badgeRevertRunnable: Runnable? = null
 
     // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.8: 유체 흐름 + 모서리별 실제 곡률)
     private val edgeGlowViews = ArrayList<EdgeGlowView>(4)
@@ -336,8 +334,6 @@ class OverlayController(
     private fun removeAllOverlaysLocked() {
         mainHandler.removeCallbacks(hideCheckRunnable)
         mainHandler.removeCallbacks(glowVerifyRunnable)
-        badgeRevertRunnable?.let { mainHandler.removeCallbacks(it) }
-        badgeRevertRunnable = null
         glowVerifyScheduled = false
         glowVerifyAttempts = 0
         cornerShapeCache = null
@@ -387,7 +383,6 @@ class OverlayController(
         val sub = subtitleRoot
         subtitleRoot = null
         subtitleParams = null
-        specLine = null
         userLine = null
         agentLine = null
         if (sub != null) {
@@ -485,13 +480,6 @@ class OverlayController(
                 isFocusable = false
             }
 
-            val spec = makeSubtitleLine(
-                color = 0xFF7DD3FC.toInt(),
-                sizeSp = 11.5f,
-                maxLines = 1,
-                maxWidthPx = maxTextWidth,
-                lineSpacingMult = 1.25f
-            )
             val user = makeSubtitleLine(
                 color = 0xFFA1A1AA.toInt(),
                 sizeSp = 12f,
@@ -506,7 +494,6 @@ class OverlayController(
                 maxWidthPx = maxTextWidth,
                 lineSpacingMult = 1.38f
             )
-            container.addView(spec)
             container.addView(user)
             container.addView(agent)
 
@@ -524,7 +511,6 @@ class OverlayController(
             hostWm.addView(container, lp)
             subtitleRoot = container
             subtitleParams = lp
-            specLine = spec
             userLine = user
             agentLine = agent
             subtitleVisible = false
@@ -570,21 +556,11 @@ class OverlayController(
             val current = turns.lastOrNull()
             val curUser = current?.userText?.trim().orEmpty()
             val curAgent = current?.agentText?.trim().orEmpty()
-            // v1.1.1: 선제 실행 표시 한 줄 ("⚡ 선제 실행: 카메라 열기")
-            val curSpec = try {
-                AgentState.speculativeLine.value.trim()
-            } catch (_: Throwable) {
-                ""
-            }
-            if (curUser.isEmpty() && curAgent.isEmpty() && curSpec.isEmpty()) {
+            if (curUser.isEmpty() && curAgent.isEmpty()) {
                 hideSubtitleImmediatelyLocked()
                 return@postSafe
             }
 
-            specLine?.apply {
-                text = if (curSpec.isNotEmpty()) curSpec else ""
-                visibility = if (curSpec.isNotEmpty()) View.VISIBLE else View.GONE
-            }
             userLine?.apply {
                 text = if (curUser.isNotEmpty()) "나 · ${tailTrim(curUser, 140)}" else ""
                 visibility = if (curUser.isNotEmpty()) View.VISIBLE else View.GONE
@@ -770,29 +746,6 @@ class OverlayController(
             if (!sessionShown) return@postSafe
             badgeLabel?.text = usageBadgeLabel(modelName)
             badgeLabel?.setTextColor(Color.parseColor("#E4E4E7"))
-        }
-    }
-
-    /**
-     * v1.1.1: 선제 실행이 동작했음을 하단 AI 배지에 잠깐 보여 준다. (예: "⚡ 선제 실행: 카메라 열기")
-     * revertAfterMs 뒤 원래 모델 배지 문구로 되돌린다.
-     */
-    fun showSpeculativeBadge(text: String, revertAfterMs: Long = 2600L) {
-        postSafe {
-            if (!sessionShown) return@postSafe
-            val label = badgeLabel ?: return@postSafe
-            label.text = text
-            label.setTextColor(Color.parseColor("#7DD3FC"))
-            badgeRevertRunnable?.let { mainHandler.removeCallbacks(it) }
-            val runnable = Runnable {
-                postSafe {
-                    val l = badgeLabel ?: return@postSafe
-                    l.text = usageBadgeLabel(modelNameProvider())
-                    l.setTextColor(Color.parseColor("#E4E4E7"))
-                }
-            }
-            badgeRevertRunnable = runnable
-            mainHandler.postDelayed(runnable, revertAfterMs)
         }
     }
 
