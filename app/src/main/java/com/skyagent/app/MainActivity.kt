@@ -1171,6 +1171,13 @@ private fun SettingsDialog(
     onDismiss: () -> Unit
 ) {
     val namesList = SecureSettings.parseWakeNames(wakeNames)
+    // v1.1.12: 펼침형 언어 선택창 상태 — 설정 창을 열면 접힌 상태로 시작한다.
+    var languageMenuExpanded by remember { mutableStateOf(false) }
+    val languageChevronRotation by animateFloatAsState(
+        targetValue = if (languageMenuExpanded) 180f else 0f,
+        animationSpec = tween(220),
+        label = "languageChevron"
+    )
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Surface1,
@@ -1337,40 +1344,97 @@ private fun SettingsDialog(
 
                 HorizontalDivider(color = DividerHairline)
 
-                // v1.1.11: 언어 / Language 선택 (시스템 기본 · 한국어 · English) — 변경 즉시 UI 반영
+                // v1.1.12: 펼침형 언어 선택창 — 평소에는 현재 언어 1줄 박스만 보이고,
+                // 탭하면 셰브론이 180° 회전하며 AnimatedVisibility로 부드럽게 펼쳐진다.
                 Text(
                     L.t("언어", "Language"),
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = TextPrimary
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    AppLanguage.entries.forEach { option ->
-                        val selected = appLanguage == option
-                        val rowShape = RoundedCornerShape(10.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(rowShape)
-                                .background(if (selected) Color(0x1F3B82F6) else Surface2)
-                                .border(
-                                    1.dp,
-                                    if (selected) AccentLive else BorderSubtle,
-                                    rowShape
-                                )
-                                .clickable { onLanguageChange(option) }
-                                .padding(horizontal = 12.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                L.languageLabel(option),
-                                fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) TextPrimary else TextBody,
-                                modifier = Modifier.weight(1f)
+                val languageShape = RoundedCornerShape(12.dp)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(languageShape)
+                        .background(Surface2)
+                        .border(
+                            1.dp,
+                            if (languageMenuExpanded) BorderFocus else BorderSubtle,
+                            languageShape
+                        )
+                        .animateContentSize(
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                stiffness = Spring.StiffnessMediumLow
                             )
-                            if (selected) {
-                                GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
+                        )
+                ) {
+                    // 1줄 선택 박스: 현재 선택된 언어 이름 + ∨/∧ 셰브론
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { languageMenuExpanded = !languageMenuExpanded }
+                            .padding(horizontal = 14.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .background(AccentLive, CircleShape)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            L.languageLabel(appLanguage),
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        GlyphIcon(
+                            glyph = Glyph.CHEVRON,
+                            tint = TextSecondary,
+                            size = 16.dp,
+                            modifier = Modifier.graphicsLayer { rotationZ = languageChevronRotation }
+                        )
+                    }
+                    AnimatedVisibility(
+                        visible = languageMenuExpanded,
+                        enter = expandVertically(
+                            animationSpec = tween(220, easing = FastOutSlowInEasing)
+                        ) + fadeIn(tween(180)),
+                        exit = shrinkVertically(
+                            animationSpec = tween(200, easing = FastOutSlowInEasing)
+                        ) + fadeOut(tween(150))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(0.5.dp)
+                                    .background(DividerHairline)
+                            )
+                            Column(
+                                modifier = Modifier.padding(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                AppLanguage.entries.forEach { option ->
+                                    val description = when (option) {
+                                        AppLanguage.SYSTEM -> L.t("기기 언어 설정을 따릅니다", "Follows your device language")
+                                        AppLanguage.KO -> L.t("앱을 한국어로 표시합니다", "Shows the app in Korean")
+                                        AppLanguage.EN -> L.t("앱을 영어로 표시합니다", "Shows the app in English")
+                                    }
+                                    LanguageOptionRow(
+                                        label = L.languageLabel(option),
+                                        description = description,
+                                        selected = appLanguage == option
+                                    ) {
+                                        onLanguageChange(option)
+                                        languageMenuExpanded = false
+                                    }
+                                }
                             }
                         }
                     }
@@ -1895,6 +1959,49 @@ private fun ModelOptionRow(
                 },
                 fontSize = 10.sp,
                 fontWeight = if (highlightDescription) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(8.dp))
+            GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
+        }
+    }
+}
+
+/** v1.1.12: 펼침형 언어 선택창의 옵션 행 — 선택된 항목은 뮤티드 블루와 체크로 표시된다. */
+@Composable
+private fun LanguageOptionRow(
+    label: String,
+    description: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) Color(0x1F3B82F6) else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                label,
+                color = if (selected) TextPrimary else TextBody,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                description,
+                color = if (selected) TextSecondary else TextTertiary,
+                fontSize = 10.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
