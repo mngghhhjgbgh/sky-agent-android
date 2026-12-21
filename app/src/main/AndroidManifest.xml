@@ -44,6 +44,15 @@
             </intent-filter>
         </activity>
 
+        <!-- v1.1.7: 호출 이름으로 시작할 때 앱 화면 없이 화면 공유 동의 팝업만 띄우는 투명 액티비티 -->
+        <activity
+            android:name=".ScreenShareConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".service.SkyForegroundService"
             android:exported="false"

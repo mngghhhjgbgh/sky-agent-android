@@ -901,7 +901,7 @@ class OverlayController(
 
             val send = TextView(hostContext).apply {
                 text = "전송"
-                setTextColor(Color.White)
+                setTextColor(android.graphics.Color.WHITE)
                 textSize = 12.5f
                 gravity = Gravity.CENTER
                 setPadding(dp(11), dp(9), dp(11), dp(9))

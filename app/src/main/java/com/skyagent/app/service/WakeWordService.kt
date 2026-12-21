@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
+import com.skyagent.app.ScreenShareConsentActivity
 import com.skyagent.app.settings.SecureSettings
 
 /**
@@ -36,10 +37,10 @@ import com.skyagent.app.settings.SecureSettings
  *    설정한 이름(예: "스카이", "구름아")과 조사(야/아/이/님/이야…)를 WakeWordMatcher로 매칭한다.
  *  - 이름이 인식되면 즉시 마이크를 놓고(recognizer 해제) 에이전트를 시작한다.
  *      · 아직 소비하지 않은 화면 공유(MediaProjection) 동의 결과가 있으면 화면 캡처까지 함께 시작하고,
- *      · 없으면 v1.1.4부터 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 바로 띄운다.
- *        동의하면 즉시 화면 공유 + 음성 풀 기능으로 시작하고, 취소하면 다시 호출 대기로 돌아간다.
- *        (SYSTEM_ALERT_WINDOW가 없어 백그라운드 Activity 시작이 막힐 수 있으면 고우선순위
- *         fullScreenIntent 알림으로 폴백한다 — 탭하면 같은 동의 창이 뜬다)
+ *      · 없으면 v1.1.7부터 앱 화면(MainActivity)을 열지 않고 투명 액티비티(ScreenShareConsentActivity)로
+ *        화면 공유 동의 팝업만 바로 띄운다. 동의하면 즉시 화면 공유 + 음성 풀 기능으로 시작하고,
+ *        취소하면 다시 호출 대기로 돌아간다. (SYSTEM_ALERT_WINDOW가 없어 백그라운드 Activity 시작이
+ *        막힐 수 있으면 고우선순위 fullScreenIntent 알림으로 폴백한다 — 탭하면 같은 동의 창이 뜬다)
  *  - 이름 뒤에 남은 말(예: "스카이, 카메라 열어")은 에이전트의 첫 명령으로 이어서 전달된다.
  *  - 에이전트가 중지되면 SkyForegroundService가 wakeWordEnabled를 확인해 이 서비스를 다시 시작한다.
  */
@@ -400,7 +401,7 @@ class WakeWordService : Service() {
         }
 
         // ① 아직 소비하지 않은 화면 공유 동의가 살아 있으면 화면 캡처까지 함께 시작한다.
-        // ② 없으면 v1.1.4: 세션을 먼저 열지 않고 MainActivity로 화면 공유 동의 창을 띄운다.
+        // ② 없으면 v1.1.7: 앱 화면 없이 투명 액티비티로 화면 공유 동의 팝업만 띄운다.
         //    동의하면 그 즉시 화면 공유 + 음성 풀 기능으로 시작한다.
         val pending = PendingProjectionHolder.peek()
         if (pending == null) {
@@ -426,23 +427,19 @@ class WakeWordService : Service() {
     }
 
     /**
-     * v1.1.4: 화면 공유 동의를 먼저 받기 위해 MainActivity를 띄운다.
-     *  - SYSTEM_ALERT_WINDOW가 있으면 백그라운드에서도 startActivity가 허용되므로 바로 동의 창을 띄운다.
+     * v1.1.7: 화면 공유 동의만 받기 위해 앱 화면(MainActivity)이 아닌 투명 액티비티(ScreenShareConsentActivity)를 띄운다.
+     *  - SYSTEM_ALERT_WINDOW가 있으면 백그라운드에서도 startActivity가 허용되므로 바로 동의 팝업만 뜬다.
      *  - 권한이 없거나 startActivity가 실패하면 조용히 실패하는 대신 고우선순위 알림
      *    (fullScreenIntent / 탭 시 동의 창)으로 폴백한다.
      */
     private fun launchScreenShareConsent(initialText: String) {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            action = Intent.ACTION_MAIN
-            addCategory(Intent.CATEGORY_LAUNCHER)
+        val openIntent = Intent(this, ScreenShareConsentActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(MainActivity.EXTRA_REQUEST_SCREEN_SHARE, true)
-            putExtra(MainActivity.EXTRA_AUTO_START_AFTER_SHARE, true)
-            putExtra(MainActivity.EXTRA_WAKE_WORD, true)
+            putExtra(ScreenShareConsentActivity.EXTRA_WAKE_WORD, true)
             if (initialText.isNotBlank()) {
-                putExtra(MainActivity.EXTRA_INITIAL_TEXT, initialText)
+                putExtra(ScreenShareConsentActivity.EXTRA_INITIAL_TEXT, initialText)
             }
         }
         val overlayAllowed = try {
