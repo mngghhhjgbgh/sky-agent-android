@@ -110,6 +110,9 @@ private val DangerTint = Color(0x1AEF4444)   // 10% red
 private val Warning = Color(0xFFF59E0B)
 private val WarningTint = Color(0x1AF59E0B)  // 10% amber
 
+// v1.0.8: 모델 선택창 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
+private val PRESET_MODEL_IDS = listOf("gemini-live-1", "gemini-4-live", "gemini-3.8-live")
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -151,6 +154,11 @@ fun MainScreen() {
 
     var apiKey by remember { mutableStateOf(settings.apiKey) }
     var modelId by remember { mutableStateOf(settings.modelId) }
+    // v1.0.8: 모델 선택창 — 프리셋 칩 + "직접 입력"
+    var customModel by remember { mutableStateOf(settings.modelId !in PRESET_MODEL_IDS) }
+    var customModelText by remember {
+        mutableStateOf(if (settings.modelId !in PRESET_MODEL_IDS) settings.modelId else "")
+    }
     var message by remember { mutableStateOf("") }
     // v1.0.6: 말을 못 하는 상황을 대비해 채팅으로도 명령을 보낼 수 있는 입력창
     var chatText by remember { mutableStateOf("") }
@@ -512,20 +520,84 @@ fun MainScreen() {
                     colors = skyTextFieldColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
-                OutlinedTextField(
-                    value = modelId,
-                    onValueChange = { modelId = it },
-                    label = { Text("모델 ID") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = skyTextFieldColors(),
-                    supportingText = {
-                        Text(
-                            "기본 gemini-live-1 (권장) · 대안 gemini-4-live",
-                            color = TextTertiary
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth()
+                // v1.0.8: 모델 선택창 — 프리셋 칩 3개(권장·기본 포함) + "직접 입력" 칩
+                Text(
+                    "모델",
+                    fontWeight = FontWeight.Medium,
+                    color = TextSecondary,
+                    fontSize = 12.sp
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ModelChip(
+                            label = "gemini-live-1",
+                            badge = "권장 · 기본",
+                            selected = !customModel && modelId == "gemini-live-1",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            customModel = false
+                            modelId = "gemini-live-1"
+                        }
+                        ModelChip(
+                            label = "gemini-4-live",
+                            selected = !customModel && modelId == "gemini-4-live",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            customModel = false
+                            modelId = "gemini-4-live"
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ModelChip(
+                            label = "gemini-3.8-live",
+                            selected = !customModel && modelId == "gemini-3.8-live",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            customModel = false
+                            modelId = "gemini-3.8-live"
+                        }
+                        ModelChip(
+                            label = "직접 입력",
+                            badge = "원하는 모델 ID",
+                            selected = customModel,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            customModel = true
+                            modelId = customModelText.trim()
+                        }
+                    }
+                }
+                if (customModel) {
+                    OutlinedTextField(
+                        value = customModelText,
+                        onValueChange = {
+                            customModelText = it
+                            modelId = it.trim()
+                        },
+                        label = { Text("모델 ID 직접 입력") },
+                        placeholder = { Text("예: gemini-live-1") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = skyTextFieldColors(),
+                        supportingText = {
+                            Text(
+                                "원하는 Gemini Live 모델 ID를 그대로 입력하세요",
+                                color = TextTertiary
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Text(
+                    "선택한 모델: ${modelId.trim().ifBlank { SecureSettings.DEFAULT_MODEL }}",
+                    color = TextTertiary,
+                    fontSize = 11.sp
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -534,11 +606,18 @@ fun MainScreen() {
                     PressScale { interactionSource ->
                         Button(
                             onClick = {
-                                settings.apiKey = apiKey
-                                settings.modelId = modelId
-                                apiKey = settings.apiKey
-                                modelId = settings.modelId
-                                message = "API 키와 모델을 암호화 저장했어요."
+                                val chosen = modelId.trim()
+                                if (customModel && chosen.isEmpty()) {
+                                    message = "직접 입력할 모델 ID를 입력하거나 프리셋을 선택해 주세요."
+                                } else {
+                                    settings.apiKey = apiKey
+                                    settings.modelId = chosen
+                                    apiKey = settings.apiKey
+                                    modelId = settings.modelId
+                                    customModel = modelId !in PRESET_MODEL_IDS
+                                    customModelText = if (customModel) modelId else ""
+                                    message = "API 키와 모델을 암호화 저장했어요."
+                                }
                             },
                             interactionSource = interactionSource,
                             shape = RoundedCornerShape(10.dp),
@@ -870,6 +949,53 @@ private fun PulsingDot(color: Color, size: Dp) {
                 .background(color, CircleShape)
         )
         Box(modifier = Modifier.size(size).background(color, CircleShape))
+    }
+}
+
+/** v1.0.8: 모델 선택 칩 — 선택되면 뮤티드 블루 포인트와 체크 점으로 표시된다. */
+@Composable
+private fun ModelChip(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    badge: String? = null,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(12.dp)
+    val bg = if (selected) Color(0x1F3B82F6) else Surface2
+    val borderColor = if (selected) Color(0x803B82F6) else BorderSubtle
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, borderColor, shape)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(6.dp)
+                    .background(if (selected) AccentLive else TextTertiary, CircleShape)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                label,
+                color = if (selected) TextPrimary else TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+        if (badge != null) {
+            Text(
+                badge,
+                color = if (selected) AccentLive else TextTertiary,
+                fontSize = 10.sp,
+                maxLines = 1
+            )
+        }
     }
 }
 
