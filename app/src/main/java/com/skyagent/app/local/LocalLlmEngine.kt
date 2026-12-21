@@ -82,17 +82,15 @@ class LocalLlmEngine(context: Context) {
             suspendCancellableCoroutine<String> { cont ->
                 val sb = StringBuilder()
                 val finished = AtomicBoolean(false)
-                val listener: ProgressListener = object : ProgressListener {
-                    override fun run(partialResult: Any?, done: Boolean) {
-                        try {
-                            if (partialResult != null) sb.append(partialResult.toString())
-                            if (done && finished.compareAndSet(false, true)) {
-                                if (cont.isActive) cont.resume(sb.toString().take(maxTokens * 8))
-                            }
-                        } catch (t: Throwable) {
-                            if (finished.compareAndSet(false, true) && cont.isActive) {
-                                cont.resumeWithException(t)
-                            }
+                val listener = ProgressListener<String> { partialResult, done ->
+                    try {
+                        if (partialResult != null) sb.append(partialResult)
+                        if (done && finished.compareAndSet(false, true)) {
+                            if (cont.isActive) cont.resume(sb.toString().take(maxTokens * 8))
+                        }
+                    } catch (t: Throwable) {
+                        if (finished.compareAndSet(false, true) && cont.isActive) {
+                            cont.resumeWithException(t)
                         }
                     }
                 }
