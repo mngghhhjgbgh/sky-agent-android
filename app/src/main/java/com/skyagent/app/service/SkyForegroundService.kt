@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
@@ -106,6 +107,14 @@ class SkyForegroundService : Service() {
     @Volatile
     private var liveSetupCompleted: Boolean = false
     private var thinkingFallbackTried: Boolean = false
+
+    /** v1.1.4: 1011(Internal Error) 조기 안전 재연결 1회 시도 여부 · 첫 응답 수신 여부 · 연결 시작 시각 */
+    @Volatile
+    private var live1011FallbackTried: Boolean = false
+    @Volatile
+    private var liveGotResponse: Boolean = false
+    @Volatile
+    private var liveConnectStartedAt: Long = 0L
 
     /** v1.1.2: 현재 로컬 세션이 사용 중인 모델 파일 경로 (삭제 시 세션 중지 판단용) */
     @Volatile
@@ -304,6 +313,9 @@ class SkyForegroundService : Service() {
         reconnectAttempts = 0
         thinkingFallbackTried = false
         liveSetupCompleted = false
+        live1011FallbackTried = false
+        liveGotResponse = false
+        liveConnectStartedAt = 0L
         sessionStartedWithProjection = hasProjection
         projectionAttachedLater = false
         instance = this
@@ -765,6 +777,8 @@ class SkyForegroundService : Service() {
 
         val setup = setupMessage ?: return
         liveSetupCompleted = false
+        liveGotResponse = false
+        liveConnectStartedAt = SystemClock.elapsedRealtime()
 
         val holder = arrayOfNulls<GeminiLiveClient>(1)
         val listener = object : GeminiLiveClient.Listener {
@@ -796,6 +810,7 @@ class SkyForegroundService : Service() {
 
             override fun onAudioData(pcm: ByteArray) {
                 if (!isCurrent()) return
+                liveGotResponse = true
                 audioPlayer?.enqueue(pcm)
                 if (!speakingNotified) {
                     speakingNotified = true
@@ -843,6 +858,7 @@ class SkyForegroundService : Service() {
 
             override fun onOutputTranscription(text: String) {
                 if (!isCurrent()) return
+                liveGotResponse = true
                 noteMemoryOutput(text)
                 AgentState.appendAgentText(text)
                 overlay.updateTranscript(AgentState.turns.value)
@@ -850,6 +866,7 @@ class SkyForegroundService : Service() {
 
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
+                liveGotResponse = true
                 noteMemoryToolCallStart()
                 toolExecutor?.handleToolCall(id, name, args)
             }
@@ -866,6 +883,12 @@ class SkyForegroundService : Service() {
 
             override fun onClosed(code: Int, reason: String) {
                 if (!isCurrent() || !running) return
+                Log.w(TAG, "Live closed code=$code reason=${reason.take(300)}")
+                // v1.1.4: 1011 Internal Error — 서버 reason 기록 + 조기 1회 안전 재연결
+                if (code == 1011) {
+                    handleLiveServer1011(reason)
+                    return
+                }
                 if (retryWithoutThinkingIfNeeded()) {
                     scheduleReconnect(250L)
                     return
@@ -876,10 +899,16 @@ class SkyForegroundService : Service() {
 
             override fun onFailure(t: Throwable) {
                 if (!isCurrent() || !running) return
+                Log.w(TAG, "Live failure: ${t.message}", t)
+                if (is1011Failure(t)) {
+                    handleLiveServer1011(t.message ?: "Internal error")
+                    return
+                }
                 if (retryWithoutThinkingIfNeeded()) {
                     scheduleReconnect(250L)
                     return
                 }
+                recordLiveServerError("Gemini Live 오류", (t.message ?: t.javaClass.simpleName).take(200))
                 updateStatus("연결 오류 · 재연결 중…", COLOR_ORANGE)
                 scheduleReconnect(2000L)
             }
@@ -911,18 +940,88 @@ class SkyForegroundService : Service() {
         val gc = current.optJSONObject("setup")?.optJSONObject("generationConfig") ?: return false
         if (!gc.has("thinkingConfig")) return false
         thinkingFallbackTried = true
+        val ok = buildSafeSetupWithoutThinking()
+        if (ok) Log.i(TAG, "setup rejected — retrying without thinkingConfig")
+        return ok
+    }
+
+    /** v1.1.4: thinkingConfig 를 뺀 안전한 setup 메시지로 다시 만든다. */
+    private fun buildSafeSetupWithoutThinking(): Boolean {
         return try {
             setupMessage = LiveProtocol.buildSetupMessage(
-                modelId, screenWidth, screenHeight, captureWidth, captureHeight,
+                modelId.ifBlank { SecureSettings(this).modelId },
+                screenWidth, screenHeight, captureWidth, captureHeight,
                 includeThinkingConfig = false,
                 memorySection = currentMemorySection()
             )
-            Log.i(TAG, "setup rejected — retrying without thinkingConfig")
             true
         } catch (t: Throwable) {
-            Log.w(TAG, "rebuild setup without thinkingConfig failed", t)
+            Log.w(TAG, "rebuild safe setup without thinkingConfig failed", t)
             false
         }
+    }
+
+    /** v1.1.4: 1011(Internal Error)를 cause 체인까지 확인해 판별한다. */
+    private fun is1011Failure(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val m = cur.message.orEmpty()
+            if (m.contains("1011") || m.lowercase().contains("internal error")) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    /** v1.1.4: 서버 오류(reason 포함)를 로그·자막·최근 오류 카드에 정확히 남긴다. */
+    private fun recordLiveServerError(where: String, message: String) {
+        val clean = message.trim().ifBlank { "사유 없음" }.take(220)
+        try {
+            AgentState.recordErrorMessage(where, clean)
+        } catch (_: Throwable) {
+        }
+        try {
+            AgentState.setAgentText("⚠ $clean")
+            overlay.updateTranscript(AgentState.turns.value)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.1.4: Gemini Live WebSocket 1011 Internal Error 처리.
+     *  - 아직 첫 응답을 못 받았거나 세션 초기 15초 내의 첫 1011이면 thinkingConfig를 끈 안전 setup으로
+     *    1회 자동 재연결한다.
+     *  - 그 뒤에도 1011이 나면 일시적 Google 서버 장애로 보고 다른 모델을 안내한다.
+     */
+    private fun handleLiveServer1011(reason: String) {
+        val cleanReason = reason.trim().replace(Regex("\\s+"), " ").ifBlank { "서버 내부 오류 (사유 없음)" }.take(220)
+        Log.e(TAG, "Gemini Live 1011 Internal Error: reason=$reason")
+        val early = !liveGotResponse ||
+            (liveConnectStartedAt > 0L && SystemClock.elapsedRealtime() - liveConnectStartedAt <= 15_000L)
+        if (!live1011FallbackTried && early) {
+            live1011FallbackTried = true
+            thinkingFallbackTried = true
+            val rebuilt = buildSafeSetupWithoutThinking()
+            Log.i(TAG, "1011 early fallback — safe setup without thinkingConfig rebuilt=$rebuilt")
+            recordLiveServerError(
+                "Gemini 1011",
+                "Gemini 서버 내부 오류(1011): $cleanReason" +
+                    if (rebuilt) " — thinking을 끈 안전 설정으로 자동 재연결합니다"
+                    else " — 자동 재연결을 시도합니다"
+            )
+            liveSetupCompleted = false
+            reconnectAttempts = 0
+            updateStatus("서버 오류(1011) · 안전 모드로 재연결 중…", COLOR_ORANGE)
+            scheduleReconnect(300L)
+            return
+        }
+        recordLiveServerError(
+            "Gemini 1011",
+            "Gemini 서버 일시 오류(1011) — 다른 모델(gemini-live-1 / gemini-3.8-live)로 시도해 보세요 (사유: $cleanReason)"
+        )
+        updateStatus("Gemini 서버 오류(1011) · 재연결 중…", COLOR_ORANGE)
+        scheduleReconnect(1500L)
     }
 
     /**

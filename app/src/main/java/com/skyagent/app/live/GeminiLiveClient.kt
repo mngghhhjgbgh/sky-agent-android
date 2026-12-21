@@ -42,11 +42,16 @@ class GeminiLiveClient(private val listener: Listener) {
     @Volatile
     private var closed: Boolean = false
 
+    /** v1.1.4: onClosing과 onClosed가 둘 다 와도 서버의 close code·reason을 한 번만 리스너에 전달한다. */
+    @Volatile
+    private var closeNotified: Boolean = false
+
     private val sendLock = Any()
 
     fun connect(apiKey: String, setupMessage: JSONObject) {
         closed = false
         ready = false
+        closeNotified = false
         try {
             val request = Request.Builder()
                 .url(LiveProtocol.endpoint(apiKey))
@@ -70,6 +75,10 @@ class GeminiLiveClient(private val listener: Listener) {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 Log.i(TAG, "WebSocket closing code=$code reason=$reason")
+                closed = true
+                ready = false
+                // v1.1.4: 서버가 보낸 close code·reason(예: 1011 Internal Error)을 그대로 리스너에 전달한다.
+                notifyClosedOnce(code, reason)
                 try {
                     webSocket.close(1000, null)
                 } catch (_: Throwable) {
@@ -80,14 +89,17 @@ class GeminiLiveClient(private val listener: Listener) {
                 Log.i(TAG, "WebSocket closed code=$code reason=$reason")
                 closed = true
                 ready = false
-                listener.onClosed(code, reason)
+                notifyClosedOnce(code, reason)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.w(TAG, "WebSocket failure: ${t.message}", t)
                 closed = true
                 ready = false
-                listener.onFailure(t)
+                try {
+                    listener.onFailure(t)
+                } catch (_: Throwable) {
+                }
             }
             })
         } catch (t: Throwable) {
@@ -306,9 +318,21 @@ class GeminiLiveClient(private val listener: Listener) {
 
         if (json.has("error")) {
             val err = json.optJSONObject("error")
+            val code = err?.optInt("code", 0) ?: 0
             val message = err?.optString("message", "") ?: json.optString("error", "")
-            Log.w(TAG, "Server error message: $message")
-            listener.onFailure(RuntimeException("Server error: $message"))
+            val text = if (code != 0) "Server error($code): $message" else "Server error: $message"
+            Log.w(TAG, "Server error message: $text")
+            listener.onFailure(RuntimeException(text))
+        }
+    }
+
+    /** v1.1.4: 서버의 close code·reason을 한 번만 리스너에 전달한다. */
+    private fun notifyClosedOnce(code: Int, reason: String) {
+        if (closeNotified) return
+        closeNotified = true
+        try {
+            listener.onClosed(code, reason)
+        } catch (_: Throwable) {
         }
     }
 
