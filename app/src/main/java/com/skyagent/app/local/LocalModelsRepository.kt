@@ -56,8 +56,9 @@ data class ModelDownloadState(
  *  - 저장 위치: `filesDir/local_models/` (앱 전용 내부 저장소 — 저장소 권한 불필요)
  *  - 다운로드는 OkHttp + Range 이어받기(`.part` 파일)로 진행하며, 일시정지·앱 재시작 후에도
  *    남은 부분부터 이어받는다.
- *  - 내장 목록의 URL 은 모두 인증 없이 HTTP 200/206 으로 내려받을 수 있는 공개 URL 이다.
+ *  - 내장 목록의 URL 은 모두 인증 없이 HTTP 206 으로 내려받을 수 있는 공개 URL 이다.
  *    (Hugging Face 의 gated 저장소 URL 은 넣지 않는다)
+ *  - v1.1.4: 사용자 URL 추가 기능 제거 — 내장 Gemma 모델 4종과 로컬 파일 가져오기만 지원한다.
  */
 class LocalModelsRepository private constructor(context: Context) {
 
@@ -433,69 +434,7 @@ class LocalModelsRepository private constructor(context: Context) {
         return true
     }
 
-    // ---------------------------------------------------------------- 사용자 URL · 로컬 파일 가져오기
-
-    fun addCustomUrl(name: String, url: String): String {
-        val u = url.trim()
-        if (!u.startsWith("http://") && !u.startsWith("https://")) {
-            return "http:// 또는 https:// 로 시작하는 URL 을 입력해 주세요."
-        }
-        val rawName = u.substringBefore('?').substringAfterLast('/').ifBlank { "custom_model.task" }
-        var fn = sanitizeFileName(rawName)
-        if (!hasKnownExtension(fn)) fn += ".task"
-        val displayName = name.trim().ifBlank { fn.substringBeforeLast('.').take(40) }
-        val id = "custom_" + System.currentTimeMillis().toString(36)
-        val entry = LocalModelEntry(
-            id = id,
-            name = displayName.take(48),
-            desc = "사용자 추가 URL",
-            url = u,
-            fileName = fn,
-            sizeBytes = 0L,
-            format = formatOf(fn),
-            builtIn = false
-        )
-        val list = loadCustomEntries() + entry
-        saveCustomEntries(list)
-        _entries.value = BUILTIN_MODELS + list
-        statePut(id, ModelDownloadState(DownloadStatus.NOT_DOWNLOADED))
-        scope.launch { probeSize(entry) }
-        return "모델을 목록에 추가했어요. '다운로드'를 눌러 받으세요."
-    }
-
-    private fun probeSize(entry: LocalModelEntry) {
-        var size = 0L
-        try {
-            val head = Request.Builder().url(entry.url).head().header("User-Agent", "SkyAgent/1.1 (Android)").build()
-            client.newCall(head).execute().use { resp ->
-                val len = resp.header("Content-Length")?.toLongOrNull() ?: 0L
-                if (resp.isSuccessful && len > 0L) size = len
-            }
-        } catch (_: Throwable) {
-        }
-        if (size <= 0L) {
-            try {
-                val get = Request.Builder().url(entry.url).header("Range", "bytes=0-0")
-                    .header("User-Agent", "SkyAgent/1.1 (Android)").build()
-                client.newCall(get).execute().use { resp ->
-                    val cr = resp.header("Content-Range").orEmpty()
-                    val total = cr.substringAfter('/', "").toLongOrNull() ?: 0L
-                    if (total > 0L) size = total
-                }
-            } catch (_: Throwable) {
-            }
-        }
-        if (size > 0L) {
-            val updated = _entries.value.map { if (it.id == entry.id) it.copy(sizeBytes = size) else it }
-            _entries.value = updated
-            val custom = loadCustomEntries().map { if (it.id == entry.id) it.copy(sizeBytes = size) else it }
-            saveCustomEntries(custom)
-            val st = _states.value[entry.id]
-            if (st != null && st.status == DownloadStatus.NOT_DOWNLOADED) {
-                statePut(entry.id, st.copy(totalBytes = size))
-            }
-        }
-    }
+    // ---------------------------------------------------------------- 로컬 파일 가져오기
 
     /** SAF 로 고른 .task / .litertlm / .bin 파일을 앱 저장소(local_models)로 복사해 목록에 추가한다. */
     suspend fun importFromUri(uri: Uri): String = withContext(Dispatchers.IO) {
@@ -635,13 +574,16 @@ class LocalModelsRepository private constructor(context: Context) {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optString("id", "")
                     val fileName = o.optString("fileName", "")
+                    val url = o.optString("url", "")
                     if (id.isBlank() || fileName.isBlank()) continue
+                    // v1.1.4: 사용자 URL 추가 기능 제거 — 예전 URL 추가 항목은 목록에 불러오지 않는다.
+                    if (url.isNotBlank()) continue
                     out.add(
                         LocalModelEntry(
                             id = id,
                             name = o.optString("name", fileName),
-                            desc = o.optString("desc", "사용자 추가"),
-                            url = o.optString("url", ""),
+                            desc = o.optString("desc", "직접 선택한 로컬 파일"),
+                            url = "",
                             fileName = fileName,
                             sizeBytes = o.optLong("sizeBytes", 0L),
                             format = o.optString("format", formatOf(fileName)),
@@ -696,64 +638,46 @@ class LocalModelsRepository private constructor(context: Context) {
         }
 
         /**
-         * 내장 온디바이스 모델 목록.
-         * 모든 URL 은 2026-12-21 `curl -I` / Range 요청으로 인증 없이 HTTP 200·206 응답을 확인했다.
-         * (Hugging Face litert-community 공개 저장소 · gated 저장소 제외)
+         * v1.1.4: 내장 온디바이스 모델 목록 — 검증된 최신 비게이팅 Google Gemma 4종.
+         * 모두 2026-12-21 `curl -sI -r 0-0 -L` 요청으로 리다이렉트 후 HTTP 206 과
+         * Content-Range 실제 바이트 크기를 확인했다(인증·토큰·게이팅 없음).
          */
         val BUILTIN_MODELS: List<LocalModelEntry> = listOf(
             LocalModelEntry(
-                id = "qwen25_05b_q8",
-                name = "Qwen2.5 0.5B Instruct (Q8)",
-                desc = "가장 가볍게 시작하는 한국어 대화 모델 · MediaPipe .task · 약 521MB",
-                url = "https://huggingface.co/litert-community/Qwen2.5-0.5B-Instruct/resolve/main/Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-                fileName = "Qwen2.5-0.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-                sizeBytes = 546_660_344L,
-                format = "TASK",
+                id = "gemma4_e2b_it",
+                name = "Gemma 4 E2B IT",
+                desc = "권장 · 최신 멀티모달 Gemma 4 경량 · LiteRT-LM .litertlm · 약 2.31GB",
+                url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+                fileName = "gemma-4-E2B-it.litertlm",
+                sizeBytes = 2_481_831_936L,
+                format = "LITERTLM",
                 recommended = true
             ),
             LocalModelEntry(
-                id = "lfm25_350m",
-                name = "LFM2.5 350M (INT4)",
-                desc = "도구 호출·구조화 출력에 강한 초경량 모델 · LiteRT-LM .litertlm · 약 237MB",
-                url = "https://huggingface.co/litert-community/LFM2.5-350M/resolve/main/LFM2.5-350M_int4.litertlm",
-                fileName = "LFM2.5-350M_int4.litertlm",
-                sizeBytes = 248_053_760L,
+                id = "gemma4_e4b_it",
+                name = "Gemma 4 E4B IT",
+                desc = "고성능 멀티모달 Gemma 4 · LiteRT-LM .litertlm · 약 3.25GB",
+                url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+                fileName = "gemma-4-E4B-it.litertlm",
+                sizeBytes = 3_486_040_064L,
                 format = "LITERTLM"
             ),
             LocalModelEntry(
-                id = "qwen3_06b_int4",
-                name = "Qwen3 0.6B (INT4, no-think)",
-                desc = "빠른 응답의 Qwen3 0.6B · LiteRT-LM .litertlm · 약 331MB",
-                url = "https://huggingface.co/litert-community/Qwen3-0.6B-int4/resolve/main/qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm",
-                fileName = "qwen3_0.6b_nothink_q4_block32_ekv1280.litertlm",
-                sizeBytes = 347_251_840L,
+                id = "gemma3_1b_it_int4",
+                name = "Gemma 3 1B IT INT4",
+                desc = "경량 Gemma 3 1B · LiteRT-LM .litertlm · 약 557MB",
+                url = "https://huggingface.co/72fstudio/gemma-3/resolve/main/gemma3-1b-it-int4.litertlm",
+                fileName = "gemma3-1b-it-int4.litertlm",
+                sizeBytes = 584_417_280L,
                 format = "LITERTLM"
             ),
             LocalModelEntry(
-                id = "smollm2_360m",
-                name = "SmolLM2 360M Instruct",
-                desc = "초경량 360M · LiteRT-LM .litertlm · 약 356MB",
-                url = "https://huggingface.co/litert-community/SmolLM2-360M-Instruct/resolve/main/SmolLM2_360M_instruct.litertlm",
-                fileName = "SmolLM2_360M_instruct.litertlm",
-                sizeBytes = 373_719_040L,
-                format = "LITERTLM"
-            ),
-            LocalModelEntry(
-                id = "lfm25_12b",
-                name = "LFM2.5 1.2B Instruct (INT4)",
-                desc = "더 똑똑한 1.2B · LiteRT-LM .litertlm · 약 702MB",
-                url = "https://huggingface.co/litert-community/LFM2.5-1.2B-Instruct/resolve/main/LFM2.5-1.2B-Instruct_int4.litertlm",
-                fileName = "LFM2.5-1.2B-Instruct_int4.litertlm",
-                sizeBytes = 736_015_744L,
-                format = "LITERTLM"
-            ),
-            LocalModelEntry(
-                id = "qwen25_15b_q8",
-                name = "Qwen2.5 1.5B Instruct (Q8)",
-                desc = "고품질 1.5B · MediaPipe .task · 약 1.49GB",
-                url = "https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-                fileName = "Qwen2.5-1.5B-Instruct_multi-prefill-seq_q8_ekv1280.task",
-                sizeBytes = 1_597_913_616L,
+                id = "gemma3_270m_it_q8",
+                name = "Gemma 3 270M IT Q8",
+                desc = "초경량 Gemma 3 270M · MediaPipe .task · 약 290MB",
+                url = "https://huggingface.co/72fstudio/gemma-3/resolve/main/gemma3-270m-it-q8.task",
+                fileName = "gemma3-270m-it-q8.task",
+                sizeBytes = 303_950_933L,
                 format = "TASK"
             )
         )

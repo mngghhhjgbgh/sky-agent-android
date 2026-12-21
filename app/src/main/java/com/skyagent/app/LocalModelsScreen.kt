@@ -22,7 +22,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -62,8 +61,8 @@ internal fun formatModelSize(bytes: Long): String {
 }
 
 /**
- * v1.1.0: 별도 '로컬 모델' 창.
- *  - 폰에 내려받아 쓸 수 있는 온디바이스 LLM 목록(공개 URL 검증 완료) + 사용자 URL 추가 + 로컬 파일 가져오기
+ * v1.1.0 / v1.1.4: 별도 '로컬 모델' 창.
+ *  - 폰에 내려받아 쓸 수 있는 온디바이스 Gemma 모델 목록(공개 URL 검증 완료) + 로컬 파일 가져오기
  *  - 모델별 용량·실시간 진행률 바(%)·다운로드/일시정지/이어받기/재시도·완료 시 '사용하기'·삭제(용량 확보)
  */
 @Composable
@@ -81,8 +80,6 @@ internal fun LocalModelsScreen(
 
     var message by remember { mutableStateOf("") }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
-    var customName by remember { mutableStateOf("") }
-    var customUrl by remember { mutableStateOf("") }
     var importing by remember { mutableStateOf(false) }
 
     val filePicker = rememberLauncherForActivityResult(
@@ -282,65 +279,6 @@ internal fun LocalModelsScreen(
                 modifier = Modifier.height(42.dp)
             ) {
                 Text("로컬 파일 선택", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
-        }
-    }
-
-    // ---------------- 커스텀 다운로드 URL 추가
-    SurfaceCard {
-        Text(
-            "URL로 추가",
-            fontWeight = FontWeight.SemiBold,
-            color = TextPrimary,
-            fontSize = 14.sp
-        )
-        Text(
-            "직접 준비한 공개 다운로드 URL 을 목록에 추가할 수 있어요. (.task / .litertlm / .bin)",
-            color = TextTertiary,
-            fontSize = 11.sp,
-            lineHeight = 16.sp
-        )
-        OutlinedTextField(
-            value = customName,
-            onValueChange = { customName = it },
-            label = { Text("이름 (선택)") },
-            placeholder = { Text("예: 내 모델") },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            colors = skyTextFieldColors(),
-            modifier = Modifier.fillMaxWidth()
-        )
-        OutlinedTextField(
-            value = customUrl,
-            onValueChange = { customUrl = it },
-            label = { Text("다운로드 URL") },
-            placeholder = { Text("https://.../model.task 또는 .litertlm") },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp),
-            colors = skyTextFieldColors(),
-            modifier = Modifier.fillMaxWidth()
-        )
-        PressScale { interactionSource ->
-            Button(
-                onClick = {
-                    if (customUrl.isBlank()) {
-                        message = "다운로드 URL 을 입력해 주세요."
-                    } else {
-                        message = repo.addCustomUrl(customName, customUrl)
-                        customName = ""
-                        customUrl = ""
-                    }
-                },
-                interactionSource = interactionSource,
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Surface3,
-                    contentColor = TextPrimary
-                ),
-                modifier = Modifier.height(42.dp)
-            ) {
-                Text("목록에 추가", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }

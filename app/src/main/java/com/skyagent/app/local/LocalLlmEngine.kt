@@ -145,7 +145,7 @@ class LocalLlmEngine(context: Context) {
             lower.contains("unsupported or unknown file format") || lower.contains("should be 'tfl3'") ||
                 lower.contains("not a valid model") || lower.contains("unsupported") -> {
                 if (ext == "litertlm") {
-                    "이 기기·런타임에서는 .litertlm 형식을 열지 못했어요. 권장 모델 Qwen2.5 0.5B(.task)를 사용해 주세요"
+                    "이 기기·런타임에서는 .litertlm 형식을 열지 못했어요. 초경량 모델 Gemma 3 270M IT Q8(.task)을 사용해 주세요"
                 } else {
                     "이 모델 파일 형식은 이 기기에서 열 수 없어요. 모델 파일을 삭제 후 다시 다운로드하거나 다른 모델을 사용해 주세요"
                 }

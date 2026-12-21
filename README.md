@@ -37,7 +37,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 2. **Grant the 4 permissions** — on first launch the app walks you through: microphone + notifications, *Display over other apps*, and the *Sky Agent 화면 제어* Accessibility Service.
 3. **Choose a brain**
    - **Gemini Live (API)** — paste a Gemini API key and pick a model (`gemini-live-1` is recommended).
-   - **로컬 LLM (온디바이스)** — open the **로컬 모델** tab, download a model (Qwen2.5 0.5B `.task` is recommended to start), tap **사용하기**, and choose CPU or GPU.
+   - **로컬 LLM (온디바이스)** — open the **로컬 모델** tab, download a Gemma model (**Gemma 3 270M IT Q8** is the lightest start; **Gemma 4 E2B IT** is the recommended multimodal model), tap **사용하기**, and choose CPU or GPU.
 4. Tap **시작하기** and accept the screen-sharing dialog. Switch to any app and just talk.
 5. *(Optional)* **Wake word** — tap the ⚙ button at the top right, enter a name to call Sky, and enable *이름 부르면 바로 시작*.
 
@@ -64,14 +64,12 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 | Model | Format | Size |
 |---|---|---|
-| Qwen2.5 0.5B Instruct (Q8) — recommended | `.task` | ~521 MB |
-| LFM2.5 350M (INT4) | `.litertlm` | ~237 MB |
-| Qwen3 0.6B (INT4, no-think) | `.litertlm` | ~331 MB |
-| SmolLM2 360M Instruct | `.litertlm` | ~356 MB |
-| LFM2.5 1.2B Instruct (INT4) | `.litertlm` | ~702 MB |
-| Qwen2.5 1.5B Instruct (Q8) | `.task` | ~1.49 GB |
+| Gemma 4 E2B IT — recommended | `.litertlm` | ~2.31 GB |
+| Gemma 4 E4B IT | `.litertlm` | ~3.25 GB |
+| Gemma 3 1B IT INT4 | `.litertlm` | ~557 MB |
+| Gemma 3 270M IT Q8 | `.task` | ~290 MB |
 
-Downloads resume over HTTP `Range`, and you can also add a custom URL or import a local file from the **로컬 모델** tab.
+All four are public, non-gated Google Gemma models verified with HTTP 206 and exact `Content-Range` sizes (2026-12-21). Downloads resume over HTTP `Range`, and you can also import a local `.task` / `.litertlm` file from the **로컬 모델** tab.
 
 ## Permissions & Privacy
 
@@ -136,7 +134,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 2. **권한 4종 허용** — 처음 실행하면 마이크·알림 → *다른 앱 위에 표시* → *Sky Agent 화면 제어* 접근성 서비스 순서로 안내합니다.
 3. **두뇌 고르기**
    - **Gemini Live (API)** — Gemini API 키를 붙여넣고 모델을 고릅니다(`gemini-live-1` 권장).
-   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 모델을 내려받고(Qwen2.5 0.5B `.task` 권장) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
+   - **로컬 LLM (온디바이스)** — **로컬 모델** 탭에서 Gemma 모델을 내려받고(**Gemma 3 270M IT Q8**이 가장 가벼운 시작용, **Gemma 4 E2B IT**가 권장 멀티모달 모델) **사용하기**를 누른 뒤 CPU/GPU를 고릅니다(CPU 권장·기본, GPU 실패 시 자동으로 CPU로 전환).
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
 5. *(선택)* **웨이크 워드** — 상단 오른쪽 ⚙ 버튼에서 호출 이름을 입력하고 *이름 부르면 바로 시작*을 켜요.
 
@@ -163,14 +161,12 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 | 모델 | 형식 | 용량 |
 |---|---|---|
-| Qwen2.5 0.5B Instruct (Q8) — 권장 | `.task` | 약 521 MB |
-| LFM2.5 350M (INT4) | `.litertlm` | 약 237 MB |
-| Qwen3 0.6B (INT4, no-think) | `.litertlm` | 약 331 MB |
-| SmolLM2 360M Instruct | `.litertlm` | 약 356 MB |
-| LFM2.5 1.2B Instruct (INT4) | `.litertlm` | 약 702 MB |
-| Qwen2.5 1.5B Instruct (Q8) | `.task` | 약 1.49 GB |
+| Gemma 4 E2B IT — 권장 | `.litertlm` | 약 2.31 GB |
+| Gemma 4 E4B IT | `.litertlm` | 약 3.25 GB |
+| Gemma 3 1B IT INT4 | `.litertlm` | 약 557 MB |
+| Gemma 3 270M IT Q8 | `.task` | 약 290 MB |
 
-다운로드는 HTTP `Range`로 이어받기를 지원하며, **로컬 모델** 탭에서 직접 URL을 추가하거나 로컬 파일을 가져올 수도 있습니다.
+네 모델 모두 공개·비게이팅 Google Gemma 모델이며 2026-12-21 `curl -sI -r 0-0 -L`로 HTTP 206과 실제 `Content-Range` 바이트 크기를 확인했습니다. 다운로드는 HTTP `Range`로 이어받기를 지원하며, **로컬 모델** 탭에서 로컬 `.task` / `.litertlm` 파일을 가져올 수도 있습니다.
 
 ## 권한 및 개인정보
 
