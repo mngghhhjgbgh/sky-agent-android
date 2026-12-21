@@ -627,8 +627,10 @@ class SkyForegroundService : Service() {
     }
 
     /**
-     * v1.0.7: "화면에 표시해 줘" 요청(highlight_screen 도구) — 화면의 특정 버튼·위치·항목을
-     * 누르지 않고 빛나는 링/라운드 박스(+선택적 라벨)로 표시한다. 터치를 가로막지 않는 오버레이 창이다.
+     * v1.0.8: "화면에 표시해 줘" 요청(highlight_screen 도구) — 화면의 특정 버튼·위치·항목을
+     * 누르지 않고 빛나는 도형(circle·box·underline·dot)과 선택적 라벨로 표시한다.
+     * clearPrevious=true 면 기존 표시를 모두 지우고, false(기본)면 최대 6개까지 동시에 유지한다.
+     * 터치를 가로막지 않는 작은 오버레이 창이다.
      */
     fun showHighlight(
         xNorm: Float,
@@ -637,10 +639,11 @@ class SkyForegroundService : Service() {
         heightNorm: Float?,
         shape: String,
         label: String,
-        durationMs: Long
+        durationMs: Long,
+        clearPrevious: Boolean = false
     ): Boolean {
         if (!running) return false
-        overlay.showHighlight(xNorm, yNorm, widthNorm, heightNorm, shape, label, durationMs)
+        overlay.showHighlight(xNorm, yNorm, widthNorm, heightNorm, shape, label, durationMs, clearPrevious)
         return true
     }
 

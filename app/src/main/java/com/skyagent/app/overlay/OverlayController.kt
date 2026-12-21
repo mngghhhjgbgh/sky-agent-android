@@ -23,6 +23,7 @@ import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.skyagent.app.DialogTurn
@@ -33,7 +34,15 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.7).
+ * SYSTEM_ALERT_WINDOW / 접근성 오버레이 관리 (v1.0.8).
+ *
+ * v1.0.8 유체 엣지·세밀 하이라이트:
+ *  - 모서리 반지름을 모서리별 API 31+ `Display.getRoundedCorner` 실제 값 그대로 사용(각진 폰은 0~6dp 그대로,
+ *    강제 28dp 하한 제거), 코너 창 크기는 글로우 두께(16dp) 이상만 유지.
+ *  - 엣지 글로우는 스카이블루→시안→라벤더 블루 주기 팔레트가 테두리 둘레를 따라 천천히 흐르는 유체 글로우
+ *    (단일 위상 애니메이터가 ~22fps 로 8개 뷰를 갱신) + 안쪽으로 번지는 다단계 알파 감쇄.
+ *  - highlight_screen: shape circle(타원 포함)·box·underline·dot, 최소 12dp 부터의 세밀 크기,
+ *    clear_previous(기본 false)로 최대 6개 동시 표시, clear_highlights 로 일괄 삭제.
  *
  * v1.0.7 모서리 글로우 잘림 해결:
  *  - 원인 1(시스템 바/컷아웃 클리핑): 모든 오버레이 창 LayoutParams 에
@@ -95,7 +104,7 @@ class OverlayController(
     private var subtitleVisible: Boolean = false
     private var lastSpeechActivityAt: Long = 0L
 
-    // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.7)
+    // ---- 엣지 글로우: 상·하·좌·우 4개의 얇은 스트립 창 + 4개의 코너 호 창 (v1.0.8: 유체 흐름 + 모서리별 실제 곡률)
     private val edgeGlowViews = ArrayList<EdgeGlowView>(4)
     private val edgeGlowParams = ArrayList<WindowManager.LayoutParams>(4)
     private val cornerGlowViews = ArrayList<CornerGlowView>(4)
@@ -108,6 +117,11 @@ class OverlayController(
     private var glowFlashAnimator: ValueAnimator? = null
     private var glowAnimatorActive: Boolean = false
 
+    // ---- 엣지 글로우 유체 흐름 애니메이션 (v1.0.8): 단일 위상 애니메이터가 ~22fps 로 8개 뷰의 색 위상을 흘린다
+    private var glowFlowAnimator: ValueAnimator? = null
+    private var glowFlowPhase: Float = 0f
+    private var glowFlowLastTick: Long = 0L
+
     // ---- 커서: 64dp × 64dp 소형 창
     private var cursorView: ClickCursorView? = null
     private var cursorParams: WindowManager.LayoutParams? = null
@@ -119,10 +133,14 @@ class OverlayController(
     private var badgeRoot: LinearLayout? = null
     private var badgeLabel: TextView? = null
 
-    // ---- 화면 하이라이트 표시 (v1.0.7): 강조 영역 + 글로우 여백 + 라벨 크기만큼의 작은 창 하나
-    private var highlightView: HighlightOverlayView? = null
-    private var highlightParams: WindowManager.LayoutParams? = null
-    private var highlightTimeout: Runnable? = null
+    // ---- 화면 하이라이트 표시 (v1.0.8): 여러 개 동시 표시(최대 6개) · 강조 영역 + 글로우 여백 + 라벨 크기만큼의 작은 창
+    private class HighlightEntry(
+        val view: HighlightOverlayView,
+        val params: WindowManager.LayoutParams
+    ) {
+        var timeout: Runnable? = null
+    }
+    private val highlights = ArrayList<HighlightEntry>(MAX_HIGHLIGHTS)
 
     private var muted: Boolean = false
 
@@ -260,6 +278,7 @@ class OverlayController(
     private fun addAllOverlaysLocked() {
         addEdgeGlowLocked()
         ensureGlowAnimatorLocked()
+        ensureGlowFlowAnimatorLocked()
         applyGlowAlphaLocked()
         addCursorOverlayLocked()
         addSubtitleWindowLocked()
@@ -276,6 +295,10 @@ class OverlayController(
         glowAnimatorActive = false
         glowFlash = 0f
         glowBreath = 0.5f
+        glowFlowAnimator?.cancel()
+        glowFlowAnimator = null
+        glowFlowPhase = 0f
+        glowFlowLastTick = 0L
         for (v in edgeGlowViews) {
             try {
                 hostWm.removeView(v)
@@ -292,7 +315,7 @@ class OverlayController(
         }
         cornerGlowViews.clear()
         cornerGlowParams.clear()
-        clearHighlightLocked()
+        clearHighlightsLocked()
 
         val cv = cursorView
         cursorView = null
@@ -695,14 +718,17 @@ class OverlayController(
     }
 
     /**
-     * 화면 모서리의 실제 둥근 반지름(px)을 구한다. (API 31+ Display.getRoundedCorner)
-     * 구하지 못하거나 둥글지 않은 화면이면 기본값 32dp 를 쓰고, 안전 범위(최소 28dp ~ 화면 짧은 변의 1/4)로 제한한다.
+     * 모서리별 실제 화면 둥근 반지름(px)을 구한다. (API 31+ Display.getRoundedCorner — 모서리마다 따로)
+     *  - 반환 배열 순서: [TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT]
+     *  - API 31+ 에서는 각 모서리의 실제 radius 를 그대로 쓴다. 값이 0 이거나 RoundedCorner 가 없으면
+     *    "각진 모서리"(0)로 보고 그대로 0 을 돌려준다. (더 이상 최소 28dp 로 강제로 키우지 않는다)
+     *  - API 30 이하(또는 디스플레이를 못 구한 경우)만 폴백 18dp 를 쓴다.
+     *  - 안전 상한은 화면 짧은 변의 1/4.
      */
-    private fun resolveCornerSizePx(screenW: Int, screenH: Int): Int {
+    private fun resolveCornerRadiiPx(screenW: Int, screenH: Int): IntArray {
         val minSide = min(screenW, screenH).coerceAtLeast(1)
-        val minPx = dp(MIN_CORNER_RADIUS_DP).toFloat()
-        val maxPx = (minSide / 4f).coerceAtLeast(minPx)
-        var radius = 0f
+        val maxPx = (minSide / 4f).coerceAtLeast(1f)
+        val out = IntArray(4)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
                 val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -714,34 +740,49 @@ class OverlayController(
                         RoundedCorner.POSITION_BOTTOM_LEFT,
                         RoundedCorner.POSITION_BOTTOM_RIGHT
                     )
-                    for (p in positions) {
-                        val rc = display.getRoundedCorner(p)
-                        if (rc != null && rc.radius > radius) radius = rc.radius.toFloat()
+                    for (i in positions.indices) {
+                        val rc = try {
+                            display.getRoundedCorner(positions[i])
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val rad = rc?.radius?.toFloat() ?: 0f
+                        out[i] = rad.coerceIn(0f, maxPx).roundToInt().coerceAtLeast(0)
                     }
+                    return out
                 }
             } catch (_: Throwable) {
             }
         }
-        val base = if (radius > 0f) radius else dpf(DEFAULT_CORNER_RADIUS_DP.toFloat())
-        return base.coerceIn(minPx, maxPx).roundToInt().coerceAtLeast(1)
+        val fallback = dpf(DEFAULT_CORNER_RADIUS_DP).coerceIn(0f, maxPx).roundToInt().coerceAtLeast(0)
+        java.util.Arrays.fill(out, fallback)
+        return out
     }
 
     /**
-     * 8개 글로우 창(직선 스트립 4 + 코너 호 4)을 현재 화면 크기(회전 반영)에 맞춰 배치한다.
-     *  - 코너 창: 화면 모서리의 둥근 반지름(최소 28dp) 크기의 정사각형(c × c)을 각 모서리에 붙인다.
-     *  - 상·하 스트립: 좌우로 c 씩 줄인 폭(w - 2c), 두께 t.  좌·우 스트립: 위아래로 c 씩 줄인 높이(h - 2c), 두께 t.
+     * 8개 글로우 창(직선 스트립 4 + 코너 호 4)을 현재 화면 크기(회전 반영)에 맞춰 배치한다. (v1.0.8 유체 엣지)
+     *
+     *  - 모서리마다 실제 반지름 r_i(px)를 따로 쓴다. 코너 창 크기 c_i = max(r_i, 글로우 두께 t).
+     *    → 각진 폰(r≈0~6dp)은 작은 곡률 그대로, 큰 곡률의 폰은 그 곡률을 그대로 따라가고
+     *      창 최소 크기만 글로우 두께(16dp) 이상으로 유지한다.
+     *  - 상·하 스트립: 좌우로 cTL·cTR 만큼 줄인 폭. 좌·우 스트립: 위아래로 cTL·cBL 만큼 줄인 높이.
      *    → 코너 창 사각형과 스트립 창 사각형은 경계만 맞닿고 1px도 겹치지 않는다.
-     *  - 스트립 그라디언트는 화면 한 변 전체 길이 기준으로 잡아, 줄어든 스트립 양 끝 색이
-     *    코너 호 양 끝 접점 색과 정확히 같게 한다.
+     *  - 색은 화면 전체 둘레(시계 방향, 왼쪽 위=0)를 CYCLES 개 주기로 나눠 각 스트립의 로컬 0 에
+     *    해당하는 둘레 좌표(pBase)를 넘겨준다. 코너는 경로 시작·모서리 중앙·끝 접점의 둘레 좌표를 받아
+     *    같은 팔레트·같은 위상으로 이어지므로 이음매 없이 물결처럼 흐른다.
      */
     private fun updateStripLayoutLocked() {
         if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
         val (w, h) = ScreenMetrics.displaySize(appContext)
         if (w <= 0 || h <= 0) return
         val t = dp(GLOW_THICKNESS_DP).coerceAtLeast(1)
-        val c = resolveCornerSizePx(w, h)
-        val hStripW = (w - c * 2).coerceAtLeast(1)
-        val vStripH = (h - c * 2).coerceAtLeast(1)
+        val radii = resolveCornerRadiiPx(w, h)
+        val cTL = max(radii[0], t)
+        val cTR = max(radii[1], t)
+        val cBL = max(radii[2], t)
+        val cBR = max(radii[3], t)
+        val perimeter = 2f * (w + h).toFloat()
+        val cycleLen = (perimeter / FLOW_CYCLES).coerceAtLeast(1f)
 
         for (i in edgeGlowViews.indices) {
             val v = edgeGlowViews[i]
@@ -749,20 +790,26 @@ class OverlayController(
             try {
                 when (v.edge) {
                     EdgeGlowView.Edge.TOP -> {
-                        v.setGradientSpan(w, c)
-                        lp.x = c; lp.y = 0; lp.width = hStripW; lp.height = t
+                        v.setFlowGeometry(cTL.toFloat(), cycleLen, 1)
+                        lp.x = cTL; lp.y = 0
+                        lp.width = (w - cTL - cTR).coerceAtLeast(1); lp.height = t
                     }
                     EdgeGlowView.Edge.BOTTOM -> {
-                        v.setGradientSpan(w, c)
-                        lp.x = c; lp.y = (h - t).coerceAtLeast(0); lp.width = hStripW; lp.height = t
+                        // 화면 왼쪽 위=0 시계 방향: 아래 변은 오른쪽→왼쪽으로 둘레 좌표가 증가한다.
+                        v.setFlowGeometry((w + h + cBR).toFloat(), cycleLen, -1)
+                        lp.x = cBL; lp.y = (h - t).coerceAtLeast(0)
+                        lp.width = (w - cBL - cBR).coerceAtLeast(1); lp.height = t
                     }
                     EdgeGlowView.Edge.LEFT -> {
-                        v.setGradientSpan(h, c)
-                        lp.x = 0; lp.y = c; lp.width = t; lp.height = vStripH
+                        // 왼쪽 변은 아래→위로 둘레 좌표가 증가한다.
+                        v.setFlowGeometry((2 * w + h + cBL).toFloat(), cycleLen, -1)
+                        lp.x = 0; lp.y = cTL
+                        lp.width = t; lp.height = (h - cTL - cBL).coerceAtLeast(1)
                     }
                     EdgeGlowView.Edge.RIGHT -> {
-                        v.setGradientSpan(h, c)
-                        lp.x = (w - t).coerceAtLeast(0); lp.y = c; lp.width = t; lp.height = vStripH
+                        v.setFlowGeometry((w + cTR).toFloat(), cycleLen, 1)
+                        lp.x = (w - t).coerceAtLeast(0); lp.y = cTR
+                        lp.width = t; lp.height = (h - cTR - cBR).coerceAtLeast(1)
                     }
                 }
                 hostWm.updateViewLayout(v, lp)
@@ -771,39 +818,34 @@ class OverlayController(
             }
         }
 
-        // 화면 한 변 전체 기준 그라디언트에서 각 접점의 색:
-        //  - 가로 스트립 왼쪽 끝(화면 x=c) / 오른쪽 끝(x=w-c)
-        //  - 세로 스트립 위쪽 끝(화면 y=c) / 아래쪽 끝(y=h-c)
-        val colorHorizontalStart = GlowPalette.colorAt(c.toFloat() / w.toFloat())
-        val colorHorizontalEnd = GlowPalette.colorAt((w - c).toFloat() / w.toFloat())
-        val colorVerticalStart = GlowPalette.colorAt(c.toFloat() / h.toFloat())
-        val colorVerticalEnd = GlowPalette.colorAt((h - c).toFloat() / h.toFloat())
-
         for (i in cornerGlowViews.indices) {
             val v = cornerGlowViews[i]
             val lp = cornerGlowParams.getOrNull(i) ?: continue
             try {
-                v.setBandThickness(t.toFloat())
                 when (v.corner) {
                     CornerGlowView.Corner.TOP_LEFT -> {
-                        lp.x = 0; lp.y = 0
-                        v.setCornerColors(colorVerticalStart, colorHorizontalStart)
+                        lp.x = 0; lp.y = 0; lp.width = cTL; lp.height = cTL
+                        // 경로: 위 변 접점 → 모서리 중앙(둘레 0/S) → 왼쪽 변 접점
+                        v.setGeometry(radii[0].toFloat(), t.toFloat(), cycleLen,
+                            cTL.toFloat(), perimeter, perimeter - cTL)
                     }
                     CornerGlowView.Corner.TOP_RIGHT -> {
-                        lp.x = (w - c).coerceAtLeast(0); lp.y = 0
-                        v.setCornerColors(colorHorizontalEnd, colorVerticalStart)
-                    }
-                    CornerGlowView.Corner.BOTTOM_LEFT -> {
-                        lp.x = 0; lp.y = (h - c).coerceAtLeast(0)
-                        v.setCornerColors(colorHorizontalStart, colorVerticalEnd)
+                        lp.x = (w - cTR).coerceAtLeast(0); lp.y = 0; lp.width = cTR; lp.height = cTR
+                        v.setGeometry(radii[1].toFloat(), t.toFloat(), cycleLen,
+                            (w - cTR).toFloat(), w.toFloat(), (w + cTR).toFloat())
                     }
                     CornerGlowView.Corner.BOTTOM_RIGHT -> {
-                        lp.x = (w - c).coerceAtLeast(0); lp.y = (h - c).coerceAtLeast(0)
-                        v.setCornerColors(colorVerticalEnd, colorHorizontalEnd)
+                        lp.x = (w - cBR).coerceAtLeast(0); lp.y = (h - cBR).coerceAtLeast(0)
+                        lp.width = cBR; lp.height = cBR
+                        v.setGeometry(radii[3].toFloat(), t.toFloat(), cycleLen,
+                            (w + h - cBR).toFloat(), (w + h).toFloat(), (w + h + cBR).toFloat())
+                    }
+                    CornerGlowView.Corner.BOTTOM_LEFT -> {
+                        lp.x = 0; lp.y = (h - cBL).coerceAtLeast(0); lp.width = cBL; lp.height = cBL
+                        v.setGeometry(radii[2].toFloat(), t.toFloat(), cycleLen,
+                            (2 * w + h - cBL).toFloat(), (2 * w + h).toFloat(), (2 * w + h + cBL).toFloat())
                     }
                 }
-                lp.width = c
-                lp.height = c
                 hostWm.updateViewLayout(v, lp)
             } catch (th: Throwable) {
                 Log.w(TAG, "edge glow corner layout failed", th)
@@ -873,15 +915,57 @@ class OverlayController(
         a.start()
     }
 
-    // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.7)
+    /**
+     * 유체 흐름 애니메이션 (v1.0.8): 단일 ValueAnimator 하나가 0..1 위상을 무한 반복하며
+     * ~22fps([FLOW_FRAME_MS] = 45ms 간격)로 8개 글로우 뷰의 [setFlowPhase] 를 갱신한다.
+     *  - 색 무늬(스카이블루 → 시안 → 라벤더 블루)가 테두리를 따라 시계 방향으로 천천히 흐른다.
+     *  - 스트립은 셰이더 로컬 행렬 이동만, 코너는 작은 3색 그라디언트 갱신만 하므로 부하가 가볍다.
+     */
+    private fun ensureGlowFlowAnimatorLocked() {
+        if (glowFlowAnimator != null) return
+        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
+        glowFlowLastTick = 0L
+        val a = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = FLOW_PERIOD_MS
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+            interpolator = LinearInterpolator()
+            addUpdateListener {
+                val now = SystemClock.uptimeMillis()
+                if (now - glowFlowLastTick < FLOW_FRAME_MS) return@addUpdateListener
+                glowFlowLastTick = now
+                val p = ((it.animatedValue as Float) % 1f + 1f) % 1f
+                glowFlowPhase = p
+                for (v in edgeGlowViews) {
+                    try {
+                        v.setFlowPhase(p)
+                    } catch (_: Throwable) {
+                    }
+                }
+                for (v in cornerGlowViews) {
+                    try {
+                        v.setFlowPhase(p)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+        glowFlowAnimator = a
+        a.start()
+    }
+
+    // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.8: 세밀 크기 · 밑줄 · 점 · 다중 표시)
 
     /**
-     * "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 링/라운드 박스로 표시한다.
-     *  - 전체 화면 창이 아니라 [강조 영역 + 글로우 여백 + 선택적 라벨] 크기만큼의 작은 오버레이 창 하나만 띄운다.
+     * "화면에 표시해 줘" 요청에 따라 화면의 특정 버튼·위치·항목을 빛나는 도형으로 표시한다.
+     *  - shape: "circle"(동그라미/타원 링) · "box"(둥근 박스) · "underline"(밑줄 바) · "dot"(작은 포인터 점)
+     *  - width·height 는 0~1000 정규화 크기 그대로 반영하되, 화면에서 사라지지 않을 최소 크기(12dp, 밑줄 두께 5dp)만 보장한다.
+     *    → 작은 글자·작은 아이콘도 정확히 감싼다.
+     *  - clearPrevious=true 면 기존 하이라이트를 모두 지우고 새로 표시한다. false(기본)면 기존 표시를 유지한 채
+     *    최대 [MAX_HIGHLIGHTS](6)개까지 동시에 쌓인다. 한도를 넘으면 가장 오래된 것부터 지운다.
+     *  - 각 하이라이트는 [durationMs] (300ms~15000ms) 뒤 자동 페이드 아웃하며 제거된다.
+     *  - 전체 화면 창이 아니라 [강조 영역 + 글로우 여백 + 선택적 라벨] 크기만큼의 작은 오버레이 창을 띄운다.
      *    (터치 통과: baseLp → TYPE_ACCESSIBILITY_OVERLAY 우선 / TYPE_APPLICATION_OVERLAY + FLAG_NOT_TOUCHABLE 등 + alpha 0.75)
-     *  - 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표(전체 화면 기준).
-     *  - 새 하이라이트를 표시하면 기존 하이라이트는 즉시 정리되고,
-     *    [durationMs] (300ms~15000ms) 뒤 자동으로 페이드 아웃하며 제거된다.
      */
     fun showHighlight(
         xNorm: Float,
@@ -890,35 +974,58 @@ class OverlayController(
         heightNorm: Float?,
         shape: String,
         label: String,
-        durationMs: Long
+        durationMs: Long,
+        clearPrevious: Boolean = false
     ) {
         postSafe {
             if (!sessionShown) return@postSafe
-            clearHighlightLocked()
+            if (clearPrevious) clearHighlightsLocked()
             try {
                 val (sw, sh) = ScreenMetrics.displaySize(appContext)
                 if (sw <= 0 || sh <= 0) return@postSafe
                 val shapeEnum = when (shape.trim().lowercase()) {
                     "box", "rect", "rectangle", "square" -> HighlightOverlayView.Shape.BOX
+                    "underline", "line", "bar" -> HighlightOverlayView.Shape.UNDERLINE
+                    "dot", "point", "pointer" -> HighlightOverlayView.Shape.DOT
                     else -> HighlightOverlayView.Shape.CIRCLE
                 }
+                val minSizePx = dp(MIN_HIGHLIGHT_DP).coerceAtLeast(1)
                 val regionW: Int
                 val regionH: Int
-                if (shapeEnum == HighlightOverlayView.Shape.CIRCLE) {
-                    val dNorm = widthNorm ?: heightNorm ?: DEFAULT_CIRCLE_SIZE_NORM
-                    val d = (dNorm / 1000f * sw).roundToInt().coerceIn(dp(40), min(sw, sh))
-                    regionW = d
-                    regionH = d
-                } else {
-                    val wNorm = widthNorm ?: DEFAULT_BOX_WIDTH_NORM
-                    val hNorm = heightNorm ?: DEFAULT_BOX_HEIGHT_NORM
-                    regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(dp(48), sw)
-                    regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(dp(36), sh)
+                when (shapeEnum) {
+                    HighlightOverlayView.Shape.CIRCLE, HighlightOverlayView.Shape.DOT -> {
+                        val defNorm = if (shapeEnum == HighlightOverlayView.Shape.DOT) DEFAULT_DOT_SIZE_NORM else DEFAULT_CIRCLE_SIZE_NORM
+                        val wNorm = widthNorm ?: heightNorm ?: defNorm
+                        val hNorm = heightNorm ?: widthNorm ?: defNorm
+                        regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(minSizePx, sw)
+                        regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(minSizePx, sh)
+                    }
+                    HighlightOverlayView.Shape.BOX -> {
+                        val wNorm = widthNorm ?: DEFAULT_BOX_WIDTH_NORM
+                        val hNorm = heightNorm ?: DEFAULT_BOX_HEIGHT_NORM
+                        regionW = (wNorm / 1000f * sw).roundToInt().coerceIn(minSizePx, sw)
+                        regionH = (hNorm / 1000f * sh).roundToInt().coerceIn(minSizePx, sh)
+                    }
+                    HighlightOverlayView.Shape.UNDERLINE -> {
+                        val lenNorm = widthNorm ?: DEFAULT_UNDERLINE_WIDTH_NORM
+                        regionW = (lenNorm / 1000f * sw).roundToInt().coerceIn(dp(MIN_HIGHLIGHT_DP), sw)
+                        val thickPx = if (heightNorm != null) {
+                            (heightNorm / 1000f * sh).roundToInt()
+                        } else {
+                            dp(DEFAULT_UNDERLINE_THICKNESS_DP)
+                        }
+                        regionH = thickPx.coerceIn(dp(MIN_UNDERLINE_THICKNESS_DP), dp(MAX_UNDERLINE_THICKNESS_DP))
+                    }
                 }
                 val cx = (xNorm.coerceIn(0f, 1000f) / 1000f * sw).roundToInt()
                 val cy = (yNorm.coerceIn(0f, 1000f) / 1000f * sh).roundToInt()
                 val regionLeftPx = (cx - regionW / 2).coerceIn(0, (sw - regionW).coerceAtLeast(0))
                 val regionTopPx = (cy - regionH / 2).coerceIn(0, (sh - regionH).coerceAtLeast(0))
+
+                // 최대 6개: 한도를 넘으면 가장 오래된 것부터 정리한다.
+                while (highlights.size >= MAX_HIGHLIGHTS) {
+                    removeHighlightImmediatelyLocked(highlights.first())
+                }
 
                 val view = HighlightOverlayView(hostContext)
                 view.configure(shapeEnum, regionW, regionH, label)
@@ -933,16 +1040,16 @@ class OverlayController(
                     y = winY
                 }
                 hostWm.addView(view, lp)
-                highlightView = view
-                highlightParams = lp
+                val entry = HighlightEntry(view, lp)
+                highlights.add(entry)
                 val runnable = Runnable {
                     try {
-                        fadeOutHighlightLocked()
+                        fadeOutHighlightLocked(entry)
                     } catch (t: Throwable) {
                         Log.w(TAG, "highlight fade out failed", t)
                     }
                 }
-                highlightTimeout = runnable
+                entry.timeout = runnable
                 mainHandler.postDelayed(runnable, durationMs.coerceIn(300L, HIGHLIGHT_MAX_MS))
             } catch (t: Throwable) {
                 Log.w(TAG, "highlight overlay add failed", t)
@@ -950,36 +1057,41 @@ class OverlayController(
         }
     }
 
-    /** 표시 중인 하이라이트를 즉시 지운다. (clear_highlights 도구·세션 종료 시) */
+    /** 표시 중인 하이라이트를 모두 즉시 지운다. (clear_highlights 도구·세션 종료 시) */
     fun clearHighlights() {
         postSafe {
             try {
-                clearHighlightLocked()
+                clearHighlightsLocked()
             } catch (t: Throwable) {
                 Log.w(TAG, "clear highlight failed", t)
             }
         }
     }
 
-    private fun clearHighlightLocked() {
-        highlightTimeout?.let { mainHandler.removeCallbacks(it) }
-        highlightTimeout = null
-        val v = highlightView
-        highlightView = null
-        highlightParams = null
-        if (v != null) {
-            try {
-                v.stopPulse()
-                v.animate().cancel()
-                hostWm.removeView(v)
-            } catch (_: Throwable) {
-            }
+    private fun clearHighlightsLocked() {
+        if (highlights.isEmpty()) return
+        val copy = ArrayList(highlights)
+        for (e in copy) removeHighlightImmediatelyLocked(e)
+        highlights.clear()
+    }
+
+    private fun removeHighlightImmediatelyLocked(entry: HighlightEntry) {
+        entry.timeout?.let { mainHandler.removeCallbacks(it) }
+        entry.timeout = null
+        highlights.remove(entry)
+        val v = entry.view
+        try {
+            v.stopPulse()
+            v.animate().cancel()
+            hostWm.removeView(v)
+        } catch (_: Throwable) {
         }
     }
 
-    private fun fadeOutHighlightLocked() {
-        highlightTimeout = null
-        val v = highlightView ?: return
+    private fun fadeOutHighlightLocked(entry: HighlightEntry) {
+        entry.timeout = null
+        if (!highlights.contains(entry)) return
+        val v = entry.view
         try {
             v.stopPulse()
             v.animate().cancel()
@@ -989,13 +1101,13 @@ class OverlayController(
                 .setInterpolator(AccelerateInterpolator(1.2f))
                 .withEndAction {
                     try {
-                        if (highlightView === v) clearHighlightLocked()
+                        if (highlights.contains(entry)) removeHighlightImmediatelyLocked(entry)
                     } catch (_: Throwable) {
                     }
                 }
                 .start()
         } catch (_: Throwable) {
-            clearHighlightLocked()
+            removeHighlightImmediatelyLocked(entry)
         }
     }
 
@@ -1140,24 +1252,39 @@ class OverlayController(
     companion object {
         private const val TAG = "SkyOverlay"
 
-        /** 엣지 글로우 스트립 두께(dp) — 화면 끝 12~16dp 띠만 덮는다. */
-        private const val GLOW_THICKNESS_DP = 14
+        /** 엣지 글로우 스트립 두께(dp) — 화면 끝 16dp 띠만 덮는다. (v1.0.8: 창 최소 크기도 이 두께 이상) */
+        private const val GLOW_THICKNESS_DP = 16
 
-        /** 화면 모서리 반지름을 구하지 못했거나 둥글지 않을 때 쓰는 기본 코너 크기(dp). */
-        private const val DEFAULT_CORNER_RADIUS_DP = 32
+        /** API 30 이하(또는 반지름을 구하지 못한 경우) 폴백 코너 반지름(dp). API 31+ 는 실제 값을 그대로 쓴다. */
+        private const val DEFAULT_CORNER_RADIUS_DP = 18f
 
-        /** 코너 호가 글로우 두께(14dp)보다 충분히 커지도록 보장하는 최소 코너 크기(dp). */
-        private const val MIN_CORNER_RADIUS_DP = 28
+        /** 화면 둘레를 나누는 색 주기 수 — 둘레 전체에 이만큼의 색 물결이 흐른다. */
+        private const val FLOW_CYCLES = 2f
+
+        /** 유체 흐름 한 주기 시간(ms)과 프레임 간격(ms, 약 22fps). */
+        private const val FLOW_PERIOD_MS = 8000L
+        private const val FLOW_FRAME_MS = 45L
 
         /** 글로우 숨쉬기 주기: 대기/듣는 중 / AI 말하기·도구 실행 중 */
         private const val IDLE_PERIOD_MS = 3600L
         private const val ACTIVE_PERIOD_MS = 1050L
         private const val PULSE_MS = 680L
 
-        /** highlight_screen 기본 크기(0~1000 정규화): 원 지름 / 박스 가로·세로 */
+        /** highlight_screen 기본 크기(0~1000 정규화): 원 지름 / 점 지름 / 박스 가로·세로 / 밑줄 길이 */
         private const val DEFAULT_CIRCLE_SIZE_NORM = 140f
+        private const val DEFAULT_DOT_SIZE_NORM = 22f
         private const val DEFAULT_BOX_WIDTH_NORM = 400f
         private const val DEFAULT_BOX_HEIGHT_NORM = 140f
+        private const val DEFAULT_UNDERLINE_WIDTH_NORM = 280f
+
+        /** highlight_screen 최소 크기(dp) — 아주 작게 세밀하게 그릴 수 있도록 하한을 대폭 낮췄다. */
+        private const val MIN_HIGHLIGHT_DP = 12
+        private const val MIN_UNDERLINE_THICKNESS_DP = 5
+        private const val DEFAULT_UNDERLINE_THICKNESS_DP = 8
+        private const val MAX_UNDERLINE_THICKNESS_DP = 24
+
+        /** 동시에 유지되는 하이라이트 최대 개수. */
+        private const val MAX_HIGHLIGHTS = 6
 
         /** 하이라이트 표시 유지 최대 시간(ms)과 자동 페이드 아웃 시간 */
         private const val HIGHLIGHT_MAX_MS = 15000L

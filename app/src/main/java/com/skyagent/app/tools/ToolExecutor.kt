@@ -153,8 +153,11 @@ class ToolExecutor(
     }
 
     /**
-     * v1.0.7: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 링/라운드 박스(+라벨)로 표시한다.
-     * 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표. duration_ms 후 자동 사라짐(기본 5초, 최대 15초).
+     * v1.0.8: highlight_screen — 화면의 특정 버튼·위치·항목을 누르지 않고 빛나는 도형으로 표시한다.
+     *  - shape: "circle"(동그라미/타원 링) · "box"(둥근 박스) · "underline"(밑줄 바) · "dot"(작은 포인터 점)
+     *  - width·height 는 0~1000 정규화 크기 그대로 반영(아주 작게도 가능, 최소 12dp만 보장).
+     *  - clear_previous(기본 false): 기존 표시를 유지한 채 최대 6개까지 동시에 쌓는다. true 면 기존 표시를 모두 지우고 새로 표시.
+     *  - 좌표는 tap·swipe 와 같은 0~1000 정규화 좌표. duration_ms 후 자동 사라짐(기본 5초, 최대 15초).
      */
     private fun handleHighlight(args: JSONObject): JSONObject {
         val svc = SkyForegroundService.instance
@@ -167,15 +170,19 @@ class ToolExecutor(
                 retryable = true
             )
         }
-        val widthNorm = args.optDouble("width", Double.NaN).takeIf { !it.isNaN() }?.toFloat()?.coerceIn(20f, 1000f)
-        val heightNorm = args.optDouble("height", Double.NaN).takeIf { !it.isNaN() }?.toFloat()?.coerceIn(20f, 1000f)
-        val shape = args.optString("shape", "circle").trim().lowercase().ifBlank { "circle" }
+        // v1.0.8: 세밀한 크기 지정 — 20 하한을 없애고 0보다 큰 값이면 그대로 반영한다. (화면 px 변환·최소 12dp 보장은 OverlayController)
+        val widthNorm = args.optDouble("width", Double.NaN)
+            .takeIf { !it.isNaN() && it > 0.0 }?.toFloat()?.coerceIn(0.5f, 1000f)
+        val heightNorm = args.optDouble("height", Double.NaN)
+            .takeIf { !it.isNaN() && it > 0.0 }?.toFloat()?.coerceIn(0.5f, 1000f)
+        val shape = canonicalHighlightShape(args.optString("shape", "circle"))
         val label = args.optString("label", "").trim().take(24)
         val durationMs = args.optLong("duration_ms", 5000L).coerceIn(300L, 15000L)
+        val clearPrevious = args.optBoolean("clear_previous", false)
         val x = nx.toFloat().coerceIn(0f, 1000f)
         val y = ny.toFloat().coerceIn(0f, 1000f)
         val shown = try {
-            svc.showHighlight(x, y, widthNorm, heightNorm, shape, label, durationMs)
+            svc.showHighlight(x, y, widthNorm, heightNorm, shape, label, durationMs, clearPrevious)
         } catch (t: Throwable) {
             Log.w(TAG, "showHighlight failed", t)
             false
@@ -183,16 +190,30 @@ class ToolExecutor(
         if (!shown) {
             return error("화면에 표시하지 못했어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
         }
-        return ok(
-            "화면 ($nx, $ny) 위치에 ${shape} 하이라이트를 ${durationMs}ms 동안 표시했어요. " +
-                "새 highlight_screen을 호출하면 이전 표시는 자동으로 지워집니다."
+        val keepNote = if (clearPrevious) "기존 표시는 지우고 새로 표시했어요."
+            else "기존 표시는 유지되며, 최대 6개까지 동시에 표시할 수 있어요."
+        val result = ok(
+            "화면 ($nx, $ny) 위치에 ${shape} 하이라이트를 ${durationMs}ms 동안 표시했어요. $keepNote"
         )
             .put("x", x.toInt())
             .put("y", y.toInt())
-            .put("shape", if (shape == "box" || shape == "rect" || shape == "rectangle") "box" else "circle")
+            .put("shape", shape)
             .put("label", label)
             .put("duration_ms", durationMs)
-            .put("hint", "사라질 때까지 기다리지 말고 바로 사용자에게 어디를 표시했는지 짧게 말해 주세요. 더 표시할 곳이 있으면 highlight_screen을 다시 호출하세요.")
+            .put("clear_previous", clearPrevious)
+            .put("hint", "사라질 때까지 기다리지 말고 바로 사용자에게 어디를 표시했는지 짧게 말해 주세요. 더 표시할 곳이 있으면 clear_previous=false로 highlight_screen을 연달아 호출하세요. 모두 지우려면 clear_highlights를 쓰세요.")
+        if (widthNorm != null) result.put("width", widthNorm.toInt())
+        if (heightNorm != null) result.put("height", heightNorm.toInt())
+        return result
+    }
+
+    /** highlight_screen 의 shape 문자열을 circle·box·underline·dot 중 하나로 정규화한다. */
+    private fun canonicalHighlightShape(raw: String): String = when (raw.trim().lowercase()) {
+        "box", "rect", "rectangle", "square" -> "box"
+        "underline", "line", "bar" -> "underline"
+        "dot", "point", "pointer" -> "dot"
+        "circle", "ring", "oval", "ellipse" -> "circle"
+        else -> "circle"
     }
 
     /** 도구별로 화면 전환·반영을 기다리는 시간(ms). */
