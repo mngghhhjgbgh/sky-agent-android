@@ -4,10 +4,13 @@
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)](#)
 [![Gemini Live API](https://img.shields.io/badge/Gemini%20Live%20API-BidiGenerateContent-4285F4?logo=google&logoColor=white)](#)
 [![Release](https://img.shields.io/github/v/release/mngghhhjgbgh/sky-agent-android?label=release)](https://github.com/mngghhhjgbgh/sky-agent-android/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **English** | [한국어](#한국어)
 
 > **Notice (v1.1.7):** **On-device Local Models have been temporarily removed due to local model errors.**
+>
+> **Notice (v1.1.11):** Switched to the official **Release** build (R8 code/resource shrinking + release-key signing). Because the signing key changed from the debug key, uninstall the previous debug build once before installing this release APK.
 
 A voice-controlled Android AI agent that watches your screen and gets things done.
 
@@ -36,7 +39,7 @@ Sky Agent sees your screen, listens to you in real time, and taps, types and scr
 
 ## Quick Start
 
-1. **Install** — download the latest `SkyAgent-v<version>-debug.apk` from [Releases](../../releases) and open it.
+1. **Install** — download the latest `SkyAgent-v<version>-release.apk` from [Releases](../../releases) and open it. (v1.1.11 and later are signed with the release key; if a debug build such as v1.1.10 or earlier is installed, uninstall it once before installing the release APK.)
 2. **Grant the 4 permissions** — on first launch the app walks you through: microphone + notifications, *Display over other apps*, and the *Sky Agent 화면 제어* Accessibility Service.
 3. **Enter your Gemini API key** — paste a Gemini API key and pick a model (`gemini-live-1` is recommended).
 4. Tap **시작하기** and accept the screen-sharing dialog. Switch to any app and just talk.
@@ -74,13 +77,21 @@ Only screen frames and microphone audio are sent to the Gemini Live API. No anal
 git clone https://github.com/mngghhhjgbgh/sky-agent-android.git
 cd sky-agent-android
 ./gradlew assembleDebug
+
+# Signed release build (R8 code/resource shrinking enabled).
+# The release keystore is never committed to the repository.
+RELEASE_KEYSTORE_PATH=/path/to/skyagent-release.jks \
+RELEASE_STORE_PASSWORD='<keystore password>' \
+RELEASE_KEY_ALIAS=skyagent \
+RELEASE_KEY_PASSWORD='<key password>' \
+./gradlew assembleRelease
 ```
 
-Requires JDK 17 and Android SDK 35 (Kotlin 2.4.0, AGP 8.13.2, Gradle 8.13). CI builds the APK on every push with GitHub Actions. Debug builds are signed with the fixed key `app/skyagent-debug.p12` (alias `skyagent`), so new builds install over older ones.
+Requires JDK 17 and Android SDK 35 (Kotlin 2.4.0, AGP 8.13.2, Gradle 8.13). GitHub Actions builds `assembleRelease` on every push: the workflow signs with `RELEASE_KEYSTORE_BASE64` / `RELEASE_STORE_PASSWORD` / `RELEASE_KEY_ALIAS` / `RELEASE_KEY_PASSWORD` when those Actions secrets are configured, and otherwise uploads an unsigned release APK artifact. Debug builds are signed with the fixed debug key `app/skyagent-debug.p12` (alias `skyagent`); release builds use the dedicated release keystore kept outside the repository.
 
 ## License
 
-Personal project — released for learning and personal use. Use at your own risk.
+Released under the [MIT License](LICENSE). © 2026 Kim Yuhan.
 
 ---
 
@@ -92,10 +103,13 @@ Personal project — released for learning and personal use. Use at your own ris
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)](#)
 [![Gemini Live API](https://img.shields.io/badge/Gemini%20Live%20API-BidiGenerateContent-4285F4?logo=google&logoColor=white)](#)
 [![Release](https://img.shields.io/github/v/release/mngghhhjgbgh/sky-agent-android?label=release)](https://github.com/mngghhhjgbgh/sky-agent-android/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **한국어** | [English](#sky-agent)
 
 > **안내 (v1.1.7):** **로컬 모델 오류로 인해 온디바이스 로컬 모델 기능은 임시 삭제되었습니다.**
+>
+> **안내 (v1.1.11):** 정식 **Release** 빌드(R8 코드·리소스 축소 + Release 키 서명)로 전환했습니다. 서명 키가 디버그 키에서 Release 키로 바뀌었으므로, 이전 디버그 앱(v1.1.10 이하)이 설치되어 있다면 한 번 삭제한 뒤 이 Release APK를 설치하세요.
 
 말로 시키면 화면을 보고 직접 조작해 주는 안드로이드 AI 에이전트.
 
@@ -124,7 +138,7 @@ Sky Agent는 폰 화면을 보면서 실시간으로 말을 듣고, 접근성 �
 
 ## 빠른 시작
 
-1. **설치** — [Releases](../../releases)에서 최신 `SkyAgent-v<버전>-debug.apk`를 내려받아 엽니다.
+1. **설치** — [Releases](../../releases)에서 최신 `SkyAgent-v<버전>-release.apk`를 내려받아 엽니다. (v1.1.11부터는 정식 Release 키로 서명합니다. 기존 디버그 앱(v1.1.10 이하)이 설치되어 있으면 한 번 삭제한 뒤 설치하세요.)
 2. **권한 4종 허용** — 처음 실행하면 마이크·알림 → *다른 앱 위에 표시* → *Sky Agent 화면 제어* 접근성 서비스 순서로 안내합니다.
 3. **Gemini API 키 입력** — Gemini API 키를 붙여넣고 모델을 고릅니다(`gemini-live-1` 권장).
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
@@ -162,10 +176,18 @@ Sky Agent는 **마이크**(음성), **알림**(포그라운드 서비스), **다
 git clone https://github.com/mngghhhjgbgh/sky-agent-android.git
 cd sky-agent-android
 ./gradlew assembleDebug
+
+# 정식 Release 빌드 (R8 코드·리소스 축소 적용).
+# Release 키스토어는 저장소에 커밋하지 않습니다.
+RELEASE_KEYSTORE_PATH=/path/to/skyagent-release.jks \
+RELEASE_STORE_PASSWORD='<키스토어 비밀번호>' \
+RELEASE_KEY_ALIAS=skyagent \
+RELEASE_KEY_PASSWORD='<키 비밀번호>' \
+./gradlew assembleRelease
 ```
 
-JDK 17과 Android SDK 35가 필요합니다(Kotlin 2.4.0 · AGP 8.13.2 · Gradle 8.13). GitHub Actions에서 푸시할 때마다 APK를 빌드합니다. 디버그 빌드는 고정 키 `app/skyagent-debug.p12`(별칭 `skyagent`)로 서명되어 이전 버전 위에 덮어쓰기 설치가 됩니다.
+JDK 17과 Android SDK 35가 필요합니다(Kotlin 2.4.0 · AGP 8.13.2 · Gradle 8.13). GitHub Actions는 푸시할 때마다 `assembleRelease`를 빌드하며, Actions Secrets에 `RELEASE_KEYSTORE_BASE64` · `RELEASE_STORE_PASSWORD` · `RELEASE_KEY_ALIAS` · `RELEASE_KEY_PASSWORD`가 설정되어 있으면 CI에서 자동 서명하고, 없으면 서명되지 않은 release APK 아티팩트를 올립니다. 디버그 빌드는 고정 디버그 키 `app/skyagent-debug.p12`(별칭 `skyagent`)를 쓰고, Release 빌드는 저장소 밖에 보관한 전용 Release 키스토어로 서명합니다.
 
 ## 라이선스
 
-개인 프로젝트입니다 — 학습 및 개인 사용 목적으로 공개합니다. 사용에 따른 책임은 사용자에게 있습니다.
+[MIT License](LICENSE)로 배포합니다. © 2026 Kim Yuhan.

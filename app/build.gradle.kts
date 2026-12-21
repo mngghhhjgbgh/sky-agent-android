@@ -12,15 +12,29 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 28
-        versionName = "1.1.10"
+        versionCode = 29
+        versionName = "1.1.11"
     }
 
-    // v1.0.1(재빌드): 고정 서명 키스토어.
+    // v1.0.1(재빌드): 고정 디버그 서명 키스토어.
     // GitHub Actions ubuntu-latest에서 매번 새 ~/.android/debug.keystore가 만들어지면
     // 기존 설치본과 서명이 달라져 업데이트 설치(INSTALL_FAILED_UPDATE_INCOMPATIBLE)가 실패한다.
-    // 저장소에 포함한 고정 키(app/skyagent-debug.p12, 별칭 skyagent)로 항상 같은 서명을 만든다.
+    // 저장소에 포함한 고정 키(app/skyagent-debug.p12, 별칭 skyagent)로 항상 같은 디버그 서명을 만든다.
     // (디버그 빌드 전용 키이며, 비밀번호는 공개 디버그 키스토어 표준인 "android"이다.)
+    //
+    // v1.1.11: 정식 Release 서명 — 키스토어는 저장소에 절대 커밋하지 않는다.
+    // CI(GitHub Actions)는 RELEASE_KEYSTORE_PATH / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS /
+    // RELEASE_KEY_PASSWORD 환경변수로 서명하고, 환경변수가 없으면 서명 설정 없이(서명되지 않은 APK)
+    // assembleRelease를 실행한다.
+    val releaseStorePath = System.getenv("RELEASE_KEYSTORE_PATH")?.trim().orEmpty()
+    val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")?.trim().orEmpty()
+    val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.trim().orEmpty().ifBlank { "skyagent" }
+    val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.trim().orEmpty()
+    val hasReleaseSigning = releaseStorePath.isNotEmpty() &&
+        releaseStorePassword.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty() &&
+        file(releaseStorePath).isFile
+
     signingConfigs {
         getByName("debug") {
             storeFile = file("skyagent-debug.p12")
@@ -29,15 +43,28 @@ android {
             keyPassword = "android"
             storeType = "PKCS12"
         }
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                storeType = "PKCS12"
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

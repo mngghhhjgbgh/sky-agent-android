@@ -7,3 +7,8 @@ local.properties
 .DS_Store
 captures/
 .kotlin/
+
+# Signing keys / credentials — never commit keystores or signing properties.
+*.jks
+*.keystore
+keystore.properties
