@@ -1,4 +1,4 @@
-<a id="english"></a>
+<a id="english" name="english"></a>
 
 <div align="center">
   <a href="https://github.com/mngghhhjgbgh/sky-agent-android">
@@ -119,7 +119,7 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 ---
 
-<a id="korean"></a>
+<a id="korean" name="korean"></a>
 
 # Sky Agent (한국어)
 
