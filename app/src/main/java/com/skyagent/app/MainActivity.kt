@@ -62,6 +62,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -70,6 +71,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,29 +100,35 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.local.LocalServerClient
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.settings.SecureSettings
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
 
 // ---- v1.0.2 UI 리디자인: Neutral Obsidian 다크 + 절제된 단일 액센트(무채색/뮤티드 블루)
 // (제미나이 디자인 상담 반영: 네온 네이비·이모지·과한 오버슈트 모션 제거)
-private val Background = Color(0xFF09090B)
-private val Surface1 = Color(0xFF121215)   // 카드
-private val Surface2 = Color(0xFF1A1A1F)   // 내부 박스·입력필드
-private val Surface3 = Color(0xFF27272A)   // 세컨더리 버튼·액션 칩
-private val BorderSubtle = Color(0x14FFFFFF) // 8% white
-private val BorderFocus = Color(0x4DFFFFFF)  // 30% white
-private val DividerHairline = Color(0x0FFFFFFF) // 6% white
-private val TextPrimary = Color(0xFFF4F4F5)
-private val TextSecondary = Color(0xFFA1A1AA)
-private val TextTertiary = Color(0xFF71717A)
-private val TextBody = Color(0xFFD4D4D8)
-private val AccentLive = Color(0xFF3B82F6)   // 뮤티드 블루 — LIVE/사용자 라벨에만 절제해서 사용
-private val Success = Color(0xFF10B981)
-private val Danger = Color(0xFFEF4444)
-private val DangerTint = Color(0x1AEF4444)   // 10% red
-private val Warning = Color(0xFFF59E0B)
-private val WarningTint = Color(0x1AF59E0B)  // 10% amber
+internal val Background = Color(0xFF09090B)
+internal val Surface1 = Color(0xFF121215)   // 카드
+internal val Surface2 = Color(0xFF1A1A1F)   // 내부 박스·입력필드
+internal val Surface3 = Color(0xFF27272A)   // 세컨더리 버튼·액션 칩
+internal val BorderSubtle = Color(0x14FFFFFF) // 8% white
+internal val BorderFocus = Color(0x4DFFFFFF)  // 30% white
+internal val DividerHairline = Color(0x0FFFFFFF) // 6% white
+internal val TextPrimary = Color(0xFFF4F4F5)
+internal val TextSecondary = Color(0xFFA1A1AA)
+internal val TextTertiary = Color(0xFF71717A)
+internal val TextBody = Color(0xFFD4D4D8)
+internal val AccentLive = Color(0xFF3B82F6)   // 뮤티드 블루 — LIVE/사용자 라벨에만 절제해서 사용
+internal val Success = Color(0xFF10B981)
+internal val Danger = Color(0xFFEF4444)
+internal val DangerTint = Color(0x1AEF4444)   // 10% red
+internal val Warning = Color(0xFFF59E0B)
+internal val WarningTint = Color(0x1AF59E0B)  // 10% amber
+
+internal const val TAB_AGENT = "agent"
+internal const val TAB_MODELS = "models"
 
 // v1.0.11: 제미나이 무료 API에서 쓸 수 있는 Live 모델 전체 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
 // 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
@@ -187,6 +195,31 @@ fun MainScreen() {
     // v1.0.6: 말을 못 하는 상황을 대비해 채팅으로도 명령을 보낼 수 있는 입력창
     var chatText by remember { mutableStateOf("") }
     var showGuide by remember { mutableStateOf(false) }
+
+    // v1.1.0: 상단 세그먼트 탭 — '에이전트' 창과 '로컬 모델'(다운로드 관리) 창을 완전히 분리한다.
+    var activeTab by remember { mutableStateOf(TAB_AGENT) }
+    // v1.1.0: 실행 모드 (Gemini Live API / 로컬 LLM 온디바이스 / 로컬 서버 Ollama·LM Studio)
+    var runMode by remember { mutableStateOf(settings.runMode) }
+    var localModelPath by remember { mutableStateOf(settings.localModelPath) }
+    var localModelName by remember { mutableStateOf(settings.localModelName) }
+    var localModelBackend by remember { mutableStateOf(settings.localModelBackend) }
+    var serverUrl by remember { mutableStateOf(settings.localServerUrl) }
+    var serverModel by remember { mutableStateOf(settings.localServerModel) }
+    var serverApiKey by remember { mutableStateOf(settings.localServerApiKey) }
+    var serverVision by remember { mutableStateOf(settings.localServerVision) }
+    var serverTesting by remember { mutableStateOf(false) }
+    var serverTestMessage by remember { mutableStateOf("") }
+    val uiScope = rememberCoroutineScope()
+
+    // 탭을 옮길 때마다 설정을 다시 읽는다(로컬 모델 창에서 '사용하기'로 바꾼 값 반영).
+    LaunchedEffect(activeTab) {
+        runMode = settings.runMode
+        localModelPath = settings.localModelPath
+        localModelName = settings.localModelName
+        localModelBackend = settings.localModelBackend
+        serverUrl = settings.localServerUrl
+        serverModel = settings.localServerModel
+    }
 
     var micGranted by remember { mutableStateOf(false) }
     var notifGranted by remember { mutableStateOf(false) }
@@ -287,7 +320,14 @@ fun MainScreen() {
 
     val startSession: () -> Unit = {
         when {
-            apiKey.isBlank() -> message = "Gemini API 키를 입력하고 저장해 주세요."
+            runMode == SecureSettings.RUN_MODE_GEMINI && apiKey.isBlank() ->
+                message = "Gemini API 키를 입력하고 저장해 주세요."
+            runMode == SecureSettings.RUN_MODE_LOCAL_LLM &&
+                (localModelPath.isBlank() || !File(localModelPath).exists()) ->
+                message = "로컬 모델 창에서 사용할 모델을 먼저 다운로드하거나 선택해 주세요."
+            runMode == SecureSettings.RUN_MODE_LOCAL_SERVER &&
+                (serverUrl.isBlank() || serverModel.isBlank()) ->
+                message = "로컬 서버 주소와 모델 이름을 입력하고 저장해 주세요."
             !micGranted -> message = "마이크 권한을 먼저 허용해 주세요."
             !notifGranted -> message = "알림 권한을 먼저 허용해 주세요."
             !overlayGranted -> message = "다른 앱 위에 표시(오버레이) 권한을 먼저 켜 주세요."
@@ -295,6 +335,12 @@ fun MainScreen() {
             else -> {
                 settings.apiKey = apiKey
                 settings.modelId = modelId
+                settings.runMode = runMode
+                settings.localModelBackend = localModelBackend
+                settings.localServerUrl = serverUrl.trim()
+                settings.localServerModel = serverModel.trim()
+                settings.localServerApiKey = serverApiKey.trim()
+                settings.localServerVision = serverVision
                 message = ""
                 try {
                     val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE)
@@ -363,6 +409,15 @@ fun MainScreen() {
                 }
                 StatusBadge(running = running)
             }
+
+            // ---------------- v1.1.0: 상단 세그먼트 탭 (에이전트 | 로컬 모델)
+            SegmentedTabs(
+                tabs = listOf(TAB_AGENT to "에이전트", TAB_MODELS to "로컬 모델"),
+                selectedId = activeTab,
+                onSelect = { activeTab = it }
+            )
+
+            if (activeTab == TAB_AGENT) {
 
             // ---------------- 상태 카드 (v1.0.5: 모든 권한이 허용되면 대기 중에는 숨기고, 실행 중에만 표시)
             if (!allPermissionsGranted || running) {
@@ -526,7 +581,45 @@ fun MainScreen() {
                 }
             }
 
-            // ---------------- 설정 카드
+            // ---------------- v1.1.0 실행 모드 카드
+            SurfaceCard {
+                Text(
+                    "실행 모드",
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                    fontSize = 14.sp
+                )
+                ModeOptionRow(
+                    title = "Gemini Live (API)",
+                    desc = "클라우드 실시간 음성·화면 에이전트 · Gemini API 키 필요",
+                    selected = runMode == SecureSettings.RUN_MODE_GEMINI
+                ) {
+                    runMode = SecureSettings.RUN_MODE_GEMINI
+                    settings.runMode = runMode
+                    message = ""
+                }
+                ModeOptionRow(
+                    title = "로컬 LLM (온디바이스)",
+                    desc = "폰 안에서 모델 실행 · API 키·인터넷 불필요 · '로컬 모델' 창에서 모델 관리",
+                    selected = runMode == SecureSettings.RUN_MODE_LOCAL_LLM
+                ) {
+                    runMode = SecureSettings.RUN_MODE_LOCAL_LLM
+                    settings.runMode = runMode
+                    message = ""
+                }
+                ModeOptionRow(
+                    title = "로컬 서버 (Ollama / LM Studio)",
+                    desc = "같은 Wi-Fi PC의 OpenAI 호환 서버 사용 · 비전 모델이면 화면 이미지도 전송",
+                    selected = runMode == SecureSettings.RUN_MODE_LOCAL_SERVER
+                ) {
+                    runMode = SecureSettings.RUN_MODE_LOCAL_SERVER
+                    settings.runMode = runMode
+                    message = ""
+                }
+            }
+
+            // ---------------- 설정 카드 (Gemini Live 모드)
+            if (runMode == SecureSettings.RUN_MODE_GEMINI) {
             SurfaceCard {
                 Text(
                     "API 키와 모델",
@@ -742,6 +835,240 @@ fun MainScreen() {
                 }
             }
 
+            }
+
+            // ---------------- 설정 카드 (로컬 LLM 온디바이스 모드)
+            if (runMode == SecureSettings.RUN_MODE_LOCAL_LLM) {
+                SurfaceCard {
+                    Text(
+                        "로컬 LLM (온디바이스)",
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        fontSize = 14.sp
+                    )
+                    val hasModel = localModelPath.isNotBlank() && File(localModelPath).exists()
+                    Text(
+                        if (hasModel) {
+                            "선택한 모델: ${localModelName.ifBlank { File(localModelPath).name }} · ${formatModelSize(File(localModelPath).length())}"
+                        } else {
+                            "선택한 모델이 없어요. '로컬 모델' 창에서 모델을 다운로드하거나 로컬 파일을 선택해 주세요."
+                        },
+                        color = if (hasModel) TextSecondary else Warning,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    PressScale { interactionSource ->
+                        Button(
+                            onClick = { activeTab = TAB_MODELS },
+                            interactionSource = interactionSource,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Surface3,
+                                contentColor = TextPrimary
+                            ),
+                            modifier = Modifier.height(42.dp)
+                        ) {
+                            Text("로컬 모델 창으로 가기", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Text(
+                        "추론 백엔드",
+                        fontWeight = FontWeight.Medium,
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        listOf("CPU" to "안정적", "GPU" to "빠름 · 지원 기기").forEach { (value, desc) ->
+                            val sel = localModelBackend == value
+                            val chipShape = RoundedCornerShape(10.dp)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(chipShape)
+                                    .background(if (sel) Color(0x1F3B82F6) else Surface2)
+                                    .border(1.dp, if (sel) AccentLive.copy(alpha = 0.5f) else BorderSubtle, chipShape)
+                                    .clickable {
+                                        localModelBackend = value
+                                        settings.localModelBackend = value
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Text(
+                                    value,
+                                    color = if (sel) TextPrimary else TextBody,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                                Text(desc, color = TextTertiary, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                    Text(
+                        "API 키 없이 동작하고 화면 텍스트·요소(ui_elements)를 읽어 도구를 실행해요. GPU 로딩이 실패하면 CPU로 자동 재시도합니다.",
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            // ---------------- 설정 카드 (로컬 서버 Ollama / LM Studio 모드)
+            if (runMode == SecureSettings.RUN_MODE_LOCAL_SERVER) {
+                SurfaceCard {
+                    Text(
+                        "로컬 서버 (Ollama / LM Studio)",
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        fontSize = 14.sp
+                    )
+                    OutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = { Text("서버 주소 (OpenAI 호환)") },
+                        placeholder = { Text("예: http://192.168.0.10:11434/v1") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = skyTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = serverModel,
+                        onValueChange = { serverModel = it },
+                        label = { Text("모델 이름") },
+                        placeholder = { Text("예: llama3.2-vision, qwen2.5vl, gemma3") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = skyTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = serverApiKey,
+                        onValueChange = { serverApiKey = it },
+                        label = { Text("API 키 (선택)") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = skyTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "화면 이미지(비전) 함께 전송",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "비전 모델(qwen2.5vl·llama3.2-vision·gemma3 등)이면 스크린샷도 함께 보내요",
+                                color = TextTertiary,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                        Switch(
+                            checked = serverVision,
+                            onCheckedChange = { serverVision = it }
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        PressScale(modifier = Modifier.weight(1f)) { interactionSource ->
+                            Button(
+                                onClick = {
+                                    if (!serverTesting) {
+                                        serverTesting = true
+                                        serverTestMessage = ""
+                                        uiScope.launch {
+                                            val result = try {
+                                                LocalServerClient(
+                                                    baseUrl = serverUrl,
+                                                    model = serverModel,
+                                                    apiKey = serverApiKey,
+                                                    vision = serverVision
+                                                ).listModels()
+                                            } catch (t: Throwable) {
+                                                "연결 실패: ${t.message ?: t.javaClass.simpleName}"
+                                            }
+                                            serverTesting = false
+                                            serverTestMessage = result
+                                        }
+                                    }
+                                },
+                                enabled = !serverTesting,
+                                interactionSource = interactionSource,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Surface3,
+                                    contentColor = TextPrimary,
+                                    disabledContainerColor = Surface2,
+                                    disabledContentColor = TextTertiary
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(42.dp)
+                            ) {
+                                Text(
+                                    if (serverTesting) "확인 중…" else "연결 테스트",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        PressScale(modifier = Modifier.weight(1f)) { interactionSource ->
+                            Button(
+                                onClick = {
+                                    settings.localServerUrl = serverUrl.trim()
+                                    settings.localServerModel = serverModel.trim()
+                                    settings.localServerApiKey = serverApiKey.trim()
+                                    settings.localServerVision = serverVision
+                                    serverUrl = settings.localServerUrl
+                                    serverModel = settings.localServerModel
+                                    serverApiKey = settings.localServerApiKey
+                                    message = "로컬 서버 설정을 저장했어요."
+                                },
+                                interactionSource = interactionSource,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentLive,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(42.dp)
+                            ) {
+                                Text("저장", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    if (serverTestMessage.isNotBlank()) {
+                        Text(
+                            serverTestMessage,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                    Text(
+                        "같은 Wi-Fi 안의 PC에서 Ollama(http://IP:11434/v1)나 LM Studio(http://IP:1234/v1)를 실행해 두세요.",
+                        color = TextTertiary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
             // ---------------- 권한 카드 (v1.0.5: 필수 권한 4가지가 모두 허용되면 카드 전체를 완전히 숨긴다)
             if (!allPermissionsGranted) {
             SurfaceCard {
@@ -895,7 +1222,100 @@ fun MainScreen() {
                 }
             }
             }
+
+            } else {
+                // ---------------- v1.1.0: 별도 '로컬 모델' 창 (모델 다운로드·관리 전용)
+                LocalModelsScreen(
+                    settings = settings,
+                    onUseModel = { activeTab = TAB_AGENT }
+                )
+            }
             Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- v1.1.0: 세그먼트 탭 · 실행 모드 선택
+
+@Composable
+private fun SegmentedTabs(
+    tabs: List<Pair<String, String>>,
+    selectedId: String,
+    onSelect: (String) -> Unit
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Surface2)
+            .border(1.dp, BorderSubtle, shape)
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        tabs.forEach { (id, label) ->
+            val selected = id == selectedId
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (selected) Surface3 else Color.Transparent)
+                    .clickable { onSelect(id) }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    label,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) TextPrimary else TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeOptionRow(
+    title: String,
+    desc: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(if (selected) Color(0x1F3B82F6) else Surface2)
+            .border(1.dp, if (selected) AccentLive.copy(alpha = 0.5f) else BorderSubtle, shape)
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .background(if (selected) AccentLive else TextTertiary, CircleShape)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                title,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            )
+            Text(
+                desc,
+                color = if (selected) TextSecondary else TextTertiary,
+                fontSize = 11.sp,
+                lineHeight = 15.sp
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(8.dp))
+            GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
         }
     }
 }
@@ -903,7 +1323,7 @@ fun MainScreen() {
 // ---------------------------------------------------------------- 리디자인 공통 컴포넌트
 
 @Composable
-private fun SurfaceCard(
+internal fun SurfaceCard(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -927,7 +1347,7 @@ private fun SurfaceCard(
 }
 
 @Composable
-private fun skyTextFieldColors() = OutlinedTextFieldDefaults.colors(
+internal fun skyTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextPrimary,
     unfocusedTextColor = TextPrimary,
     focusedContainerColor = Surface2,
@@ -943,7 +1363,7 @@ private fun skyTextFieldColors() = OutlinedTextFieldDefaults.colors(
 
 /** 누르면 0.97로 아주 살짝 눌렸다가 튀지 않고 매끄럽게 복귀한다. (No-Bouncy) */
 @Composable
-private fun PressScale(
+internal fun PressScale(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     content: @Composable (MutableInteractionSource) -> Unit
@@ -1161,10 +1581,10 @@ private fun PermissionRow(
 
 // ---------------------------------------------------------------- 미니멀 벡터 글리프 (이모지 대체)
 
-private enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON }
+internal enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON }
 
 @Composable
-private fun GlyphIcon(
+internal fun GlyphIcon(
     glyph: Glyph,
     tint: Color,
     modifier: Modifier = Modifier,

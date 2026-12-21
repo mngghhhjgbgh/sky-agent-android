@@ -18,6 +18,13 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- v1.1.0: 로컬 LLM 모드의 음성 인식(SpeechRecognizer)과 한국어 음성 출력(TTS) 서비스 조회 -->
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application

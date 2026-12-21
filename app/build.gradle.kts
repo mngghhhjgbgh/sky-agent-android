@@ -12,8 +12,14 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.0.13"
+        versionCode = 17
+        versionName = "1.1.0"
+
+        // v1.1.0: 온디바이스 LLM(MediaPipe tasks-genai) 네이티브 라이브러리는 64비트 ARM(arm64-v8a)만 포함한다.
+        // (AAR 자체는 arm64-v8a · armeabi-v7a · x86 · x86_64 를 모두 담고 있으며 16KB 페이지 크기를 지원한다)
+        ndk {
+            abiFilters.add("arm64-v8a")
+        }
     }
 
     // v1.0.1(재빌드): 고정 서명 키스토어.
@@ -65,4 +71,9 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // v1.1.0: 온디바이스 LLM 엔진 — MediaPipe Tasks GenAI (Google Maven 최신 안정 0.10.35, 2026-04-27)
+    //  · AAR minSdk 21(앱 minSdk 26 과 호환), targetSdk 34
+    //  · 네이티브: jni/arm64-v8a/libllm_inference_engine_jni.so · OpenCL uses-native-library 선언 포함
+    //  · API: LlmInference / LlmInferenceSession / ProgressListener (0.10.35 기준 확인)
+    implementation("com.google.mediapipe:tasks-genai:0.10.35")
 }

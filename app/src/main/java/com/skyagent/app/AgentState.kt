@@ -106,6 +106,25 @@ object AgentState {
         turns.value = list.takeLast(MAX_TURNS)
     }
 
+    /**
+     * v1.1.0: 현재 턴의 AI 답변 텍스트를 통째로 교체한다. (로컬 LLM처럼 턴 중간에 완성된 문장을
+     * 한 번에 받아 자막에 바로 반영할 때 사용)
+     */
+    @Synchronized
+    fun setAgentText(text: String) {
+        if (text.isEmpty()) return
+        val list = turns.value.toMutableList()
+        val last = list.lastOrNull()
+        if (last == null || currentTurnClosed) {
+            list.add(DialogTurn(id = nextTurnId++, agentText = text))
+            currentTurnClosed = false
+        } else {
+            list[list.lastIndex] = last.copy(agentText = text)
+        }
+        lastUpdatedAt = System.currentTimeMillis()
+        turns.value = list.takeLast(MAX_TURNS)
+    }
+
     /** turnComplete 수신: 현재 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다. 표시 내용은 유지. */
     @Synchronized
     fun closeTurn() {

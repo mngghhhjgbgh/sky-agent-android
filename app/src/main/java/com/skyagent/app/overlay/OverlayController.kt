@@ -1788,6 +1788,10 @@ class OverlayController(
         fun usageBadgeLabel(modelName: String): String {
             val name = modelName.trim().lowercase()
             return when {
+                // v1.1.0: 온디바이스 로컬 LLM / 로컬 서버(Ollama·LM Studio) 배지
+                name.startsWith("local-llm") || name.contains("local-llm") -> "Local LLM이 사용 중"
+                name.startsWith("ollama") || name.contains("ollama") || name.contains("lm studio") ||
+                    name.contains("lmstudio") || name.contains("local-server") -> "Ollama가 사용 중"
                 name.contains("gpt") || name.contains("openai") || name.contains("chatgpt") -> "ChatGPT가 사용 중"
                 name.contains("claude") || name.contains("anthropic") -> "Claude가 사용 중"
                 else -> "Gemini가 사용 중"
