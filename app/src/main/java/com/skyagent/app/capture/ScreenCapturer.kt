@@ -56,6 +56,18 @@ class ScreenCapturer(
     @Volatile
     private var running: Boolean = false
 
+    /** v1.2.0: 안전 가드레일 — 비밀번호 입력창·민감 앱 보호 중에는 캡처·전송을 멈춘다. */
+    @Volatile
+    private var sendingPaused: Boolean = false
+
+    /** v1.2.0: 안전 가드레일이 화면 캡처 전송을 일시 정지/재개한다. 정지 중에는 프레임을 만들지도 보내지도 않는다. */
+    fun setSendingPaused(paused: Boolean) {
+        sendingPaused = paused
+        if (paused) {
+            freshCallbacks.clear()
+        }
+    }
+
     /** v1.0.5: 도구 실행 직후 즉시 1장 캡처를 기다리는 콜백들. 캡처 스레드에서 호출한다. */
     private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
 
@@ -103,7 +115,7 @@ class ScreenCapturer(
      */
     fun requestFreshFrame(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
         val h = handler
-        if (!running || h == null) return false
+        if (!running || h == null || sendingPaused) return false
         freshCallbacks.add(onCaptured)
         h.postAtFrontOfQueue {
             if (!running) return@postAtFrontOfQueue
@@ -185,10 +197,13 @@ class ScreenCapturer(
     private val loop = object : Runnable {
         override fun run() {
             if (!running) return
-            try {
-                captureOnce()
-            } catch (t: Throwable) {
-                Log.w(TAG, "captureOnce failed", t)
+            // v1.2.0: 보호 중이면 캡처·인코딩·전송 자체를 멈춘다. 정지 중에도 주기적으로 상태만 확인하고 다시 잡는다.
+            if (!sendingPaused) {
+                try {
+                    captureOnce()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "captureOnce failed", t)
+                }
             }
             handler?.postDelayed(this, FRAME_INTERVAL_MS)
         }
@@ -213,6 +228,8 @@ class ScreenCapturer(
         }
         val image: Image = img ?: return
         try {
+            // v1.2.0: 가드레일 정지 플래그가 켜지면 그 프레임은 폐기한다.
+            if (sendingPaused) return
             val imgW = image.width
             val imgH = image.height
             if (imgW <= 0 || imgH <= 0) return

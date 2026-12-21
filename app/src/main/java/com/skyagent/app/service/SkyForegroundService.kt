@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
@@ -31,6 +32,8 @@ import com.skyagent.app.audio.AudioStreamer
 import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.guard.GuardrailPolicy
+import com.skyagent.app.guard.GuardrailRuntime
 import com.skyagent.app.i18n.L
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
@@ -42,6 +45,7 @@ import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.Locale
 
 /**
  * 세션 전체를 소유하는 포그라운드 서비스.
@@ -122,6 +126,41 @@ class SkyForegroundService : Service() {
     @Volatile
     private var liveConnectStartedAt: Long = 0L
 
+    // ---- v1.2.0: 세션 끊김 없이 이어가기 (컨텍스트 압축 + 세션 재개 핸들)
+    /** 서버가 sessionResumptionUpdate 로 준 최신 재개 핸들. 재연결 시 setup.sessionResumption.handle 로 보낸다. */
+    @Volatile
+    private var resumptionHandle: String = ""
+    /** setup 에 contextWindowCompression(slidingWindow) 을 포함할지. setup 거부 시 한 번 끄고 재연결한다. */
+    @Volatile
+    private var contextCompressionEnabled: Boolean = true
+    @Volatile
+    private var compressionFallbackTried: Boolean = false
+    @Volatile
+    private var resumptionFallbackTried: Boolean = false
+    /** 이번 연결 시도가 저장된 재개 핸들을 싣고 시작됐는지 */
+    @Volatile
+    private var connectingWithHandle: Boolean = false
+    /** WebSocket 이 열려 setup 을 보낸 뒤인지 (setup 거부와 단순 네트워크 단절을 가른다) */
+    @Volatile
+    private var liveSocketOpened: Boolean = false
+    /** 핸들이 거부·만료되어 새 세션으로 폴백했을 때 setupComplete 뒤에 보여 줄 안내 */
+    @Volatile
+    private var pendingFreshSessionNotice: Boolean = false
+    /** goAway 를 받아 미리 재연결을 예약했는지 */
+    @Volatile
+    private var goAwayHandoffScheduled: Boolean = false
+
+    // ---- v1.2.0: 안전 가드레일 (고위험 동작 확인 카드 · 보호 상태 UI · 음성 안내)
+    private val confirmLock = Any()
+    private var pendingConfirm: CompletableDeferred<Boolean>? = null
+    private var confirmTimeoutRunnable: Runnable? = null
+    @Volatile
+    private var guardUiBlocked: Boolean = false
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady: Boolean = false
+    private var pendingTtsText: String? = null
+
     /** v1.1.3: 웨이크 워드로 시작된 세션인지 / 화면 공유 동의를 갖고 시작했는지 / 나중에 캡처를 덧붙였는지 */
     @Volatile
     private var startedByWakeWord: Boolean = false
@@ -160,6 +199,7 @@ class SkyForegroundService : Service() {
             // v1.1.7: 배지를 눌러 연 오버레이 채팅 입력창에서 전송한 메시지를 Gemini Live로 보낸다.
             onChatMessage = { text -> sendChatMessage(text) }
         )
+        initGuardTts()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -229,6 +269,12 @@ class SkyForegroundService : Service() {
 
     override fun onDestroy() {
         if (running) stopAgent(resumeWake = false)
+        try {
+            tts?.shutdown()
+        } catch (_: Throwable) {
+        }
+        tts = null
+        ttsReady = false
         super.onDestroy()
     }
 
@@ -314,6 +360,24 @@ class SkyForegroundService : Service() {
         liveGotResponse = false
         liveConnectStartedAt = 0L
         reconnectNoticeShown = false
+        // v1.2.0: 세션 재개·가드레일 상태 초기화
+        resumptionHandle = ""
+        contextCompressionEnabled = true
+        compressionFallbackTried = false
+        resumptionFallbackTried = false
+        connectingWithHandle = false
+        liveSocketOpened = false
+        pendingFreshSessionNotice = false
+        goAwayHandoffScheduled = false
+        guardUiBlocked = false
+        try {
+            GuardrailPolicy.reload(this)
+        } catch (_: Throwable) {
+        }
+        try {
+            GuardrailRuntime.clear()
+        } catch (_: Throwable) {
+        }
         sessionStartedWithProjection = hasProjection
         projectionAttachedLater = false
         instance = this
@@ -439,10 +503,8 @@ class SkyForegroundService : Service() {
         screenHeight = sh
         captureWidth = capW
         captureHeight = capH
-        setupMessage = LiveProtocol.buildSetupMessage(
-            modelId, sw, sh, capW, capH,
-            memorySection = currentMemorySection()
-        )
+        // v1.2.0: setup 메시지에 contextWindowCompression(slidingWindow) + sessionResumption 포함
+        rebuildSetupMessage()
         Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
 
         // 3) 오디오 출력(24kHz PCM) — Gemini Live 전용
@@ -498,19 +560,37 @@ class SkyForegroundService : Service() {
             onToolResult = { id, name, response -> liveClient?.sendToolResponse(id, name, response) },
             onToolStarted = { name ->
                 currentToolName = name
-                updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
+                // v1.2.0: 보호 중이면 상태 문구를 "실행 중"으로 덮지 않는다.
+                if (!AgentState.guardStatus.value.blocked) {
+                    updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
+                }
             },
             onToolFinished = { name, summary ->
                 if (currentToolName == name) currentToolName = null
                 AgentState.addToolLog("$name → $summary")
                 noteMemoryToolFinished(name, summary)
                 if (running) {
-                    updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                    // v1.2.0: 차단·보호 중이면 "듣는 중" 대신 보호 상태를 유지한다.
+                    val g = AgentState.guardStatus.value
+                    val guardText = g.statusText()
+                    if (g.blocked && guardText != null) {
+                        updateStatus(guardText, COLOR_ORANGE)
+                    } else {
+                        updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                    }
                 }
             },
             // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
-            onFreshFrame = { sendFreshScreenFrame() }
+            onFreshFrame = { sendFreshScreenFrame() },
+            // v1.2.0: 고위험 동작 전 확인 카드로 사용자 승인을 받는다.
+            onConfirmRequired = { detail -> requestUserConfirmation(detail) }
         )
+
+        // v1.2.0: 세션 시작 시 현재 화면(비밀번호 입력창·민감 앱)을 바로 판정해 보호 중이면 캡처를 멈춘다.
+        try {
+            SkyAccessibilityService.instance?.requestGuardEvaluation()
+        } catch (_: Throwable) {
+        }
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
         connectLive()
@@ -539,12 +619,17 @@ class SkyForegroundService : Service() {
                     captureWidth = cw
                     captureHeight = ch
                 }
-                liveClient?.sendVideoFrame(jpeg)
+                // v1.2.0: 보호(비밀번호 입력창·민감 앱) 중에는 화면 프레임을 전송하지 않는다. (이중 방어)
+                if (!AgentState.guardStatus.value.blocked) {
+                    liveClient?.sendVideoFrame(jpeg)
+                }
             },
             onContentSizeChanged = { newSw, newSh, newCw, newCh ->
                 handleContentSizeChanged(newSw, newSh, newCw, newCh)
             }
         )
+        // v1.2.0: 켜질 때 이미 보호 중이면 캡처 전송을 멈춘 상태로 시작한다.
+        capturer.setSendingPaused(AgentState.guardStatus.value.blocked)
         screenCapturer = capturer
         if (!capturer.start()) {
             screenCapturer = null
@@ -565,6 +650,18 @@ class SkyForegroundService : Service() {
             AgentState.setAgentText(L.t("📶 연결이 끊겨 자동으로 다시 연결하고 있어요…", "📶 Connection lost — reconnecting automatically…"))
             overlay.updateTranscript(AgentState.turns.value)
             AgentState.addToolLog(L.t("연결 끊김 · 자동 재연결 중", "Disconnected · auto-reconnecting"))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.0: 세션 재개·확인 카드 결과 같은 시스템 안내를 자막·도구 로그에 짧게 남긴다. */
+    private fun showSessionNotice(text: String) {
+        if (text.isBlank()) return
+        try {
+            AgentState.addNoticeTurn(text)
+            overlay.updateTranscript(AgentState.turns.value)
+            overlay.onTurnComplete()
+            AgentState.addToolLog(text)
         } catch (_: Throwable) {
         }
     }
@@ -649,6 +746,8 @@ class SkyForegroundService : Service() {
      * 모델은 방금 바뀐 화면을 toolResponse와 함께 바로 보게 된다.
      */
     private suspend fun sendFreshScreenFrame(timeoutMs: Long = 900L): Boolean {
+        // v1.2.0: 비밀번호 입력창·민감 앱 보호 중에는 최신 프레임도 보내지 않는다.
+        if (AgentState.guardStatus.value.blocked) return false
         val capturer = screenCapturer ?: return false
         val client = liveClient ?: return false
         if (!running) return false
@@ -688,12 +787,23 @@ class SkyForegroundService : Service() {
         captureHeight = newCapH
         Log.i(TAG, "Content size changed: screen=${newScreenW}x${newScreenH} capture=${newCapW}x${newCapH}")
         // 다음 재연결에 새 크기가 반영되도록 setup 메시지를 다시 만든다. (현재 세션은 유지)
+        // v1.2.0: 세션 재개 핸들·컨텍스트 압축 설정도 함께 반영한다.
+        rebuildSetupMessage()
+    }
+
+    /**
+     * v1.2.0: 현재 화면 크기·영구 메모리·세션 재개(핸들/압축) 설정을 반영해 setup 메시지를 다시 만든다.
+     */
+    private fun rebuildSetupMessage(includeThinking: Boolean = !thinkingFallbackTried) {
+        if (screenWidth <= 0 || screenHeight <= 0 || captureWidth <= 0 || captureHeight <= 0) return
         try {
-            val model = modelId.ifBlank { SecureSettings(this).modelId }
             setupMessage = LiveProtocol.buildSetupMessage(
-                model, newScreenW, newScreenH, newCapW, newCapH,
-                includeThinkingConfig = !thinkingFallbackTried,
-                memorySection = currentMemorySection()
+                modelId.ifBlank { SecureSettings(this).modelId },
+                screenWidth, screenHeight, captureWidth, captureHeight,
+                includeThinkingConfig = includeThinking,
+                memorySection = currentMemorySection(),
+                includeContextWindowCompression = contextCompressionEnabled,
+                resumptionHandle = resumptionHandle
             )
         } catch (t: Throwable) {
             Log.w(TAG, "rebuild setupMessage failed", t)
@@ -735,20 +845,13 @@ class SkyForegroundService : Service() {
         synchronized(memoryLock) { resetMemoryTurnLocked() }
 
         // v1.1.4: 재연결 때마다 최신 기억([기억하고 있는 내용])을 setup 시스템 프롬프트에 다시 싣는다.
-        if (screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0) {
-            try {
-                setupMessage = LiveProtocol.buildSetupMessage(
-                    modelId.ifBlank { SecureSettings(this).modelId },
-                    screenWidth, screenHeight, captureWidth, captureHeight,
-                    includeThinkingConfig = !thinkingFallbackTried,
-                    memorySection = currentMemorySection()
-                )
-            } catch (t: Throwable) {
-                Log.w(TAG, "refresh setupMessage memory failed", t)
-            }
-        }
+        // v1.2.0: 저장된 재개 핸들(sessionResumption.handle)과 컨텍스트 압축 설정도 함께 반영한다.
+        rebuildSetupMessage()
 
         val setup = setupMessage ?: return
+        connectingWithHandle = resumptionHandle.isNotBlank()
+        liveSocketOpened = false
+        goAwayHandoffScheduled = false
         liveSetupCompleted = false
         liveGotResponse = false
         liveConnectStartedAt = SystemClock.elapsedRealtime()
@@ -759,14 +862,24 @@ class SkyForegroundService : Service() {
 
             override fun onOpen() {
                 if (!isCurrent()) return
+                liveSocketOpened = true
                 updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
             }
 
             override fun onSetupComplete() {
                 if (!isCurrent()) return
                 liveSetupCompleted = true
+                liveSocketOpened = false
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
+                goAwayHandoffScheduled = false
+                // v1.2.0: 재개 핸들로 연결됐으면 "세션을 이어서 연결했어요" 를 자막·상태로 짧게 알린다.
+                if (connectingWithHandle) {
+                    showSessionNotice("🔁 " + L.sessionResumedNotice())
+                } else if (pendingFreshSessionNotice) {
+                    pendingFreshSessionNotice = false
+                    showSessionNotice("🔄 " + L.sessionFreshNotice())
+                }
                 updateStatus(
                     if (screenCapturer != null) L.t("듣는 중", "Listening")
                     else L.t("듣는 중 · 화면 캡처 없음", "Listening · no screen capture"),
@@ -780,6 +893,15 @@ class SkyForegroundService : Service() {
                 if (initial.isNotBlank() && isCurrent()) {
                     pendingInitialText = ""
                     sendUserText(initial)
+                }
+            }
+
+            /** v1.2.0: 서버가 세션 재개 핸들을 갱신해 주면 최신 핸들을 보관한다. */
+            override fun onSessionResumptionUpdate(handle: String, resumable: Boolean) {
+                if (!isCurrent()) return
+                if (resumable && handle.isNotEmpty()) {
+                    resumptionHandle = handle
+                    Log.i(TAG, "session resumption handle updated (len=${handle.length})")
                 }
             }
 
@@ -858,7 +980,14 @@ class SkyForegroundService : Service() {
 
             override fun onGoAway(timeLeft: String) {
                 if (!isCurrent()) return
-                updateStatus(L.t("세션 전환 예고 ($timeLeft)", "Session ending soon ($timeLeft)"), COLOR_ORANGE)
+                // v1.2.0: 세션 재개 핸들이 있으면 서버가 끊기 전에 미리 핸들로 재연결해 맥락을 이어 간다.
+                if (resumptionHandle.isNotBlank()) {
+                    updateStatus(L.t("세션을 이어서 다시 연결하는 중…", "Reconnecting seamlessly…"), COLOR_ORANGE)
+                    goAwayHandoffScheduled = true
+                    scheduleReconnect(300L)
+                } else {
+                    updateStatus(L.t("세션 전환 예고 ($timeLeft)", "Session ending soon ($timeLeft)"), COLOR_ORANGE)
+                }
             }
 
             override fun onClosed(code: Int, reason: String) {
@@ -867,6 +996,16 @@ class SkyForegroundService : Service() {
                 // v1.1.11: 할당량 초과(1008/1011 quota, 429 등)면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaClosed(code, reason)) {
                     handleQuotaExceeded("code=$code reason=${reason.take(160)}")
+                    return
+                }
+                // v1.2.0: goAway 로 이미 재연결을 예약했으면 곧바로 이어 붙인다.
+                if (goAwayHandoffScheduled) {
+                    scheduleReconnect(150L)
+                    return
+                }
+                // v1.2.0: setup 단계에서 거부됐으면 컨텍스트 압축 → 재개 핸들 순으로 자동 폴백
+                if (trySetupFallbacks(code, reason, fromFailure = false)) {
+                    scheduleReconnect(250L)
                     return
                 }
                 // v1.1.4: 1011 Internal Error — 서버 reason 기록 + 조기 1회 안전 재연결
@@ -879,6 +1018,7 @@ class SkyForegroundService : Service() {
                     return
                 }
                 // v1.1.5: 비정상 종료(1006 등)·일시 단절은 짧은 백오프로 자동 재연결 + 자막 안내
+                // (재개 핸들이 저장돼 있으면 다음 연결이 자동으로 그 핸들을 실어 맥락을 이어 받는다)
                 updateStatus(L.t("연결 끊김 ($code) · 자동 재연결 중…", "Disconnected ($code) · reconnecting…"), COLOR_ORANGE)
                 showReconnectNotice()
                 scheduleReconnect(nextBackoffMs())
@@ -890,6 +1030,15 @@ class SkyForegroundService : Service() {
                 // v1.1.11: HTTP 429 / RESOURCE_EXHAUSTED / quota 초과면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaFailure(t)) {
                     handleQuotaExceeded(t.message ?: "quota")
+                    return
+                }
+                if (goAwayHandoffScheduled) {
+                    scheduleReconnect(150L)
+                    return
+                }
+                // v1.2.0: setup 거부(서버 오류)면 압축 → 재개 핸들 순으로 자동 폴백
+                if (trySetupFallbacks(-1, t.message ?: "", fromFailure = true)) {
+                    scheduleReconnect(250L)
                     return
                 }
                 if (is1011Failure(t)) {
@@ -931,6 +1080,53 @@ class SkyForegroundService : Service() {
         mainHandler.postDelayed(reconnectRunnable, delayMs)
     }
 
+    // ---------------------------------------------------------------- v1.2.0 setup 폴백(압축·재개 핸들)
+
+    /**
+     * v1.2.0: setup 단계(소켓은 열려 setup 을 보냈지만 setupComplete 전)에서 서버가 거부/오류를 내면
+     *  1) contextWindowCompression 없이 재연결 (핸들은 유지 — 압축만 거부된 경우 맥락을 살린다)
+     *  2) 그래도 거부되면 재개 핸들을 비우고 새 세션으로 재연결 (핸들 만료·거부)
+     * 각각 한 번씩만 시도하고, 폴백을 걸었으면 true 를 돌려 호출자가 곧바로 재연결하게 한다.
+     * 단순 네트워크 단절(소켓이 열리기 전 실패 · 1006 · IOException)은 setup 거부가 아니므로 건드리지 않는다.
+     */
+    private fun trySetupFallbacks(code: Int, reason: String, fromFailure: Boolean): Boolean {
+        if (liveSetupCompleted) return false
+        val setupRejected = if (fromFailure) {
+            liveSocketOpened && isSetupErrorFailure(reason)
+        } else {
+            liveSocketOpened && code != 1006
+        }
+        if (!setupRejected) return false
+        if (contextCompressionEnabled && !compressionFallbackTried) {
+            compressionFallbackTried = true
+            contextCompressionEnabled = false
+            Log.i(TAG, "setup rejected — retrying without contextWindowCompression (code=$code reason=${reason.take(160)})")
+            AgentState.addToolLog(L.t("세션 압축 미지원 감지 · 압축 없이 재연결", "Compression unsupported — reconnecting without it"))
+            rebuildSetupMessage()
+            return true
+        }
+        if (connectingWithHandle && !resumptionFallbackTried) {
+            resumptionFallbackTried = true
+            resumptionHandle = ""
+            pendingFreshSessionNotice = true
+            // 압축 문제가 아니라 핸들 문제였으므로, 압축은 다시 켜고 새 세션으로 연결한다.
+            if (compressionFallbackTried) contextCompressionEnabled = true
+            Log.i(TAG, "setup rejected with resumption handle — clearing handle and starting a new session")
+            AgentState.addToolLog(L.t("재개 토큰이 만료되어 새 세션으로 연결합니다", "Resume token expired — connecting a new session"))
+            rebuildSetupMessage()
+            return true
+        }
+        return false
+    }
+
+    /** onFailure 메시지가 setup 거부성 오류(서버 오류 응답)인지 — 단순 IO/네트워크 단절과 구분한다. */
+    private fun isSetupErrorFailure(message: String): Boolean {
+        val m = message.lowercase()
+        return m.contains("server error") || m.contains("http 4") || m.contains("invalid") ||
+            m.contains("expired") || m.contains("unknown name") || m.contains("cannot find field") ||
+            m.contains("invalid argument")
+    }
+
     /**
      * v1.1.2: setup 이 thinkingConfig 때문에 거부된 경우(일부 모델/프리뷰) thinkingConfig 없이 한 번 더 시도한다.
      */
@@ -945,14 +1141,16 @@ class SkyForegroundService : Service() {
         return ok
     }
 
-    /** v1.1.4: thinkingConfig 를 뺀 안전한 setup 메시지로 다시 만든다. */
+    /** v1.1.4: thinkingConfig 를 뺀 안전한 setup 메시지로 다시 만든다. (v1.2.0: 압축·재개 핸들 유지) */
     private fun buildSafeSetupWithoutThinking(): Boolean {
         return try {
             setupMessage = LiveProtocol.buildSetupMessage(
                 modelId.ifBlank { SecureSettings(this).modelId },
                 screenWidth, screenHeight, captureWidth, captureHeight,
                 includeThinkingConfig = false,
-                memorySection = currentMemorySection()
+                memorySection = currentMemorySection(),
+                includeContextWindowCompression = contextCompressionEnabled,
+                resumptionHandle = resumptionHandle
             )
             true
         } catch (t: Throwable) {
@@ -1114,19 +1312,13 @@ class SkyForegroundService : Service() {
         liveGotResponse = false
         reconnectAttempts = 0
         reconnectNoticeShown = false
+        // v1.2.0: 모델이 바뀌면 이전 세션의 재개 핸들은 쓸 수 없으므로 비운다.
+        resumptionHandle = ""
+        connectingWithHandle = false
+        resumptionFallbackTried = false
+        pendingFreshSessionNotice = false
 
-        if (screenWidth > 0 && screenHeight > 0 && captureWidth > 0 && captureHeight > 0) {
-            try {
-                setupMessage = LiveProtocol.buildSetupMessage(
-                    next,
-                    screenWidth, screenHeight, captureWidth, captureHeight,
-                    includeThinkingConfig = true,
-                    memorySection = currentMemorySection()
-                )
-            } catch (t: Throwable) {
-                Log.w(TAG, "rebuild setupMessage after quota switch failed", t)
-            }
-        }
+        rebuildSetupMessage(includeThinking = true)
 
         val notice = L.t("할당량 초과 → ${next}로 자동 전환", "Quota reached — switched to $next")
         try {
@@ -1372,6 +1564,175 @@ class SkyForegroundService : Service() {
         }
     }
 
+    // ---------------------------------------------------------------- v1.2.0 안전 가드레일 UI · 확인 카드 · 음성 안내
+
+    /** TTS 초기화 — 확인 카드·보호 안내를 짧게 음성으로도 들려준다. (엔진이 없으면 자막·배지로만 안내) */
+    private fun initGuardTts() {
+        try {
+            tts = TextToSpeech(applicationContext) { status ->
+                try {
+                    if (status == TextToSpeech.SUCCESS) {
+                        ttsReady = true
+                        tts?.setLanguage(if (L.isKo) Locale.KOREAN else Locale.ENGLISH)
+                        pendingTtsText?.let { msg ->
+                            pendingTtsText = null
+                            tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "sky_guard")
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+            tts = null
+        }
+    }
+
+    private fun announceGuard(text: String) {
+        if (text.isBlank()) return
+        try {
+            if (tts != null && ttsReady) {
+                tts?.setLanguage(if (L.isKo) Locale.KOREAN else Locale.ENGLISH)
+                tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "sky_guard")
+            } else {
+                pendingTtsText = text
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.0: 접근성 서비스가 보호 상태를 바꿀 때마다 호출된다. (어느 스레드에서도 호출 가능) */
+    fun onGuardStatusChanged() {
+        mainHandler.post {
+            try {
+                applyGuardUi()
+            } catch (t: Throwable) {
+                Log.w(TAG, "applyGuardUi failed", t)
+            }
+        }
+    }
+
+    /**
+     * v1.2.0: 가드레일 상태를 화면·상태·알림에 반영한다.
+     *  - 비밀번호 입력창·민감 앱 보호 중이면 ScreenCapturer 전송을 멈추고 상단 보호 배지·상태를 띄운다.
+     *  - 보호가 풀리면 캡처 전송을 재개하고 "듣는 중" 상태로 돌려 놓는다.
+     */
+    private fun applyGuardUi() {
+        if (!running) return
+        val g = AgentState.guardStatus.value
+        val blocked = g.blocked
+        try {
+            screenCapturer?.setSendingPaused(blocked)
+        } catch (_: Throwable) {
+        }
+        try {
+            overlay.setGuardBadge(g.badgeText())
+        } catch (_: Throwable) {
+        }
+        val guardText = g.statusText()
+        if (blocked && guardText != null) {
+            if (!guardUiBlocked) {
+                guardUiBlocked = true
+                AgentState.addToolLog(guardText)
+                val voice = if (g.passwordProtected) {
+                    L.t(
+                        "비밀번호 입력 화면이 감지되어 화면 공유와 자동 조작을 멈췄어요. 직접 입력해 주세요.",
+                        "A password field was detected. Screen sharing and automation are paused — please type it yourself."
+                    )
+                } else {
+                    L.t(
+                        "보호 중인 앱이 감지되어 화면 공유와 자동 조작을 멈췄어요.",
+                        "A protected app was detected. Screen sharing and automation are paused."
+                    )
+                }
+                announceGuard(voice)
+            }
+            updateStatus(guardText, COLOR_ORANGE)
+        } else if (guardUiBlocked) {
+            guardUiBlocked = false
+            if (currentToolName == null) {
+                updateStatus(
+                    if (screenCapturer != null) L.t("듣는 중", "Listening")
+                    else L.t("듣는 중 · 화면 캡처 없음", "Listening · no screen capture"),
+                    COLOR_GREEN
+                )
+            }
+            AgentState.addToolLog(L.t("보호 해제 · 화면 공유 재개", "Protection cleared · screen sharing resumed"))
+        }
+    }
+
+    /**
+     * v1.2.0: 고위험 동작(결제·송금·주문·삭제·전송·로그인 등)을 실행하기 전에 확인 카드를 띄우고
+     * 사용자의 [승인]을 기다린다. 20초 안에 누르지 않거나 [취소]를 누르면 안전하게 실행하지 않는다.
+     * 확인 카드는 사용자 터치를 받아야 하므로 FLAG_NOT_TOUCHABLE 을 걸지 않고,
+     * AI 가 버튼을 스스로 누르지 못하게 ui_elements/제스처에서 이중 차단한다.
+     */
+    suspend fun requestUserConfirmation(detail: String): Boolean {
+        if (!running) return false
+        if (AgentState.guardStatus.value.confirmPending) {
+            Log.w(TAG, "confirmation already pending — denying additional request")
+            return false
+        }
+        val deferred = CompletableDeferred<Boolean>()
+        synchronized(confirmLock) { pendingConfirm = deferred }
+        GuardrailRuntime.setConfirmPending(true, detail)
+        val shown = try {
+            overlay.showConfirmCard(
+                title = L.confirmTitle(),
+                message = L.confirmMessage(detail),
+                approveText = L.confirmApprove(),
+                cancelText = L.confirmCancel()
+            ) { approved ->
+                resolveConfirmation(approved, timedOut = false)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "showConfirmCard failed", t)
+            false
+        }
+        if (!shown) {
+            resolveConfirmation(false, timedOut = false)
+            return false
+        }
+        showSessionNotice("⚠ " + L.t("고위험 동작 확인 중: $detail", "Waiting for your approval: $detail"))
+        announceGuard(L.confirmVoicePrompt())
+        val timeout = Runnable { resolveConfirmation(false, timedOut = true) }
+        confirmTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, CONFIRM_TIMEOUT_MS)
+        val approved = try {
+            withTimeoutOrNull(CONFIRM_TIMEOUT_MS + 1500L) { deferred.await() } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        if (AgentState.guardStatus.value.confirmPending) {
+            resolveConfirmation(false, timedOut = true)
+        }
+        return approved
+    }
+
+    private fun resolveConfirmation(approved: Boolean, timedOut: Boolean) {
+        val d = synchronized(confirmLock) {
+            val cur = pendingConfirm
+            pendingConfirm = null
+            cur
+        } ?: return
+        confirmTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        confirmTimeoutRunnable = null
+        GuardrailRuntime.setConfirmPending(false)
+        try {
+            overlay.hideConfirmCard()
+        } catch (_: Throwable) {
+        }
+        val notice = when {
+            timedOut -> "⏱ " + L.confirmTimeoutNotice()
+            approved -> "✅ " + L.confirmApprovedNotice()
+            else -> "✋ " + L.confirmDeniedNotice()
+        }
+        if (running) {
+            showSessionNotice(notice)
+            if (timedOut) announceGuard(L.confirmTimeoutNotice())
+        }
+        d.complete(approved)
+    }
+
     fun toggleMute() {
         if (!running) return
         val newMuted = !AgentState.muted.value
@@ -1392,6 +1753,27 @@ class SkyForegroundService : Service() {
         // v1.1.4: 세션을 멈추기 전에 아직 마무리 턴이 오지 않은 작업이 있으면 기록한다.
         recordMemoryTurn()
         synchronized(memoryLock) { resetMemoryTurnLocked() }
+        // v1.2.0: 대기 중인 확인 카드가 있으면 취소 처리하고 보호 상태를 초기화한다.
+        try {
+            resolveConfirmation(false, timedOut = false)
+        } catch (_: Throwable) {
+        }
+        try {
+            GuardrailRuntime.clear()
+        } catch (_: Throwable) {
+        }
+        guardUiBlocked = false
+        try {
+            overlay.setGuardBadge(null)
+        } catch (_: Throwable) {
+        }
+        try {
+            pendingFreshSessionNotice = false
+            goAwayHandoffScheduled = false
+            connectingWithHandle = false
+            liveSocketOpened = false
+        } catch (_: Throwable) {
+        }
         mainHandler.removeCallbacksAndMessages(null)
 
         val client = liveClient
@@ -1486,6 +1868,11 @@ class SkyForegroundService : Service() {
     fun onLanguageChanged() {
         try {
             overlay.refreshLanguage()
+        } catch (_: Throwable) {
+        }
+        // v1.2.0: 보호 상태 문구·배지도 새 언어로 다시 그린다.
+        try {
+            applyGuardUi()
         } catch (_: Throwable) {
         }
         try {
@@ -1699,6 +2086,8 @@ class SkyForegroundService : Service() {
         const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 10
+        /** v1.2.0: 고위험 동작 확인 카드 대기 시간(ms) — 지나면 안전하게 자동 취소 */
+        private const val CONFIRM_TIMEOUT_MS = 20_000L
         private const val REQ_MUTE = 11
         private const val REQ_STOP = 12
         private const val REQ_REPLY = 13

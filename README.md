@@ -31,6 +31,8 @@
 - **Talk naturally.** Real-time two-way voice; keep talking while Sky replies. Prefer typing? Tap the floating **Gemini pill** to expand a chat bar.
 - **It shows you where.** Ask "Where is it?" and Sky highlights the button or field on screen instead of tapping it.
 - **It remembers.** Recent requests and facts you ask it to keep stay in memory, so the next conversation picks up where you left off.
+- **It stops before risky steps.** Payments, transfers, deletions and logins pause for your one-tap approval, and password fields or protected banking apps are never captured or automated.
+- **It keeps going when the connection drops.** Conversations pick up right where they left off, so long multi-step tasks keep their context.
 - **Your key, your data.** No accounts, no analytics, no tracking.
 
 ## Features
@@ -43,6 +45,8 @@
 - **Overlay chat** — tap the floating **Gemini pill** at the bottom to type a message instead of speaking.
 - **Live subtitles** — captions show what you and Sky said, and stay above the chat bar and keyboard.
 - **Persistent memory** — saved on-device across sessions. Manage it in **Settings → Saved memories**.
+- **Safety guardrails** — a clean Approve / Cancel card appears before payments, transfers, orders, deletions, sending and logins. On password fields and protected banking, card, payment and authentication apps, screen sharing and automation pause automatically with a clear badge asking you to continue yourself. Tune or turn guardrails off, and choose which apps are protected, in **⚙ Settings → Safety guardrails**.
+- **Seamless sessions** — if the live session rotates or the connection drops, Sky Agent reconnects and carries the conversation on where it left off.
 - **Auto-reconnect** — reconnects by itself when the connection drops.
 - **Auto model switch** — if a model's free quota runs out, Sky Agent automatically switches to the next Gemini Live model.
 - **Bring your own key** — uses your own Gemini API key, stored encrypted on your phone.
@@ -53,9 +57,9 @@
 2. **Allow the permissions** the app walks you through: microphone + notifications, **Display over other apps**, and the **Sky Agent screen control** accessibility service.
 3. **Paste your Gemini API key** and pick a model — `gemini-live-1` is recommended.
 4. Tap **Start** and accept the screen-sharing prompt. Switch to any app and just talk.
-5. *(Optional)* Open **⚙ Settings** to change the wake word, pick the language (System default / 한국어 / English) and turn on **Start when I call its name** — or tap the **Gemini pill** to type instead.
+5. *(Optional)* Open **⚙ Settings** to change the wake word, pick the language (System default / Korean / English), review **Safety guardrails**, and turn on **Start when I call its name** — or tap the **Gemini pill** to type instead.
 
-> **Tip:** wired or Bluetooth earphones give the cleanest speech recognition. The app supports **Korean and English** — switch anytime in **⚙ Settings → Language** (System default, 한국어, English).
+> **Tip:** wired or Bluetooth earphones give the cleanest speech recognition. The app supports **Korean and English** — switch anytime in **⚙ Settings → Language** (System default, Korean, English).
 
 ## Good to know
 
@@ -111,6 +115,8 @@ Pull requests, bug reports and ideas are welcome!
 ## Roadmap
 
 - [x] English UI
+- [x] Safety guardrails — approval cards, password field and protected app pause
+- [x] Seamless session resume
 - [ ] On-device local model support
 - [ ] Demo video on this page
 
@@ -147,6 +153,8 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 - **자연스럽게 대화할 수 있습니다.** Sky가 말하는 중에 끼어들어도 됩니다. 말하기 어려울 때는 하단 **Gemini 배지**를 눌러 입력창을 펼쳐 글로 보낼 수 있습니다.
 - **어디 있는지 보여 줍니다.** "어디 있어?"라고 물으면 누르지 않고 화면에서 반짝여 알려 줍니다.
 - **기억합니다.** 시킨 일과 기억해 달라고 한 내용을 저장해 두고 다음 대화에서 이어서 씁니다.
+- **위험한 순간엔 먼저 멈춥니다.** 결제·송금·삭제·로그인 같은 동작은 한 번 더 승인을 받고, 비밀번호 입력창과 보호된 금융 앱에서는 화면 공유와 자동 조작을 멈춥니다.
+- **연결이 끊겨도 작업을 이어 갑니다.** 세션이 바뀌거나 연결이 끊겨도 대화 맥락을 그대로 이어서 다시 연결합니다.
 - **내 키, 내 데이터.** 계정도, 분석 도구도, 추적도 없습니다.
 
 ## 주요 기능
@@ -159,6 +167,8 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 - **오버레이 채팅** — 하단 **Gemini 배지**를 누르면 말하는 대신 글로 메시지를 보낼 수 있습니다.
 - **실시간 자막** — 나와 Sky가 한 말을 자막으로 보여 주며, 입력창과 키보드 위에 유지됩니다.
 - **영구 메모리** — 폰 안에 저장해 앱을 껐다 켜도 이어집니다. **⚙ 설정 → 저장된 기억 보기**에서 관리합니다.
+- **안전 가드레일** — 결제·송금·주문·삭제·전송·로그인 같은 위험한 동작 전에는 **승인 / 취소** 확인 카드가 먼저 뜹니다. 비밀번호 입력창이나 보호된 은행·카드·간편결제·인증 앱에서는 화면 공유와 자동 조작이 자동으로 멈추고, 직접 입력하라는 안내 배지가 표시됩니다. **⚙ 설정 → 안전 가드레일**에서 켜고 끄거나 보호할 앱을 고를 수 있습니다.
+- **끊김 없는 세션** — 세션이 바뀌거나 연결이 잠시 끊겨도 대화 맥락을 그대로 이어받아 다시 연결합니다.
 - **자동 재연결** — 연결이 끊기면 스스로 다시 연결합니다.
 - **자동 모델 전환** — 사용한 모델의 무료 할당량이 끝나면 다음 Gemini Live 모델로 자동 전환합니다.
 - **내 API 키 사용** — 내 Gemini API 키를 암호화해 폰 안에 저장합니다.
@@ -169,7 +179,7 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 2. **권한 허용** — 앱이 안내하는 순서대로 마이크·알림 → **다른 앱 위에 표시** → **Sky Agent 화면 제어** 접근성 서비스를 허용합니다.
 3. **Gemini API 키를 붙여넣고** 모델을 고릅니다 — `gemini-live-1`을 권장합니다.
 4. **시작하기**를 누르고 화면 공유 동의 팝업에서 허용한 뒤, 다른 앱으로 가서 말로 시키면 됩니다.
-5. *(선택)* **⚙ 설정**에서 호출 이름과 언어(시스템 기본 · 한국어 · English)를 바꾸고 **이름 부르면 바로 시작**을 켜거나, **Gemini 배지**를 눌러 글로 보낼 수 있습니다.
+5. *(선택)* **⚙ 설정**에서 호출 이름, 언어(시스템 기본 · 한국어 · English), **안전 가드레일**을 바꾸고 **이름 부르면 바로 시작**을 켜거나, **Gemini 배지**를 눌러 글로 보낼 수 있습니다.
 
 > **팁:** 유선 또는 블루투스 이어폰을 쓰면 음성 인식이 더 깨끗합니다. 앱은 **한국어와 영어**를 지원합니다 — **⚙ 설정 → 언어**에서 언제든 바꿀 수 있어요 (시스템 기본 · 한국어 · English).
 
@@ -227,6 +237,8 @@ PR과 버그 리포트, 아이디어 모두 환영합니다!
 ## 로드맵
 
 - [x] 영어 UI
+- [x] 안전 가드레일 — 확인 카드 · 비밀번호 입력창 및 민감 앱 보호
+- [x] 끊김 없는 세션 이어가기
 - [ ] 온디바이스 로컬 모델 지원
 - [ ] 이 페이지에 데모 영상
 

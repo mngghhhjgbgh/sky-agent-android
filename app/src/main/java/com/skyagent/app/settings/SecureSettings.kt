@@ -89,6 +89,36 @@ class SecureSettings(context: Context) {
             prefs.edit().putBoolean(KEY_MEMORY_ENABLED, value).apply()
         }
 
+    // ---------------------------------------------------------------- v1.2.0 안전 가드레일
+
+    /** 안전 가드레일 전체 토글 (확인 카드 + 비밀번호 입력창 보호 + 민감 앱 보호). 기본값 true. */
+    var guardrailsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_GUARDRAILS_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_GUARDRAILS_ENABLED, value).apply()
+        }
+
+    /** 민감 앱(금융·인증·결제) 보호 토글. 기본값 true. */
+    var sensitiveAppGuardEnabled: Boolean
+        get() = prefs.getBoolean(KEY_SENSITIVE_GUARD, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SENSITIVE_GUARD, value).apply()
+        }
+
+    /** 기본 보호 목록 중 사용자가 해제한 패키지 (쉼표 구분). */
+    var sensitiveAppsDisabled: String
+        get() = prefs.getString(KEY_SENSITIVE_DISABLED, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_SENSITIVE_DISABLED, value.trim()).apply()
+        }
+
+    /** 기본 보호 목록에 추가로 보호할 패키지 (쉼표 구분). */
+    var sensitiveAppsExtra: String
+        get() = prefs.getString(KEY_SENSITIVE_EXTRA, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_SENSITIVE_EXTRA, value.trim()).apply()
+        }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-live-1"
 
@@ -108,5 +138,9 @@ class SecureSettings(context: Context) {
         private const val KEY_WAKE_NAMES = "wake_word_names"
         private const val KEY_MEMORY_ENABLED = "memory_enabled"
         private const val KEY_APP_LANGUAGE = "app_language"
+        private const val KEY_GUARDRAILS_ENABLED = "guardrails_enabled"
+        private const val KEY_SENSITIVE_GUARD = "sensitive_app_guard_enabled"
+        private const val KEY_SENSITIVE_DISABLED = "sensitive_apps_disabled"
+        private const val KEY_SENSITIVE_EXTRA = "sensitive_apps_extra"
     }
 }

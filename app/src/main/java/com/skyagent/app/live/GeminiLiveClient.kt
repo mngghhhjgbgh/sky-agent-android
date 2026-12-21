@@ -29,6 +29,8 @@ class GeminiLiveClient(private val listener: Listener) {
         fun onToolCall(id: String, name: String, args: JSONObject)
         fun onToolCallCancellation(ids: List<String>)
         fun onGoAway(timeLeft: String)
+        /** v1.2.0: 서버가 세션 재개 핸들을 갱신했을 때 (newHandle, resumable) */
+        fun onSessionResumptionUpdate(handle: String, resumable: Boolean)
         fun onClosed(code: Int, reason: String)
         fun onFailure(t: Throwable)
     }
@@ -288,6 +290,17 @@ class GeminiLiveClient(private val listener: Listener) {
         if (json.has("goAway")) {
             val timeLeft = json.optJSONObject("goAway")?.optString("timeLeft", "") ?: ""
             listener.onGoAway(timeLeft)
+            return
+        }
+
+        // v1.2.0: 세션 재개 핸들 갱신 — { "sessionResumptionUpdate": { "newHandle": "...", "resumable": true } }
+        if (json.has("sessionResumptionUpdate")) {
+            val upd = json.optJSONObject("sessionResumptionUpdate")
+            if (upd != null) {
+                val newHandle = upd.optString("newHandle", "")
+                val resumable = upd.optBoolean("resumable", false)
+                listener.onSessionResumptionUpdate(newHandle, resumable)
+            }
             return
         }
 

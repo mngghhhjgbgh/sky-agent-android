@@ -24,6 +24,10 @@
         <intent>
             <action android:name="android.speech.RecognitionService" />
         </intent>
+        <!-- v1.2.0: 안전 가드레일 확인 카드·보호 안내 음성(TTS 엔진) 조회 -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application

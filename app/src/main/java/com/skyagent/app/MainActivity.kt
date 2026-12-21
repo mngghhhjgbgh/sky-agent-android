@@ -66,6 +66,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -104,6 +105,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.guard.GuardrailPolicy
 import com.skyagent.app.i18n.AppLanguage
 import com.skyagent.app.i18n.L
 import com.skyagent.app.memory.AgentMemoryStore
@@ -238,6 +240,25 @@ fun MainScreen() {
     var memoryEnabled by remember { mutableStateOf(settings.memoryEnabled) }
     var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
+    // v1.2.0: 안전 가드레일 설정 (전체 토글 · 민감 앱 보호 토글 · 사용자 해제/추가 목록)
+    var guardrailsEnabled by remember { mutableStateOf(settings.guardrailsEnabled) }
+    var sensitiveGuardEnabled by remember { mutableStateOf(settings.sensitiveAppGuardEnabled) }
+    var sensitiveDisabledApps by remember { mutableStateOf(settings.sensitiveAppsDisabled) }
+    var sensitiveExtraApps by remember { mutableStateOf(settings.sensitiveAppsExtra) }
+    val notifyGuardSettingsChanged: () -> Unit = {
+        try {
+            GuardrailPolicy.reload(context)
+        } catch (_: Throwable) {
+        }
+        try {
+            SkyAccessibilityService.instance?.requestGuardEvaluation()
+        } catch (_: Throwable) {
+        }
+        try {
+            SkyForegroundService.instance?.onGuardStatusChanged()
+        } catch (_: Throwable) {
+        }
+    }
     val wakeWordListening by AgentState.wakeWordListening.collectAsState()
     // v1.1.11: 할당량 초과로 서비스가 모델을 자동 전환하면 UI에도 즉시 반영한다.
     val activeModel by AgentState.activeModel.collectAsState()
@@ -1085,6 +1106,10 @@ fun MainScreen() {
                 micGranted = micGranted,
                 memoryEnabled = memoryEnabled,
                 memoryCount = memoryCount,
+                guardrailsEnabled = guardrailsEnabled,
+                sensitiveGuardEnabled = sensitiveGuardEnabled,
+                sensitiveDisabledApps = sensitiveDisabledApps,
+                sensitiveExtraApps = sensitiveExtraApps,
                 appLanguage = appLanguage,
                 onLanguageChange = { lang ->
                     appLanguage = lang
@@ -1117,6 +1142,36 @@ fun MainScreen() {
                     memoryCount = memoryStore.totalCount()
                     showSettings = false
                     showMemoryDialog = true
+                },
+                onGuardrailsEnabledChange = { enabled ->
+                    guardrailsEnabled = enabled
+                    settings.guardrailsEnabled = enabled
+                    notifyGuardSettingsChanged()
+                },
+                onSensitiveGuardEnabledChange = { enabled ->
+                    sensitiveGuardEnabled = enabled
+                    settings.sensitiveAppGuardEnabled = enabled
+                    notifyGuardSettingsChanged()
+                },
+                onSensitiveAppToggle = { pkg, protectedOn ->
+                    val cur = GuardrailPolicy.splitPackages(sensitiveDisabledApps).toMutableSet()
+                    if (protectedOn) cur.remove(pkg) else cur.add(pkg)
+                    val joined = GuardrailPolicy.joinPackages(cur)
+                    sensitiveDisabledApps = joined
+                    settings.sensitiveAppsDisabled = joined
+                    notifyGuardSettingsChanged()
+                },
+                onSensitiveExtraAppsChange = { raw ->
+                    sensitiveExtraApps = raw
+                    settings.sensitiveAppsExtra = raw
+                    notifyGuardSettingsChanged()
+                },
+                onResetSensitiveApps = {
+                    sensitiveDisabledApps = ""
+                    settings.sensitiveAppsDisabled = ""
+                    sensitiveExtraApps = ""
+                    settings.sensitiveAppsExtra = ""
+                    notifyGuardSettingsChanged()
                 },
                 onDismiss = { showSettings = false }
             )
@@ -1164,12 +1219,21 @@ private fun SettingsDialog(
     micGranted: Boolean,
     memoryEnabled: Boolean,
     memoryCount: Int,
+    guardrailsEnabled: Boolean,
+    sensitiveGuardEnabled: Boolean,
+    sensitiveDisabledApps: String,
+    sensitiveExtraApps: String,
     appLanguage: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
     onWakeNamesChange: (String) -> Unit,
     onWakeEnabledChange: (Boolean) -> Unit,
     onMemoryEnabledChange: (Boolean) -> Unit,
     onOpenMemory: () -> Unit,
+    onGuardrailsEnabledChange: (Boolean) -> Unit,
+    onSensitiveGuardEnabledChange: (Boolean) -> Unit,
+    onSensitiveAppToggle: (String, Boolean) -> Unit,
+    onSensitiveExtraAppsChange: (String) -> Unit,
+    onResetSensitiveApps: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val namesList = SecureSettings.parseWakeNames(wakeNames)
@@ -1362,6 +1426,135 @@ private fun SettingsDialog(
 
                 HorizontalDivider(color = DividerHairline)
 
+                // v1.2.0: 안전 가드레일 — 확인 카드 · 비밀번호 입력창 보호 · 민감 앱 보호 설정
+                Text(
+                    L.t("안전 가드레일", "Safety guardrails"),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                GuardSwitchRow(
+                    title = L.t("안전 가드레일 켜기", "Turn on guardrails"),
+                    description = L.t(
+                        "결제·송금·삭제 같은 위험한 동작 전에 승인/취소 확인 카드를 띄우고, 비밀번호 입력창에서는 화면 전송과 자동 조작을 멈춥니다.",
+                        "Shows an Approve / Cancel card before risky actions like payments, transfers and deletions, and pauses screen sharing and automation on password fields."
+                    ),
+                    checked = guardrailsEnabled,
+                    onCheckedChange = onGuardrailsEnabledChange
+                )
+                if (guardrailsEnabled) {
+                    GuardSwitchRow(
+                        title = L.t("민감한 앱 보호", "Protect sensitive apps"),
+                        description = L.t(
+                            "은행·카드·간편결제·인증 앱이 화면에 있으면 화면 전송과 자동 조작을 멈춥니다.",
+                            "Pauses screen sharing and automation while banking, card, payment and authentication apps are on screen."
+                        ),
+                        checked = sensitiveGuardEnabled,
+                        onCheckedChange = onSensitiveGuardEnabledChange
+                    )
+                    if (sensitiveGuardEnabled) {
+                        val disabledSet = GuardrailPolicy.splitPackages(sensitiveDisabledApps).toSet()
+                        val extraList = GuardrailPolicy.splitPackages(sensitiveExtraApps)
+                        val protectedCount = GuardrailPolicy.DEFAULT_PROTECTED_APPS.count { it.pkg !in disabledSet } + extraList.size
+                        var guardListExpanded by remember { mutableStateOf(false) }
+                        val guardChevronRotation by animateFloatAsState(
+                            targetValue = if (guardListExpanded) 180f else 0f,
+                            animationSpec = tween(220),
+                            label = "guardChevron"
+                        )
+                        val guardShape = RoundedCornerShape(12.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(guardShape)
+                                .background(Surface2)
+                                .border(1.dp, if (guardListExpanded) BorderFocus else BorderSubtle, guardShape)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { guardListExpanded = !guardListExpanded }
+                                    .padding(horizontal = 14.dp, vertical = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(Modifier.size(6.dp).background(AccentLive, CircleShape))
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    L.t("보호 중인 민감 앱 ${protectedCount}개", "Protected apps ($protectedCount)"),
+                                    color = TextPrimary,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                GlyphIcon(
+                                    glyph = Glyph.CHEVRON,
+                                    tint = TextSecondary,
+                                    size = 16.dp,
+                                    modifier = Modifier.graphicsLayer { rotationZ = guardChevronRotation }
+                                )
+                            }
+                            AnimatedVisibility(
+                                visible = guardListExpanded,
+                                enter = expandVertically(animationSpec = tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(animationSpec = tween(200, easing = FastOutSlowInEasing)) + fadeOut(tween(150))
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Box(Modifier.fillMaxWidth().height(0.5.dp).background(DividerHairline))
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        GuardrailPolicy.DEFAULT_PROTECTED_APPS.forEach { app ->
+                                            val appProtected = app.pkg !in disabledSet
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 3.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(app.label(), color = TextPrimary, fontSize = 13.sp)
+                                                    Text(app.pkg, color = TextTertiary, fontSize = 10.sp)
+                                                }
+                                                Switch(
+                                                    checked = appProtected,
+                                                    onCheckedChange = { onSensitiveAppToggle(app.pkg, it) },
+                                                    colors = guardSwitchColors()
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            L.t("추가로 보호할 앱 패키지명 (쉼표로 구분)", "Add package names to protect (comma-separated)"),
+                                            color = TextSecondary,
+                                            fontSize = 12.sp
+                                        )
+                                        OutlinedTextField(
+                                            value = sensitiveExtraApps,
+                                            onValueChange = onSensitiveExtraAppsChange,
+                                            placeholder = { Text("com.example.bank, com.example.pay", color = TextTertiary, fontSize = 12.sp) },
+                                            singleLine = true,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = skyTextFieldColors(),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        if (disabledSet.isNotEmpty() || extraList.isNotEmpty()) {
+                                            Spacer(Modifier.height(6.dp))
+                                            MemoryManageButton(
+                                                label = L.t("기본 보호 목록으로 되돌리기", "Reset to default list"),
+                                                onClick = onResetSensitiveApps
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = DividerHairline)
+
                 // v1.1.12: 펼침형 언어 선택창 — 평소에는 현재 언어 1줄 박스만 보이고,
                 // 탭하면 셰브론이 180° 회전하며 AnimatedVisibility로 부드럽게 펼쳐진다.
                 Text(
@@ -1475,6 +1668,50 @@ private fun SettingsDialog(
         }
     )
 }
+
+@Composable
+private fun GuardSwitchRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                title,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary
+            )
+            Text(
+                description,
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = TextSecondary
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = guardSwitchColors()
+        )
+    }
+}
+
+@Composable
+private fun guardSwitchColors(): SwitchColors = SwitchDefaults.colors(
+    checkedThumbColor = Color.White,
+    checkedTrackColor = AccentLive,
+    checkedBorderColor = AccentLive,
+    uncheckedThumbColor = TextSecondary,
+    uncheckedTrackColor = Surface3,
+    uncheckedBorderColor = BorderSubtle
+)
 
 @Composable
 private fun MemoryManageButton(label: String, onClick: () -> Unit) {
