@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -87,6 +88,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -116,8 +118,19 @@ private val DangerTint = Color(0x1AEF4444)   // 10% red
 private val Warning = Color(0xFFF59E0B)
 private val WarningTint = Color(0x1AF59E0B)  // 10% amber
 
-// v1.0.8: 모델 선택창 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
-private val PRESET_MODEL_IDS = listOf("gemini-live-1", "gemini-4-live", "gemini-3.8-live")
+// v1.0.11: 제미나이 무료 API에서 쓸 수 있는 Live 모델 전체 프리셋 (권장 · 기본 = gemini-live-1) + 직접 입력
+// 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
+private data class PresetModel(val id: String, val desc: String)
+
+private val PRESET_MODELS = listOf(
+    PresetModel("gemini-live-1", "권장 · 최신"),
+    PresetModel("gemini-4-live", "빠른 응답"),
+    PresetModel("gemini-3.8-live", "초저지연"),
+    PresetModel("gemini-3.8-live-extended-thinking", "깊은 추론"),
+    PresetModel("gemini-3.1-flash-live-preview", "구형 프리뷰"),
+    PresetModel("gemini-2.5-flash-native-audio-preview-12-2025", "2.5 네이티브 오디오")
+)
+private val PRESET_MODEL_IDS = PRESET_MODELS.map { it.id }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -609,41 +622,30 @@ fun MainScreen() {
                                     .height(0.5.dp)
                                     .background(DividerHairline)
                             )
+                            // v1.0.11: 모델이 늘어도 화면을 너무 밀지 않도록 최대 높이 안에서 스크롤.
                             Column(
-                                modifier = Modifier.padding(6.dp),
+                                modifier = Modifier
+                                    .padding(6.dp)
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState()),
                                 verticalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
-                                ModelOptionRow(
-                                    label = "gemini-live-1",
-                                    badge = "권장",
-                                    selected = !customModel && modelId == "gemini-live-1"
-                                ) {
-                                    customModel = false
-                                    modelId = "gemini-live-1"
-                                    settings.modelId = modelId
-                                    modelMenuExpanded = false
-                                }
-                                ModelOptionRow(
-                                    label = "gemini-4-live",
-                                    selected = !customModel && modelId == "gemini-4-live"
-                                ) {
-                                    customModel = false
-                                    modelId = "gemini-4-live"
-                                    settings.modelId = modelId
-                                    modelMenuExpanded = false
-                                }
-                                ModelOptionRow(
-                                    label = "gemini-3.8-live",
-                                    selected = !customModel && modelId == "gemini-3.8-live"
-                                ) {
-                                    customModel = false
-                                    modelId = "gemini-3.8-live"
-                                    settings.modelId = modelId
-                                    modelMenuExpanded = false
+                                PRESET_MODELS.forEachIndexed { index, preset ->
+                                    ModelOptionRow(
+                                        label = preset.id,
+                                        description = preset.desc,
+                                        highlightDescription = index == 0,
+                                        selected = !customModel && modelId == preset.id
+                                    ) {
+                                        customModel = false
+                                        modelId = preset.id
+                                        settings.modelId = modelId
+                                        modelMenuExpanded = false
+                                    }
                                 }
                                 ModelOptionRow(
                                     label = "직접 입력",
-                                    badge = "원하는 모델 ID",
+                                    description = "원하는 모델 ID",
                                     selected = customModel
                                 ) {
                                     customModel = true
@@ -1039,9 +1041,10 @@ private fun PulsingDot(color: Color, size: Dp) {
 @Composable
 private fun ModelOptionRow(
     label: String,
+    description: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
-    badge: String? = null,
+    highlightDescription: Boolean = false,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(8.dp)
@@ -1051,32 +1054,35 @@ private fun ModelOptionRow(
             .clip(shape)
             .background(if (selected) Color(0x1F3B82F6) else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            label,
-            color = if (selected) TextPrimary else TextBody,
-            fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            modifier = Modifier.weight(1f)
-        )
-        if (badge != null) {
+        Column(modifier = Modifier.weight(1f)) {
+            // 긴 모델 ID도 잘리지 않게 30자 이상은 11sp로 줄인다.
             Text(
-                badge,
+                label,
+                color = if (selected) TextPrimary else TextBody,
+                fontSize = if (label.length >= 30) 11.sp else 13.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                description,
                 color = when {
-                    badge == "권장" -> AccentLive
+                    highlightDescription -> AccentLive
                     selected -> TextSecondary
                     else -> TextTertiary
                 },
                 fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1
+                fontWeight = if (highlightDescription) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.width(6.dp))
         }
         if (selected) {
+            Spacer(Modifier.width(8.dp))
             GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = AccentLive, size = 16.dp)
         }
     }
