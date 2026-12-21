@@ -870,6 +870,10 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 liveSetupCompleted = true
                 liveSocketOpened = false
+                // setup 이 성공했으니 다음 setup 거부 때도 폴백을 다시 쓸 수 있게 플래그를 되돌린다.
+                // (압축이 거부됐으면 contextCompressionEnabled=false 가 유지되므로 다시 시도하지 않는다)
+                compressionFallbackTried = false
+                resumptionFallbackTried = false
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
