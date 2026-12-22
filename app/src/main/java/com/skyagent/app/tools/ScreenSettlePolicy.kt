@@ -6,7 +6,7 @@ package com.skyagent.app.tools
  * v1.2.7 (code 45)는 고정 delay 대신 200ms 간격 revision 폴링(STABLE_CHECKS=2 → 약 400ms+)만 썼다.
  * 이제 [lastUiEventMs] 기반 이벤트 판정을 먼저 본다:
  *  - 액션 이후 접근성 UI 이벤트(typeWindowStateChanged/typeWindowContentChanged)가 들어오고
- *    [EVENT_QUIET_MS](150ms) 동안 추가 변화가 없으면 즉시 '자리 잡음'으로 판정해 캡처한다.
+ *    [EVENT_QUIET_MS](code 49: 240ms) 동안 추가 변화가 없으면 즉시 '자리 잡음'으로 판정해 캡처한다.
  *  - 이벤트가 전혀 오지 않는 앱(게임·캔버스 등)은 기존 revision 폴백([isSettled])으로 안전하게 돌아간다.
  *
  * 입력창 도구(input_text)는 SkyAccessibilityService 가 입력 글자(text_verified)와 전송 후
@@ -26,8 +26,19 @@ object ScreenSettlePolicy {
     /**
      * v1.2.8 (code 46): 액션 이후 UI 이벤트가 들어온 뒤 이 시간(ms) 동안 추가 변화가 없으면
      * 화면이 자리 잡은 것으로 본다.
+     * v1.2.7-test (code 49): 150 → 240ms — 페이지 전환(슬라이드 250~300ms) 중간 프레임을 찍어
+     * 배지·좌표가 이동 중 화면에 찍히던 간헐적 오클릭을 막는다. (notificationTimeout 100ms 코얼레싱 여유 포함)
      */
-    const val EVENT_QUIET_MS = 150L
+    const val EVENT_QUIET_MS = 240L
+
+    /**
+     * v1.2.7-test (code 49): 캡처↔UI 스캔 일관성 재시도 — 캡처 전 화면 상태 키와 스캔 스냅샷 키가
+     * 다르면(애니메이션·스크롤 중) 이 간격만큼 쉬고 다시 캡처·스캔한다.
+     */
+    const val CAPTURE_RETRY_DELAY_MS = 140L
+
+    /** v1.2.7-test (code 49): 캡처↔스캔 일관성 재시도 최대 횟수. */
+    const val CAPTURE_MAX_RETRIES = 2
 
     /**
      * v1.2.6 (code 47): open_app 이 화면에 자리를 잡았다고 보기 위한 최소 상호작용 요소 수.
@@ -120,6 +131,21 @@ object ScreenSettlePolicy {
      */
     fun openAppContentReady(interactiveCount: Int): Boolean =
         interactiveCount < 0 || interactiveCount >= OPEN_APP_MIN_INTERACTIVE_ELEMENTS
+
+    /**
+     * v1.2.7-test (code 49): 캡처 전 화면 상태 키(stateBefore)와 그 뒤 ui_elements 스캔이 만든
+     * 스냅샷 키(stateAfter)가 같은가. 한쪽이라도 비어 있으면(알 수 없음) 막지 않는다.
+     *  - 다르면 캡처 JPEG(T1)와 번호표 좌표(T2)가 서로 다른 화면 순간에서 나온 것이라
+     *    "배지가 엉뚱한 요소 위에 그려진" 스크린샷이 모델에 전달된다 → 다시 찍어야 한다.
+     */
+    fun captureConsistent(stateBefore: String, stateAfter: String): Boolean {
+        if (stateBefore.isBlank() || stateAfter.isBlank()) return true
+        return stateBefore == stateAfter
+    }
+
+    /** 캡처↔스캔 일관성 재시도를 더 해야 하는가(attempt = 지금까지 재시도한 횟수). */
+    fun shouldRetryCapture(attempt: Int, stateBefore: String, stateAfter: String): Boolean =
+        attempt < CAPTURE_MAX_RETRIES && !captureConsistent(stateBefore, stateAfter)
 
     private fun canonical(name: String): String = when (name.trim().lowercase()) {
         "click_text" -> "tap_text"

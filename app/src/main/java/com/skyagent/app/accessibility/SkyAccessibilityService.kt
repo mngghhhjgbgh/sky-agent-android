@@ -22,7 +22,9 @@ import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
+import com.skyagent.app.tools.TapTargetSnap
 import com.skyagent.app.tools.ToolStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -248,21 +250,49 @@ class SkyAccessibilityService : AccessibilityService() {
     /**
      * 0~1000 정규화 좌표 (nx, ny)를 실제 화면 픽셀로 변환해 탭한다.
      * 결과 JSON에는 실제 픽셀 좌표(x, y)와 사용한 정규화 좌표(normalizedX/Y), 실패 시 원인(reason)이 담긴다.
+     *
+     * v1.2.7-test (code 49): allowSnap=true(모델의 직접 tap)이면 누르기 직전 현재 화면 후보를 스캔해
+     * [TapTargetSnap] 으로 빈 여백 → 작은 클릭 버튼 중심 미세 스냅을 적용하고, 실제 누른 요소를
+     * tapped_target(label·res_id·icon_hint·center·snapped)으로 돌려준다. tapById 는 정확한 중심을
+     * 이미 알고 있으므로 allowSnap=false 로 부른다.
      */
-    suspend fun tapNormalized(nx: Float, ny: Float, durationMs: Long = DEFAULT_TAP_MS): JSONObject {
+    suspend fun tapNormalized(
+        nx: Float,
+        ny: Float,
+        durationMs: Long = DEFAULT_TAP_MS,
+        allowSnap: Boolean = true
+    ): JSONObject {
         val (w, h) = screenSize()
         val m = mapping()
         val wasClamped = nx < 0f || nx > 1000f || ny < 0f || ny > 1000f
         val cx = nx.coerceIn(0f, 1000f)
         val cy = ny.coerceIn(0f, 1000f)
-        val xf = normToPxX(cx, m)
-        val yf = normToPxY(cy, m)
+        var xf = normToPxX(cx, m)
+        var yf = normToPxY(cy, m)
+        // v1.2.7-test (code 49): 직접 tap(x, y) 오클릭 가드 — 빈 여백을 찔렀으면 가장 가까운 작은 클릭 버튼으로 스냅.
+        val snap = if (allowSnap) {
+            try {
+                resolveTapTarget(xf, yf, w, h)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        if (snap != null && snap.snapped) {
+            xf = snap.x
+            yf = snap.y
+        }
         val x = xf.roundToInt().coerceIn(0, (w - 1).coerceAtLeast(0))
         val y = yf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
+        val finalNx = pxToNormX(xf, m)
+        val finalNy = pxToNormY(yf, m)
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(xf, yf) }
+        // v1.2.7-test (code 49): 탭 길이 50 → 60ms — 웹뷰·커스텀 터치 리스너에서 단일 점 50ms 탭이
+        // 간헐적으로 누락되는 사례를 줄인다(롱프레스 400ms 와 여유 충분).
         // v1.2.6 (code 47): 대기 중인 초안이 있고 이 지점이 전송 버튼으로 보이면 전송 전 스냅샷을 찍어 둔다.
-        val sendPre = try { captureSendPreState(nx = cx.roundToInt(), ny = cy.roundToInt()) } catch (_: Throwable) { null }
+        val sendPre = try { captureSendPreState(nx = finalNx, ny = finalNy) } catch (_: Throwable) { null }
         // 1) v1.2.8 (code 46): 커서 이동(≈220ms)을 기다리지 않고 비동기로 띄우고, 탭은 즉시 병렬 실행한다.
         //   커서는 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플을 보여 준다(moveCursorForTap).
         startCursorMove(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
@@ -283,20 +313,118 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("screenHeight", h)
                 .put("captureRegion", mappingJson(m))
         }
+        val snapped = snap?.snapped == true
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
-        val r = okJson("화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${cx.roundToInt()}, ${cy.roundToInt()})$clampedNote.")
+        val snapNote = if (snapped) " 빈 여백을 찔러 가장 가까운 버튼 중심으로 미세 조정했어요(snapped)." else ""
+        val r = okJson(
+            "화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${finalNx}, ${finalNy})$clampedNote.$snapNote"
+        )
         r.put("x", x)
         r.put("y", y)
-        r.put("normalizedX", cx.roundToInt())
-        r.put("normalizedY", cy.roundToInt())
+        r.put("normalizedX", finalNx)
+        r.put("normalizedY", finalNy)
+        r.put("requested_norm", JSONArray().put(cx.roundToInt()).put(cy.roundToInt()))
         r.put("screenWidth", w)
         r.put("screenHeight", h)
         r.put("captureRegion", mappingJson(m))
         r.put("durationMs", duration)
         r.put("clamped", wasClamped)
+        r.put("snapped", snapped)
+        if (snapped) r.put("snap_shift_px", (snap?.shiftPx ?: 0f).roundToInt())
+        r.put(
+            "tapped_target",
+            tapTargetJson(snap?.target, snapped = snapped, reason = snap?.reason ?: "unknown", mp = m)
+        )
+        Log.i(
+            TAP_TAG,
+            "tap req=(${cx.roundToInt()},${cy.roundToInt()}) pixel=($x,$y) snapped=$snapped reason=${snap?.reason ?: "none"} " +
+                "target=${snap?.target?.label.orEmpty()}/${snap?.target?.resId.orEmpty()}"
+        )
         // v1.2.6 (code 47): 전송 버튼 tap 이었으면 입력창 소거·내용/화면 변화·오류 여부로 3중 검증한다.
         if (sendPre != null) verifyAndApplySendTap(r, sendPre)
         return r
+    }
+
+    /** v1.2.7-test (code 49): tapped_target JSON — 실제 누른(또는 누르려던) 요소 정보. */
+    private fun tapTargetJson(
+        t: TapTargetSnap.Candidate?,
+        snapped: Boolean,
+        reason: String,
+        mp: CoordinateSpace.Mapping
+    ): JSONObject {
+        val o = JSONObject()
+        o.put("found", t != null)
+        o.put("snapped", snapped)
+        o.put("reason", reason)
+        if (t != null) {
+            if (t.label.isNotBlank()) o.put("label", t.label.take(60))
+            if (t.resId.isNotBlank()) o.put("res_id", t.resId.take(60))
+            if (t.iconHint.isNotBlank()) o.put("icon_hint", t.iconHint)
+            o.put("center", JSONArray().put(pxToNormX(t.centerX, mp)).put(pxToNormY(t.centerY, mp)))
+            o.put("bounds", JSONArray().put(t.left).put(t.top).put(t.right).put(t.bottom))
+        }
+        return o
+    }
+
+    /** v1.2.7-test (code 49): 현재 화면 후보를 TapTargetSnap.Candidate(px)로 변환한다. */
+    private fun tapSnapCandidates(
+        roots: List<AccessibilityNodeInfo>,
+        w: Int,
+        h: Int
+    ): List<TapTargetSnap.Candidate> {
+        val out = ArrayList<TapTargetSnap.Candidate>()
+        try {
+            for (nc in collectCandidates(roots, w, h)) {
+                val ui = nc.ui
+                if (!ui.visible || ui.password || !ui.enabled) continue
+                if (ui.width <= 0 || ui.height <= 0) continue
+                val label = UiReadPolicy.displayLabel(ui).take(60)
+                val resId = ui.viewId.take(60)
+                val icon = UiReadPolicy.iconHint(ui)
+                if (label.isEmpty() && resId.isEmpty() && icon.isEmpty()) continue
+                out.add(
+                    TapTargetSnap.Candidate(
+                        label = label,
+                        resId = resId,
+                        iconHint = icon,
+                        left = ui.left,
+                        top = ui.top,
+                        right = ui.right,
+                        bottom = ui.bottom,
+                        clickable = ui.clickableSelf || ui.clickableAncestor || ui.checkable || ui.longClickable,
+                        editable = ui.editable,
+                        enabled = ui.enabled
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    /** v1.2.7-test (code 49): 직접 tap 좌표의 스냅·대상 판정(키보드·내비게이션 바 경계 포함). 후보가 없으면 null. */
+    private fun resolveTapTarget(xf: Float, yf: Float, w: Int, h: Int): TapTargetSnap.Resolution? {
+        return try {
+            val roots = collectWindowRoots()
+            if (roots.isEmpty()) return null
+            val cands = tapSnapCandidates(roots, w, h)
+            if (cands.isEmpty()) return null
+            val imeTop = try {
+                imeTopPx(h)
+            } catch (_: Throwable) {
+                -1
+            }
+            // 하단 내비게이션 바(제스처 바·3버튼 바) 위 경계 — 그 아래 탭은 시스템 버튼이므로 스냅 금지.
+            val navTop = try {
+                val insetBottom = GestureSafeArea.readSystemInsets(this).bottom
+                if (insetBottom > 0) h - insetBottom - (8f * resources.displayMetrics.density).roundToInt() else -1
+            } catch (_: Throwable) {
+                -1
+            }
+            TapTargetSnap.resolve(cands, xf, yf, w, h, keyboardTopPx = imeTop, navBarTopPx = navTop)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
@@ -1109,12 +1237,21 @@ class SkyAccessibilityService : AccessibilityService() {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
         return gestureMutex.withLock {
             SkyForegroundService.instance?.setAiGesturePassThrough(true)
+            // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
+            // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
+            // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
+            try {
+                delay(PASS_THROUGH_SETTLE_MS)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
             val outcome = try {
                 val result = withContext(Dispatchers.Main.immediate) {
                     dispatchGestureAndAwait(path, strokeMs)
                 }
                 // v1.2.8 (code 46): 제스처 완료 뒤 고정 100ms 대기(ACTION_SETTLE_MS) 제거 —
-                //  ToolExecutor 의 이벤트 기반 화면 안정화(150ms 무변화)가 반영을 기다린다.
+                //  ToolExecutor 의 이벤트 기반 화면 안정화(무변화 240ms)가 반영을 기다린다.
                 result
             } finally {
                 // 제스처 완료 뒤 잠깐(GESTURE_PASS_THROUGH_HOLD_MS) 더 통과 상태를 유지한 뒤 복원한다.
@@ -1334,6 +1471,23 @@ class SkyAccessibilityService : AccessibilityService() {
             candidates.put(o)
         }
         response.put("candidates", candidates)
+        // v1.2.7-test (code 49): 탭 응답 통일 — tap_text 도 실제 누른 요소를 tapped_target 으로 알려 준다.
+        response.put(
+            "tapped_target",
+            JSONObject()
+                .put("found", true)
+                .put("snapped", false)
+                .put("reason", "tap_text")
+                .put("label", q.take(60))
+                .put("center", JSONArray().put(pxToNormX(centerX, mp)).put(pxToNormY(centerY, mp)))
+                .put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+        )
+        response.put("snapped", false)
+        Log.i(
+            TAP_TAG,
+            "tap_text q=$q method=$method pixel=(${centerX.roundToInt()},${centerY.roundToInt()}) " +
+                "center=(${pxToNormX(centerX, mp)},${pxToNormY(centerY, mp)})"
+        )
         if (sendPre != null) verifyAndApplySendTap(response, sendPre)
         return response
     }
@@ -2482,7 +2636,19 @@ class SkyAccessibilityService : AccessibilityService() {
         if (w <= 0 || h <= 0) return elements
         val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
         val candidates = collectCandidates(roots, w, h)
-        val sorted = UiReadPolicy.sortAndLimit(candidates.map { it.ui }, limit, w, h)
+        // v1.2.7-test (code 49): 키보드가 올라와 있으면 입력창(화면 아래 35~45%)을 덮는다. 그 아래에 깔린
+        //  요소는 화면에 보이지 않는데 bounds 중심으로 tap/tap_id 를 주면 키보드 키가 눌린다 → 중심이 IME 위인 것만 남긴다.
+        val imeTopForScan = try {
+            imeTopPx(h)
+        } catch (_: Throwable) {
+            -1
+        }
+        val visibleUi = if (imeTopForScan > 0) {
+            candidates.map { it.ui }.filter { c -> (c.top + c.bottom) / 2 < imeTopForScan }
+        } else {
+            candidates.map { it.ui }
+        }
+        val sorted = UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
         val mp = mapping()
         // v1.2.8 (code 46): Set-of-Mark 번호표 — 클릭·입력 가능 핵심 요소에 1..N 번호를 새로 매긴다(tap_id).
         val now = SystemClock.uptimeMillis()
@@ -2626,6 +2792,11 @@ class SkyAccessibilityService : AccessibilityService() {
      * v1.2.7-test (code 48): 누르기 직전에 화면 상태 키(패키지 + IME + 포커스 + 화면 지문)를 다시 계산해
      * 번호표 스냅샷 때와 달라졌으면(= 키보드가 올라오거나 화면이 바뀜) 누르지 않고 stale 오류를 돌려준다.
      * postProcess 가 최신 ui_elements 와 새 배지 스크린샷을 첨부해 모델이 바로 다시 고를 수 있다.
+     *
+     * v1.2.7-test (code 49): 상태 키와 별개로 **대상 요소의 현재 위치**를 라이브로 다시 스캔한다 —
+     * 같은 요소(res_id → 라벨 → 근접)가 스냅샷 중심에서 18 norm 넘게 움직였거나 사라졌으면
+     * 누르지 않고 stale_som_moved 오류를 돌려준다(스크롤·애니메이션 직후 간헐적 오클릭 차단).
+     * 같은 요소가 그 자리에 있으면 더 신선한 라이브 중심을 누른다.
      */
     suspend fun tapById(id: Int): JSONObject {
         val item = somMap.resolve(id, SystemClock.uptimeMillis())
@@ -2648,11 +2819,100 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("reason", "stale_som_id")
                 .put("executed_now", false)
         }
-        val r = tapNormalized(item.centerX.toFloat(), item.centerY.toFloat())
+        // v1.2.7-test (code 49): 라이브 이동 검사 — 누르기 직전 실제 화면에서 같은 요소의 현재 중심을 찾는다.
+        val mp = mapping()
+        val verdict = try {
+            liveMoveVerdict(item, mp)
+        } catch (_: Throwable) {
+            null
+        }
+        if (verdict != null && verdict.moved) {
+            Log.i(
+                TAP_TAG,
+                "tap_id $id rejected: moved found=${verdict.found} match=${verdict.matchBy} " +
+                    "dx=${verdict.dxNorm} dy=${verdict.dyNorm} prev=(${item.centerX},${item.centerY}) live=(${verdict.liveX},${verdict.liveY})"
+            )
+            val e = errorJson(
+                "tap_id $id 요소가 번호표를 만든 뒤 화면에서 움직였거나 사라졌어요 — 누르지 않았어요. 첨부된 최신 ui_elements 의 tap_id 로 다시 골라 주세요.",
+                retryable = true
+            )
+                .put("tap_id", id)
+                .put("stale_tap_id", true)
+                .put("reason", "stale_som_moved")
+                .put("executed_now", false)
+                .put("snapshot_center", JSONArray().put(item.centerX).put(item.centerY))
+                .put("moved_norm", JSONArray().put(verdict.dxNorm).put(verdict.dyNorm))
+                .put("live_match", verdict.matchBy)
+            if (verdict.found) e.put("live_center", JSONArray().put(verdict.liveX).put(verdict.liveY))
+            return e
+        }
+        val tapX = if (verdict != null && verdict.found) verdict.liveX else item.centerX
+        val tapY = if (verdict != null && verdict.found) verdict.liveY else item.centerY
+        val r = tapNormalized(tapX.toFloat(), tapY.toFloat(), allowSnap = false)
         r.put("tap_id", id)
         r.put("mark_method", "tap_id")
         if (item.label.isNotBlank()) r.put("label", item.label)
+        if (item.resId.isNotBlank()) r.put("res_id", item.resId)
+        // tapped_target 은 tap_id 스냅샷 기준으로 덮어쓴다(라이브 중심 포함).
+        val tt = JSONObject()
+            .put("found", true)
+            .put("snapped", false)
+            .put("reason", "tap_id")
+            .put("tap_id", id)
+            .put("center", JSONArray().put(tapX).put(tapY))
+        if (item.label.isNotBlank()) tt.put("label", item.label.take(60))
+        if (item.resId.isNotBlank()) tt.put("res_id", item.resId.take(60))
+        r.put("tapped_target", tt)
+        Log.i(
+            TAP_TAG,
+            "tap_id $id pixel=(${r.optInt("x", 0)},${r.optInt("y", 0)}) center=($tapX,$tapY) " +
+                "label=${item.label} res=${item.resId} match=${verdict?.matchBy ?: "none"}"
+        )
         return r
+    }
+
+    /** v1.2.7-test (code 49): tap_id 대상의 라이브 위치를 현재 화면 후보에서 다시 찾아 이동 여부를 판정한다. */
+    private fun liveMoveVerdict(
+        item: SomElementMap.SomItem,
+        mp: CoordinateSpace.Mapping
+    ): TapTargetSnap.MoveVerdict? {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return null
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return null
+        val cands = tapSnapCandidates(roots, w, h)
+        val live = cands.map { c ->
+            TapTargetSnap.Live(
+                label = c.label,
+                resId = c.resId,
+                centerX = pxToNormX(c.centerX, mp),
+                centerY = pxToNormY(c.centerY, mp),
+                left = pxToNormX(c.left.toFloat(), mp),
+                top = pxToNormY(c.top.toFloat(), mp),
+                right = pxToNormX(c.right.toFloat(), mp),
+                bottom = pxToNormY(c.bottom.toFloat(), mp),
+                clickable = c.clickable || c.editable,
+                enabled = c.enabled
+            )
+        }
+        return TapTargetSnap.checkLiveMove(item.label, item.resId, item.centerX, item.centerY, live)
+    }
+
+    /**
+     * v1.2.7-test (code 49): 캡처↔스캔 일관성 확인용 공개 래퍼(현재 화면 상태 키).
+     * ToolExecutor 가 fresh 캡처 전후로 비교해 애니메이션 도중 프레임을 걸러 낸다.
+     */
+    fun screenStateKey(): String = try {
+        somStateKey()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.7-test (code 49): 마지막 uiElementsArray 스냅샷을 만든 화면 상태 키(없으면 ""). */
+    fun somSnapshotStateKey(): String = try {
+        somMap.stateKey()
+    } catch (_: Throwable) {
+        ""
     }
 
     /** v1.2.8 (code 46): AI 전송용 스크린샷에 그릴 현재 번호표 목록(만료됐으면 빈 목록). */
@@ -3081,6 +3341,9 @@ class SkyAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "SkyAccessibility"
         // v1.2.6(code 44): 인스타 DM·카톡처럼 노드가 많은 화면에서도 전송 버튼·최근 글이 잘리지 않게 스캔 한도를 늘렸다.
+        /** v1.2.7-test (code 49): 탭 진단 로그 태그 — 진단 카드의 최근 탭 1줄과 같은 내용을 Logcat 에 남긴다. */
+        private const val TAP_TAG = "SkyTap"
+
         private const val MAX_SCAN_NODES = 1200
         private const val MAX_MATCHES = 60
         private const val MAX_ELEMENT_SCAN_NODES = 2400
@@ -3107,8 +3370,9 @@ class SkyAccessibilityService : AccessibilityService() {
         /** v1.2.6 (code 47): 화면 지문 계산 시 방문할 최대 노드 수. */
         private const val FINGERPRINT_MAX_NODES = 180
 
-        // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
-        const val DEFAULT_TAP_MS = 50L
+        // 탭 스트로크는 짧게 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
+        // v1.2.7-test (code 49): 50 → 60ms — 웹뷰·커스텀 터치 리스너에서 단일 점 50ms 탭 누락을 줄인다(롱프레스 400ms 와 여유 충분).
+        const val DEFAULT_TAP_MS = 60L
         private const val CURSOR_TAP_MOVE_MS = 220L
         private const val CURSOR_SWIPE_PREP_MS = 150L
         private const val MIN_STROKE_MS = 20L
@@ -3119,6 +3383,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val ACTION_SETTLE_MS = 100L
         /** v1.1.7: AI 제스처 완료 뒤 터치 통과 상태 유지 시간 (100ms + 80ms = 180ms 뒤 복원) */
         private const val GESTURE_PASS_THROUGH_HOLD_MS = 80L
+        /** v1.2.7-test (code 49): 터치 통과 플래그를 건 뒤 InputDispatcher 반영까지 기다리는 시간(약 1.5 VSync). */
+        private const val PASS_THROUGH_SETTLE_MS = 24L
         /** v1.2.2: 드로잉 여러 획 사이 간격(ms) — Android 14/15 터치 씹힘·그림 앱 Undo 충돌 방지 (50~80 권장) */
         private const val STROKE_GAP_MS = 60L
 

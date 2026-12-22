@@ -624,14 +624,54 @@ class ToolExecutor(
             }
             return attachTaskProgress(response, response.optString("status", ""))
         }
-        // v1.2.8 (code 46): 이벤트 기반 안정화(150ms 무변화) 우선, 없으면 revision 폴백. 대기 시간(settle_ms)을 잰다.
+        // v1.2.8 (code 46): 이벤트 기반 안정화(무변화) 우선, 없으면 revision 폴백. 대기 시간(settle_ms)을 잰다.
+        // v1.2.7-test (code 49): EVENT_QUIET_MS 150→240ms — 페이지 전환 중간 프레임 캡처 방지.
         val settleMs = awaitScreenSettle(name, args, eventBaselineUptime)
         val captureStartAt = SystemClock.elapsedRealtime()
-        val frameSent = try {
-            onFreshFrame(name)
-        } catch (t: Throwable) {
-            Log.w(TAG, "fresh frame failed after $name", t)
-            false
+        // v1.2.7-test (code 49): 캡처↔UI 스캔 일관성 — 화면이 아직 애니메이션·스크롤 중이면 찍은 JPEG(T1)와
+        //  ui_elements/배지 좌표(T2)가 서로 다른 순간에서 나와 "배지가 엉뚱한 요소 위에" 그려진다.
+        //  캡처 전 화면 상태 키(stateBefore)와 uiElementsArray 스냅샷 키가 다르면 잠시 쉬고 다시 캡처·재스캔한다.
+        val svcForScan = try {
+            SkyAccessibilityService.instance
+        } catch (_: Throwable) {
+            null
+        }
+        var frameSent = false
+        var elements: JSONArray? = null
+        var captureRetries = 0
+        while (true) {
+            val stateBefore = try {
+                svcForScan?.screenStateKey() ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            frameSent = try {
+                onFreshFrame(name)
+            } catch (t: Throwable) {
+                Log.w(TAG, "fresh frame failed after $name", t)
+                false
+            }
+            elements = try {
+                svcForScan?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
+            } catch (_: Throwable) {
+                null
+            }
+            val snapshotKey = try {
+                svcForScan?.somSnapshotStateKey() ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            if (svcForScan == null || elements == null || !frameSent) break
+            if (!ScreenSettlePolicy.shouldRetryCapture(captureRetries, stateBefore, snapshotKey)) break
+            captureRetries++
+            Log.i(TAG, "capture/scan mismatch after $name — retry $captureRetries")
+            try {
+                delay(ScreenSettlePolicy.CAPTURE_RETRY_DELAY_MS)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                break
+            }
         }
         val captureMs = (SystemClock.elapsedRealtime() - captureStartAt).coerceAtLeast(0L)
         val revAfter = safeFrameRevision()
@@ -678,30 +718,29 @@ class ToolExecutor(
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
             // v1.2.6(code 44): 14 → 24개(입력창 → 전송 버튼 → 버튼 → 글자 순) + 전송/제출 버튼 후보 action_buttons.
             // v1.2.7-test (code 48): get_screen_elements/get_ui_tree 도 예외 없이 **fresh 캡처 뒤에** 다시 스캔한다.
-            //   (v1.2.6 은 두 도구를 execute() 안에서 미리 스캔해 둔 좌표로 새 JPEG 에 배지를 그려 시점이 어긋났다)
-            //   배지·tap_id 는 항상 방금 캡처한 이 화면과 같은 스캔에서 나온다.
+            // v1.2.7-test (code 49): 그 스캔을 캡처↔스캔 일관성 루프 안에서 수행한다(위 while).
             try {
-                val svc = SkyAccessibilityService.instance
-                val elements = svc?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
-                if (elements != null && elements.length() > 0) {
-                    response.put("ui_elements", elements)
-                    if (response.has("count")) response.put("count", elements.length())
+                val scanElements = elements
+                if (scanElements != null && scanElements.length() > 0) {
+                    response.put("ui_elements", scanElements)
+                    if (response.has("count")) response.put("count", scanElements.length())
                 }
-                if (svc != null) response.put("som_rev", svc.somRevision())
+                if (svcForScan != null) response.put("som_rev", svcForScan.somRevision())
                 if (!response.has("action_buttons")) {
-                    val actions = svc?.actionButtonsArray()
+                    val actions = svcForScan?.actionButtonsArray()
                     if (actions != null && actions.length() > 0) {
                         response.put("action_buttons", actions)
                     }
                 }
+                if (captureRetries > 0) response.put("capture_retries", captureRetries)
             } catch (_: Throwable) {
             }
             // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을
             //  응답의 perf 와 Logcat(SkyPerf)에 남긴다.
-            attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed)
+            attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed, captureRetries)
         } catch (_: Throwable) {
             try {
-                attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed)
+                attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed, captureRetries)
             } catch (_: Throwable) {
             }
         }
@@ -782,7 +821,8 @@ class ToolExecutor(
         actionMs: Long,
         settleMs: Long,
         captureMs: Long,
-        toolStartAtElapsed: Long
+        toolStartAtElapsed: Long,
+        captureRetries: Int = 0
     ) {
         val somCount = countTapIds(response.optJSONArray("ui_elements"))
         val totalMs = (SystemClock.elapsedRealtime() - toolStartAtElapsed).coerceAtLeast(0L)
@@ -791,11 +831,13 @@ class ToolExecutor(
             .put("settle_ms", settleMs)
             .put("capture_ms", captureMs)
             .put("som_count", somCount)
+            .put("capture_retries", captureRetries)
             .put("tool_total_ms", totalMs)
         response.put("perf", perf)
         Log.i(
             PERF_TAG,
-            "tool=$name action_ms=$actionMs settle_ms=$settleMs capture_ms=$captureMs som_count=$somCount tool_total_ms=$totalMs"
+            "tool=$name action_ms=$actionMs settle_ms=$settleMs capture_ms=$captureMs som_count=$somCount " +
+                "capture_retries=$captureRetries tool_total_ms=$totalMs"
         )
     }
 

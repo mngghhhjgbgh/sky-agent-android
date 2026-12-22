@@ -235,8 +235,8 @@ class SomElementMap(
     }
 
     companion object {
-        /** 번호표 유효 시간(ms) — 이보다 오래된 ui_elements 의 번호는 만료된 것으로 본다. */
-        const val DEFAULT_TTL_MS = 20_000L
+        /** 번호표 유효 시간(ms) — 이보다 오래된 ui_elements 의 번호는 만료된 것으로 본다. (v1.2.7-test code 49: 20→10초) */
+        const val DEFAULT_TTL_MS = 10_000L
 
         /** 스크린샷에 그리는 번호 배지 최대 개수. (v1.2.7-test code 48: 24 → 16) */
         const val MAX_BADGES = 16

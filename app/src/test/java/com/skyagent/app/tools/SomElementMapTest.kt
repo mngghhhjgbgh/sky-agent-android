@@ -179,6 +179,8 @@ class SomElementMapTest {
 
     @Test
     fun rejectsExpiredAndUnknownIds() {
+        // v1.2.7-test (code 49): 기본 번호표 TTL 20초 → 10초(화면 전환 뒤 구 번호 재사용 방지).
+        assertEquals(10_000L, SomElementMap.DEFAULT_TTL_MS)
         val map = SomElementMap(ttlMs = 5_000L)
         map.update(listOf(input(0, 500, 500)), 10_000L)
         assertEquals(1, map.resolve(1, 10_000L)?.id)

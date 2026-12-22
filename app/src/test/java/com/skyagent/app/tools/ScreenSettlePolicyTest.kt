@@ -104,14 +104,14 @@ class ScreenSettlePolicyTest {
         // 500ms 이후 + 내용 준비 + 이벤트 조용 → 완료
         assertTrue(
             ScreenSettlePolicy.isSettledByEvents(
-                open, elapsedMs = 600L, sawUiEvent = true, sinceLastEventMs = 200L, contentReady = true
+                open, elapsedMs = 600L, sawUiEvent = true, sinceLastEventMs = 245L, contentReady = true
             )
         )
         // 일반 도구는 기본값 그대로(contentReady 기본 true, eventMinMs 0)
         val tap = ScreenSettlePolicy.specFor("tap")
         assertEquals(0L, tap.eventMinMs)
         assertFalse(tap.requireContentReady)
-        assertTrue(ScreenSettlePolicy.isSettledByEvents(tap, 100L, sawUiEvent = true, sinceLastEventMs = 150L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(tap, 100L, sawUiEvent = true, sinceLastEventMs = 240L))
         // 상호작용 요소 수 판정: 2개 미만은 스플래시, 알 수 없음(-1)은 막지 않는다
         assertFalse(ScreenSettlePolicy.openAppContentReady(0))
         assertFalse(ScreenSettlePolicy.openAppContentReady(1))
@@ -121,12 +121,13 @@ class ScreenSettlePolicyTest {
 
     @Test
     fun eventQuietPeriodSettlesImmediately() {
-        assertEquals(150L, ScreenSettlePolicy.EVENT_QUIET_MS)
+        // v1.2.7-test (code 49): 150 → 240ms — 슬라이드 전환 중간 프레임 캡처 방지.
+        assertEquals(240L, ScreenSettlePolicy.EVENT_QUIET_MS)
         val spec = ScreenSettlePolicy.specFor("tap")
-        // UI 이벤트가 들어온 뒤 150ms 동안 변화가 없으면 최소 대기와 무관하게 즉시 자리 잡음.
-        assertFalse(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 149L))
-        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 150L))
-        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 160L, sawUiEvent = true, sinceLastEventMs = 200L))
+        // UI 이벤트가 들어온 뒤 240ms 동안 변화가 없으면 최소 대기와 무관하게 즉시 자리 잡음.
+        assertFalse(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 239L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 240L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 160L, sawUiEvent = true, sinceLastEventMs = 260L))
         // 이벤트가 없으면 false — 호출자는 기존 revision 폴백을 계속 쓴다.
         assertFalse(ScreenSettlePolicy.isSettledByEvents(spec, 400L, sawUiEvent = false, sinceLastEventMs = 999L))
         // wait·execute_actions·읽기 전용 도구처럼 probe 가 없는 규격은 항상 완료.
@@ -134,5 +135,22 @@ class ScreenSettlePolicyTest {
         assertTrue(ScreenSettlePolicy.isSettledByEvents(wait, 0L, sawUiEvent = false, sinceLastEventMs = 0L))
         assertTrue(ScreenSettlePolicy.isSettledByEvents(ScreenSettlePolicy.specFor("get_ui_tree"), 0L, false, 0L))
         assertTrue(ScreenSettlePolicy.isSettledByEvents(ScreenSettlePolicy.specFor("execute_actions"), 0L, false, 0L))
+    }
+
+    @Test
+    fun captureConsistencyRetriesOnlyWhenStateKeyDiffers() {
+        assertEquals(140L, ScreenSettlePolicy.CAPTURE_RETRY_DELAY_MS)
+        assertEquals(2, ScreenSettlePolicy.CAPTURE_MAX_RETRIES)
+        // 같은 화면 상태 키면 한 번에 통과.
+        assertTrue(ScreenSettlePolicy.captureConsistent("pkg|ime|focus|123", "pkg|ime|focus|123"))
+        assertFalse(ScreenSettlePolicy.captureConsistent("pkg|ime|focus|123", "pkg|ime|focus|456"))
+        // 키를 모르면(빈 문자열) 막지 않는다.
+        assertTrue(ScreenSettlePolicy.captureConsistent("", "pkg|ime|focus|456"))
+        assertTrue(ScreenSettlePolicy.captureConsistent("pkg|ime|focus|123", ""))
+        // 재시도는 최대 CAPTURE_MAX_RETRIES 회까지만.
+        assertTrue(ScreenSettlePolicy.shouldRetryCapture(0, "a", "b"))
+        assertTrue(ScreenSettlePolicy.shouldRetryCapture(1, "a", "b"))
+        assertFalse(ScreenSettlePolicy.shouldRetryCapture(2, "a", "b"))
+        assertFalse(ScreenSettlePolicy.shouldRetryCapture(0, "a", "a"))
     }
 }

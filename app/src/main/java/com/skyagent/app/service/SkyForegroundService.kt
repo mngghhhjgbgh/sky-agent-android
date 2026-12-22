@@ -47,6 +47,7 @@ import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.ScreenSettlePolicy
+import com.skyagent.app.tools.TapTargetSnap
 import com.skyagent.app.tools.TextSubmitGate
 import com.skyagent.app.tools.ToolExecutor
 import com.skyagent.app.tools.ToolStatus
@@ -166,6 +167,10 @@ class SkyForegroundService : Service() {
     /** v1.2.8 (code 46): 마지막 도구의 단계별 ms 계측 요약(action/settle/capture/SoM/total). */
     @Volatile
     private var lastPerfDiag: String = ""
+
+    /** v1.2.7-test (code 49): 진단 카드용 최근 탭 1줄 — "(x,y)→(x,y) 요소라벨(id) [snap]". */
+    @Volatile
+    private var lastTapDiag: String = ""
 
     /** v1.2.6: 소켓이 준비되지 않았을 때 잃어버린 toolResponse 를 재연결 직후 다시 보낸다. */
     private data class PendingToolResponse(
@@ -478,6 +483,7 @@ class SkyForegroundService : Service() {
         lastToolDiag = "-"
         lastInputDiag = ""
         lastPerfDiag = ""
+        lastTapDiag = ""
         AgentState.setDiagnostics("")
         modelGenerating = false
         pendingGoAwayReconnect = false
@@ -975,6 +981,9 @@ class SkyForegroundService : Service() {
             if (lastPerfDiag.isNotBlank()) {
                 sb.append("\n").append(L.t("최근 실행: ", "Last timing: ")).append(lastPerfDiag)
             }
+            if (lastTapDiag.isNotBlank()) {
+                sb.append("\n").append(L.t("최근 탭: ", "Last tap: ")).append(lastTapDiag)
+            }
             if (lastInputDiag.isNotBlank()) {
                 sb.append("\n").append(L.t("마지막 입력: ", "Last input: ")).append(lastInputDiag)
             }
@@ -1066,6 +1075,8 @@ class SkyForegroundService : Service() {
         val now = SystemClock.elapsedRealtime()
         // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을 진단 카드에 반영한다.
         recordPerfDiag(response)
+        // v1.2.7-test (code 49): 탭 도구 결과를 진단 카드 최근 탭 1줄 + Logcat SkyTap 으로 남긴다.
+        recordTapDiag(name, response)
         // v1.2.6 (code 47): 전송 검증 상태를 클레임 가드에 반영한다(전송 미확인 상태에서 "보냈어요" 자막 방지).
         recordSendStateFromResponse(response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
@@ -1106,6 +1117,40 @@ class SkyForegroundService : Service() {
             "capture ${perf.optLong("capture_ms", 0L)}ms · SoM ${perf.optInt("som_count", 0)} · " +
             "total ${perf.optLong("tool_total_ms", 0L)}ms"
         refreshDiagnostics()
+    }
+
+    /**
+     * v1.2.7-test (code 49): 탭 도구(tap·tap_id·tap_text) 결과를 진단 카드의 최근 탭 1줄과 Logcat SkyTap 에 남긴다.
+     *  예: "(420,810)→(432,816) 보내기(send) [snap] · ok" — 실기기에서 또 빗나가면 바로 원인을 알 수 있다.
+     */
+    private fun recordTapDiag(name: String, response: JSONObject) {
+        if (name != "tap" && name != "tap_id" && name != "tap_text" && name != "click_text") return
+        try {
+            val req = response.optJSONArray("requested_norm")
+            val finalX = response.optInt("normalizedX", 0)
+            val finalY = response.optInt("normalizedY", 0)
+            val reqX = req?.optInt(0, finalX) ?: finalX
+            val reqY = req?.optInt(1, finalY) ?: finalY
+            val tt = response.optJSONObject("tapped_target")
+            val label = tt?.optString("label", "") ?: ""
+            val resId = if (tt != null && tt.has("res_id")) tt.optString("res_id", "") else response.optString("res_id", "")
+            val snapped = tt?.optBoolean("snapped", false) ?: response.optBoolean("snapped", false)
+            val foundTt = tt?.let { if (it.has("found")) it.optBoolean("found", false) else it.optBoolean("snapped", false) } ?: false
+            val line = TapTargetSnap.diagLine(
+                reqX, reqY, finalX, finalY, label, resId, snapped,
+                foundTt && (label.isNotBlank() || resId.isNotBlank() || name == "tap_id")
+            )
+            val status = response.optString("status", "?")
+            val reason = tt?.optString("reason", "") ?: ""
+            lastTapDiag = "$line · $name · $status" + if (reason.isNotBlank()) " ($reason)" else ""
+            Log.i(
+                TAP_TAG,
+                "name=$name req=($reqX,$reqY) final=($finalX,$finalY) snapped=$snapped status=$status " +
+                    "reason=$reason label=$label res=$resId"
+            )
+            refreshDiagnostics()
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -2542,6 +2587,8 @@ class SkyForegroundService : Service() {
 
         /** v1.2.7-test (code 48): 배지 toolResponse 직후 배지 없는 정기 프레임을 멀리하는 시간. */
         private const val SOM_TOOL_FRAME_GUARD_MS = 1_500L
+        /** v1.2.7-test (code 49): 탭 진단 로그 태그 — 진단 카드의 최근 탭 1줄과 같은 내용. */
+        private const val TAP_TAG = "SkyTap"
         /** v1.2.6: GoAway timeLeft 해석 실패 시 기본값·재연결 안전 여유·유휴 확인 주기. */
         private const val DEFAULT_GOAWAY_MS = 30_000L
         private const val GOAWAY_SAFETY_MARGIN_MS = 5_000L
