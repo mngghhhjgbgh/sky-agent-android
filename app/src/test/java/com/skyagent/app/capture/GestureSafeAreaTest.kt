@@ -67,7 +67,8 @@ class GestureSafeAreaTest {
         assertTrue("start y must stay above bottom safe bound", p.y1 <= s20.bottomNorm)
         assertEquals(s20.bottomNorm, p.y1, 0.01f)
         assertTrue("end y must stay below top safe bound", p.y2 >= s20.topNorm)
-        assertEquals(s20.topNorm, p.y2, 0.01f)
+        // 끝 y=150 은 이미 안전 영역(100~850) 안이므로 그대로 둔다(clampSwipe 는 범위 밖만 보정한다).
+        assertEquals(150f, p.y2, 0.01f)
         // 픽셀로 환산하면 하단 여백(480px)보다 충분히 위
         val startPxY = (p.y1 / 1000f) * s20.heightPx
         assertTrue("start px y=$startPxY should be <= ${s20.heightPx - s20.bottomPx}",

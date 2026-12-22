@@ -118,7 +118,7 @@ class ActionBatchPolicyTest {
         // typed_not_sent 는 실패가 아니므로 통과하고, send_uncertain 이 첫 비-continue 다.
         val typed = ActionBatchPolicy.StepOutcome("typed_not_sent", true, notDoneYet = true, completedAction = false)
         val uncertain = ActionBatchPolicy.StepOutcome("send_uncertain", false, notDoneYet = true, completedAction = false)
-        assertEquals(1, ActionBatchPolicy.firstFailureIndex(listOf(ok, typed, uncertain, ok)))
+        assertEquals(2, ActionBatchPolicy.firstFailureIndex(listOf(ok, typed, uncertain, ok)))
     }
 
     @Test

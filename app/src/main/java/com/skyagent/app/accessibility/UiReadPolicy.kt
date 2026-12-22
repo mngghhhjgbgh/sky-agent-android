@@ -250,7 +250,8 @@ object UiReadPolicy {
     fun rank(c: UiCandidate): Int = when {
         c.editable -> 0
         c.interactive && actionKind(c) == "send" -> 1
-        c.interactive && (hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotEmpty()) -> 2
+        (c.interactive || c.checkable || c.longClickable) &&
+            (hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotEmpty()) -> 2
         hasLabel(c) || c.neighborLabel.isNotBlank() -> 3
         c.clickableSelf || c.checkable || c.longClickable -> 2
         else -> 99

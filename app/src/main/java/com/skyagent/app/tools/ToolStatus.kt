@@ -52,8 +52,9 @@ object ToolStatus {
     fun execResult(status: String, ok: Boolean): ExecResult {
         val s = normalize(status)
         return when {
-            s == ERROR || s == SKIPPED || !ok -> ExecResult.FAILED
+            s == ERROR || s == SKIPPED -> ExecResult.FAILED
             s == SEND_UNCERTAIN -> ExecResult.UNCERTAIN
+            !ok -> ExecResult.FAILED
             s == TYPED_NOT_SENT -> ExecResult.PARTIAL
             else -> ExecResult.SUCCESS
         }
