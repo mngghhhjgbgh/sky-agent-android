@@ -1807,9 +1807,9 @@ class SkyAccessibilityService : AccessibilityService() {
             val region = Region()
             win.getRegionInScreen(region)
             val out = ArrayList<WindowOcclusion.Box>(4)
-            val it = region.iterator()
-            while (it.hasNext() && out.size < 24) {
-                val r = it.next()
+            val it = android.graphics.RegionIterator(region)
+            val r = Rect()
+            while (out.size < 24 && it.next(r)) {
                 out.add(WindowOcclusion.Box(r.left, r.top, r.right, r.bottom))
             }
             out
