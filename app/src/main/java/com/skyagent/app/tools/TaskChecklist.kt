@@ -38,7 +38,7 @@ class TaskChecklist(private val maxSteps: Int = 16) {
 
     fun isEmpty(): Boolean = items.isEmpty()
 
-    fun size(): Int = items.size()
+    fun size(): Int = items.size
 
     /** 배치 스텝을 새로 등록한다(이전 체크리스트 교체). */
     fun registerBatch(steps: List<StepInput>) {
