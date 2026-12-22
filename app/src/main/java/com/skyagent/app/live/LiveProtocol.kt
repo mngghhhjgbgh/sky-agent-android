@@ -426,7 +426,7 @@ object LiveProtocol {
                 description = "Open an installed Android app. Pass app_name (the app name shown on screen) or package_name — one is enough. Only an exact match opens immediately; when several similar names exist, ambiguous=true with candidates[app, package] is returned.",
                 properties = JSONObject()
                     .put("app_name", str("App name, e.g. KakaoTalk, Settings, YouTube"))
-                    .put("package_name", str("Android package name, e.g. com.kakao.talk, com.android.settings"))
+                    .put("package_name", str("Android package name, e.g. com.kakao.talk, com.android.settings")),
                 required = listOf("app_name")
             )
         )
@@ -437,7 +437,7 @@ object LiveProtocol {
                 description = "Tap at 0-1000 normalized coordinates (x, y). Never pass image or device pixels (e.g. 1080, 2400). From image pixels: x=round(pixel x/captureWidth*1000), y=round(pixel y/captureHeight*1000). Screen center is (500, 500).",
                 properties = JSONObject()
                     .put("x", int("0-1000 normalized x (0=left edge, 1000=right edge)"))
-                    .put("y", int("0-1000 normalized y (0=top edge, 1000=bottom edge)"))
+                    .put("y", int("0-1000 normalized y (0=top edge, 1000=bottom edge)")),
                 required = listOf("x", "y")
             )
         )
@@ -448,7 +448,7 @@ object LiveProtocol {
                 description = "Find and tap a button/item whose text or content description matches or contains text. Tries ACTION_CLICK on the clickable node/parent, falling back to a tap at its center. Pick with index (0-based, default 0) when several match.",
                 properties = JSONObject()
                     .put("text", str("Text or content description to find"))
-                    .put("index", int("Index to pick when several items match (default 0)"))
+                    .put("index", int("Index to pick when several items match (default 0)")),
                 required = listOf("text")
             )
         )
@@ -463,7 +463,7 @@ object LiveProtocol {
                     .put("x2", int("0-1000 end x"))
                     .put("y2", int("0-1000 end y"))
                     .put("duration_ms", int("Swipe duration in ms. Default 300"))
-                    .put("allow_edge", bool("Optional. true only for an intentional edge gesture. Default false"))
+                    .put("allow_edge", bool("Optional. true only for an intentional edge gesture. Default false")),
                 required = listOf("x1", "y1", "x2", "y2")
             )
         )
@@ -474,7 +474,7 @@ object LiveProtocol {
                 description = "Scroll the screen once without coordinates. direction: \"down\"=scroll down (finger bottom->top, y 76%->24%), \"up\" (24%->76%), \"left\" (x 86%->14%), \"right\" (x 14%->86%). Always stays inside a safe band, so the app never closes.",
                 properties = JSONObject()
                     .put("direction", str("Scroll direction: \"down\" | \"up\" | \"left\" | \"right\""))
-                    .put("duration_ms", int("Swipe duration in ms. Default 300"))
+                    .put("duration_ms", int("Swipe duration in ms. Default 300")),
                 required = listOf("direction")
             )
         )
@@ -506,7 +506,7 @@ object LiveProtocol {
                     .put("sides", int("For polygon: 3-12 sides. Default 6"))
                     .put("spikes", int("For star: 3-12 spikes. Default 5"))
                     .put("inner_ratio", num("For star: inner radius ratio 0.15-0.95. Default 0.4"))
-                    .put("duration_ms", int("Optional duration in ms. Omit for automatic"))
+                    .put("duration_ms", int("Optional duration in ms. Omit for automatic")),
                 required = listOf("shape", "x", "y")
             )
         )
@@ -517,7 +517,7 @@ object LiveProtocol {
                 description = "Overwrite the focused input field's text with text. Tap the field first to focus it. With submit=false (default) the text is ONLY typed and NOT sent — the result carries sent=false, completed_action=false, not_done_yet=true and action_buttons. To send, tap the Send/Submit/Search button from action_buttons/ui_elements and verify the field cleared (field_cleared). With submit=true it presses the Send button, then IME enter, then a Submit button, and checks the field cleared (submitted, field_cleared, sent).",
                 properties = JSONObject()
                     .put("text", str("Text to enter"))
-                    .put("submit", bool("true = press Send/Search/Enter and verify the field cleared. Default false = type only, NOT sent"))
+                    .put("submit", bool("true = press Send/Search/Enter and verify the field cleared. Default false = type only, NOT sent")),
                 required = listOf("text")
             )
         )
@@ -534,14 +534,14 @@ object LiveProtocol {
         list.put(
             func(
                 name = "press_back",
-                description = "Press the back button.",,
+                description = "Press the back button.",
             )
         )
 
         list.put(
             func(
                 name = "press_home",
-                description = "Go to the home screen.",,
+                description = "Go to the home screen.",
             )
         )
 
@@ -575,7 +575,7 @@ object LiveProtocol {
                     .put("shape", str("circle (default), box, underline, dot"))
                     .put("label", str("Optional short label, e.g. \"Here!\""))
                     .put("duration_ms", int("How long it stays in ms. Default 5000, max 15000"))
-                    .put("clear_previous", bool("true clears existing highlights first. Default false"))
+                    .put("clear_previous", bool("true clears existing highlights first. Default false")),
                 required = listOf("x", "y")
             )
         )
@@ -583,7 +583,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "clear_highlights",
-                description = "Immediately clear all highlights on screen.",,
+                description = "Immediately clear all highlights on screen.",
             )
         )
 
@@ -592,7 +592,7 @@ object LiveProtocol {
                 name = "remember_memory",
                 description = "Permanently save user preferences, frequently used apps or important info to long-term memory when the user says 'Remember this'. One short line (e.g. \"Favorite map app: Google Maps\"). Never save passwords, card numbers or ID numbers.",
                 properties = JSONObject()
-                    .put("content", str("One line to remember, e.g. \"Favorite map app: Google Maps\""))
+                    .put("content", str("One line to remember, e.g. \"Favorite map app: Google Maps\"")),
                 required = listOf("content")
             )
         )
@@ -602,7 +602,7 @@ object LiveProtocol {
                 name = "forget_memory",
                 description = "Delete long-term facts and recent task records matching query when the user says 'Forget that' or 'Delete that memory'.",
                 properties = JSONObject()
-                    .put("query", str("Keyword or sentence to find the memory to delete, e.g. \"map app\""))
+                    .put("query", str("Keyword or sentence to find the memory to delete, e.g. \"map app\"")),
                 required = listOf("query")
             )
         )
@@ -620,7 +620,7 @@ object LiveProtocol {
                 description = "설치된 안드로이드 앱을 엽니다. app_name(화면에 보이는 앱 이름) 또는 package_name 하나만 넘기세요. 정확히 일치하는 앱만 바로 열고, 비슷한 이름이 여러 개면 ambiguous=true와 candidates[app, package]를 돌려줍니다.",
                 properties = JSONObject()
                     .put("app_name", str("앱 이름. 예: 카카오톡, 설정, 유튜브, 크롬"))
-                    .put("package_name", str("안드로이드 패키지명. 예: com.kakao.talk, com.android.settings"))
+                    .put("package_name", str("안드로이드 패키지명. 예: com.kakao.talk, com.android.settings")),
                 required = listOf("app_name")
             )
         )
@@ -631,7 +631,7 @@ object LiveProtocol {
                 description = "0~1000 정규화 좌표 (x, y)를 탭합니다. 이미지 픽셀이나 기기 픽셀(예: 1080, 2400)을 넣지 마세요. 이미지 픽셀을 안다면 x=round(픽셀x÷캡처이미지가로×1000), y=round(픽셀y÷캡처이미지세로×1000). 화면 정중앙은 (500, 500)입니다.",
                 properties = JSONObject()
                     .put("x", int("0~1000 정규화 x 좌표 (0=왼쪽 끝, 1000=오른쪽 끝)"))
-                    .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝)"))
+                    .put("y", int("0~1000 정규화 y 좌표 (0=위쪽 끝, 1000=아래쪽 끝)")),
                 required = listOf("x", "y")
             )
         )
@@ -642,7 +642,7 @@ object LiveProtocol {
                 description = "화면에서 text 또는 내용 설명(contentDescription)이 일치하거나 포함된 버튼·항목을 찾아 탭합니다. 먼저 클릭 가능한 노드/부모에 ACTION_CLICK을 시도하고, 실패하면 중심 좌표 탭으로 폴백합니다. 여러 개면 index(0부터)로 고릅니다.",
                 properties = JSONObject()
                     .put("text", str("화면에서 찾을 글자 또는 내용 설명"))
-                    .put("index", int("일치 항목이 여러 개일 때 고르는 순번(기본 0)"))
+                    .put("index", int("일치 항목이 여러 개일 때 고르는 순번(기본 0)")),
                 required = listOf("text")
             )
         )
@@ -657,7 +657,7 @@ object LiveProtocol {
                     .put("x2", int("끝 x의 0~1000 정규화 좌표"))
                     .put("y2", int("끝 y의 0~1000 정규화 좌표"))
                     .put("duration_ms", int("스와이프 시간(밀리초). 기본 300"))
-                    .put("allow_edge", bool("선택. 화면 가장자리에서 시작하는 제스처가 의도적일 때만 true. 기본 false"))
+                    .put("allow_edge", bool("선택. 화면 가장자리에서 시작하는 제스처가 의도적일 때만 true. 기본 false")),
                 required = listOf("x1", "y1", "x2", "y2")
             )
         )
@@ -668,7 +668,7 @@ object LiveProtocol {
                 description = "좌표 없이 화면을 한 번 스크롤합니다. direction: \"down\"=아래로 스크롤(손가락 아래→위, y 76%→24%), \"up\"=위로(24%→76%), \"left\"=손가락 오른쪽→왼쪽(x 86%→14%), \"right\"=왼쪽→오른쪽(x 14%→86%). 안전 밴드 안에서만 움직이므로 앱이 닫히지 않습니다.",
                 properties = JSONObject()
                     .put("direction", str("스크롤 방향: \"down\" | \"up\" | \"left\" | \"right\""))
-                    .put("duration_ms", int("스와이프 시간(밀리초). 기본 300"))
+                    .put("duration_ms", int("스와이프 시간(밀리초). 기본 300")),
                 required = listOf("direction")
             )
         )
@@ -700,7 +700,7 @@ object LiveProtocol {
                     .put("sides", int("polygon 변의 수 3~12. 기본 6"))
                     .put("spikes", int("star 꼭짓점 수 3~12. 기본 5"))
                     .put("inner_ratio", num("star 안쪽 반지름 비율 0.15~0.95. 기본 0.4"))
-                    .put("duration_ms", int("선택. 그리는 시간(ms). 생략 시 자동"))
+                    .put("duration_ms", int("선택. 그리는 시간(ms). 생략 시 자동")),
                 required = listOf("shape", "x", "y")
             )
         )
@@ -711,7 +711,7 @@ object LiveProtocol {
                 description = "현재 포커스가 있는 입력창의 글자를 text로 덮어씁니다. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=false(기본)면 글자를 입력만 하고 보내지 않아요 — 결과에 sent=false, completed_action=false, not_done_yet=true, action_buttons가 담깁니다. 보내려면 보내기/전송/Send/검색 버튼을 tap_text 또는 tap으로 누르고 입력창이 비었는지(field_cleared) 확인하세요. submit=true면 화면의 전송 버튼 → IME 엔터 → 제출 버튼 순으로 누르고 입력창이 비었는지 검증합니다(submitted, field_cleared, sent).",
                 properties = JSONObject()
                     .put("text", str("입력창에 넣을 글자"))
-                    .put("submit", bool("true면 입력 후 전송/검색 버튼·엔터를 누르고 입력창이 비었는지 검증. 기본 false = 입력만 됨"))
+                    .put("submit", bool("true면 입력 후 전송/검색 버튼·엔터를 누르고 입력창이 비었는지 검증. 기본 false = 입력만 됨")),
                 required = listOf("text")
             )
         )
@@ -728,14 +728,14 @@ object LiveProtocol {
         list.put(
             func(
                 name = "press_back",
-                description = "뒤로 가기 버튼을 누릅니다.",,
+                description = "뒤로 가기 버튼을 누릅니다.",
             )
         )
 
         list.put(
             func(
                 name = "press_home",
-                description = "홈(바탕화면)으로 이동합니다.",,
+                description = "홈(바탕화면)으로 이동합니다.",
             )
         )
 
@@ -769,7 +769,7 @@ object LiveProtocol {
                     .put("shape", str("표시 모양: circle(기본), box, underline, dot"))
                     .put("label", str("선택. 짧은 안내 문구. 예: \"여기!\""))
                     .put("duration_ms", int("표시 유지 시간(ms). 기본 5000, 최대 15000"))
-                    .put("clear_previous", bool("true면 기존 표시를 지우고 새로 표시. 기본 false"))
+                    .put("clear_previous", bool("true면 기존 표시를 지우고 새로 표시. 기본 false")),
                 required = listOf("x", "y")
             )
         )
@@ -777,7 +777,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "clear_highlights",
-                description = "화면에 표시 중인 모든 하이라이트를 즉시 지웁니다.",,
+                description = "화면에 표시 중인 모든 하이라이트를 즉시 지웁니다.",
             )
         )
 
@@ -786,7 +786,7 @@ object LiveProtocol {
                 name = "remember_memory",
                 description = "'이거 기억해 둬' 같은 요청이나 취향·자주 쓰는 앱·중요 정보를 장기 기억에 영구 저장합니다. 짧은 한 줄로 정리하세요(예: \"자주 쓰는 지도 앱: 네이버지도\"). 비밀번호·카드번호·주민번호는 절대 저장하지 마세요.",
                 properties = JSONObject()
-                    .put("content", str("기억할 내용 한 줄. 예: \"자주 쓰는 지도 앱: 네이버지도\""))
+                    .put("content", str("기억할 내용 한 줄. 예: \"자주 쓰는 지도 앱: 네이버지도\"")),
                 required = listOf("content")
             )
         )
@@ -796,7 +796,7 @@ object LiveProtocol {
                 name = "forget_memory",
                 description = "'그거 잊어', '기억 지워'라고 하면 query와 일치하는 장기 기억과 최근 작업 기록을 삭제합니다.",
                 properties = JSONObject()
-                    .put("query", str("지울 기억에서 찾을 키워드나 문장. 예: \"지도 앱\""))
+                    .put("query", str("지울 기억에서 찾을 키워드나 문장. 예: \"지도 앱\"")),
                 required = listOf("query")
             )
         )
