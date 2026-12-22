@@ -23,6 +23,8 @@ class GeminiLiveClient(private val listener: Listener) {
         fun onSetupComplete()
         fun onAudioData(pcm: ByteArray)
         fun onInterrupted()
+        /** v1.2.6: 모델이 현재 세그먼트 생성을 끝냈을 때(오디오 재생만 남음). */
+        fun onGenerationComplete()
         fun onTurnComplete()
         fun onInputTranscription(text: String)
         fun onOutputTranscription(text: String)
@@ -44,6 +46,9 @@ class GeminiLiveClient(private val listener: Listener) {
     @Volatile
     private var closed: Boolean = false
 
+    /** v1.2.6: 재연결·중지 뒤 살아남은 구 WebSocket 콜백을 전부 무시하는 세대 가드. */
+    private val guard = ConnectionGuard()
+
     /** v1.1.4: onClosing과 onClosed가 둘 다 와도 서버의 close code·reason을 한 번만 리스너에 전달한다. */
     @Volatile
     private var closeNotified: Boolean = false
@@ -51,16 +56,35 @@ class GeminiLiveClient(private val listener: Listener) {
     private val sendLock = Any()
 
     fun connect(apiKey: String, setupMessage: JSONObject) {
+        // v1.2.6: 새 세대를 열어 이전 소켓의 모든 콜백을 무효화하고, 남아 있던 소켓은 즉시 닫는다.
+        val myGen = guard.open()
         closed = false
         ready = false
         closeNotified = false
+        val previous = socket
+        socket = null
+        if (previous != null) {
+            try {
+                previous.close(1000, "reconnect")
+            } catch (_: Throwable) {
+            }
+        }
         try {
             val request = Request.Builder()
                 .url(LiveProtocol.endpoint(apiKey))
                 .build()
-            socket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+            private fun isCurrent(): Boolean = guard.isCurrent(myGen) && !closed
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.i(TAG, "WebSocket open")
+                if (!guard.isCurrent(myGen) || closed) {
+                    try {
+                        webSocket.close(1000, null)
+                    } catch (_: Throwable) {
+                    }
+                    return
+                }
+                Log.i(TAG, "WebSocket open (gen=$myGen)")
                 listener.onOpen()
                 // 첫 메시지로 setup을 보낸다. setupComplete를 받기 전에는 입력을 보내지 않는다.
                 val ok = webSocket.send(setupMessage.toString())
@@ -68,14 +92,17 @@ class GeminiLiveClient(private val listener: Listener) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleMessage(text)
+                if (!isCurrent()) return
+                handleMessage(text, myGen)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                handleMessage(bytes.utf8())
+                if (!isCurrent()) return
+                handleMessage(bytes.utf8(), myGen)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!guard.isCurrent(myGen)) return
                 Log.i(TAG, "WebSocket closing code=$code reason=$reason")
                 closed = true
                 ready = false
@@ -88,6 +115,7 @@ class GeminiLiveClient(private val listener: Listener) {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!guard.isCurrent(myGen)) return
                 Log.i(TAG, "WebSocket closed code=$code reason=$reason")
                 closed = true
                 ready = false
@@ -95,6 +123,7 @@ class GeminiLiveClient(private val listener: Listener) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!guard.isCurrent(myGen)) return
                 Log.w(TAG, "WebSocket failure: ${t.message}", t)
                 closed = true
                 ready = false
@@ -116,14 +145,24 @@ class GeminiLiveClient(private val listener: Listener) {
                 }
             }
             })
+            if (!guard.isCurrent(myGen)) {
+                try {
+                    ws.cancel()
+                } catch (_: Throwable) {
+                }
+            } else {
+                socket = ws
+            }
         } catch (t: Throwable) {
             // 잘못된 API 키(URL 문자 포함) 등으로 Request 생성이 실패해도 앱이 죽지 않게 한다.
             Log.w(TAG, "connect failed", t)
-            closed = true
-            ready = false
-            try {
-                listener.onFailure(t)
-            } catch (_: Throwable) {
+            if (guard.isCurrent(myGen)) {
+                closed = true
+                ready = false
+                try {
+                    listener.onFailure(t)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -131,6 +170,7 @@ class GeminiLiveClient(private val listener: Listener) {
     fun isReady(): Boolean = ready && !closed
 
     fun disconnect() {
+        guard.invalidate()
         closed = true
         ready = false
         val ws = socket
@@ -215,10 +255,10 @@ class GeminiLiveClient(private val listener: Listener) {
     }
 
     /** toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다. */
-    fun sendToolResponse(id: String, name: String, response: JSONObject) {
+    fun sendToolResponse(id: String, name: String, response: JSONObject): Boolean {
         if (!isReady()) {
             Log.w(TAG, "sendToolResponse skipped (not ready): $name")
-            return
+            return false
         }
         val functionResponse = JSONObject()
             .put("id", id)
@@ -231,7 +271,9 @@ class GeminiLiveClient(private val listener: Listener) {
                 JSONArray().put(functionResponse)
             )
         )
-        sendRaw(msg.toString())
+        val ok = sendRaw(msg.toString())
+        Log.i(TAG, "toolResponse sent=$ok id=$id name=$name")
+        return ok
     }
 
     private fun sendRaw(payload: String): Boolean {
@@ -247,7 +289,8 @@ class GeminiLiveClient(private val listener: Listener) {
         }
     }
 
-    private fun handleMessage(text: String) {
+    private fun handleMessage(text: String, gen: Long) {
+        if (!guard.isCurrent(gen) || closed) return
         val json = try {
             JSONObject(text)
         } catch (t: Throwable) {
@@ -306,7 +349,9 @@ class GeminiLiveClient(private val listener: Listener) {
 
         if (json.has("serverContent")) {
             val sc = json.optJSONObject("serverContent") ?: return
-            if (sc.optBoolean("interrupted", false)) {
+            val interrupted = sc.optBoolean("interrupted", false)
+            if (interrupted) {
+                Log.i(TAG, "serverContent interrupted=true")
                 listener.onInterrupted()
             }
 
@@ -317,7 +362,8 @@ class GeminiLiveClient(private val listener: Listener) {
                 if (it.isNotEmpty()) listener.onOutputTranscription(it)
             }
 
-            val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
+            // v1.2.6: interrupted 가 true 인 같은 프레임의 오디오는 끊긴 이전 응답 조각이므로 재생하지 않는다.
+            val parts = if (interrupted) null else sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
@@ -335,7 +381,13 @@ class GeminiLiveClient(private val listener: Listener) {
                 }
             }
 
+            if (sc.optBoolean("generationComplete", false)) {
+                Log.i(TAG, "serverContent generationComplete=true")
+                listener.onGenerationComplete()
+            }
+
             if (sc.optBoolean("turnComplete", false)) {
+                Log.i(TAG, "serverContent turnComplete=true")
                 listener.onTurnComplete()
             }
             return

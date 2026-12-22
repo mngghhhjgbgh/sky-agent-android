@@ -39,7 +39,9 @@ class ToolExecutor(
     private val onToolStarted: (name: String) -> Unit,
     private val onToolFinished: (name: String, summary: String) -> Unit,
     /** v1.0.5: 도구 실행 후 최신 화면 프레임 1장을 Live API로 보내고 전송 완료를 기다린다. (성공 시 true) */
-    private val onFreshFrame: suspend (toolName: String) -> Boolean = { false }
+    private val onFreshFrame: suspend (toolName: String) -> Boolean = { false },
+    /** v1.2.6: 현재 화면 프레임 revision — scroll/swipe 상태 가드와 screen_changed 판정에 쓴다. */
+    private val frameRevisionProvider: () -> Long = { -1L }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -49,16 +51,34 @@ class ToolExecutor(
     /** v1.2.5: 같은 call.id 재수신·같은 도구+인자 단시간 재호출(모델 중복 호출)을 걸러 한 명령이 한 번만 실행되게 한다. */
     private val deduplicator = CommandDeduplicator()
 
+    /** v1.2.6: 실제로 OS 동작을 실행한 call.id 와, interrupted 로 응답이 폐기된 call.id. */
+    private val startedIds = ConcurrentHashMap.newKeySet<String>()
+    private val executedIds = ConcurrentHashMap.newKeySet<String>()
+    private val staleResponseIds = ConcurrentHashMap.newKeySet<String>()
+
     /** 단조 시계(테스트·진단용으로 바꿀 수 있게 열어 둔다). */
     private val clock: () -> Long = { SystemClock.elapsedRealtime() }
+
+    /** v1.2.6: 지금 실행 중이거나 대기 중인 도구가 있는지 (GoAway 안전 재연결 판정용). */
+    fun isBusy(): Boolean = jobs.isNotEmpty()
+
+    /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
+    fun onNewUserTurn(repeatAllowed: Boolean) {
+        deduplicator.newUserTurn(repeatAllowed)
+        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$repeatAllowed)")
+    }
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {
         // v1.2.5: 중복 판정은 큐에 넣기 전에 동기적으로 한다 — 같은 WebSocket 프레임/연속 프레임으로
         // 들어온 중복은 거의 같은 시각에 도착하므로, 실행이 Mutex 를 기다리는 동안에도 중복을 정확히 잡는다.
         val now = clock()
         val canonicalArgs = CommandDeduplicator.canonicalizeArgs(jsonObjectToMap(args))
-        when (val decision = deduplicator.begin(id, name, canonicalArgs, now)) {
-            CommandDeduplicator.Decision.Execute -> launchToolCall(id, name, args)
+        val stateToken = safeFrameRevision()
+        when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken)) {
+            CommandDeduplicator.Decision.Execute -> {
+                Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
+                launchToolCall(id, name, args, canonicalArgs)
+            }
 
             CommandDeduplicator.Decision.SkipInFlight -> {
                 // 원래 요청이 끝나면 같은 id 로 응답하므로 이번 중복은 버린다.
@@ -77,38 +97,70 @@ class ToolExecutor(
             }
 
             is CommandDeduplicator.Decision.SkipSameCommand -> {
-                // 다른 call.id 로 같은 동작을 짧은 시간 안에 다시 호출 — 실행하지 않고 합성 응답으로 모델을 진행시킨다.
+                // 다른 call.id 로 같은 동작을 이미 실행한 뒤 다시 호출 — 실행하지 않고 합성 응답으로 모델을 진행시킨다.
                 Log.i(
                     TAG,
-                    "duplicate $name suppressed (same args within ${decision.windowMs}ms, elapsed=${decision.elapsedMs}ms): id=$id"
+                    "duplicate $name suppressed (reason=${decision.reason}, elapsed=${decision.elapsedMs}ms, window=${decision.windowMs}ms): id=$id"
                 )
-                onToolResult(id, name, duplicateSuppressed(name, decision.windowMs))
+                val synth = duplicateSuppressed(name, decision)
+                deduplicator.rememberSuppressed(id, synth.toString(), now)
+                onToolResult(id, name, synth)
             }
         }
     }
 
-    private fun launchToolCall(id: String, name: String, args: JSONObject) {
+    private fun safeFrameRevision(): Long = try {
+        frameRevisionProvider()
+    } catch (_: Throwable) {
+        -1L
+    }
+
+    private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String) {
+        val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs)
         val job = scope.launch {
             onToolStarted(name)
+            val revBefore = safeFrameRevision()
             val response = try {
                 actionMutex.withLock {
+                    if (id.isNotBlank() && staleResponseIds.contains(id)) {
+                        throw CancellationException("tool call interrupted before execution")
+                    }
+                    if (id.isNotBlank()) startedIds.add(id)
                     val result = execute(name, args)
+                    // v1.2.6: OS 동작이 실제로 실행됐음을 표시 — 이후 인터럽트/취소에서 중복 재실행을 막는다.
+                    if (id.isNotBlank()) executedIds.add(id)
+                    deduplicator.markExecuted(id)
                     // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
-                    postProcess(name, args, result)
+                    postProcess(name, args, result, revBefore)
                 }
             } catch (ce: CancellationException) {
-                // toolCallCancellation — 응답하지 않고 취소 상태만 정리한다.
+                // toolCallCancellation / interrupted — 응답하지 않고 취소 상태만 정리한다.
                 deduplicator.cancel(listOf(id))
+                startedIds.remove(id)
+                executedIds.remove(id)
+                staleResponseIds.remove(id)
+                try {
+                    onToolFinished(name, "cancelled")
+                } catch (_: Throwable) {
+                }
                 throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "tool $name failed", t)
                 error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
             }
             // v1.2.5: 응답을 보내기 전에 완료 캐시에 저장해, 곧바로 같은 id 가 다시 와도 재실행 없이 같은 응답을 재사용한다.
-            //  실패(status=error)면 같은 명령 시간 창은 풀어 모델이 바로 재시도할 수 있게 한다.
-            deduplicator.complete(id, response.toString(), clock(), response.optString("status", "") == "ok")
+            //  실패(status=error)면 같은 명령 기록을 지워 모델이 바로 재시도할 수 있게 한다.
+            deduplicator.complete(id, response.toString(), clock(), response.optString("status", "") == "ok", commandKey)
+            startedIds.remove(id)
+            executedIds.remove(id)
+            val stale = id.isNotBlank() && staleResponseIds.remove(id)
+            if (stale) {
+                // v1.2.6: 이미 실행된 뒤 인터럽트된 호출 — 서버는 이전 턴을 버렸으므로 stale toolResponse 를 보내지 않는다.
+                Log.i(TAG, "stale toolResponse suppressed after interrupted: id=$id name=$name")
+            } else {
+                onToolResult(id, name, response)
+            }
             onToolFinished(name, response.optString("status", "?") + " · " + response.optString("message", ""))
-            onToolResult(id, name, response)
         }
         if (id.isNotBlank()) {
             jobs[id] = job
@@ -119,21 +171,61 @@ class ToolExecutor(
     fun cancel(ids: List<String>) {
         deduplicator.cancel(ids)
         for (id in ids) {
+            staleResponseIds.remove(id)
+            startedIds.remove(id)
+            executedIds.remove(id)
             jobs.remove(id)?.cancel()
         }
     }
 
+    /**
+     * v1.2.6: serverContent.interrupted=true — 아직 실행 전인 대기 도구는 취소하고,
+     * 실행을 시작한 도구는 끝나더라도 stale toolResponse 를 보내지 않게 표시한다.
+     */
+    fun onInterrupted() {
+        for ((id, job) in jobs) {
+            if (startedIds.contains(id)) {
+                // 이미 OS 동작을 시작했으면 중복 재실행을 막기 위해 명령 기록을 남기고 응답만 폐기한다.
+                staleResponseIds.add(id)
+            } else {
+                deduplicator.cancel(listOf(id))
+                staleResponseIds.add(id)
+                job.cancel()
+            }
+        }
+    }
+
     /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. */
-    private fun duplicateSuppressed(name: String, windowMs: Long): JSONObject = JSONObject()
-        .put("status", "ok")
-        .put("duplicate_suppressed", true)
-        .put("window_ms", windowMs)
-        .put("retryable", false)
-        .put("message", "방금 같은 $name 동작을 이미 실행했어요. 중복 실행을 막기 위해 이번 호출은 건너뛰었어요. 최신 화면을 확인하고 필요하면 다음 단계를 진행하세요.")
-        .put(
-            "next_step_hint",
-            "This duplicate tool call was not executed because the same action already ran. Check the freshly updated screen and continue with the next needed step."
-        )
+    private fun duplicateSuppressed(name: String, decision: CommandDeduplicator.Decision.SkipSameCommand): JSONObject {
+        val detail = when (decision.reason) {
+            CommandDeduplicator.REASON_SCREEN_UNCHANGED ->
+                "화면이 바뀌지 않아 같은 $name 동작을 다시 실행하지 않았습니다. 최신 화면을 확인하고 다른 방법을 시도하세요."
+            CommandDeduplicator.REASON_SAME_TURN ->
+                "이번 요청에서 같은 $name 동작을 이미 실행했습니다. 다시 실행하지 않았습니다."
+            CommandDeduplicator.REASON_IN_FLIGHT ->
+                "같은 $name 동작이 아직 실행 중입니다. 중복 실행하지 않았습니다."
+            else ->
+                "방금 같은 $name 동작을 이미 실행했어요. 중복 실행을 막기 위해 이번 호출은 건너뛰었어요."
+        }
+        return JSONObject()
+            .put("status", "ok")
+            .put("duplicate_suppressed", true)
+            .put("already_executed", true)
+            .put("reason", decision.reason)
+            .put("window_ms", decision.windowMs)
+            .put("elapsed_ms", decision.elapsedMs)
+            .put("retryable", false)
+            .put("announce", false)
+            .put("message", detail + " 이미 실행된 동작이므로 같은 동작을 다시 호출하거나 완료를 다시 알리지 말고 최신 화면에서 다음 단계를 진행하세요.")
+            .put(
+                "instruction",
+                "Do not repeat this action or re-announce it. Check the latest screen and continue with the next needed step."
+            )
+            .put(
+                "next_step_hint",
+                "This duplicate tool call was not executed because the same action already ran. Check the freshly updated screen and continue with the next needed step."
+            )
+    }
 
     /** JSONObject 를 순수 Kotlin Map/List 값으로 바꿔 인자 정규화 키를 만든다. */
     private fun jsonObjectToMap(json: JSONObject): Map<String, Any?> {
@@ -152,6 +244,9 @@ class ToolExecutor(
 
     fun shutdown() {
         jobs.clear()
+        startedIds.clear()
+        executedIds.clear()
+        staleResponseIds.clear()
         scope.cancel()
     }
 
@@ -369,13 +464,13 @@ class ToolExecutor(
         else -> "circle"
     }
 
-    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). v1.1.2: 빠른 연속 처리 위해 대폭 축소. */
+    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). v1.2.6: 앱 전환·로딩 중 "아직 안 바뀐 화면"을 보고 재시도하지 않도록 조금 늘렸다. */
     private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
-        "open_app" -> 550L
-        "tap", "tap_text", "click_text", "press_back", "back", "press_home", "home" -> 200L
-        "swipe", "scroll" -> 280L
+        "open_app" -> 800L
+        "tap", "tap_text", "click_text", "press_back", "back", "press_home", "home" -> 250L
+        "swipe", "scroll" -> 300L
         "draw_path", "draw_paths", "draw", "free_draw", "draw_strokes", "draw_shape", "draw_shape_outline" -> 150L
-        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 380L else 260L
+        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 450L else 300L
         "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
         else -> 0L
     }
@@ -386,7 +481,7 @@ class ToolExecutor(
      *  2) 최신 화면 캡처 1장을 즉시 Live API로 먼저 전송 (onFreshFrame → GeminiLiveClient.sendVideoFrame)
      *  3) toolResponse에 다음 단계 안내(next_step_hint)·현재 포그라운드 앱(foreground_app)을 담는다.
      */
-    private suspend fun postProcess(name: String, args: JSONObject, response: JSONObject): JSONObject {
+    private suspend fun postProcess(name: String, args: JSONObject, response: JSONObject, revBefore: Long): JSONObject {
         // v1.1.4: 메모리 도구는 화면을 바꾸지 않으므로 화면 대기·재캡처 없이 바로 돌려준다.
         if (isMemoryTool(name)) {
             try {
@@ -413,11 +508,18 @@ class ToolExecutor(
             Log.w(TAG, "fresh frame failed after $name", t)
             false
         }
+        val revAfter = safeFrameRevision()
+        val screenChanged = revBefore >= 0L && revAfter > revBefore
         try {
             response.put("screen_updated", frameSent)
+            response.put("screen_changed", screenChanged)
             response.put(
                 "next_step_hint",
-                "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
+                if (revBefore >= 0L && !screenChanged) {
+                    "The screen has not changed yet (screen_changed=false). Do not retry the same tool call immediately; call wait(duration_ms) or check the latest screen and try another approach."
+                } else {
+                    "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
+                }
             )
             // v1.2.2: 현재 좌표 매핑(디스플레이·캡처 영역·원점)을 항상 최신 값으로 싣는다.
             // 회전·해상도 변경·단일 앱 공유 감지 시에도 모델이 즉시 바른 좌표를 계산할 수 있다.

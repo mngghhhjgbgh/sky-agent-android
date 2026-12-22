@@ -6,9 +6,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v1.2.5: CommandDeduplicator / TextSubmitGate 단위 테스트.
- * 한 번의 사용자 명령이 중복 실행되는 경로를 가짜 시계로 시나리오별 검증한다.
- * (순수 Kotlin 로직이므로 `./gradlew testDebugUnitTest` 에서 실행된다.)
+ * v1.2.6: CommandDeduplicator / TextSubmitGate 단위 테스트.
+ * call.id 캐시, 사용자 턴 단위 중복 차단, 교차 턴 쿨다운, scroll/swipe 화면 상태 가드,
+ * 취소 전/후 구분, 반복 요청 허용을 가짜 시계로 시나리오별 검증한다.
  */
 class CommandDeduplicatorTest {
 
@@ -20,6 +20,9 @@ class CommandDeduplicatorTest {
 
     private fun canon(args: Map<String, Any?>) = CommandDeduplicator.canonicalizeArgs(args)
 
+    private fun skipReason(d: CommandDeduplicator.Decision): String =
+        (d as CommandDeduplicator.Decision.SkipSameCommand).reason
+
     // ---- 1) 같은 call.id 중복 수신 / 재연결 후 재수신
 
     @Test
@@ -27,9 +30,7 @@ class CommandDeduplicatorTest {
         val d = CommandDeduplicator()
         val a = canon(openAppArgs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("call-1", "open_app", a, 1_000))
-        // 실행 중 같은 id 가 다시 도착(WebSocket 재수신·세션 재개 재전달) → 실행하지 않는다
         assertEquals(CommandDeduplicator.Decision.SkipInFlight, d.begin("call-1", "open_app", a, 1_010))
-        // 완료 후 같은 id 가 또 도착 → 다시 실행하지 않고 기존 응답을 재사용
         d.complete("call-1", "{\"status\":\"ok\"}", 1_200)
         val decision = d.begin("call-1", "open_app", a, 2_500)
         assertTrue(decision is CommandDeduplicator.Decision.Replay)
@@ -42,7 +43,6 @@ class CommandDeduplicatorTest {
         val a = canon(tapArgs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("call-2", "tap", a, 10_000))
         d.complete("call-2", "{\"status\":\"ok\",\"n\":1}", 10_400)
-        // 60초 뒤 재연결(sessionResumption) 후 같은 id 가 다시 내려옴 → 120초 TTL 안이라 재실행 없음
         val decision = d.begin("call-2", "tap", a, 70_000)
         assertTrue(decision is CommandDeduplicator.Decision.Replay)
         assertEquals("{\"status\":\"ok\",\"n\":1}", (decision as CommandDeduplicator.Decision.Replay).response)
@@ -61,36 +61,91 @@ class CommandDeduplicatorTest {
     }
 
     @Test
-    fun blankCallIdStillGetsSameCommandWindowProtection() {
+    fun blankCallIdStillGetsCooldownAndCompletesCleanly() {
         val d = CommandDeduplicator()
         val a = canon(openAppArgs)
+        val key = CommandDeduplicator.commandKey("open_app", a)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("", "open_app", a, 1_000))
-        // 빈 id 는 id 캐시 대상이 아니지만 이름+인자 창(open_app 1500ms)으로 막힌다
         val second = d.begin("", "open_app", a, 1_300)
         assertTrue(second is CommandDeduplicator.Decision.SkipSameCommand)
-        val skip = second as CommandDeduplicator.Decision.SkipSameCommand
-        assertEquals(1500L, skip.windowMs)
-        assertEquals(300L, skip.elapsedMs)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("", "open_app", a, 2_501))
+        assertEquals(CommandDeduplicator.REASON_IN_FLIGHT, skipReason(second))
+        // 빈 id 여도 complete 에 commandKey 를 넘겨야 in-flight 가 풀린다 (v1.2.5 버그 수정)
+        d.complete("", "{\"status\":\"ok\"}", 1_400, true, key)
+        d.newUserTurn(false)
+        val third = d.begin("", "open_app", a, 3_000)
+        assertTrue(third is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_COOLDOWN, skipReason(third))
+        assertEquals(5000L, (third as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("", "open_app", a, 6_001))
     }
 
-    // ---- 2) 다른 call.id 로 같은 도구·같은 인자가 짧은 시간에 재호출 (모델 중복 호출)
+    // ---- 2) 사용자 턴 단위 중복 차단 + 교차 턴 쿨다운
 
     @Test
-    fun differentCallIdSameOpenAppWithinWindowIsSuppressed() {
+    fun sameOpenAppInSameTurnIsSuppressedEvenAfterCooldown() {
         val d = CommandDeduplicator()
         val a = canon(openAppArgs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-1", "open_app", a, 5_000))
         d.complete("c-1", "{\"status\":\"ok\"}", 5_600)
-        // 모델이 같은 동작을 새 call.id 로 다시 호출 → 창(1500ms) 안이면 실행하지 않는다
-        val dup = d.begin("c-2", "open_app", a, 5_900)
-        assertTrue(dup is CommandDeduplicator.Decision.SkipSameCommand)
-        // 창이 지나면 정상 실행
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-3", "open_app", a, 6_501))
+        // 쿨다운(5초) 안
+        val early = d.begin("c-2", "open_app", a, 5_900)
+        assertTrue(early is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(early))
+        // 쿨다운(5초)이 지났어도 같은 사용자 턴이면 아직 막는다 (모델이 화면 변경을 기다리며 재호출하는 경우)
+        val late = d.begin("c-3", "open_app", a, 12_000)
+        assertTrue(late is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(late))
+        assertEquals(CommandDeduplicator.TURN_DEDUPE_MAX_MS, (late as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        // 새 사용자 턴이 시작되면 정상 실행
+        d.newUserTurn(false)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-4", "open_app", a, 12_100))
     }
 
     @Test
-    fun tapSameCoordinatesWithin1000msIsSuppressedButDifferentCoordinatesPass() {
+    fun newTurnStillEnforcesCrossTurnCooldown() {
+        val d = CommandDeduplicator()
+        val a = canon(openAppArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-1", "open_app", a, 5_000))
+        d.complete("c-1", "{\"status\":\"ok\"}", 5_600)
+        d.newUserTurn(false)
+        val blocked = d.begin("c-2", "open_app", a, 6_000)
+        assertTrue(blocked is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_COOLDOWN, skipReason(blocked))
+        assertEquals(5000L, (blocked as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-3", "open_app", a, 10_001))
+    }
+
+    @Test
+    fun repeatAllowedNewTurnClearsCommandRecords() {
+        val d = CommandDeduplicator()
+        val a = canon(tapArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-1", "tap", a, 1_000))
+        d.complete("t-1", "{\"status\":\"ok\"}", 1_100)
+        // 새 턴이지만 반복 요청이 아니면 쿨다운에 막힌다
+        d.newUserTurn(false)
+        assertTrue(d.begin("t-2", "tap", a, 1_500) is CommandDeduplicator.Decision.SkipSameCommand)
+        // "다시 눌러" 같은 명시적 반복 요청 턴에서는 바로 실행
+        d.newUserTurn(true)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-3", "tap", a, 1_600))
+    }
+
+    @Test
+    fun explicitRepeatOnlyBypassesOnceThenSameTurnGuardAppliesAgain() {
+        val d = CommandDeduplicator()
+        val a = canon(tapArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-1", "tap", a, 1_000))
+        d.complete("t-1", "{\"status\":\"ok\"}", 1_100)
+        d.newUserTurn(true)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-2", "tap", a, 1_600))
+        d.complete("t-2", "{\"status\":\"ok\"}", 1_700)
+        // 같은 반복 턴 안에서 또 같은 tap 을 반복 호출하면 다시 막는다
+        val again = d.begin("t-3", "tap", a, 1_900)
+        assertTrue(again is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(again))
+    }
+
+    @Test
+    fun tapSameCoordinatesWithinCooldownIsSuppressedButDifferentCoordinatesPass() {
         val d = CommandDeduplicator()
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-1", "tap", canon(tapArgs), 1_000))
         d.complete("t-1", "{\"status\":\"ok\"}", 1_100)
@@ -102,15 +157,17 @@ class CommandDeduplicatorTest {
             CommandDeduplicator.Decision.Execute,
             d.begin("t-3", "tap", canon(tapOtherArgs), 1_450)
         )
-        // 1000ms 가 지난 같은 좌표 tap 은 정상 실행
+        d.complete("t-3", "{\"status\":\"ok\"}", 1_500)
+        // 2500ms 가 지나고 새 턴이면 정상 실행
+        d.newUserTurn(false)
         assertEquals(
             CommandDeduplicator.Decision.Execute,
-            d.begin("t-4", "tap", canon(tapArgs), 2_001)
+            d.begin("t-4", "tap", canon(tapArgs), 3_501)
         )
     }
 
     @Test
-    fun typeTextSameTextWithin1500msIsSuppressedButDifferentTextPasses() {
+    fun typeTextSameTextWithin4000msIsSuppressedButDifferentTextPasses() {
         val d = CommandDeduplicator()
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("i-1", "input_text", canon(typeArgs), 100))
         d.complete("i-1", "{\"status\":\"ok\"}", 500)
@@ -121,71 +178,114 @@ class CommandDeduplicatorTest {
             CommandDeduplicator.Decision.Execute,
             d.begin("i-3", "input_text", canon(mapOf("text" to "다른 글", "submit" to true)), 1_100)
         )
+        d.newUserTurn(false)
+        assertTrue(
+            d.begin("i-4", "input_text", canon(typeArgs), 4_000) is CommandDeduplicator.Decision.SkipSameCommand
+        )
         assertEquals(
             CommandDeduplicator.Decision.Execute,
-            d.begin("i-4", "input_text", canon(typeArgs), 1_601)
+            d.begin("i-5", "input_text", canon(typeArgs), 4_101)
         )
     }
 
     @Test
-    fun pressBackAndPressHomeDuplicateWithin1200msAreSuppressed() {
+    fun pressBackAndPressHomeDuplicatesAreSuppressedAndAliasesMatch() {
         val d = CommandDeduplicator()
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("b-1", "press_back", "{}", 0))
         d.complete("b-1", "{}", 100)
         assertTrue(d.begin("b-2", "press_back", "{}", 500) is CommandDeduplicator.Decision.SkipSameCommand)
         assertTrue(d.begin("b-3", "back", "{}", 500) is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("b-4", "press_back", "{}", 1_200))
-        d.complete("b-4", "{}", 1_300)
+        d.newUserTurn(false)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("b-4", "press_back", "{}", 3_000))
+        d.complete("b-4", "{}", 3_100)
 
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("h-1", "press_home", "{}", 2_400))
-        // press_back 창(1200ms)이 지난 뒤라 home 과 간섭 없이 허용된다
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("h-2", "press_back", "{}", 2_500))
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("h-1", "press_home", "{}", 3_200))
+        d.complete("h-1", "{}", 3_300)
         assertTrue(d.begin("h-3", "home", "{}", 3_500) is CommandDeduplicator.Decision.SkipSameCommand)
+        // 새 턴에서 쿨다운(3000ms)이 지나면 back 도 정상 실행
+        d.newUserTurn(false)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("h-2", "back", "{}", 6_100))
+    }
+
+    // ---- 3) scroll/swipe 상태 기반 가드
+
+    @Test
+    fun scrollConsecutiveIsAllowedWhenScreenChangedButBlockedWhenUnchanged() {
+        val d = CommandDeduplicator()
+        val down = canon(scrollDownArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-1", "scroll", down, 0, stateToken = 10))
+        d.complete("s-1", "{\"status\":\"ok\"}", 400)
+        // 기본 쿨다운 1200ms 안
+        val early = d.begin("s-2", "scroll", down, 500, stateToken = 10)
+        assertTrue(early is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_COOLDOWN, skipReason(early))
+        // 화면이 그대로면 4000ms 동안 같은 scroll 을 반복하지 않는다
+        val unchanged = d.begin("s-3", "scroll", down, 1_300, stateToken = 10)
+        assertTrue(unchanged is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SCREEN_UNCHANGED, skipReason(unchanged))
+        assertEquals(4000L, (unchanged as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        // 화면이 바뀌었으면 정상 연속 스크롤 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-4", "scroll", down, 1_300, stateToken = 11))
+        d.complete("s-4", "{\"status\":\"ok\"}", 1_400)
+        // 반대 방향은 같은 시점에도 허용
+        assertEquals(
+            CommandDeduplicator.Decision.Execute,
+            d.begin("s-5", "scroll", canon(mapOf("direction" to "up")), 1_500, stateToken = 11)
+        )
+        d.complete("s-5", "{\"status\":\"ok\"}", 1_600)
+        // 같은 상태(11)로 다시 down → cooldown 뒤에는 상태 가드
+        val sameState = d.begin("s-6", "scroll", down, 2_600, stateToken = 11)
+        assertTrue(sameState is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SCREEN_UNCHANGED, skipReason(sameState))
+        // 상태가 또 바뀌면 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-7", "scroll", down, 2_600, stateToken = 12))
     }
 
     @Test
-    fun normalConsecutiveScrollsAreNotBlocked() {
+    fun scrollWithoutStateTokenUsesOnlyBaseCooldown() {
         val d = CommandDeduplicator()
         val down = canon(scrollDownArgs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-1", "scroll", down, 0))
         d.complete("s-1", "{\"status\":\"ok\"}", 400)
-        // toolResponse → 최신 화면 확인 → 다시 scroll(down) 까지는 보통 1초 이상 → 800ms 창이 지나 허용
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-2", "scroll", down, 1_000))
-        // 첫 호출이 아직 끝나지 않은 사이 같은 scroll 이 중복 도착하면 막는다
-        assertTrue(d.begin("s-3", "scroll", down, 1_050) is CommandDeduplicator.Decision.SkipSameCommand)
-        d.complete("s-2", "{\"status\":\"ok\"}", 1_100)
-        // 반대 방향은 같은 시점에도 허용
-        assertEquals(
-            CommandDeduplicator.Decision.Execute,
-            d.begin("s-4", "scroll", canon(mapOf("direction" to "up")), 1_200)
-        )
-        d.complete("s-4", "{\"status\":\"ok\"}", 1_300)
-        // 800ms 창 안(799ms)에는 같은 방향 scroll 을 다시 막는다
-        val blocked = d.begin("s-5", "scroll", down, 1_799)
-        assertTrue(blocked is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(799L, (blocked as CommandDeduplicator.Decision.SkipSameCommand).elapsedMs)
-        // 800ms 경계를 지나면 정상 연속 scroll 허용
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-6", "scroll", down, 1_800))
+        assertTrue(d.begin("s-2", "scroll", down, 800) is CommandDeduplicator.Decision.SkipSameCommand)
+        // 토큰이 없으면(-1) 상태 가드 없이 기본 쿨다운(1200ms)이 지나면 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-3", "scroll", down, 1_200))
     }
 
     @Test
-    fun sameCommandWhileStillInFlightIsBlockedEvenAfterWindow() {
+    fun swipeUsesStateGuardAndCooldown() {
+        val d = CommandDeduplicator()
+        val swipe = canon(mapOf("x1" to 500, "y1" to 700, "x2" to 500, "y2" to 300))
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("w-1", "swipe", swipe, 0, stateToken = 5))
+        d.complete("w-1", "{\"status\":\"ok\"}", 300)
+        assertTrue(d.begin("w-2", "swipe", swipe, 1_000, stateToken = 5) is CommandDeduplicator.Decision.SkipSameCommand)
+        // 1500ms 가 지나도 화면이 그대로면 같은 swipe 반복 차단
+        val sameState = d.begin("w-3", "swipe", swipe, 1_500, stateToken = 5)
+        assertTrue(sameState is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SCREEN_UNCHANGED, skipReason(sameState))
+        // 화면이 바뀌었으면 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("w-4", "swipe", swipe, 1_500, stateToken = 6))
+    }
+
+    // ---- 4) 실행 중·취소·실패
+
+    @Test
+    fun sameCommandWhileStillInFlightIsBlockedEvenAfterCooldown() {
         val d = CommandDeduplicator()
         val draw = canon(mapOf("points" to listOf(100, 100, 900, 900)))
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("d-1", "draw_path", draw, 0))
-        // draw_path 창(1200ms)이 지난 2초 뒤에도 첫 호출이 아직 실행 중이면 같은 호출을 막는다
-        val dup = d.begin("d-2", "draw_path", draw, 2_000)
+        // draw_path 쿨다운(3000ms)이 지난 4초 뒤에도 첫 호출이 아직 실행 중이면 같은 호출을 막는다
+        val dup = d.begin("d-2", "draw_path", draw, 4_000)
         assertTrue(dup is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(2_000L, (dup as CommandDeduplicator.Decision.SkipSameCommand).elapsedMs)
-        // 첫 호출이 끝나면(창은 이미 지남) 다시 허용
-        d.complete("d-1", "{}", 2_100)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("d-3", "draw_path", draw, 2_200))
+        assertEquals(CommandDeduplicator.REASON_IN_FLIGHT, skipReason(dup))
+        d.complete("d-1", "{}", 4_100)
+        d.newUserTurn(false)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("d-3", "draw_path", draw, 4_200))
     }
 
     @Test
     fun aliasesAndCanonicalArgsEquivalentFormsAreTreatedAsSameCommand() {
         val d = CommandDeduplicator()
-        // 키 순서·숫자 타입(Int vs Double)·공백 차이
         val first = canon(mapOf("x" to 500, "y" to 800))
         val second = canon(mapOf("y" to 800.0, "x" to 500.0))
         assertEquals(first, second)
@@ -211,7 +311,7 @@ class CommandDeduplicatorTest {
     }
 
     @Test
-    fun readOnlyToolsAreNotWindowed() {
+    fun readOnlyToolsAreNotWindowedOrTurnScoped() {
         val d = CommandDeduplicator()
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("g-1", "get_screen_elements", "{}", 0))
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("g-2", "get_screen_elements", "{}", 50))
@@ -219,6 +319,44 @@ class CommandDeduplicatorTest {
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("w-1", "wait", canon(mapOf("duration_ms" to 500)), 150))
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("w-2", "wait", canon(mapOf("duration_ms" to 500)), 180))
     }
+
+    @Test
+    fun cancelBeforeExecutionAllowsRerun() {
+        val d = CommandDeduplicator()
+        val a = canon(openAppArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-9", "open_app", a, 1_000))
+        d.cancel(listOf("c-9"))
+        // 아직 실행 전이었으면 취소 뒤 같은 명령·같은 id 가 다시 실행될 수 있다
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-9", "open_app", a, 1_100))
+    }
+
+    @Test
+    fun cancelAfterExecutionKeepsDuplicateBlocked() {
+        val d = CommandDeduplicator()
+        val a = canon(openAppArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-10", "open_app", a, 1_000))
+        d.markExecuted("c-10")
+        d.cancel(listOf("c-10"))
+        // 이미 실행된 뒤 취소된 호출 — 다른 id 로 재발행돼도 같은 턴에서는 다시 실행하지 않는다
+        val dup = d.begin("c-11", "open_app", a, 1_500)
+        assertTrue(dup is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(dup))
+    }
+
+    @Test
+    fun rememberSuppressedStoresSyntheticResponseForSameIdRepeats() {
+        val d = CommandDeduplicator()
+        val a = canon(tapArgs)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("x-1", "tap", a, 0))
+        d.complete("x-1", "{\"status\":\"ok\"}", 100)
+        assertTrue(d.begin("x-2", "tap", a, 200) is CommandDeduplicator.Decision.SkipSameCommand)
+        d.rememberSuppressed("x-2", "{\"duplicate_suppressed\":true}", 200)
+        val replay = d.begin("x-2", "tap", a, 300)
+        assertTrue(replay is CommandDeduplicator.Decision.Replay)
+        assertEquals("{\"duplicate_suppressed\":true}", (replay as CommandDeduplicator.Decision.Replay).response)
+    }
+
+    // ---- 5) 용량·TTL·정규화
 
     @Test
     fun canonicalArgsHandlesNestedMapsAndListsDeterministically() {
@@ -230,20 +368,11 @@ class CommandDeduplicatorTest {
         )
         assertEquals(a, b)
         assertEquals("{\"a\":1,\"b\":\"hi\"}", CommandDeduplicator.canonicalizeArgs(mapOf("b" to "hi", "a" to 1)))
-        assertEquals("[1,2.5,3]", CommandDeduplicator.canonicalizeArgs(mapOf("v" to listOf(1, 2.5, 3.0)))
-            .removePrefix("{\"v\":").removeSuffix("}"))
-    }
-
-    // ---- 3) 취소·용량·TTL
-
-    @Test
-    fun cancelRemovesInFlightSoCallCanRunAgain() {
-        val d = CommandDeduplicator()
-        val a = canon(openAppArgs)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-9", "open_app", a, 1_000))
-        d.cancel(listOf("c-9"))
-        // 취소된 호출은 in-flight 도, 같은 명령 창도 풀려 다시 실행할 수 있다
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-9", "open_app", a, 1_100))
+        assertEquals(
+            "[1,2.5,3]",
+            CommandDeduplicator.canonicalizeArgs(mapOf("v" to listOf(1, 2.5, 3.0)))
+                .removePrefix("{\"v\":").removeSuffix("}")
+        )
     }
 
     @Test
@@ -255,7 +384,6 @@ class CommandDeduplicatorTest {
         }
         val (_, completed, _) = d.snapshotCounts()
         assertEquals(3, completed)
-        // 가장 오래된 id-0, id-1 은 밀려나 재실행 가능, 최근 id-4 는 Replay
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("id-0", "wait", "{}", 100))
         assertTrue(d.begin("id-4", "wait", "{}", 100) is CommandDeduplicator.Decision.Replay)
     }
@@ -265,38 +393,31 @@ class CommandDeduplicatorTest {
         val d = CommandDeduplicator()
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("p-1", "open_app", canon(openAppArgs), 0))
         d.complete("p-1", "{}", 1_000)
-        d.begin("p-2", "tap", canon(tapArgs), 2_000) // in-flight 상태로 둔다
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("p-2", "tap", canon(tapArgs), 2_000))
         d.complete("p-2", "{}", 2_100)
-        // 아주 먼 미래 시각으로 begin 하면 TTL 지난 캐시·창이 정리된다
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("p-3", "wait", "{}", 200_000))
-        val (inflight, completed, windows) = d.snapshotCounts()
+        val (inflight, completed, _) = d.snapshotCounts()
         assertEquals(1, inflight)
         assertEquals(0, completed)
-        assertEquals(0, windows)
     }
 
-    // ---- 4) 채팅 텍스트 중복 전송 게이트
+    // ---- 6) 채팅 텍스트 중복 전송 게이트
 
     @Test
     fun textSubmitGateBlocksSameTextWithinWindowAndAllowsAfter() {
         val gate = TextSubmitGate()
         assertFalse(gate.isDuplicate("유튜브 열어줘", 0))
         gate.record("유튜브 열어줘", 0)
-        // 같은 글 연타·이중 이벤트(수 ms~1.5초 안) → 중복
         assertTrue(gate.isDuplicate("유튜브 열어줘", 10))
         assertTrue(gate.isDuplicate("  유튜브 열어줘 ", 1_499))
-        // 다른 글은 즉시 허용
         assertFalse(gate.isDuplicate("설정 열어줘", 20))
-        // 창이 지나면 같은 글도 다시 허용
         assertFalse(gate.isDuplicate("유튜브 열어줘", 1_500))
-        // 빈 문자열은 항상 중복(전송 대상 아님)
         assertTrue(gate.isDuplicate("   ", 0))
     }
 
     @Test
     fun textSubmitGateOnlyRecordsOnSuccessfulSend() {
         val gate = TextSubmitGate()
-        // 전송 실패 시 record 하지 않으면 같은 글을 바로 다시 시도할 수 있다
         assertFalse(gate.isDuplicate("스크롤해", 100))
         assertFalse(gate.isDuplicate("스크롤해", 200))
         gate.record("스크롤해", 200)

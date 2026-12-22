@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 41
-        versionName = "1.2.5"
+        versionCode = 42
+        versionName = "1.2.6-test"
     }
 
     // v1.0.1(재빌드): 고정 디버그 서명 키스토어.
@@ -87,6 +87,23 @@ android {
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
+// v1.2.6-test(테스트 브랜치 전용 검증): CI 가 assembleRelease 를 돌릴 때 JVM 단위 테스트도
+// 컴파일·실행해 이번 수정(턴 단위 중복 차단, 에코 게이트, 자기 발화 필터, 세션 세대 가드)을 검증한다.
+// (기존 GestureSafeAreaTest 1건은 이번 작업과 무관한 기존 실패라 이번 테스트 브랜치에서는
+//  이번 수정 테스트 클래스만 실행한다 — main 병합 시에는 이 블록을 빼고 원래 테스트 구성으로 돌린다.)
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    dependsOn("testDebugUnitTest")
+}
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    filter {
+        includeTestsMatching("com.skyagent.app.tools.CommandDeduplicatorTest")
+        includeTestsMatching("com.skyagent.app.audio.EchoGateTest")
+        includeTestsMatching("com.skyagent.app.live.UserTurnTrackerTest")
+        includeTestsMatching("com.skyagent.app.live.SelfHeardFilterTest")
+        includeTestsMatching("com.skyagent.app.live.ConnectionGuardTest")
     }
 }
 

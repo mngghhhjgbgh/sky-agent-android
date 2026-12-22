@@ -48,7 +48,10 @@ object LiveProtocol {
         resumptionHandle: String = "",
         /** v1.2.3: 음성 인식 튜닝(언어 힌트 languageCodes + 고유 명사 customVocabulary) 포함 여부.
          *  setup 이 거부하면 서비스가 이 필드를 끄고 한 번 더 연결한다. */
-        includeRecognitionTuning: Boolean = true
+        includeRecognitionTuning: Boolean = true,
+        /** v1.2.6: BidiGenerateContent 도구를 명시적 behavior:BLOCKING 으로 보낼지 여부.
+         *  setup 이 거부하면 서비스가 이 필드를 끄고 한 번 더 연결한다. */
+        includeBlockingFunctions: Boolean = true
     ): JSONObject {
         val setup = JSONObject()
 
@@ -148,7 +151,20 @@ object LiveProtocol {
         if (resumptionHandle.isNotBlank()) resumption.put("handle", resumptionHandle)
         setup.put("sessionResumption", resumption)
 
-        val tools = JSONArray().put(JSONObject().put("functionDeclarations", functionDeclarations(english)))
+        val declarations = functionDeclarations(english)
+        // v1.2.6: 지원 모델에서는 도구 behavior 를 명시한다.
+        //  - gemini-live-1(MINIMAL) · gemini-4-live(MINIMAL) · gemini-3.8-live: BLOCKING — toolResponse 가
+        //    올 때까지 모델이 기다리게 해 중복 toolCall·이중 발화 감소, 인터럽트 시 취소 가능
+        //  - gemini-3.8-live-extended-thinking: 문서상 NON_BLOCKING 명시 요구(async only)
+        if (includeBlockingFunctions) {
+            val behavior = functionBehaviorMode(modelId)
+            if (behavior != null) {
+                for (i in 0 until declarations.length()) {
+                    declarations.optJSONObject(i)?.put("behavior", behavior)
+                }
+            }
+        }
+        val tools = JSONArray().put(JSONObject().put("functionDeclarations", declarations))
         setup.put("tools", tools)
 
         return JSONObject().put("setup", setup)
@@ -171,6 +187,29 @@ object LiveProtocol {
             id.startsWith("gemini-2.5-flash") || id.startsWith("gemini-2.5-pro") ->
                 JSONObject().put("thinkingBudget", 0)
             else -> null
+        }
+    }
+
+    /**
+     * v1.2.6: 명시적 behavior:"BLOCKING" 을 지원하는 모델인지 판정한다.
+     *  - gemini-live-1 · gemini-4-live: default/MINIMAL thinking 모드에서 BLOCKING 지원 (현재 thinkingLevel MINIMAL)
+     *  - gemini-3.8-live: BLOCKING 지원 (thinkingConfig 없음)
+     *  - gemini-3.8-live-extended-thinking: async only — 문서상 NON_BLOCKING 명시(스케줄링 생략)
+     *  - gemini-3.1-flash-live-preview: 동기 전용 레거시 → behavior 필드를 보내지 않음
+     *  - gemini-2.5-flash-native-audio-preview: 보수적으로 넣지 않음
+     */
+    fun supportsBlockingFunctions(modelId: String): Boolean = functionBehaviorMode(modelId) == "BLOCKING"
+
+    /** v1.2.6: 모델별 FunctionDeclaration.behavior 값. null이면 behavior 필드를 보내지 않는다. */
+    fun functionBehaviorMode(modelId: String): String? {
+        val id = modelId.trim().lowercase().removePrefix("models/")
+        if (id.isBlank()) return null
+        if (id.contains("extended-thinking")) return "NON_BLOCKING"
+        if (id.contains("duplex") || id.contains("flash-live") || id.startsWith("gemini-2.5")) return null
+        return if (id.startsWith("gemini-live-1") || id.startsWith("gemini-4-live") || id.startsWith("gemini-3.8-live")) {
+            "BLOCKING"
+        } else {
+            null
         }
     }
 
@@ -346,6 +385,8 @@ object LiveProtocol {
         - 도구 결과(status, message, reason, retryable, x, y, centerNorm 등)를 읽고 다음 행동을 정한다. status가 "error"이면 reason을 확인해 화면을 다시 보고 다른 방법을 시도한다. tap 실패 시 get_ui_tree로 centerNorm을 확인하거나 tap_text를 써 본다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
         - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다. 도구 실행 직후 최신 화면 캡처가 toolResponse보다 먼저 전송되므로, 결과를 받으면 바로 그 최신 화면을 보고 다음 도구를 결정하라.
         - [중복 호출 금지] 한 번 호출한 도구는 한 번만 실행된다. 방금 호출한 도구와 같은 동작을 다시 호출하지 마라. 같은 도구를 여러 번 써야 할 때(예: scroll을 계속)는 직전 toolResponse의 최신 화면을 보고 정말 더 필요한 경우에만 다시 호출하라. 도구 결과에 duplicate_suppressed=true가 오면 그 동작은 이미 실행된 것이니 다시 호출하지 말고 최신 화면에서 다음 단계로 진행하라.
+        - 도구 결과의 screen_changed가 false이면(동작 직후 화면이 아직 그대로) 같은 tap·tap_text·open_app·input_text를 곧바로 다시 호출하지 말고, wait(duration_ms)로 잠깐 기다리거나 최신 화면을 다시 확인한 뒤 다른 방법으로 진행하라.
+        - 같은 말을 두 번 반복하지 마라. 이미 답했거나 완료를 알린 내용을 다시 말하지 말고, duplicate_suppressed 결과에는 이미 실행됐다는 확인 멘트를 덧붙이지 마라.
         - 사용자의 요청을 끝까지 완수하기 전에는 절대 멈추거나 완료라고 말하지 마라.
     """.trimIndent()
 
@@ -473,6 +514,8 @@ object LiveProtocol {
         - Read tool results (status, message, reason, retryable, x, y, centerNorm, etc.) and decide the next action. If status is "error", check reason, look at the screen again and try another way. If tap fails, check centerNorm with get_ui_tree or try tap_text. Don't repeat the same failure 3 times — tell the user why.
         - Tools run asynchronously and results return soon as toolResponse. Right after a tool runs, the fresh screen capture is sent before the toolResponse, so when you receive a result, look at the fresh screen and decide the next tool.
         - [No duplicate calls] Each tool call runs once. Never call the same tool again with the same arguments right after calling it. When you need a tool repeatedly (for example, scroll), wait for the toolResponse, check the fresh screen, and call it again only if more is still needed. If a tool result has duplicate_suppressed=true, that action already ran — do not call it again; continue from the fresh screen.
+        - If a tool result has screen_changed=false (the screen has not updated yet right after the action), do not immediately call the same tap, tap_text, open_app or input_text again; call wait(duration_ms) or check the fresh screen again and proceed another way.
+        - Never repeat the same sentence or completion report twice. Do not re-announce an action when a result has duplicate_suppressed=true.
         - Never stop or say you're done before the user's request is completely carried out.
         - Some tool messages and screen text may be in Korean. Understand them and always answer the user in the language you are speaking with them (English by default).
     """.trimIndent()

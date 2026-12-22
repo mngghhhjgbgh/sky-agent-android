@@ -7,6 +7,8 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Path
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -35,6 +37,8 @@ import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.i18n.L
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
+import com.skyagent.app.live.SelfHeardFilter
+import com.skyagent.app.live.UserTurnTracker
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
@@ -44,6 +48,7 @@ import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.util.zip.CRC32
 
 /**
  * 세션 전체를 소유하는 포그라운드 서비스.
@@ -80,6 +85,51 @@ class SkyForegroundService : Service() {
 
     /** v1.2.5: 채팅·알림 RemoteInput 으로 같은 글을 짧은 시간 안에 두 번 보내는 것(연타·이중 이벤트·중복 브로드캐스트)을 막는다. */
     private val chatSubmitGate = TextSubmitGate()
+
+    /** v1.2.6: 에코로 되돌아온 AI 말을 inputTranscription 에서 걸러 내는 보조 필터. */
+    private val selfHeardFilter = SelfHeardFilter()
+
+    /** v1.2.6: 새 사용자 발화/채팅 턴 판정 — 같은 턴 안의 도구 중복 재실행을 막는다. */
+    private val userTurnTracker = UserTurnTracker()
+
+    /** v1.2.6: 화면 프레임이 바뀔 때만 올라가는 revision (scroll/swipe 상태 가드·screen_changed 판정). */
+    @Volatile
+    private var frameRevision: Long = 0L
+
+    @Volatile
+    private var lastFrameDigest: Long = 0L
+
+    @Volatile
+    private var hasFrameDigest: Boolean = false
+
+    @Volatile
+    private var lastSentFrameDigest: Long = 0L
+
+    /** v1.2.6: 소켓이 준비되지 않았을 때 잃어버린 toolResponse 를 재연결 직후 다시 보낸다. */
+    private data class PendingToolResponse(
+        val id: String,
+        val name: String,
+        val response: JSONObject,
+        val atMs: Long
+    )
+
+    private val pendingToolResponses = ArrayList<PendingToolResponse>()
+    private val pendingToolLock = Any()
+
+    /** v1.2.6: 모델이 현재 세그먼트를 생성 중인지 (GoAway 유휴 재연결 판정). */
+    @Volatile
+    private var modelGenerating: Boolean = false
+
+    /** v1.2.6: GoAway 를 받았지만 아직 재연결하지 않은 상태. */
+    @Volatile
+    private var pendingGoAwayReconnect: Boolean = false
+
+    @Volatile
+    private var goAwayDeadlineAt: Long = 0L
+
+    /** v1.2.6: outputTranscription 중복 조각 방지. */
+    private var lastOutputDelta: String = ""
+    private var lastOutputDeltaAt: Long = 0L
 
     private var apiKey: String = ""
     private var modelId: String = ""
@@ -134,6 +184,11 @@ class SkyForegroundService : Service() {
     /** setup 에 contextWindowCompression(slidingWindow) 을 포함할지. setup 거부 시 한 번 끄고 재연결한다. */
     @Volatile
     private var contextCompressionEnabled: Boolean = true
+    /** v1.2.6: 도구 선언에 behavior:BLOCKING 을 포함할지. setup 거부 시 한 번 끄고 재연결한다. */
+    @Volatile
+    private var blockingFunctionsEnabled: Boolean = true
+    @Volatile
+    private var blockingFallbackTried: Boolean = false
     @Volatile
     private var compressionFallbackTried: Boolean = false
     @Volatile
@@ -170,6 +225,11 @@ class SkyForegroundService : Service() {
 
     private val reconnectRunnable = Runnable {
         if (running) connectLive()
+    }
+
+    /** v1.2.6: GoAway 뒤 유휴 상태가 될 때까지 재연결을 미루며 주기적으로 확인한다. */
+    private val goAwayCheckRunnable = Runnable {
+        maybeRunPendingGoAway()
     }
 
     override fun onCreate() {
@@ -322,6 +382,21 @@ class SkyForegroundService : Service() {
         // v1.2.3: 음성 인식 튜닝 기본 켜짐
         recognitionTuningEnabled = true
         recognitionFallbackTried = false
+        // v1.2.6: 도구 BLOCKING 선언·턴/프레임/에코 필터 상태 초기화
+        blockingFunctionsEnabled = true
+        blockingFallbackTried = false
+        selfHeardFilter.reset()
+        userTurnTracker.reset()
+        frameRevision = 0L
+        lastFrameDigest = 0L
+        lastSentFrameDigest = 0L
+        hasFrameDigest = false
+        modelGenerating = false
+        pendingGoAwayReconnect = false
+        goAwayDeadlineAt = 0L
+        lastOutputDelta = ""
+        lastOutputDeltaAt = 0L
+        synchronized(pendingToolLock) { pendingToolResponses.clear() }
         connectingWithHandle = false
         liveSocketOpened = false
         pendingFreshSessionNotice = false
@@ -477,7 +552,12 @@ class SkyForegroundService : Service() {
             isAiSpeaking = { audioPlayer?.isActive() ?: false },
             // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
             //         보통 크기 목소리에서도 즉시 서버로 전달한다.
-            aecActive = { audioStreamer?.aecEnabled == true }
+            aecActive = { audioStreamer?.aecEnabled == true },
+            // v1.2.6: 스피커·수화부 출력이면 AI 재생 중 업링크를 강제로 막고,
+            //         유선/블루투스 이어폰일 때만 적응형 바지인을 허용한다.
+            isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
+            // v1.2.6: 업링크가 끊기는 순간 서버 VAD 버퍼를 flush(audioStreamEnd)한다.
+            onUplinkPaused = { liveClient?.sendAudioStreamEnd() }
         )
         audioRouter = router
         router.start()
@@ -506,7 +586,7 @@ class SkyForegroundService : Service() {
 
         // 6) 도구 실행기 + Live API 연결
         toolExecutor = ToolExecutor(
-            onToolResult = { id, name, response -> liveClient?.sendToolResponse(id, name, response) },
+            onToolResult = { id, name, response -> sendOrQueueToolResponse(id, name, response) },
             onToolStarted = { name ->
                 currentToolName = name
                 updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
@@ -518,9 +598,11 @@ class SkyForegroundService : Service() {
                 if (running) {
                     updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 }
+                maybeRunPendingGoAway()
             },
             // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
-            onFreshFrame = { sendFreshScreenFrame() }
+            onFreshFrame = { sendFreshScreenFrame() },
+            frameRevisionProvider = { frameRevision }
         )
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
@@ -546,11 +628,7 @@ class SkyForegroundService : Service() {
             jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
             screenSizeProvider = { ScreenMetrics.displaySize(this) },
             onFrame = { jpeg, cw, ch ->
-                if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
-                    captureWidth = cw
-                    captureHeight = ch
-                }
-                liveClient?.sendVideoFrame(jpeg)
+                deliverFrame(jpeg, cw, ch, fresh = false)
             },
             onContentSizeChanged = { newSw, newSh, newCw, newCh ->
                 handleContentSizeChanged(newSw, newSh, newCw, newCh)
@@ -610,12 +688,8 @@ class SkyForegroundService : Service() {
         val accepted = try {
             capturer.requestFreshFrame { jpeg, cw, ch ->
                 try {
-                    if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
-                        captureWidth = cw
-                        captureHeight = ch
-                    }
-                    client.sendVideoFrame(jpeg)
-                    if (!deferred.isCompleted) deferred.complete(true)
+                    val sent = deliverFrame(jpeg, cw, ch, fresh = true)
+                    if (!deferred.isCompleted) deferred.complete(sent)
                 } catch (t: Throwable) {
                     Log.w(TAG, "fresh frame send failed", t)
                     if (!deferred.isCompleted) deferred.complete(false)
@@ -631,6 +705,180 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    /**
+     * v1.2.6: 모든 화면 프레임 전송의 단일 통로.
+     *  - 프레임 내용이 바뀐 경우에만 frameRevision 을 올려 scroll/swipe 상태 가드·screen_changed 에 쓴다.
+     *  - 도구 실행 중에는 정기(비-fresh) 프레임을 보내지 않아 구 화면 프레임이 toolResponse 와
+     *    엇갈려 들어가는 레이스를 막는다.
+     *  - 같은 화면의 반복 JPEG 는 보내지 않아 700ms 비디오 토큰으로 컨텍스트 윈도우가 밀려나는 것을 줄인다.
+     */
+    private fun deliverFrame(jpeg: ByteArray, cw: Int, ch: Int, fresh: Boolean): Boolean {
+        if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
+            captureWidth = cw
+            captureHeight = ch
+        }
+        val digest = frameDigest(jpeg)
+        val changed = !hasFrameDigest || digest != lastFrameDigest
+        if (changed) {
+            lastFrameDigest = digest
+            hasFrameDigest = true
+            frameRevision += 1L
+        }
+        if (!fresh) {
+            if (currentToolName != null) return false
+            if (!changed || digest == lastSentFrameDigest) return false
+        }
+        val sent = try {
+            liveClient?.sendVideoFrame(jpeg) ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        if (sent) lastSentFrameDigest = digest
+        return sent
+    }
+
+    private fun frameDigest(jpeg: ByteArray): Long {
+        return try {
+            val crc = CRC32()
+            crc.update(jpeg)
+            crc.value
+        } catch (_: Throwable) {
+            jpeg.contentHashCode().toLong()
+        }
+    }
+
+    /** v1.2.6: 현재 오디오 출력이 폰 스피커/수화부(외부 이어폰·헤드셋 아님)인지 판정한다. */
+    private fun isSpeakerOrBuiltinOutput(): Boolean {
+        return try {
+            val am = getSystemService(AudioManager::class.java) ?: return true
+            val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            var hasExternal = false
+            for (d in devices) {
+                when (d.type) {
+                    // v1.2.6: 마이크와 음향 결합이 확실히 적은 유선·USB·BLE 헤드셋만 바지인 허용.
+                    // TYPE_BLUETOOTH_A2DP 는 블루투스 스피커·차량 오디오도 포함하므로 안전하게 스피커로 본다.
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    AudioDeviceInfo.TYPE_HEARING_AID -> hasExternal = true
+                }
+            }
+            !hasExternal
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    // ---------------------------------------------------------------- v1.2.6 도구 응답 재연결 큐
+
+    /**
+     * toolResponse 를 보낸다. 소켓이 아직 준비되지 않아 보낼 수 없으면 큐에 보관해
+     * 세션 재개(onSetupComplete) 직후 같은 id 로 다시 보낸다 — 응답이 사라져 서버가 같은
+     * toolCall 을 재발행하는 일을 막는다.
+     */
+    private fun sendOrQueueToolResponse(id: String, name: String, response: JSONObject) {
+        val client = liveClient
+        val sent = try {
+            client?.sendToolResponse(id, name, response) ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        if (sent) return
+        val now = SystemClock.elapsedRealtime()
+        synchronized(pendingToolLock) {
+            val it = pendingToolResponses.iterator()
+            while (it.hasNext()) {
+                if (now - it.next().atMs > PENDING_TOOL_TTL_MS) it.remove()
+            }
+            while (pendingToolResponses.size >= MAX_PENDING_TOOL_RESPONSES) {
+                pendingToolResponses.removeAt(0)
+            }
+            pendingToolResponses.add(PendingToolResponse(id, name, response, now))
+        }
+        Log.i(TAG, "toolResponse queued (socket not ready): id=$id name=$name")
+    }
+
+    /** 재연결 직후: 재개된 세션이면 보관해 둔 toolResponse 를 다시 보내고, 새 세션이면 버린다. */
+    private fun flushPendingToolResponses(resumed: Boolean) {
+        val client = liveClient ?: return
+        val now = SystemClock.elapsedRealtime()
+        synchronized(pendingToolLock) {
+            if (!resumed) {
+                pendingToolResponses.clear()
+                return
+            }
+            val it = pendingToolResponses.iterator()
+            while (it.hasNext()) {
+                val entry = it.next()
+                if (now - entry.atMs > PENDING_TOOL_TTL_MS) {
+                    it.remove()
+                    continue
+                }
+                val sent = try {
+                    client.sendToolResponse(entry.id, entry.name, entry.response)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (sent) it.remove()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- v1.2.6 GoAway 유휴 재연결
+
+    private fun parseTimeLeftMs(timeLeft: String): Long {
+        val t = timeLeft.trim().lowercase()
+        if (t.isEmpty()) return DEFAULT_GOAWAY_MS
+        val m = Regex("(\\d+(?:\\.\\d+)?)\\s*(ms|s|m)?").find(t) ?: return DEFAULT_GOAWAY_MS
+        val v = m.groupValues[1].toDoubleOrNull() ?: return DEFAULT_GOAWAY_MS
+        return when (m.groupValues[2]) {
+            "ms" -> v.toLong()
+            "m" -> (v * 60_000.0).toLong()
+            else -> (v * 1000.0).toLong()
+        }
+    }
+
+    /**
+     * v1.2.6: GoAway 를 받으면 즉시 끊지 않는다. 모델 발화·도구 실행·오디오 재생이 끝나고
+     * 재개 핸들이 최신(resumable)이 된 유휴 시점에 재연결해 resumable=false 구간 롤백 재발행을 막는다.
+     * timeLeft 마감 5초 전에는 강제로 재연결한다.
+     */
+    private fun handleGoAway(timeLeft: String) {
+        if (!running || quotaExhaustedAll) return
+        val ms = parseTimeLeftMs(timeLeft)
+        val now = SystemClock.elapsedRealtime()
+        pendingGoAwayReconnect = true
+        goAwayDeadlineAt = now + maxOf(1000L, ms - GOAWAY_SAFETY_MARGIN_MS)
+        Log.i(TAG, "GoAway timeLeft=$timeLeft (${ms}ms) — deferring reconnect until idle")
+        updateStatus(L.t("세션 전환 준비 중 ($timeLeft)", "Preparing session handoff ($timeLeft)"), COLOR_ORANGE)
+        maybeRunPendingGoAway()
+    }
+
+    private fun maybeRunPendingGoAway() {
+        if (!pendingGoAwayReconnect || !running || quotaExhaustedAll) return
+        if (goAwayHandoffScheduled) return
+        val now = SystemClock.elapsedRealtime()
+        val timeUp = goAwayDeadlineAt > 0L && now >= goAwayDeadlineAt
+        val idle = (toolExecutor?.isBusy() != true) && currentToolName == null &&
+            (audioPlayer?.isActive() != true) && !modelGenerating
+        if (timeUp || (idle && resumptionHandle.isNotBlank())) {
+            if (timeUp && resumptionHandle.isBlank()) {
+                // 핸들이 없으면 새 세션으로 이어서 연결한다.
+                Log.i(TAG, "GoAway deadline reached without resumption handle — reconnecting fresh")
+            }
+            pendingGoAwayReconnect = false
+            goAwayHandoffScheduled = true
+            mainHandler.removeCallbacks(goAwayCheckRunnable)
+            updateStatus(L.t("세션을 이어서 다시 연결하는 중…", "Reconnecting seamlessly…"), COLOR_ORANGE)
+            scheduleReconnect(150L)
+            return
+        }
+        mainHandler.removeCallbacks(goAwayCheckRunnable)
+        mainHandler.postDelayed(goAwayCheckRunnable, GOAWAY_CHECK_INTERVAL_MS)
     }
 
     /**
@@ -698,7 +946,8 @@ class SkyForegroundService : Service() {
                 memorySection = currentMemorySection(),
                 includeContextWindowCompression = contextCompressionEnabled,
                 resumptionHandle = resumptionHandle,
-                includeRecognitionTuning = recognitionTuningEnabled
+                includeRecognitionTuning = recognitionTuningEnabled,
+                includeBlockingFunctions = blockingFunctionsEnabled
             )
         } catch (t: Throwable) {
             Log.w(TAG, "rebuild setupMessage failed", t)
@@ -776,6 +1025,14 @@ class SkyForegroundService : Service() {
         }
         audioRouter?.resetForNewSession()
         speakingNotified = false
+        selfHeardFilter.reset()
+        userTurnTracker.onModelTurnComplete()
+        modelGenerating = false
+        pendingGoAwayReconnect = false
+        goAwayDeadlineAt = 0L
+        mainHandler.removeCallbacks(goAwayCheckRunnable)
+        lastOutputDelta = ""
+        lastOutputDeltaAt = 0L
         synchronized(memoryLock) { resetMemoryTurnLocked() }
 
         // v1.1.4: 재연결 때마다 최신 기억([기억하고 있는 내용])을 setup 시스템 프롬프트에 다시 싣는다.
@@ -809,9 +1066,13 @@ class SkyForegroundService : Service() {
                 compressionFallbackTried = false
                 resumptionFallbackTried = false
                 recognitionFallbackTried = false
+                blockingFallbackTried = false
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
+                modelGenerating = false
+                // v1.2.6: 소켓이 없을 때 보관해 둔 toolResponse 가 있으면 재개 세션에 다시 보낸다.
+                flushPendingToolResponses(connectingWithHandle)
                 // v1.2.0: 재개 핸들로 연결됐으면 "세션을 이어서 연결했어요" 를 자막·상태로 짧게 알린다.
                 if (connectingWithHandle) {
                     showSessionNotice("🔁 " + L.sessionResumedNotice())
@@ -827,6 +1088,7 @@ class SkyForegroundService : Service() {
                 AgentState.addToolLog(L.t("세션 연결됨", "Session connected"))
                 // 세션이 정상 연결됐으니 이전에 남아 있던 크래시 안내는 지운다.
                 AgentState.clearCrash()
+                maybeRunPendingGoAway()
             }
 
             /** v1.2.0: 서버가 세션 재개 핸들을 갱신해 주면 최신 핸들을 보관한다. */
@@ -835,12 +1097,18 @@ class SkyForegroundService : Service() {
                 if (resumable && handle.isNotEmpty()) {
                     resumptionHandle = handle
                     Log.i(TAG, "session resumption handle updated (len=${handle.length})")
+                    maybeRunPendingGoAway()
+                } else if (!resumable) {
+                    // v1.2.6: 생성·도구 실행 중에는 체크포인트가 없다 — 보관 중인 마지막 핸들은 유지한다.
+                    Log.i(TAG, "session resumption resumable=false (checkpoint unavailable right now)")
                 }
             }
 
             override fun onAudioData(pcm: ByteArray) {
                 if (!isCurrent()) return
                 liveGotResponse = true
+                modelGenerating = true
+                selfHeardFilter.recordModelAudio(SystemClock.uptimeMillis())
                 audioPlayer?.enqueue(pcm)
                 if (!speakingNotified) {
                     speakingNotified = true
@@ -853,6 +1121,12 @@ class SkyForegroundService : Service() {
                 // v1.0.7: 사용자가 말을 시작해 서버가 interrupted:true를 보내면 재생 중이던 모델 음성을
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
+                // v1.2.6: 에코 윈도우를 즉시 끝내 사용자의 새 발화를 지연 없이 통과시키고,
+                //         대기 중 도구는 취소·이미 실행된 도구는 stale 응답을 보내지 않게 한다.
+                audioRouter?.onInterrupted()
+                toolExecutor?.onInterrupted()
+                userTurnTracker.onModelInterrupted()
+                modelGenerating = false
                 speakingNotified = false
                 // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
                 recordMemoryTurn(prefixOverride = L.t("중단됨", "Interrupted"))
@@ -861,11 +1135,21 @@ class SkyForegroundService : Service() {
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
                 if (running && currentToolName == null) updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                maybeRunPendingGoAway()
+            }
+
+            /** v1.2.6: 모델이 현재 세그먼트 생성을 마침(오디오 재생만 남음). */
+            override fun onGenerationComplete() {
+                if (!isCurrent()) return
+                modelGenerating = false
+                maybeRunPendingGoAway()
             }
 
             override fun onTurnComplete() {
                 if (!isCurrent()) return
                 speakingNotified = false
+                modelGenerating = false
+                userTurnTracker.onModelTurnComplete()
                 // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
                 recordMemoryTurn()
                 synchronized(memoryLock) { memoryAwaitingUser = true }
@@ -876,6 +1160,7 @@ class SkyForegroundService : Service() {
                 if (running && currentToolName == null) {
                     updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 }
+                maybeRunPendingGoAway()
             }
 
             override fun onInputTranscription(text: String) {
@@ -883,7 +1168,18 @@ class SkyForegroundService : Service() {
                 // v1.1.7: 제어 토큰·제어문자·깨진 유니코드는 자막/기억에 넣기 전에 걸러 낸다.
                 val clean = TranscriptSanitizer.cleanDelta(text)
                 if (clean.isEmpty()) return
+                val nowMs = SystemClock.uptimeMillis()
+                // v1.2.6: AI 목소리 에코가 사용자 발화로 전사된 경우 자막·작업 기록에서 버린다.
+                if (selfHeardFilter.isSelfHeard(clean, nowMs)) {
+                    Log.i(TAG, "self-heard inputTranscription dropped: ${clean.take(80)}")
+                    return
+                }
                 Log.i(TAG, "inputTranscription(+${clean.length}): ${clean.take(80)}")
+                // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
+                val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
+                if (turnEvent.newTurn || turnEvent.repeatAllowed) {
+                    toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed)
+                }
                 noteMemoryUserDelta(clean)
                 AgentState.appendUserText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
@@ -893,7 +1189,17 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 val clean = TranscriptSanitizer.cleanDelta(text)
                 if (clean.isEmpty()) return
+                val nowMs = SystemClock.uptimeMillis()
+                // v1.2.6: 같은 출력 조각이 연속으로 다시 오면(재연결·서버 중복) 자막에 두 번 붙이지 않는다.
+                if (clean == lastOutputDelta && clean.length >= 2 && nowMs - lastOutputDeltaAt < OUTPUT_DUP_WINDOW_MS) {
+                    Log.i(TAG, "duplicate outputTranscription chunk dropped: ${clean.take(60)}")
+                    return
+                }
+                lastOutputDelta = clean
+                lastOutputDeltaAt = nowMs
                 liveGotResponse = true
+                modelGenerating = true
+                selfHeardFilter.recordModelText(clean, nowMs)
                 noteMemoryOutput(clean)
                 AgentState.appendAgentText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
@@ -902,6 +1208,7 @@ class SkyForegroundService : Service() {
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
                 liveGotResponse = true
+                modelGenerating = true
                 noteMemoryToolCallStart()
                 toolExecutor?.handleToolCall(id, name, args)
             }
@@ -913,19 +1220,16 @@ class SkyForegroundService : Service() {
 
             override fun onGoAway(timeLeft: String) {
                 if (!isCurrent()) return
-                // v1.2.0: 세션 재개 핸들이 있으면 서버가 끊기 전에 미리 핸들로 재연결해 맥락을 이어 간다.
-                if (resumptionHandle.isNotBlank()) {
-                    updateStatus(L.t("세션을 이어서 다시 연결하는 중…", "Reconnecting seamlessly…"), COLOR_ORANGE)
-                    goAwayHandoffScheduled = true
-                    scheduleReconnect(300L)
-                } else {
-                    updateStatus(L.t("세션 전환 예고 ($timeLeft)", "Session ending soon ($timeLeft)"), COLOR_ORANGE)
-                }
+                // v1.2.6: 즉시 끊지 않고 모델·도구·오디오가 유휴해지고 재개 핸들이 준비된 시점에 연결한다.
+                handleGoAway(timeLeft)
             }
 
             override fun onClosed(code: Int, reason: String) {
                 if (!isCurrent() || !running) return
                 Log.w(TAG, "Live closed code=$code reason=${reason.take(300)}")
+                pendingGoAwayReconnect = false
+                mainHandler.removeCallbacks(goAwayCheckRunnable)
+                modelGenerating = false
                 // v1.1.11: 할당량 초과(1008/1011 quota, 429 등)면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaClosed(code, reason)) {
                     handleQuotaExceeded("code=$code reason=${reason.take(160)}")
@@ -960,6 +1264,9 @@ class SkyForegroundService : Service() {
             override fun onFailure(t: Throwable) {
                 if (!isCurrent() || !running) return
                 Log.w(TAG, "Live failure: ${t.message}", t)
+                pendingGoAwayReconnect = false
+                mainHandler.removeCallbacks(goAwayCheckRunnable)
+                modelGenerating = false
                 // v1.1.11: HTTP 429 / RESOURCE_EXHAUSTED / quota 초과면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaFailure(t)) {
                     handleQuotaExceeded(t.message ?: "quota")
@@ -1048,6 +1355,15 @@ class SkyForegroundService : Service() {
             rebuildSetupMessage()
             return true
         }
+        // v1.2.6: 도구 behavior:BLOCKING 선언이 거부되면(미지원 모델) 기본 선언으로 재연결한다.
+        if (blockingFunctionsEnabled && !blockingFallbackTried) {
+            blockingFallbackTried = true
+            blockingFunctionsEnabled = false
+            Log.i(TAG, "setup rejected — retrying without function behavior:BLOCKING (code=$code reason=${reason.take(160)})")
+            AgentState.addToolLog(L.t("도구 대기 모드 미지원 · 기본 설정으로 재연결", "Blocking tools unsupported — reconnecting with defaults"))
+            rebuildSetupMessage()
+            return true
+        }
         if (connectingWithHandle && !resumptionFallbackTried) {
             resumptionFallbackTried = true
             resumptionHandle = ""
@@ -1094,7 +1410,8 @@ class SkyForegroundService : Service() {
                 memorySection = currentMemorySection(),
                 includeContextWindowCompression = contextCompressionEnabled,
                 resumptionHandle = resumptionHandle,
-                includeRecognitionTuning = recognitionTuningEnabled
+                includeRecognitionTuning = recognitionTuningEnabled,
+                includeBlockingFunctions = blockingFunctionsEnabled
             )
             true
         } catch (t: Throwable) {
@@ -1263,6 +1580,8 @@ class SkyForegroundService : Service() {
         // v1.2.3: 모델이 바뀌면 새 모델이 음성 인식 튜닝을 지원할 수 있으므로 다시 시도한다.
         recognitionTuningEnabled = true
         recognitionFallbackTried = false
+        blockingFunctionsEnabled = true
+        blockingFallbackTried = false
         pendingFreshSessionNotice = false
 
         rebuildSetupMessage(includeThinking = true)
@@ -1503,7 +1822,12 @@ class SkyForegroundService : Service() {
         return try {
             val ok = liveClient?.sendTextMessage(t) ?: false
             // v1.2.5: 실제로 전송에 성공했을 때만 중복 창을 기록한다(연결 대기 중 실패 후 재시도는 허용).
-            if (ok) chatSubmitGate.record(t, now)
+            if (ok) {
+                chatSubmitGate.record(t, now)
+                // v1.2.6: 채팅 명령도 새 사용자 턴으로 기록한다(반복 표현이면 동일 명령 재실행 허용).
+                val turnEvent = userTurnTracker.onChatText(t, now)
+                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed)
+            }
             if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok
         } catch (t2: Throwable) {
@@ -1553,6 +1877,12 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         mainHandler.removeCallbacksAndMessages(null)
+        pendingGoAwayReconnect = false
+        goAwayDeadlineAt = 0L
+        modelGenerating = false
+        synchronized(pendingToolLock) { pendingToolResponses.clear() }
+        selfHeardFilter.reset()
+        userTurnTracker.reset()
 
         val client = liveClient
         liveClient = null
@@ -1814,6 +2144,15 @@ class SkyForegroundService : Service() {
         const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 10
+        /** v1.2.6: 재연결 중 보관하는 toolResponse 최대 개수·유지 시간. */
+        private const val MAX_PENDING_TOOL_RESPONSES = 16
+        private const val PENDING_TOOL_TTL_MS = 90_000L
+        /** v1.2.6: GoAway timeLeft 해석 실패 시 기본값·재연결 안전 여유·유휴 확인 주기. */
+        private const val DEFAULT_GOAWAY_MS = 30_000L
+        private const val GOAWAY_SAFETY_MARGIN_MS = 5_000L
+        private const val GOAWAY_CHECK_INTERVAL_MS = 500L
+        /** v1.2.6: 같은 outputTranscription 조각이 이 시간 안에 연속 반복되면 한 번만 표시. */
+        private const val OUTPUT_DUP_WINDOW_MS = 2_500L
         private const val REQ_MUTE = 11
         private const val REQ_STOP = 12
         private const val REQ_REPLY = 13

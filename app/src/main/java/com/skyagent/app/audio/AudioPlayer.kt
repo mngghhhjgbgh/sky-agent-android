@@ -3,6 +3,7 @@ package com.skyagent.app.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -31,6 +32,13 @@ class AudioPlayer {
 
     @Volatile
     private var generation: Long = 0
+
+    /** v1.2.6: AudioTrack 에 실제로 써 넣은 프레임 수와 마지막 소리 종료 예상 시각(단조 ms). */
+    @Volatile
+    private var writtenFrames: Long = 0L
+
+    @Volatile
+    private var playbackEndAtMs: Long = 0L
 
     private val queue = LinkedBlockingQueue<ByteArray>()
     private var worker: Thread? = null
@@ -89,8 +97,23 @@ class AudioPlayer {
 
     fun isSpeaking(): Boolean = speaking
 
-    /** 재생 중이거나 아직 재생하지 못한 대기 오디오가 있는지. */
-    fun isActive(): Boolean = speaking || queue.isNotEmpty()
+    /**
+     * v1.2.6: 재생 중이거나 아직 재생하지 못한 대기 오디오, 또는 AudioTrack 내부 버퍼에 남아
+     * 실제로 소리가 나고 있을 때까지 true. (v1.2.5 까지는 queue 가 비면 바로 false 가 되어
+     * AudioTrack 버퍼의 80~160ms 소리가 에코 윈도우 밖으로 빠졌다.)
+     */
+    fun isActive(): Boolean {
+        if (speaking || queue.isNotEmpty()) return true
+        val now = SystemClock.elapsedRealtime()
+        if (now < playbackEndAtMs) return true
+        val t = track ?: return false
+        return try {
+            val played = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            writtenFrames > 0L && played < writtenFrames
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun enqueue(pcm: ByteArray) {
         if (!running || pcm.isEmpty()) return
@@ -121,6 +144,7 @@ class AudioPlayer {
                 }
                 if (written > 0) {
                     offset += written
+                    onBytesWritten(written)
                 } else {
                     try {
                         Thread.sleep(8)
@@ -132,6 +156,16 @@ class AudioPlayer {
         }
     }
 
+    /** v1.2.6: 써 넣은 PCM 바이트 수로 실제 재생 종료 예상 시각과 재생 프레임 수를 갱신한다. */
+    private fun onBytesWritten(bytes: Int) {
+        if (bytes <= 0) return
+        val frames = (bytes / 2).toLong()
+        val now = SystemClock.elapsedRealtime()
+        writtenFrames += frames
+        val base = if (playbackEndAtMs > now) playbackEndAtMs else now
+        playbackEndAtMs = base + frames * 1000L / OUTPUT_SAMPLE_RATE
+    }
+
     /**
      * 서버가 interrupted:true(사용자 발화 시작에 의한 바지인)를 보내거나 세션을 종료할 때 호출한다.
      * 대기 중인 오디오와 재생 버퍼를 즉시 비운다. (pause → flush → play)
@@ -140,6 +174,8 @@ class AudioPlayer {
         generation++
         queue.clear()
         speaking = false
+        writtenFrames = 0L
+        playbackEndAtMs = 0L
         val t = track ?: return
         try {
             t.pause()
@@ -154,6 +190,8 @@ class AudioPlayer {
         running = false
         speaking = false
         generation++
+        writtenFrames = 0L
+        playbackEndAtMs = 0L
         queue.clear()
         try {
             worker?.join(400)
