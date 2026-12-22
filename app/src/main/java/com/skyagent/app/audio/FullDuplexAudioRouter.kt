@@ -28,12 +28,14 @@ class FullDuplexAudioRouter(
     private val isAiSpeaking: () -> Boolean = { false },
     /** 하드웨어 AEC가 실제로 켜져 있는지 (AudioStreamer.aecEnabled). 로그·진단용 참고값. */
     private val aecActive: () -> Boolean = { false },
-    /** 스피커(또는 수화부) 출력인지 — true면 에코 윈도우 동안 업링크를 강제 차단한다. */
+    /** 내장 스피커/수화부 출력인지 — true면 에코 윈도우 동안 업링크를 강제 차단한다(A2DP·유선·BLE 헤드셋은 false). */
     private val isSpeakerOutput: () -> Boolean = { true },
     /** 에코 윈도우 진입으로 업링크 오디오가 멈출 때 한 번 호출(서비스가 audioStreamEnd 전송). */
     private val onUplinkPaused: () -> Unit = {},
     private val echoCooldownMs: Long = ECHO_COOLDOWN_MS,
-    private val gate: EchoGate = EchoGate()
+    private val gate: EchoGate = EchoGate(),
+    /** v1.2.7: 단위 테스트에서 시각을 주입할 수 있는 단조 시계(기본 uptimeMillis). */
+    private val clock: () -> Long = { SystemClock.uptimeMillis() }
 ) {
 
     @Volatile
@@ -104,7 +106,7 @@ class FullDuplexAudioRouter(
     /** 마이크에서 올라온 20ms(640바이트) 프레임. AudioStreamer의 마이크 스레드에서 호출된다. */
     fun onAudioChunkFromMic(frame: ByteArray) {
         if (!running || frame.isEmpty()) return
-        val now = SystemClock.uptimeMillis()
+        val now = clock()
         val speakingNow = try {
             isAiSpeaking()
         } catch (_: Throwable) {
@@ -213,10 +215,10 @@ class FullDuplexAudioRouter(
         private const val TAG = "SkyAudioRouter"
 
         /**
-         * AI 발화 종료 후 잔향 쿨다운(ms). v1.2.6: 250 → 400ms.
-         * AudioPlayer.isActive() 가 AudioTrack 실제 버퍼가 비워질 때까지 true 를 유지하고,
-         * 그 뒤에도 스피커·실내 잔향 꼬리가 남는 시간을 더 넉넉히 덮는다.
+         * AI 발화 종료 후 잔향 쿨다운(ms). v1.2.7: 400 → 250ms.
+         * AudioPlayer.isActive() 가 유한한 재생 꼬리(playbackEndAtMs + HARDWARE_TAIL_MS)까지
+         * 덮으므로, 그 뒤에 남는 잔향만 짧게 보호해 AI 발화 직후의 첫 대답이 잘리지 않게 한다.
          */
-        const val ECHO_COOLDOWN_MS = 400L
+        const val ECHO_COOLDOWN_MS = 250L
     }
 }

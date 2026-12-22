@@ -33,12 +33,14 @@ class AudioPlayer {
     @Volatile
     private var generation: Long = 0
 
-    /** v1.2.6: AudioTrack 에 실제로 써 넣은 프레임 수와 마지막 소리 종료 예상 시각(단조 ms). */
-    @Volatile
-    private var writtenFrames: Long = 0L
-
-    @Volatile
-    private var playbackEndAtMs: Long = 0L
+    /**
+     * v1.2.7: 재생 종료 예상 시각을 유한한 시간 창으로만 추적한다.
+     * v1.2.6 까지 쓰던 `playbackHeadPosition < writtenFrames` 조건은 삼성 One UI 등에서
+     * 언더런·대기·지연 시 head position 이 writtenFrames 를 영원히 따라오지 못해
+     * isActive() 가 true 로 굳어 마이크를 통째로 차단했다. 이제는 써 넣은 PCM 길이로
+     * 계산하되 [MAX_TAIL_MS] 상한을 둔 playbackEndAtMs + [HARDWARE_TAIL_MS] 만 본다.
+     */
+    private val tail = PlaybackTailTracker()
 
     private val queue = LinkedBlockingQueue<ByteArray>()
     private var worker: Thread? = null
@@ -98,21 +100,16 @@ class AudioPlayer {
     fun isSpeaking(): Boolean = speaking
 
     /**
-     * v1.2.6: 재생 중이거나 아직 재생하지 못한 대기 오디오, 또는 AudioTrack 내부 버퍼에 남아
-     * 실제로 소리가 나고 있을 때까지 true. (v1.2.5 까지는 queue 가 비면 바로 false 가 되어
-     * AudioTrack 버퍼의 80~160ms 소리가 에코 윈도우 밖으로 빠졌다.)
+     * 재생 중이거나 아직 재생하지 못한 대기 오디오가 있거나, 써 넣은 PCM 이 재생을 마칠
+     * 때까지(유한 시간 창) true. 이 창은 [PlaybackTailTracker.MAX_TAIL_MS] 로 상한이 있어
+     * AudioTrack 상태와 무관하게 반드시 false 로 풀린다 — 영구 잠금이 없다.
      */
     fun isActive(): Boolean {
-        if (speaking || queue.isNotEmpty()) return true
-        val now = SystemClock.elapsedRealtime()
-        if (now < playbackEndAtMs) return true
-        val t = track ?: return false
-        return try {
-            val played = t.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            writtenFrames > 0L && played < writtenFrames
-        } catch (_: Throwable) {
-            false
-        }
+        return tail.isActive(
+            now = SystemClock.elapsedRealtime(),
+            speaking = speaking,
+            queueNotEmpty = queue.isNotEmpty()
+        )
     }
 
     fun enqueue(pcm: ByteArray) {
@@ -153,17 +150,15 @@ class AudioPlayer {
                     }
                 }
             }
+            // v1.2.7: 써 넣기가 끝났고 큐도 비었으면 다음 poll(40ms)을 기다리지 않고 즉시
+            // speaking 을 내린다. 남은 소리 구간은 playbackEndAtMs 창이 덮는다.
+            if (queue.isEmpty()) speaking = false
         }
     }
 
-    /** v1.2.6: 써 넣은 PCM 바이트 수로 실제 재생 종료 예상 시각과 재생 프레임 수를 갱신한다. */
+    /** v1.2.7: 써 넣은 PCM 바이트 수로 재생 종료 예상 시각을 갱신한다(상한 있음). */
     private fun onBytesWritten(bytes: Int) {
-        if (bytes <= 0) return
-        val frames = (bytes / 2).toLong()
-        val now = SystemClock.elapsedRealtime()
-        writtenFrames += frames
-        val base = if (playbackEndAtMs > now) playbackEndAtMs else now
-        playbackEndAtMs = base + frames * 1000L / OUTPUT_SAMPLE_RATE
+        tail.onBytesWritten(bytes, SystemClock.elapsedRealtime())
     }
 
     /**
@@ -174,8 +169,7 @@ class AudioPlayer {
         generation++
         queue.clear()
         speaking = false
-        writtenFrames = 0L
-        playbackEndAtMs = 0L
+        tail.reset()
         val t = track ?: return
         try {
             t.pause()
@@ -190,8 +184,7 @@ class AudioPlayer {
         running = false
         speaking = false
         generation++
-        writtenFrames = 0L
-        playbackEndAtMs = 0L
+        tail.reset()
         queue.clear()
         try {
             worker?.join(400)
@@ -211,5 +204,57 @@ class AudioPlayer {
     companion object {
         private const val TAG = "SkyAudioOut"
         const val OUTPUT_SAMPLE_RATE = 24000
+
+        /** v1.2.7: 비정상 누적으로 재생 창이 무한히 길어지지 않게 하는 상한(ms). */
+        const val MAX_TAIL_MS = 3000L
+
+        /** AudioTrack 내부 버퍼·출력 지연을 덮는 짧은 꼬리(ms). 판정 시 한 번만 더한다. */
+        const val HARDWARE_TAIL_MS = 120L
+    }
+}
+
+/**
+ * v1.2.7: AI 음성 재생의 꼬리 구간을 유한한 시간 창으로 추적하는 순수 로직.
+ *
+ * - 써 넣은 PCM 바이트 수로 playbackEndAtMs 를 계산하되 `now + MAX_TAIL_MS` 를 넘지 않게
+ *   상한을 둔다.
+ * - speaking 이 false 이고 대기 큐가 비었고 `now >= playbackEndAtMs + HARDWARE_TAIL_MS` 이면
+ *   반드시 false — AudioTrack 의 playbackHeadPosition 이 멈춰 있어도 영구 잠금이 없다.
+ */
+class PlaybackTailTracker(
+    private val maxTailMs: Long = AudioPlayer.MAX_TAIL_MS,
+    private val hardwareTailMs: Long = AudioPlayer.HARDWARE_TAIL_MS,
+    private val sampleRate: Int = AudioPlayer.OUTPUT_SAMPLE_RATE
+) {
+
+    @Volatile
+    var writtenFrames: Long = 0L
+        private set
+
+    @Volatile
+    var playbackEndAtMs: Long = 0L
+        private set
+
+    /** 써 넣은 바이트 수(16-bit mono PCM)로 재생 종료 예상 시각을 갱신한다. */
+    fun onBytesWritten(bytes: Int, now: Long) {
+        if (bytes <= 0) return
+        val frames = (bytes / 2).toLong()
+        writtenFrames += frames
+        val pcmMs = frames * 1000L / sampleRate
+        val base = if (playbackEndAtMs > now) playbackEndAtMs else now
+        playbackEndAtMs = minOf(base + pcmMs, now + maxTailMs)
+    }
+
+    /** 지금 재생 중(또는 곧 끝날 소리가 남아) 있는지. 유한 시간 창이라 반드시 false 로 풀린다. */
+    fun isActive(now: Long, speaking: Boolean, queueNotEmpty: Boolean): Boolean {
+        if (speaking || queueNotEmpty) return true
+        if (playbackEndAtMs <= 0L) return false
+        return now < playbackEndAtMs + hardwareTailMs
+    }
+
+    /** flush()/stop() 시 호출: 추적 상태를 모두 비운다. */
+    fun reset() {
+        writtenFrames = 0L
+        playbackEndAtMs = 0L
     }
 }

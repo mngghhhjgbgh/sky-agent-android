@@ -553,8 +553,8 @@ class SkyForegroundService : Service() {
             // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
             //         보통 크기 목소리에서도 즉시 서버로 전달한다.
             aecActive = { audioStreamer?.aecEnabled == true },
-            // v1.2.6: 스피커·수화부 출력이면 AI 재생 중 업링크를 강제로 막고,
-            //         유선/블루투스 이어폰일 때만 적응형 바지인을 허용한다.
+            // v1.2.7: 스피커·수화부 출력일 때만 AI 재생 중 업링크를 강제로 막고,
+            //         유선/블루투스(A2DP 포함) 이어폰·헤드셋에서는 적응형 바지인을 허용한다.
             isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
             // v1.2.6: 업링크가 끊기는 순간 서버 VAD 버퍼를 flush(audioStreamEnd)한다.
             onUplinkPaused = { liveClient?.sendAudioStreamEnd() }
@@ -749,7 +749,7 @@ class SkyForegroundService : Service() {
         }
     }
 
-    /** v1.2.6: 현재 오디오 출력이 폰 스피커/수화부(외부 이어폰·헤드셋 아님)인지 판정한다. */
+    /** v1.2.7: 현재 오디오 출력이 폰 내장 스피커/수화부인지(유선·블루투스 A2DP·BLE 헤드셋 등 외부 장치 아님) 판정한다. */
     private fun isSpeakerOrBuiltinOutput(): Boolean {
         return try {
             val am = getSystemService(AudioManager::class.java) ?: return true
@@ -757,12 +757,15 @@ class SkyForegroundService : Service() {
             var hasExternal = false
             for (d in devices) {
                 when (d.type) {
-                    // v1.2.6: 마이크와 음향 결합이 확실히 적은 유선·USB·BLE 헤드셋만 바지인 허용.
-                    // TYPE_BLUETOOTH_A2DP 는 블루투스 스피커·차량 오디오도 포함하므로 안전하게 스피커로 본다.
+                    // v1.2.7: 갤럭시 버즈 같은 일반 블루투스 이어폰(TYPE_BLUETOOTH_A2DP)도 외부 오디오
+                    // 장치로 허용해 적응형 EchoGate + 바지인이 동작하게 한다. v1.2.6 까지는 A2DP 를
+                    // 스피커로 분류해 AI 발화마다 마이크가 100% hardMute 되었다.
+                    // TYPE_BUILTIN_SPEAKER/수화부만 남을 때만 hardMute 로 강제 차단한다.
                     AudioDeviceInfo.TYPE_WIRED_HEADSET,
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                     AudioDeviceInfo.TYPE_USB_HEADSET,
                     AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
                     AudioDeviceInfo.TYPE_BLE_HEADSET,
                     AudioDeviceInfo.TYPE_HEARING_AID -> hasExternal = true
                 }

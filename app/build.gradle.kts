@@ -12,7 +12,7 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 42
+        versionCode = 43
         versionName = "1.2.6-test"
     }
 
@@ -101,6 +101,8 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     filter {
         includeTestsMatching("com.skyagent.app.tools.CommandDeduplicatorTest")
         includeTestsMatching("com.skyagent.app.audio.EchoGateTest")
+        includeTestsMatching("com.skyagent.app.audio.PlaybackTailTrackerTest")
+        includeTestsMatching("com.skyagent.app.audio.FullDuplexAudioRouterTest")
         includeTestsMatching("com.skyagent.app.live.UserTurnTrackerTest")
         includeTestsMatching("com.skyagent.app.live.SelfHeardFilterTest")
         includeTestsMatching("com.skyagent.app.live.ConnectionGuardTest")
