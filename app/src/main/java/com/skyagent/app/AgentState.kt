@@ -43,6 +43,17 @@ object AgentState {
     /** v1.1.3: 현재 세션에 화면 공유(MediaProjection) 캡처가 붙어 있는지 */
     val screenCaptureActive = MutableStateFlow(false)
 
+    /**
+     * v1.2.7 (code 45): 실기기에서 '화면 프레임이 실제로 가고 있는지 / 모델이 무엇을 받았는지'를
+     * 한눈에 보기 위한 진단 요약(메인 화면 진단 카드에 표시).
+     * 예: "화면 전송 12장 · 최근 23:41:05 (0.4초 전, 148KB, changed) · 캡처 정상 · 도구 input_text(3/3 ok)"
+     */
+    val diagnostics = MutableStateFlow("")
+
+    fun setDiagnostics(text: String) {
+        diagnostics.value = text
+    }
+
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
         t.printStackTrace(java.io.PrintWriter(sw))

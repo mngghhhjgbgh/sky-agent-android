@@ -31,15 +31,18 @@ class ScreenCapturer(
     private val initialWidth: Int,
     private val initialHeight: Int,
     private var densityDpi: Int,
-    maxShortSide: Int = DEFAULT_MAX_SHORT_SIDE,
+    maxLongSide: Int = DEFAULT_MAX_LONG_SIDE,
     jpegQuality: Int = DEFAULT_JPEG_QUALITY,
     private val screenSizeProvider: () -> Pair<Int, Int> = { initialWidth to initialHeight },
     private val onFrame: (ByteArray, Int, Int) -> Unit,
     private val onContentSizeChanged: (screenW: Int, screenH: Int, capW: Int, capH: Int) -> Unit = { _, _, _, _ -> }
 ) {
 
-    // v1.1.8: 캡처 화질은 항상 일반 화질(1080px · 품질 75 · 700ms 간격) 고정이다.
-    private val captureMaxShortSide: Int = maxShortSide.coerceIn(240, 2160)
+    // v1.2.7 (code 45): 화면 프레임은 긴 변 1280px · JPEG 80 으로 줄인다.
+    //  - code 44 까지는 짧은 변 1080px(1080×2400)·JPEG 90 → 프레임당 600KB~1MB가 700ms마다 나가
+    //    모바일 업링크와 같은 WebSocket 위의 오디오 PCM 전송을 막아 서버 VAD/음성 인식을 떤렸다.
+    //  - 공식 Live API 화면 공유 권장(긴 변 1280px · JPEG 0.8)과 768px 표준(1 FPS)에 맞춘다.
+    private val captureMaxLongSide: Int = maxLongSide.coerceIn(240, 2160)
     private val captureJpegQuality: Int = jpegQuality.coerceIn(20, 95)
 
     private var imageReader: ImageReader? = null
@@ -67,6 +70,31 @@ class ScreenCapturer(
 
     /** v1.0.5: 도구 실행 직후 즉시 1장 캡처를 기다리는 콜백들. 캡처 스레드에서 호출한다. */
     private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
+
+    /** v1.2.7 (code 45): 마지막으로 인코딩한 프레임 캐시 — 새 이미지가 없을 때(정지 화면) 그대로 돌려준다. */
+    @Volatile
+    private var lastFrameJpeg: ByteArray? = null
+
+    @Volatile
+    private var lastFrameCw: Int = 0
+
+    @Volatile
+    private var lastFrameCh: Int = 0
+
+    /** v1.2.7 (code 45): 진단 지표 — 캡처 성공/빈 이미지/인코딩 실패 횟수. */
+    @Volatile
+    var framesCaptured: Long = 0L
+        private set
+
+    @Volatile
+    var nullAcquires: Long = 0L
+        private set
+
+    @Volatile
+    var encodeErrors: Long = 0L
+        private set
+
+    fun lastFrameSize(): Int = lastFrameJpeg?.size ?: 0
 
     fun start(): Boolean {
         return try {
@@ -107,37 +135,58 @@ class ScreenCapturer(
 
     /**
      * v1.0.5: 도구 실행 직후 최신 화면을 캡처 주기를 기다리지 않고 바로 1장 캡처해 콜백으로 넘긴다.
-     * 캡처 스레드의 큐 맨 앞에 잡아 넣고, 새 프레임이 없으면 120ms 뒤 한 번 더 시도한다(그래도 없으면 콜백 제거).
-     * 이 요청으로 캡처된 프레임은 일반 onFrame 대신 이 콜백(또는 먼저 등록된 다른 콜백)으로만 전달한다.
+     * v1.2.7 (code 45): 새 이미지가 없으면(정지 화면) 120ms 뒤 한 번 더 시도하고, 그래도 없으면
+     * 마지막으로 캡처해 둔 프레임을 돌려준다. 콜백을 조용히 버리지 않으므로 호출자가 900ms 타임아웃까지
+     * 멈추거나 최신 스크린샷을 잃는 일이 없다.
      */
     fun requestFreshFrame(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
         val h = handler
         if (!running || h == null) return false
         freshCallbacks.add(onCaptured)
-        h.postAtFrontOfQueue {
-            if (!running) return@postAtFrontOfQueue
-            try {
-                captureOnce()
-            } catch (t: Throwable) {
-                Log.w(TAG, "fresh capture failed", t)
-            }
-            if (freshCallbacks.contains(onCaptured)) {
-                h.postDelayed({
-                    if (running && freshCallbacks.contains(onCaptured)) {
-                        try {
-                            captureOnce()
-                        } catch (_: Throwable) {
-                        }
-                        freshCallbacks.remove(onCaptured)
-                    }
-                }, 120L)
-            }
-        }
+        h.postAtFrontOfQueue { freshCaptureAttempt(onCaptured, retriesLeft = 1) }
         return true
     }
 
+    /** 캡처 스레드에서 실행: 새 프레임을 시도하고, 없으면 재시도 후 캐시 프레임으로 콜백을 반드시 끝낸다. */
+    private fun freshCaptureAttempt(onCaptured: (ByteArray, Int, Int) -> Unit, retriesLeft: Int) {
+        if (!running) {
+            freshCallbacks.remove(onCaptured)
+            return
+        }
+        val delivered = try {
+            captureOnce()
+        } catch (t: Throwable) {
+            Log.w(TAG, "fresh capture failed", t)
+            false
+        }
+        if (delivered || !freshCallbacks.contains(onCaptured)) return
+        if (retriesLeft > 0) {
+            handler?.postDelayed({ freshCaptureAttempt(onCaptured, retriesLeft - 1) }, FRESH_RETRY_MS)
+            return
+        }
+        freshCallbacks.remove(onCaptured)
+        val cached = lastFrameJpeg
+        if (cached != null && lastFrameCw > 0 && lastFrameCh > 0) {
+            try {
+                onCaptured(cached, lastFrameCw, lastFrameCh)
+            } catch (_: Throwable) {
+            }
+        } else {
+            // 아직 한 장도 캡처하지 못한 상태(세션 시작 직후 등): 한 번 더 기다렸다가 캐시가 있으면 돌려준다.
+            handler?.postDelayed({
+                val j = lastFrameJpeg
+                if (running && j != null && lastFrameCw > 0 && lastFrameCh > 0) {
+                    try {
+                        onCaptured(j, lastFrameCw, lastFrameCh)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }, FRESH_RETRY_MS)
+        }
+    }
+
     /** 현재 캡처(JPEG) 크기. ScreenMetrics 크기와 같은 비율 계산식(outputSizeFor)을 쓴다. */
-    fun captureSize(): Pair<Int, Int> = outputSizeFor(contentWidth, contentHeight, captureMaxShortSide)
+    fun captureSize(): Pair<Int, Int> = outputSizeFor(contentWidth, contentHeight, captureMaxLongSide)
 
     /** 현재 캡처 기준 화면 크기(px). */
     fun contentSize(): Pair<Int, Int> = contentWidth to contentHeight
@@ -188,7 +237,7 @@ class ScreenCapturer(
                 old?.close()
             } catch (_: Throwable) {
             }
-            val (capW, capH) = outputSizeFor(width, height, captureMaxShortSide)
+            val (capW, capH) = outputSizeFor(width, height, captureMaxLongSide)
             try {
                 onContentSizeChanged(width, height, capW, capH)
             } catch (_: Throwable) {
@@ -210,7 +259,7 @@ class ScreenCapturer(
         }
     }
 
-    private fun captureOnce() {
+    private fun captureOnce(): Boolean {
         // 회전 등으로 전체 화면 크기가 바뀌면(Android 13 이하처럼 onCapturedContentResize 콜백이 없는 기기 포함)
         // VirtualDisplay와 ImageReader를 새 크기로 다시 맞춘다.
         // v1.2.2: API 34+에서 onCapturedContentResize를 이미 받은 뒤에는(단일 앱 공유 포함) 폴링으로 덮어쓰지 않는다.
@@ -224,22 +273,26 @@ class ScreenCapturer(
         } catch (_: Throwable) {
         }
 
-        val reader = imageReader ?: return
+        val reader = imageReader ?: return false
         var img: Image? = null
         try {
             img = reader.acquireLatestImage()
         } catch (_: Throwable) {
         }
-        val image: Image = img ?: return
+        val image: Image = img ?: run {
+            nullAcquires += 1L
+            return false
+        }
+        var delivered = false
         try {
             val imgW = image.width
             val imgH = image.height
-            if (imgW <= 0 || imgH <= 0) return
+            if (imgW <= 0 || imgH <= 0) return false
             val plane = image.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            if (pixelStride <= 0 || rowStride <= 0) return
+            if (pixelStride <= 0 || rowStride <= 0) return false
 
             val rowPadding = rowStride - pixelStride * imgW
             var bitmap: Bitmap? = null
@@ -292,7 +345,7 @@ class ScreenCapturer(
                 bitmap = raw
             }
 
-            var frame: Bitmap = bitmap ?: return
+            var frame: Bitmap = bitmap ?: return false
 
             // 일부 기기에서 cropRect가 잘려 있을 수 있으므로 반영한다.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -312,7 +365,7 @@ class ScreenCapturer(
                 }
             }
 
-            val (outW, outH) = outputSizeFor(frame.width, frame.height, captureMaxShortSide)
+            val (outW, outH) = outputSizeFor(frame.width, frame.height, captureMaxLongSide)
             val scaled = if (frame.width != outW || frame.height != outH) {
                 Bitmap.createScaledBitmap(frame, outW, outH, true)
             } else {
@@ -327,6 +380,12 @@ class ScreenCapturer(
             frame.recycle()
 
             if (running && bytes.isNotEmpty()) {
+                // v1.2.7 (code 45): 마지막 프레임을 캐시해 둔다 — 정지 화면에서 최신 스크린샷 요청을 받으면 이걸 돌려준다.
+                lastFrameJpeg = bytes
+                lastFrameCw = outW
+                lastFrameCh = outH
+                framesCaptured += 1L
+                delivered = true
                 // 이번 캡처를 기다리는 콜백(도구 직후 즉시 전송 등)이 있으면 그쪽으로만 전달하고,
                 // 없으면 일반 onFrame 경로로 보낸다. (같은 프레임이 두 번 전송되지 않게)
                 val pending = if (freshCallbacks.isEmpty()) emptyList() else freshCallbacks.toList()
@@ -343,6 +402,7 @@ class ScreenCapturer(
                 }
             }
         } catch (t: Throwable) {
+            encodeErrors += 1L
             Log.w(TAG, "frame encode failed", t)
         } finally {
             try {
@@ -350,11 +410,15 @@ class ScreenCapturer(
             } catch (_: Throwable) {
             }
         }
+        return delivered
     }
 
     fun stop() {
         running = false
         freshCallbacks.clear()
+        lastFrameJpeg = null
+        lastFrameCw = 0
+        lastFrameCh = 0
         try {
             handler?.removeCallbacksAndMessages(null)
         } catch (_: Throwable) {
@@ -379,31 +443,30 @@ class ScreenCapturer(
 
     companion object {
         private const val TAG = "SkyScreenCapture"
-        /** v1.1.2: 1000ms → 700ms — 화면 변화를 더 빨리 모델에게 전달한다. */
+        /** v1.1.2: 1000ms → 700ms — 화면 변화 감지(전송은 VideoFramePacer 가 1 FPS 로 제한). */
         const val FRAME_INTERVAL_MS = 700L
 
+        /** v1.2.7 (code 45): 새 이미지가 없을 때 도구 직후 캡처를 한 번 더 기다리는 간격(ms). */
+        const val FRESH_RETRY_MS = 120L
+
         /**
-         * v1.0.6: 작은 버튼·검색창 좌표가 뭉개지지 않도록 캡처 선명도를 올렸다.
-         *  - 짧은 변을 최대 1080px 까지 유지(예: 1080×2400 기기는 원본 그대로, 1440×3120 기기는 1080×2340)
-         *  - JPEG 품질 75 → 긴 변은 항상 1024px 이상이고, 화면 비율은 정확히 유지된다.
-         *  - JPEG 압축·리사이즈는 전부 HandlerThread("SkyScreenCapture") 위에서 돌아 메인 스레드를 막지 않는다.
-         *  - VirtualDisplay·ImageReader·Bitmap 크기와 ScreenMetrics.displaySize(기기 전체 화면)는 1:1 로 같다.
+         * v1.2.7 (code 45): 캡처 출력 크기는 '긴 변' 기준 1280px 이하 — 공식 Live API 화면 공유 권장
+         * (긴 변 1280px · JPEG 0.8)에 맞춰 모바일 업링크와 오디오 PCM 전송을 보호한다.
          */
-        const val DEFAULT_MAX_SHORT_SIDE = 1080
-        // v1.2.2: JPEG 75 → 85 — 얇은 선·윤곽선 끝 좌표가 크로마 서브샘플링/양자화로 1~2px 번지는 것을 줄인다.
-        // v1.2.6(code 44): JPEG 85 → 90 — 작은 한글 글자(메시지 본문·버튼 이름)가 뭉개져 모델이 글을 잘못 읽는 일을 줄인다.
-        // (해상도는 그대로라 비전 토큰 수는 변하지 않는다.)
-        const val DEFAULT_JPEG_QUALITY = 90
+        const val DEFAULT_MAX_LONG_SIDE = 1280
+
+        /** v1.2.7 (code 45): JPEG 90 → 80 — 업링크 병목·오디오 지연을 줄인다. 글자는 ui_elements 가 1차 기준. */
+        const val DEFAULT_JPEG_QUALITY = 80
 
         /**
          * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서
-         * 짧은 변을 maxShortSide 이하로 줄인다. (예: 1080×2400 → 720×1600, 2400×1080 → 1600×720)
+         * 긴 변을 maxLongSide 이하로 줄인다. (예: 1080×2400 → 576×1280, 1440×3200 → 576×1280)
          */
-        fun outputSizeFor(width: Int, height: Int, maxShortSide: Int = DEFAULT_MAX_SHORT_SIDE): Pair<Int, Int> {
+        fun outputSizeFor(width: Int, height: Int, maxLongSide: Int = DEFAULT_MAX_LONG_SIDE): Pair<Int, Int> {
             if (width <= 0 || height <= 0) return 1 to 1
-            val shortSide = minOf(width, height)
-            if (shortSide <= maxShortSide) return width to height
-            val scale = maxShortSide.toDouble() / shortSide.toDouble()
+            val longSide = maxOf(width, height)
+            if (longSide <= maxLongSide) return width to height
+            val scale = maxLongSide.toDouble() / longSide.toDouble()
             val outW = (width * scale).roundToInt().coerceAtLeast(1)
             val outH = (height * scale).roundToInt().coerceAtLeast(1)
             return outW to outH

@@ -41,7 +41,9 @@ class ToolExecutor(
     /** v1.0.5: 도구 실행 후 최신 화면 프레임 1장을 Live API로 보내고 전송 완료를 기다린다. (성공 시 true) */
     private val onFreshFrame: suspend (toolName: String) -> Boolean = { false },
     /** v1.2.6: 현재 화면 프레임 revision — scroll/swipe 상태 가드와 screen_changed 판정에 쓴다. */
-    private val frameRevisionProvider: () -> Long = { -1L }
+    private val frameRevisionProvider: () -> Long = { -1L },
+    /** v1.2.7 (code 45): 화면 안정화 대기 중 즉시 1장 캡처를 요청한다(캡처 스레드가 revision 을 갱신). */
+    private val probeScreen: () -> Unit = {}
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -209,6 +211,7 @@ class ToolExecutor(
         return JSONObject()
             .put("status", s.status)
             .put("ok", s.ok)
+            .put("action_performed", false)
             .put("executed_now", s.executedNow)
             .put("completed_action", s.completedAction)
             .put("not_done_yet", s.notDoneYet)
@@ -462,15 +465,57 @@ class ToolExecutor(
         else -> "circle"
     }
 
-    /** 도구별로 화면 전환·반영을 기다리는 시간(ms). v1.2.6: 앱 전환·로딩 중 "아직 안 바뀐 화면"을 보고 재시도하지 않도록 조금 늘렸다. */
-    private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
-        "open_app" -> 800L
-        "tap", "tap_text", "click_text", "press_back", "back", "press_home", "home" -> 250L
-        "swipe", "scroll" -> 300L
-        "draw_path", "draw_paths", "draw", "free_draw", "draw_strokes", "draw_shape", "draw_shape_outline" -> 150L
-        "input_text", "type_text" -> if (args.optBoolean("submit", false)) 450L else 300L
-        "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
-        else -> 0L
+    /**
+     * v1.2.7 (code 45): 고정 delay 대신 화면이 자리를 잡을 때까지 기다린다.
+     *  - 최소 [ScreenSettlePolicy.Spec.minMs] 대기 후 probeScreen()으로 즉시 1장 캡처하고 200ms 간격으로
+     *    frameRevision 을 지켜보다가 연속 2회 변하지 않으면 종료, 최대 [ScreenSettlePolicy.Spec.maxMs] 를 넘기면 그대로 진행한다.
+     *  - code 44 의 고정 250~800ms 는 앱 전환·IME 애니메이션이 끝나기 전의 반쪽 화면을 찍어
+     *    모델에게 잘못된 좌표·이전 화면을 보게 만들었다.
+     */
+    private suspend fun awaitScreenSettle(name: String, args: JSONObject) {
+        val spec = ScreenSettlePolicy.specFor(
+            name,
+            submit = args.optBoolean("submit", false),
+            waitMs = args.optLong("duration_ms", 800L)
+        )
+        if (!spec.enabled) return
+        if (spec.pollMs <= 0L || spec.stableChecks <= 0) {
+            // wait 도구: 지정 시간 그대로 쉰다.
+            try {
+                delay(spec.minMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        try {
+            delay(spec.minMs)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+        val start = SystemClock.elapsedRealtime()
+        val remainingBudget = spec.maxMs - spec.minMs
+        val revs = ArrayList<Long>()
+        while (SystemClock.elapsedRealtime() - start < remainingBudget) {
+            // 캡처 스레드에 지금 화면을 즉시 1장 찍게 한 뒤 pollMs 뒤에 revision 을 본다.
+            // (revision 은 프레임 내용이 바뀔 때만 오르므로, 전환 중이면 다음 확인에서 값이 바뀐다)
+            try {
+                probeScreen()
+            } catch (_: Throwable) {
+            }
+            try {
+                delay(spec.pollMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                break
+            }
+            revs.add(safeFrameRevision())
+            val totalElapsed = spec.minMs + (SystemClock.elapsedRealtime() - start)
+            if (ScreenSettlePolicy.isSettled(spec, totalElapsed, revs)) break
+        }
     }
 
     /**
@@ -491,15 +536,7 @@ class ToolExecutor(
             }
             return response
         }
-        val waitMs = settleDelayMs(name, args)
-        if (waitMs > 0L) {
-            try {
-                delay(waitMs)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
-        }
+        awaitScreenSettle(name, args)
         val frameSent = try {
             onFreshFrame(name)
         } catch (t: Throwable) {

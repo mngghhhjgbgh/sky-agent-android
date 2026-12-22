@@ -81,7 +81,7 @@ object ToolResultPolicy {
             CommandDeduplicator.REASON_SCREEN_UNCHANGED ->
                 "화면이 바뀌지 않아 같은 동작을 다시 실행하지 않았어요(중복 생략). 그 동작은 효과가 없었을 수 있어요."
             CommandDeduplicator.REASON_SAME_TURN ->
-                "이번 요청에서 이미 실행했던 같은 동작이라 다시 실행하지 않았어요(중복 생략). 이전 실행이 목표를 이뤘다는 뜻은 아니에요."
+                "같은 동작을 이번 요청에서 이미 한 번 시도했을 뿐, 이번 호출은 실행되지 않았어요(중복 생략). 이전 시도가 목표를 이뤘다는 뜻은 아니에요."
             CommandDeduplicator.REASON_IN_FLIGHT ->
                 "같은 동작이 아직 실행 중이라 다시 실행하지 않았어요(중복 생략)."
             CommandDeduplicator.REASON_COOLDOWN ->
@@ -89,11 +89,11 @@ object ToolResultPolicy {
             else ->
                 "방금 같은 동작을 이미 실행해 이번 호출은 건너뛰었어요(중복 생략)."
         }
-        val message = "$what 이번 호출은 실행되지 않았습니다(executed_now=false, completed_action=false, not_done_yet=true). " +
+        val message = "$what 이번 호출은 실행되지 않았습니다(action_performed=false, executed_now=false, completed_action=false, not_done_yet=true). " +
             "이전 동작이 목표를 실제로 이뤘는지는 최신 화면과 ui_elements에서 직접 확인하세요. " +
             "화면에 결과가 보이지 않으면 완료라고 말하지 말고 다른 방법으로 다시 시도하거나 아직 안 됐다고 말하세요."
-        val instruction = "This call was NOT executed now (executed_now=false, completed_action=false, not_done_yet=true). " +
-            "An earlier identical call may or may not have achieved the goal. Check the fresh screen/ui_elements before " +
+        val instruction = "This call was NOT executed now and no action was performed (action_performed=false, executed_now=false, completed_action=false, not_done_yet=true). " +
+            "An earlier identical call was only attempted and may or may not have achieved the goal. Check the fresh screen/ui_elements before " +
             "saying anything is done. If the result is not visible on screen, do NOT claim success — try a different action " +
             "or tell the user it has not taken effect yet."
         val nextStepHint = "Duplicate call skipped — nothing ran just now. Verify the actual result on the latest screen/ui_elements. " +

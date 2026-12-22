@@ -162,8 +162,9 @@ class EchoGateTest {
         assertEquals(1000.0 * EchoGate.OPEN_FACTOR_HEADSET, headset, 0.01)
         assertEquals(1000.0 * EchoGate.OPEN_FACTOR_SPEAKER, speaker, 0.01)
         assertTrue(speaker > headset)
-        assertTrue(EchoGate.OPEN_FACTOR_SPEAKER in 1.25..1.35)
-        assertTrue(EchoGate.OPEN_FACTOR_HEADSET in 1.15..1.25)
+        // v1.2.7 (code 45): 바지인을 더 쉽게 허용하도록 스피커 1.20 · 이어폰 1.10.
+        assertTrue(EchoGate.OPEN_FACTOR_SPEAKER in 1.15..1.25)
+        assertTrue(EchoGate.OPEN_FACTOR_HEADSET in 1.05..1.15)
     }
 
     @Test
@@ -180,7 +181,7 @@ class EchoGateTest {
     fun openingFlushesSoftOnsetAboveBaseOpenRms() {
         val gate = EchoGate()
         gate.beginWindow(speakingNow = true)
-        // 유예 동안 에코 피크 1000 학습 → 열림 임계 1150, 프리롤 배출 기준 690
+        // 유예 동안 에코 피크 1000 학습 → 열림 임계 1100(이어폰 1.10), 프리롤 배출 기준 660
         repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 1000.0) }
         // 첫 음절 급상승 구간: 600 은 기존 기준(450)보다 커서 버려졌지만 이제 첫 음절로 배출된다.
         repeat(3) { i -> assertTrue(gate.onFrame(frame(20 + i), 600.0).isEmpty()) }

@@ -39,6 +39,7 @@ import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.UserTurnTracker
+import com.skyagent.app.live.VideoFramePacer
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
@@ -105,12 +106,56 @@ class SkyForegroundService : Service() {
     @Volatile
     private var lastSentFrameDigest: Long = 0L
 
+    /** v1.2.7 (code 45): 화면 프레임 1 FPS 페이싱·키프레임·재연결 강제 전송 정책. */
+    private val videoPacer = VideoFramePacer()
+
+    /** v1.2.7 (code 45): 마지막으로 캡처된 화면 JPEG — 재연결 직후 전송· 진단용. */
+    @Volatile
+    private var lastFrameJpeg: ByteArray? = null
+
+    @Volatile
+    private var lastFrameCw: Int = 0
+
+    @Volatile
+    private var lastFrameCh: Int = 0
+
+    /** v1.2.7 (code 45): 도구 실행 직후 캡처한 화면 스크린샷 — 다음 toolResponse 에 원자 첨부한다. */
+    @Volatile
+    private var pendingToolScreenshot: ByteArray? = null
+
+    @Volatile
+    private var pendingToolScreenshotAt: Long = 0L
+
+    /** v1.2.7 (code 45): 실기기 진단 지표. */
+    @Volatile
+    private var framesSentTotal: Long = 0L
+
+    @Volatile
+    private var lastFrameSendAt: Long = 0L
+
+    @Volatile
+    private var lastFrameSendReason: String = "-"
+
+    @Volatile
+    private var lastFrameSkipReason: String = "-"
+
+    @Volatile
+    private var lastFrameSentBytes: Int = 0
+
+    @Volatile
+    private var lastToolDiag: String = "-"
+
+    @Volatile
+    private var lastInputDiag: String = ""
+
     /** v1.2.6: 소켓이 준비되지 않았을 때 잃어버린 toolResponse 를 재연결 직후 다시 보낸다. */
     private data class PendingToolResponse(
         val id: String,
         val name: String,
         val response: JSONObject,
-        val atMs: Long
+        val atMs: Long,
+        /** v1.2.7 (code 45): 도구 직후 화면 스크린샷 — 재전송 때도 parts.inlineData 로 함께 보낸다. */
+        val screenshot: ByteArray? = null
     )
 
     private val pendingToolResponses = ArrayList<PendingToolResponse>()
@@ -189,6 +234,11 @@ class SkyForegroundService : Service() {
     private var blockingFunctionsEnabled: Boolean = true
     @Volatile
     private var blockingFallbackTried: Boolean = false
+    /** v1.2.7 (code 45): realtimeInputConfig.turnCoverage 명시 포함 여부 — setup 거부 시 한 번 끄고 재연결한다. */
+    @Volatile
+    private var turnCoverageEnabled: Boolean = true
+    @Volatile
+    private var turnCoverageFallbackTried: Boolean = false
     @Volatile
     private var compressionFallbackTried: Boolean = false
     @Volatile
@@ -385,12 +435,29 @@ class SkyForegroundService : Service() {
         // v1.2.6: 도구 BLOCKING 선언·턴/프레임/에코 필터 상태 초기화
         blockingFunctionsEnabled = true
         blockingFallbackTried = false
+        // v1.2.7 (code 45): turnCoverage 명시 기본 켜짐 + 프레임 페이서·진단 상태 초기화
+        turnCoverageEnabled = true
+        turnCoverageFallbackTried = false
         selfHeardFilter.reset()
         userTurnTracker.reset()
         frameRevision = 0L
         lastFrameDigest = 0L
         lastSentFrameDigest = 0L
         hasFrameDigest = false
+        videoPacer.onNewSession()
+        lastFrameJpeg = null
+        lastFrameCw = 0
+        lastFrameCh = 0
+        pendingToolScreenshot = null
+        pendingToolScreenshotAt = 0L
+        framesSentTotal = 0L
+        lastFrameSendAt = 0L
+        lastFrameSendReason = "-"
+        lastFrameSkipReason = "-"
+        lastFrameSentBytes = 0
+        lastToolDiag = "-"
+        lastInputDiag = ""
+        AgentState.setDiagnostics("")
         modelGenerating = false
         pendingGoAwayReconnect = false
         goAwayDeadlineAt = 0L
@@ -553,11 +620,11 @@ class SkyForegroundService : Service() {
             // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
             //         보통 크기 목소리에서도 즉시 서버로 전달한다.
             aecActive = { audioStreamer?.aecEnabled == true },
-            // v1.2.6(code 44): 스피커·수화부여도 강제 차단하지 않고 적응형 게이트의 스피커 모드(열림 배수 1.25)로
-            //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.15 로 더 민감하게 받는다.
-            isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
-            // v1.2.6: 업링크가 끊기는 순간 서버 VAD 버퍼를 flush(audioStreamEnd)한다.
-            onUplinkPaused = { liveClient?.sendAudioStreamEnd() }
+            // v1.2.6(code 44): 스피커·수화부여도 강제 차단하지 않고 적응형 게이트의 스피커 모드(열림 배수 1.20)로
+            //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
+            // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
+            //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
+            isSpeakerOutput = { isSpeakerOrBuiltinOutput() }
         )
         audioRouter = router
         router.start()
@@ -589,10 +656,16 @@ class SkyForegroundService : Service() {
             onToolResult = { id, name, response -> sendOrQueueToolResponse(id, name, response) },
             onToolStarted = { name ->
                 currentToolName = name
+                // v1.2.7 (code 45): 새 도구가 시작되면 이전 도구 화면 스크린샷은 스테일이므로 버린다.
+                pendingToolScreenshot = null
+                lastToolDiag = L.t("$name 실행 중", "$name running")
+                refreshDiagnostics()
                 updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
             },
             onToolFinished = { name, summary ->
                 if (currentToolName == name) currentToolName = null
+                lastToolDiag = "$name → ${summary.take(60)}"
+                refreshDiagnostics()
                 AgentState.addToolLog("$name → $summary")
                 noteMemoryToolFinished(name, summary)
                 if (running) {
@@ -602,7 +675,9 @@ class SkyForegroundService : Service() {
             },
             // v1.0.5: 도구 실행 후 최신 화면 1장을 먼저 보내고 나서 toolResponse를 보낸다.
             onFreshFrame = { sendFreshScreenFrame() },
-            frameRevisionProvider = { frameRevision }
+            frameRevisionProvider = { frameRevision },
+            // v1.2.7 (code 45): 도구 후 화면 안정화 대기 중 즉시 1장 캡처해 frameRevision 을 갱신한다.
+            probeScreen = { probeScreenCapture() }
         )
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
@@ -618,13 +693,13 @@ class SkyForegroundService : Service() {
         sh: Int,
         densityDpi: Int
     ): ScreenCapturer? {
-        // v1.1.8: 화면 캡처·전송은 항상 일반 화질(1080px · 품질 75 · 700ms 간격) 고정이다.
+        // v1.2.7 (code 45): 긴 변 1280px · JPEG 80 — 업링크 병목으로 오디오 PCM 전송이 밀리는 것을 막는다.
         val capturer = ScreenCapturer(
             mediaProjection = projection,
             initialWidth = sw,
             initialHeight = sh,
             densityDpi = densityDpi,
-            maxShortSide = ScreenCapturer.DEFAULT_MAX_SHORT_SIDE,
+            maxLongSide = ScreenCapturer.DEFAULT_MAX_LONG_SIDE,
             jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
             screenSizeProvider = { ScreenMetrics.displaySize(this) },
             onFrame = { jpeg, cw, ch ->
@@ -676,20 +751,23 @@ class SkyForegroundService : Service() {
     // ---------------------------------------------------------------- 화면 크기 변경
 
     /**
-     * v1.0.5: 도구 실행 직후 최신 화면 캡처 1장을 1 FPS 주기를 기다리지 않고 즉시 Live API로 전송하고,
-     * 전송이 끝날 때까지 기다린다. ToolExecutor가 이 호출이 끝난 직후에 sendToolResponse를 보내므로
-     * 모델은 방금 바뀐 화면을 toolResponse와 함께 바로 보게 된다.
+     * v1.0.5: 도구 실행 직후 최신 화면을 한 장 캡처해 돌려준다. ToolExecutor가 이 호출 직후에 sendToolResponse 를 보낸다.
+     * v1.2.7 (code 45): 이 최신 스크린샷은 toolResponse.functionResponses[].parts[].inlineData 로 원자 첨부된다.
+     * realtimeInput.video 로도 보내되 1 FPS 페이서(VideoFramePacer)가 허용할 때만 나간다 — rate limit 초과로
+     * 사라지던 '행동 직후 화면'이 이제는 응답에 직접 붙어 모델에게 확실히 보인다.
      */
     private suspend fun sendFreshScreenFrame(timeoutMs: Long = 900L): Boolean {
         val capturer = screenCapturer ?: return false
-        val client = liveClient ?: return false
+        if (liveClient == null) return false
         if (!running) return false
         val deferred = CompletableDeferred<Boolean>()
         val accepted = try {
             capturer.requestFreshFrame { jpeg, cw, ch ->
                 try {
-                    val sent = deliverFrame(jpeg, cw, ch, fresh = true)
-                    if (!deferred.isCompleted) deferred.complete(sent)
+                    // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
+                    // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
+                    deliverFrame(jpeg, cw, ch, fresh = true)
+                    if (!deferred.isCompleted) deferred.complete(true)
                 } catch (t: Throwable) {
                     Log.w(TAG, "fresh frame send failed", t)
                     if (!deferred.isCompleted) deferred.complete(false)
@@ -708,17 +786,58 @@ class SkyForegroundService : Service() {
     }
 
     /**
-     * v1.2.6: 모든 화면 프레임 전송의 단일 통로.
-     *  - 프레임 내용이 바뀐 경우에만 frameRevision 을 올려 scroll/swipe 상태 가드·screen_changed 에 쓴다.
-     *  - 도구 실행 중에는 정기(비-fresh) 프레임을 보내지 않아 구 화면 프레임이 toolResponse 와
-     *    엇갈려 들어가는 레이스를 막는다.
-     *  - 같은 화면의 반복 JPEG 는 보내지 않아 700ms 비디오 토큰으로 컨텍스트 윈도우가 밀려나는 것을 줄인다.
+     * v1.2.7 (code 45): 화면 안정화 대기(ToolExecutor.awaitScreenSettle) 중 지금 화면을 즉시 1장 찍어
+     * frameRevision 을 갱신하게 한다. 도구 실행 중(currentToolName != null)이므로 realtimeInput.video 로는
+     * 나가지 않고, 전환·애니메이션이 끝나 같은 화면이 반복되는지를 revision 으로 판정하는 데만 쓴다.
      */
-    private fun deliverFrame(jpeg: ByteArray, cw: Int, ch: Int, fresh: Boolean): Boolean {
+    private fun probeScreenCapture() {
+        val capturer = screenCapturer ?: return
+        if (!running) return
+        try {
+            capturer.requestFreshFrame { jpeg, cw, ch ->
+                try {
+                    deliverFrame(jpeg, cw, ch, fresh = false)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.7 (code 45): 재연결·세션 재개 직후·새 사용자 발화 시작 시 최신 화면 1장을 강제로 보낸다.
+     * (내용이 그대로여도 한 장 다시 보내 새 세션 컨텍스트에 현재 화면을 넣는다 — 1 FPS 쿨다운은 페이서가 지킨다)
+     */
+    private fun requestImmediateFrame() {
+        val capturer = screenCapturer ?: return
+        if (!running) return
+        try {
+            capturer.requestFreshFrame { jpeg, cw, ch ->
+                try {
+                    deliverFrame(jpeg, cw, ch, fresh = false, force = true)
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.7 (code 45): 모든 화면 프레임 전송의 단일 통로.
+     *  - 프레임 내용이 바뀐 경우에만 frameRevision 을 올려 scroll/swipe 상태 가드·screen_changed 에 쓴다.
+     *  - 도구 실행 중에는 정기(비-fresh) 프레임을 보내지 않아 구 화면이 toolResponse 와 엇갈리는 것을 막는다.
+     *  - realtimeInput.video 전송은 VideoFramePacer 로 1 FPS 쿨다운·키프레임(8초)·재연결 강제를 지킨다.
+     *    (code 44 는 700ms 주기 + 도구 직후 추가 1장으로 1 FPS 를 넘겨 프레임이 조용히 드롭됐다)
+     *  - fresh=true 프레임은 항상 마지막 프레임으로 보관되고, toolResponse.parts[].inlineData 로 원자 첨부된다.
+     */
+    private fun deliverFrame(jpeg: ByteArray, cw: Int, ch: Int, fresh: Boolean, force: Boolean = false): Boolean {
         if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
             captureWidth = cw
             captureHeight = ch
         }
+        lastFrameJpeg = jpeg
+        lastFrameCw = cw
+        lastFrameCh = ch
         val digest = frameDigest(jpeg)
         val changed = !hasFrameDigest || digest != lastFrameDigest
         if (changed) {
@@ -726,17 +845,101 @@ class SkyForegroundService : Service() {
             hasFrameDigest = true
             frameRevision += 1L
         }
-        if (!fresh) {
-            if (currentToolName != null) return false
-            if (!changed || digest == lastSentFrameDigest) return false
+        if (fresh) {
+            pendingToolScreenshot = jpeg
+            pendingToolScreenshotAt = SystemClock.elapsedRealtime()
+        }
+        if (!fresh && !force && currentToolName != null) return false
+        val now = SystemClock.elapsedRealtime()
+        val kind = when {
+            force -> VideoFramePacer.Kind.FORCE
+            fresh -> VideoFramePacer.Kind.FRESH
+            else -> VideoFramePacer.Kind.PERIODIC
+        }
+        val decision = videoPacer.decide(
+            kind,
+            now,
+            digest,
+            changed && digest != videoPacer.lastSentDigestValue()
+        )
+        if (!decision.send) {
+            lastFrameSkipReason = decision.reason
+            refreshDiagnostics()
+            return false
         }
         val sent = try {
             liveClient?.sendVideoFrame(jpeg) ?: false
         } catch (_: Throwable) {
             false
         }
-        if (sent) lastSentFrameDigest = digest
+        if (sent) {
+            videoPacer.onSent(now, digest)
+            lastSentFrameDigest = digest
+            framesSentTotal += 1L
+            lastFrameSendAt = now
+            lastFrameSendReason = decision.reason
+            lastFrameSkipReason = "-"
+            lastFrameSentBytes = jpeg.size
+            refreshDiagnostics()
+        } else {
+            lastFrameSkipReason = "socket_not_ready"
+        }
         return sent
+    }
+
+    /** v1.2.7 (code 45): 도구 응답용 스크린샷을 꺼낸다(5초 지난 스테일은 첨부하지 않는다). */
+    private fun takePendingToolScreenshot(now: Long): ByteArray? {
+        val jpeg = pendingToolScreenshot ?: return null
+        pendingToolScreenshot = null
+        if (now - pendingToolScreenshotAt > TOOL_SCREENSHOT_TTL_MS) return null
+        return jpeg
+    }
+
+    /**
+     * v1.2.7 (code 45): 실기기 진단 요약 — 메인 화면 '진단' 카드에 보여 준다.
+     * "지금 화면 프레임이 실제로 가는지 / 얼마 전에 몇 KB를 보냈는지 / 왜 건너뛰었는지"를 한눈에 보여
+     * '모델이 화면을 못 보는 상황'과 '모델이 헛소리하는 상황'을 사용자가 구분할 수 있게 한다.
+     */
+    private fun refreshDiagnostics() {
+        try {
+            val now = SystemClock.elapsedRealtime()
+            val sb = StringBuilder()
+            sb.append(L.t("화면 전송", "Frames sent"))
+                .append(" ").append(framesSentTotal).append(L.t("장", ""))
+            if (lastFrameSendAt > 0L) {
+                val ageSec = (now - lastFrameSendAt).coerceAtLeast(0L) / 1000.0
+                val ageText = String.format(java.util.Locale.US, "%.1f", ageSec)
+                sb.append(L.t(" · 최근 ", " · last ")).append(ageText).append(L.t("초 전 ", "s ago "))
+                    .append(lastFrameSentBytes / 1024).append("KB(").append(lastFrameSendReason).append(")")
+            } else {
+                sb.append(L.t(" · 아직 전송 없음", " · none yet"))
+            }
+            if (lastFrameSkipReason != "-") {
+                sb.append(L.t(" · 최근 스킵=", " · last skip=")).append(lastFrameSkipReason)
+            }
+            val c = screenCapturer
+            if (c != null) {
+                sb.append("\n").append(L.t("캡처 ", "capture ")).append(c.framesCaptured)
+                    .append(L.t("장 · 빈 이미지 ", " · empty ")).append(c.nullAcquires)
+                    .append(L.t(" · 인코딩 실패 ", " · encode errors ")).append(c.encodeErrors)
+                    .append(L.t(" · 마지막 ", " · last ")).append(c.lastFrameSize() / 1024).append("KB")
+                if (c.framesCaptured == 0L) {
+                    sb.append("\n⚠ ").append(L.t("아직 캡처된 화면이 없어요 — 화면 공유 상태를 확인하세요", "No captured frame yet — check screen sharing"))
+                }
+            } else {
+                sb.append("\n").append(L.t("화면 캡처 없음", "No screen capture"))
+            }
+            sb.append("\n").append(L.t("모델 ", "model ")).append(modelId.ifBlank { "-" })
+                .append(L.t(" · 페이서 전송 ", " · pacer sent ")).append(videoPacer.totalSentCount()).append(L.t("장", ""))
+                .append(L.t(" · 보관 프레임 ", " · cached ")).append((lastFrameJpeg?.size ?: 0) / 1024)
+                .append("KB(").append(lastFrameCw).append("×").append(lastFrameCh).append(")")
+            sb.append("\n").append(L.t("마지막 도구: ", "Last tool: ")).append(lastToolDiag)
+            if (lastInputDiag.isNotBlank()) {
+                sb.append("\n").append(L.t("마지막 입력: ", "Last input: ")).append(lastInputDiag)
+            }
+            AgentState.setDiagnostics(sb.toString())
+        } catch (_: Throwable) {
+        }
     }
 
     private fun frameDigest(jpeg: ByteArray): Long {
@@ -784,14 +987,21 @@ class SkyForegroundService : Service() {
      * toolCall 을 재발행하는 일을 막는다.
      */
     private fun sendOrQueueToolResponse(id: String, name: String, response: JSONObject) {
+        val now = SystemClock.elapsedRealtime()
+        // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
+        val screenshot = takePendingToolScreenshot(now)
         val client = liveClient
         val sent = try {
-            client?.sendToolResponse(id, name, response) ?: false
+            client?.sendToolResponse(id, name, response, screenshot) ?: false
         } catch (_: Throwable) {
             false
         }
-        if (sent) return
-        val now = SystemClock.elapsedRealtime()
+        if (sent) {
+            val shot = if (screenshot != null) screenshot.size / 1024 else 0
+            lastToolDiag = "$name → ${response.optString("status", "?")} (${L.t("화면 첨부", "screenshot")} ${shot}KB)"
+            refreshDiagnostics()
+            return
+        }
         synchronized(pendingToolLock) {
             val it = pendingToolResponses.iterator()
             while (it.hasNext()) {
@@ -800,7 +1010,7 @@ class SkyForegroundService : Service() {
             while (pendingToolResponses.size >= MAX_PENDING_TOOL_RESPONSES) {
                 pendingToolResponses.removeAt(0)
             }
-            pendingToolResponses.add(PendingToolResponse(id, name, response, now))
+            pendingToolResponses.add(PendingToolResponse(id, name, response, now, screenshot))
         }
         Log.i(TAG, "toolResponse queued (socket not ready): id=$id name=$name")
     }
@@ -822,7 +1032,7 @@ class SkyForegroundService : Service() {
                     continue
                 }
                 val sent = try {
-                    client.sendToolResponse(entry.id, entry.name, entry.response)
+                    client.sendToolResponse(entry.id, entry.name, entry.response, entry.screenshot)
                 } catch (_: Throwable) {
                     false
                 }
@@ -950,7 +1160,8 @@ class SkyForegroundService : Service() {
                 includeContextWindowCompression = contextCompressionEnabled,
                 resumptionHandle = resumptionHandle,
                 includeRecognitionTuning = recognitionTuningEnabled,
-                includeBlockingFunctions = blockingFunctionsEnabled
+                includeBlockingFunctions = blockingFunctionsEnabled,
+                includeTurnCoverage = turnCoverageEnabled
             )
         } catch (t: Throwable) {
             Log.w(TAG, "rebuild setupMessage failed", t)
@@ -1030,6 +1241,11 @@ class SkyForegroundService : Service() {
         speakingNotified = false
         selfHeardFilter.reset()
         userTurnTracker.onModelTurnComplete()
+        // v1.2.7 (code 45): 새 소켓/세션 재개 — 이전 세션에 보낸 프레임 기억을 버리고 같은 화면이라도
+        // 첫 프레임을 다시 보낸다(재연결 직후 모델이 화면을 말고 남게 되는 문제 차단).
+        videoPacer.onNewSession()
+        lastSentFrameDigest = 0L
+        hasFrameDigest = false
         modelGenerating = false
         pendingGoAwayReconnect = false
         goAwayDeadlineAt = 0L
@@ -1070,6 +1286,7 @@ class SkyForegroundService : Service() {
                 resumptionFallbackTried = false
                 recognitionFallbackTried = false
                 blockingFallbackTried = false
+                turnCoverageFallbackTried = false
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
@@ -1091,6 +1308,12 @@ class SkyForegroundService : Service() {
                 AgentState.addToolLog(L.t("세션 연결됨", "Session connected"))
                 // 세션이 정상 연결됐으니 이전에 남아 있던 크래시 안내는 지운다.
                 AgentState.clearCrash()
+                // v1.2.7 (code 45): 새 세션(재개 포함)에는 이전에 보낸 화면이 없다 — 최신 화면 1장을 즉시 보낸다.
+                videoPacer.onNewSession()
+                lastSentFrameDigest = 0L
+                pendingToolScreenshot = null
+                requestImmediateFrame()
+                refreshDiagnostics()
                 maybeRunPendingGoAway()
             }
 
@@ -1183,6 +1406,11 @@ class SkyForegroundService : Service() {
                 if (turnEvent.newTurn || turnEvent.repeatAllowed) {
                     toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed)
                 }
+                // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
+                // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).
+                if (turnEvent.newTurn) requestImmediateFrame()
+                lastInputDiag = clean.take(40)
+                if (turnEvent.newTurn) refreshDiagnostics()
                 noteMemoryUserDelta(clean)
                 AgentState.appendUserText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
@@ -1367,6 +1595,15 @@ class SkyForegroundService : Service() {
             rebuildSetupMessage()
             return true
         }
+        // v1.2.7 (code 45): turnCoverage 명시가 거부되면(구형 모델) 빼고 재연결한다.
+        if (turnCoverageEnabled && !turnCoverageFallbackTried) {
+            turnCoverageFallbackTried = true
+            turnCoverageEnabled = false
+            Log.i(TAG, "setup rejected — retrying without realtimeInputConfig.turnCoverage (code=$code reason=${reason.take(160)})")
+            AgentState.addToolLog(L.t("턴 비디오 설정 미지원 · 기본 설정으로 재연결", "turnCoverage unsupported — reconnecting with defaults"))
+            rebuildSetupMessage()
+            return true
+        }
         if (connectingWithHandle && !resumptionFallbackTried) {
             resumptionFallbackTried = true
             resumptionHandle = ""
@@ -1414,7 +1651,8 @@ class SkyForegroundService : Service() {
                 includeContextWindowCompression = contextCompressionEnabled,
                 resumptionHandle = resumptionHandle,
                 includeRecognitionTuning = recognitionTuningEnabled,
-                includeBlockingFunctions = blockingFunctionsEnabled
+                includeBlockingFunctions = blockingFunctionsEnabled,
+                includeTurnCoverage = turnCoverageEnabled
             )
             true
         } catch (t: Throwable) {
@@ -1585,6 +1823,8 @@ class SkyForegroundService : Service() {
         recognitionFallbackTried = false
         blockingFunctionsEnabled = true
         blockingFallbackTried = false
+        turnCoverageEnabled = true
+        turnCoverageFallbackTried = false
         pendingFreshSessionNotice = false
 
         rebuildSetupMessage(includeThinking = true)
@@ -1884,8 +2124,11 @@ class SkyForegroundService : Service() {
         goAwayDeadlineAt = 0L
         modelGenerating = false
         synchronized(pendingToolLock) { pendingToolResponses.clear() }
+        pendingToolScreenshot = null
+        videoPacer.onNewSession()
         selfHeardFilter.reset()
         userTurnTracker.reset()
+        AgentState.setDiagnostics("")
 
         val client = liveClient
         liveClient = null
@@ -2150,6 +2393,8 @@ class SkyForegroundService : Service() {
         /** v1.2.6: 재연결 중 보관하는 toolResponse 최대 개수·유지 시간. */
         private const val MAX_PENDING_TOOL_RESPONSES = 16
         private const val PENDING_TOOL_TTL_MS = 90_000L
+        /** v1.2.7 (code 45): toolResponse 에 첨부하는 도구 직후 스크린샷의 유효 시간. */
+        private const val TOOL_SCREENSHOT_TTL_MS = 5_000L
         /** v1.2.6: GoAway timeLeft 해석 실패 시 기본값·재연결 안전 여유·유휴 확인 주기. */
         private const val DEFAULT_GOAWAY_MS = 30_000L
         private const val GOAWAY_SAFETY_MARGIN_MS = 5_000L

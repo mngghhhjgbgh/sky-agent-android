@@ -233,11 +233,11 @@ class EchoGate(
         /** 최소 닫힘 임계값 (히스테리시스 하한, 약 -41 dBFS). */
         const val BASE_CLOSE_RMS = 300.0
 
-        /** 스피커 출력일 때 최근 에코 피크 대비 열림 임계 배수. */
-        const val OPEN_FACTOR_SPEAKER = 1.25
+        /** 스피커 출력일 때 최근 에코 피크 대비 열림 임계 배수. v1.2.7(code 45): 1.25 → 1.20. */
+        const val OPEN_FACTOR_SPEAKER = 1.20
 
-        /** 이어폰·헤드셋일 때 최근 에코 피크 대비 열림 임계 배수. */
-        const val OPEN_FACTOR_HEADSET = 1.15
+        /** 이어폰·헤드셋일 때 최근 에코 피크 대비 열림 임계 배수. v1.2.7(code 45): 1.15 → 1.10. */
+        const val OPEN_FACTOR_HEADSET = 1.10
 
         /** (하위 호환) 기본 열림 배수 — 스피커 기준 값. */
         const val OPEN_FACTOR = OPEN_FACTOR_SPEAKER

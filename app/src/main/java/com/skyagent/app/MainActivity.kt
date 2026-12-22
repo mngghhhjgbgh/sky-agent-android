@@ -225,6 +225,8 @@ fun MainScreen() {
     val muted by AgentState.muted.collectAsState()
     val status by AgentState.status.collectAsState()
     val lastCrash by AgentState.lastCrash.collectAsState()
+    // v1.2.7 (code 45): 실기기 진단 — 화면 프레임 전송·캡처·도구 상태를 한눈에 보여 준다.
+    val diagnostics by AgentState.diagnostics.collectAsState()
     val resumeTick by AgentState.resumeTick.collectAsState()
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -539,6 +541,24 @@ fun MainScreen() {
                     }
                 }
             }
+            }
+
+            // ---------------- v1.2.7 (code 45): 실시간 진단 카드 (실행 중에만)
+            if (running && diagnostics.isNotBlank()) {
+                SurfaceCard {
+                    Text(
+                        L.t("진단 · 화면 전송 상태", "Diagnostics · screen frames"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                        fontSize = 13.sp
+                    )
+                    Text(
+                        diagnostics,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = TextSecondary
+                    )
+                }
             }
 
             // ---------------- 최근 오류 (v1.0.4: 크래시 원인을 화면에서 바로 확인)

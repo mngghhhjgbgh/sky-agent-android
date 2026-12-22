@@ -254,8 +254,23 @@ class GeminiLiveClient(private val listener: Listener) {
         return sendRaw(msg.toString())
     }
 
-    /** toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다. */
-    fun sendToolResponse(id: String, name: String, response: JSONObject): Boolean {
+    /**
+     * toolCall에 대한 결과를 functionResponses 배열로 돌려준다. id는 원래 functionCall의 id와 같아야 한다.
+     *
+     * v1.2.7 (code 45): [screenshotJpeg] 가 있으면 functionResponses[0].parts[0].inlineData 로
+     * '행동 직후 화면 스크린샷'을 toolResponse 와 같은 메시지에 원자적으로 동봉한다.
+     *  - 공식 API 레퍼런스: realtimeInput 의 audio/video/text 는 동시 스트림이라 순서가 보장되지 않고,
+     *    clientContent 와 realtimeInput 을 섞을 때도 순서 보장이 없다. 그래서 realtimeInput.video 를 보낸
+     *    직후 toolResponse 를 보내는 예전 방식은 모델이 '행동 직전 화면'만 보고 판단하는 레이스가 있었다.
+     *  - FunctionResponse.parts[](FunctionResponsePart.inlineData = FunctionResponseBlob{mimeType, data})는
+     *    generativelanguage v1beta 스키마에 있는 멀티모달 함수 응답 경로다.
+     */
+    fun sendToolResponse(
+        id: String,
+        name: String,
+        response: JSONObject,
+        screenshotJpeg: ByteArray? = null
+    ): Boolean {
         if (!isReady()) {
             Log.w(TAG, "sendToolResponse skipped (not ready): $name")
             return false
@@ -264,6 +279,19 @@ class GeminiLiveClient(private val listener: Listener) {
             .put("id", id)
             .put("name", name)
             .put("response", response)
+        if (screenshotJpeg != null && screenshotJpeg.isNotEmpty()) {
+            try {
+                val inline = JSONObject()
+                    .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
+                    .put("data", Base64.encodeToString(screenshotJpeg, Base64.NO_WRAP))
+                functionResponse.put(
+                    "parts",
+                    JSONArray().put(JSONObject().put("inlineData", inline))
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "toolResponse screenshot attach failed", t)
+            }
+        }
         val msg = JSONObject().put(
             "toolResponse",
             JSONObject().put(
@@ -272,7 +300,10 @@ class GeminiLiveClient(private val listener: Listener) {
             )
         )
         val ok = sendRaw(msg.toString())
-        Log.i(TAG, "toolResponse sent=$ok id=$id name=$name")
+        Log.i(
+            TAG,
+            "toolResponse sent=$ok id=$id name=$name screenshot=${screenshotJpeg?.size ?: 0}B"
+        )
         return ok
     }
 

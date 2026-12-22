@@ -7,18 +7,20 @@ import kotlin.math.sqrt
 /**
  * 마이크 입력 라우터 (v1.1.1 하드웨어 AEC + 소프트웨어 Self-Echo Suppression → v1.1.4 바지인 복원
  * → v1.2.3 프리롤·히스테리시스·적응형 에코 게이트 → v1.2.6 업링크 정지 + audioStreamEnd
- * → v1.2.6(code 44) 스피커에서도 적응형 바지인).
+ * → v1.2.6(code 44) 스피커에서도 적응형 바지인 → v1.2.7(code 45) 연속 무음 유지·audioStreamEnd 오남용 제거).
  *
  *  - 평상시(AI 재생 중이 아니고 잔향 쿨다운도 끝난 뒤): AudioStreamer가 올려 준 마이크 20ms 프레임을
  *    게이팅·버퍼링 없이 그대로 실시간 전송한다. (지연 0) 이때 [EchoGate.onIdleFrame] 으로 학습한
  *    에코 피크를 빠르게 식힌다.
  *  - 모델 발화 중(그리고 재생이 끝난 뒤 잔향 쿨다운 250ms 동안): [EchoGate] 가 에코 윈도우를 관리한다.
- *      · 에코 윈도우에 들어가면 서버 VAD 의 미완료 발화 버퍼를 정리하도록 [onUplinkPaused] 로
- *        `realtimeInput.audioStreamEnd` 를 한 번 보낸다. (직전에 실제 오디오를 [MIN_FRAMES_BEFORE_STREAM_END]
- *        프레임 이상 보낸 경우에만 — 짧은 공백마다 audioStreamEnd 가 나가 VAD 가 발화 시작을 자르지 않게)
- *      · v1.2.6(code 44): 스피커 출력이어도 hardMute 로 막지 않는다. "제미나이가 말할 때 말하면
- *        거의 못 알아먹는다"는 피드백에 따라 스피커에서도 적응형 게이트로 사용자 바지인을 허용한다.
- *        스피커는 [EchoGate.setSpeakerMode] true(열림 배수 1.25), 이어폰·헤드셋은 1.15 로
+ *      · v1.2.7 (code 45): 에코 윈도우 진입 시 realtimeInput.audioStreamEnd 를 보내지 않는다.
+ *        audioStreamEnd 는 "마이크가 꺼져 오디오 스트림이 끝났다(서버가 캐시한 오디오를 즉시 확정하라)"는
+ *        신호라, AI 가 말을 시작하는 순간 보내면 사용자가 끼어들던 발화의 앞부분이 서버에서 잘렸다.
+ *        (이제 audioStreamEnd 는 사용자가 마이크를 실제로 음소거할 때만 서비스가 보낸다)
+ *      · v1.2.7 (code 45): 게이트가 닫힌 동안에도 같은 길이의 **0 PCM 무음 프레임**을 계속 보낸다.
+ *        프레임을 아예 버리면 서버 쪽 오디오 스트림에 구멍이 생기고, 끼어들기 첫 음절이 서버 VAD 에
+ *        뚝뚝 끊겨 도착해 인식·바지인이 망가졌다. 무음은 정상 마이크 침묵과 같아 스트림이 매끄럽다.
+ *      · 스피커에서도 hardMute 로 막지 않는다. 스피커는 열림 배수 1.20, 이어폰·헤드셋은 1.10 으로
  *        스피커 쪽만 조금 더 보수적으로 동작한다.
  *      · 오디오 출력 경로가 바뀌면(이어폰↔스피커) 학습한 에코 피크를 버린다(gate.reset).
  *      · 게이트가 열려 사용자 발화 프레임이 서버로 전달되면 서버 VAD 가 발화를 감지해 interrupted:true 를
@@ -34,10 +36,8 @@ class FullDuplexAudioRouter(
     private val isAiSpeaking: () -> Boolean = { false },
     /** 하드웨어 AEC가 실제로 켜져 있는지 (AudioStreamer.aecEnabled). 로그·진단용 참고값. */
     private val aecActive: () -> Boolean = { false },
-    /** 내장 스피커/수화부 출력인지 — true면 게이트를 스피커 모드(열림 배수 1.25)로 둔다(A2DP·유선·BLE 헤드셋은 false → 1.15). */
+    /** 내장 스피커/수화부 출력인지 — true면 게이트를 스피커 모드(열림 배수 1.20)로 둔다(A2DP·유선·BLE 헤드셋은 false → 1.10). */
     private val isSpeakerOutput: () -> Boolean = { true },
-    /** 에코 윈도우 진입으로 업링크 오디오가 멈출 때 한 번 호출(서비스가 audioStreamEnd 전송). */
-    private val onUplinkPaused: () -> Unit = {},
     private val echoCooldownMs: Long = ECHO_COOLDOWN_MS,
     private val gate: EchoGate = EchoGate(),
     /** v1.2.7: 단위 테스트에서 시각을 주입할 수 있는 단조 시계(기본 uptimeMillis). */
@@ -55,21 +55,21 @@ class FullDuplexAudioRouter(
 
     private var inEchoWindow: Boolean = false
     private var windowStartAt: Long = 0L
-    private var uplinkPausedNotified: Boolean = false
-    private var sentAudioSinceLastEnd: Boolean = false
-    private var sentFramesSinceLastEnd: Int = 0
     private var lastSpeaker: Boolean? = null
 
+    /** 게이트가 닫혀 무음으로 대신 보낸 프레임 수. */
     private var gatedFrames: Long = 0L
+
+    /** 게이트가 열려 실제로 통과시킨 프레임 수. */
     private var passedDuringEcho: Long = 0L
+
+    /** 게이트 닫힘 구간에 보내는 0 PCM 무음 프레임(길이는 입력 프레임과 맞춘다). */
+    private var silenceFrame: ByteArray = ByteArray(DEFAULT_FRAME_BYTES)
 
     fun start() {
         running = true
         lastSpeakingAt = 0L
         inEchoWindow = false
-        uplinkPausedNotified = false
-        sentAudioSinceLastEnd = false
-        sentFramesSinceLastEnd = 0
         lastSpeaker = null
         gate.reset()
         // v1.2.6(code 44): 스피커에서도 강제 차단하지 않는다.
@@ -79,7 +79,6 @@ class FullDuplexAudioRouter(
     fun stop() {
         running = false
         inEchoWindow = false
-        uplinkPausedNotified = false
         gate.endWindow()
     }
 
@@ -87,9 +86,6 @@ class FullDuplexAudioRouter(
     fun resetForNewSession() {
         lastSpeakingAt = 0L
         inEchoWindow = false
-        uplinkPausedNotified = false
-        sentAudioSinceLastEnd = false
-        sentFramesSinceLastEnd = 0
         lastSpeaker = null
         gatedFrames = 0L
         passedDuringEcho = 0L
@@ -100,7 +96,6 @@ class FullDuplexAudioRouter(
     fun onInterrupted() {
         lastSpeakingAt = 0L
         inEchoWindow = false
-        uplinkPausedNotified = false
         gate.endWindow()
     }
 
@@ -134,7 +129,6 @@ class FullDuplexAudioRouter(
         if (!echoWindow) {
             if (inEchoWindow) {
                 inEchoWindow = false
-                uplinkPausedNotified = false
                 gate.endWindow()
             }
             // v1.2.6(code 44): 평상시 프레임마다 학습한 에코 피크를 빠르게 식힌다.
@@ -169,33 +163,18 @@ class FullDuplexAudioRouter(
             gate.setSpeakerMode(speaker)
         }
 
-        // 에코 윈도우에 들어가 업링크가 끊기는 첫 프레임에서, 직전에 실제 오디오를 충분히 보낸 경우에만
-        // 서버 VAD 버퍼를 한 번 flush(audioStreamEnd)한다 — 중복·짧은 공백마다의 audioStreamEnd 를 막는다.
-        if (!uplinkPausedNotified) {
-            uplinkPausedNotified = true
-            if (sentAudioSinceLastEnd && sentFramesSinceLastEnd >= MIN_FRAMES_BEFORE_STREAM_END) {
-                sentAudioSinceLastEnd = false
-                sentFramesSinceLastEnd = 0
-                try {
-                    onUplinkPaused()
-                } catch (_: Throwable) {
-                }
-            } else {
-                sentAudioSinceLastEnd = false
-                sentFramesSinceLastEnd = 0
-            }
-        }
-
         val wasOpen = gate.isOpen
         val rms = rmsOf(frame)
         val out = gate.onFrame(frame, rms)
 
         if (out.isEmpty()) {
-            // 게이트 닫힘(또는 시작 유예): 이번 프레임은 보내지 않는다.
+            // 게이트 닫힘(또는 시작 유예): 프레임을 버리지 않고 같은 길이의 무음을 보내
+            // 서버 오디오 스트림을 끊김 없이 유지한다(audioStreamEnd 오남용 제거와 짝).
             gatedFrames++
+            sendSilence(frame.size)
             logThrottled(
                 now,
-                "echo gate closed (speaker=$speaker pre-roll=${gate.preRollSize} rms=${rms.toInt()} " +
+                "echo gate closed — silence sent (speaker=$speaker pre-roll=${gate.preRollSize} rms=${rms.toInt()} " +
                     "peak=${gate.echoPeakRms.toInt()} openThreshold=${gate.openThresholdRms().toInt()})"
             )
             return
@@ -221,10 +200,15 @@ class FullDuplexAudioRouter(
     private fun sendFrame(frame: ByteArray) {
         try {
             sendAudio(frame)
-            sentAudioSinceLastEnd = true
-            sentFramesSinceLastEnd++
         } catch (_: Throwable) {
         }
+    }
+
+    /** v1.2.7 (code 45): 게이트가 닫힌 동안 보내는 0 PCM 무음 프레임. */
+    private fun sendSilence(size: Int) {
+        if (size <= 0) return
+        if (silenceFrame.size != size) silenceFrame = ByteArray(size)
+        sendFrame(silenceFrame)
     }
 
     private fun logThrottled(now: Long, message: String) {
@@ -252,17 +236,14 @@ class FullDuplexAudioRouter(
     companion object {
         private const val TAG = "SkyAudioRouter"
 
+        /** v1.2.7: 20ms 16kHz 16-bit mono 프레임 크기(320 samples × 2 bytes). */
+        const val DEFAULT_FRAME_BYTES = 640
+
         /**
          * AI 발화 종료 후 잔향 쿨다운(ms). v1.2.7: 400 → 250ms.
          * AudioPlayer.isActive() 가 유한한 재생 꼬리(playbackEndAtMs + HARDWARE_TAIL_MS)까지
          * 덮으므로, 그 뒤에 남는 잔향만 짧게 보호해 AI 발화 직후의 첫 대답이 잘리지 않게 한다.
          */
         const val ECHO_COOLDOWN_MS = 250L
-
-        /**
-         * v1.2.6(code 44): audioStreamEnd 를 보내기 전에 직전 에코 윈도우 밖에서 보낸 최소 프레임 수(60ms).
-         * 너무 짧은 오디오 뒤에 audioStreamEnd 를 보내면 서버 VAD 가 사용자 발화 시작을 잘라 버릴 수 있다.
-         */
-        const val MIN_FRAMES_BEFORE_STREAM_END = 3
     }
 }
