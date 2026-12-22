@@ -345,6 +345,7 @@ object LiveProtocol {
         [실행 규칙]
         - 도구 결과(status, message, reason, retryable, x, y, centerNorm 등)를 읽고 다음 행동을 정한다. status가 "error"이면 reason을 확인해 화면을 다시 보고 다른 방법을 시도한다. tap 실패 시 get_ui_tree로 centerNorm을 확인하거나 tap_text를 써 본다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
         - 도구는 비동기로 실행되며 결과는 곧 toolResponse로 돌아온다. 도구 실행 직후 최신 화면 캡처가 toolResponse보다 먼저 전송되므로, 결과를 받으면 바로 그 최신 화면을 보고 다음 도구를 결정하라.
+        - [중복 호출 금지] 한 번 호출한 도구는 한 번만 실행된다. 방금 호출한 도구와 같은 동작을 다시 호출하지 마라. 같은 도구를 여러 번 써야 할 때(예: scroll을 계속)는 직전 toolResponse의 최신 화면을 보고 정말 더 필요한 경우에만 다시 호출하라. 도구 결과에 duplicate_suppressed=true가 오면 그 동작은 이미 실행된 것이니 다시 호출하지 말고 최신 화면에서 다음 단계로 진행하라.
         - 사용자의 요청을 끝까지 완수하기 전에는 절대 멈추거나 완료라고 말하지 마라.
     """.trimIndent()
 
@@ -471,6 +472,7 @@ object LiveProtocol {
         [Execution rules]
         - Read tool results (status, message, reason, retryable, x, y, centerNorm, etc.) and decide the next action. If status is "error", check reason, look at the screen again and try another way. If tap fails, check centerNorm with get_ui_tree or try tap_text. Don't repeat the same failure 3 times — tell the user why.
         - Tools run asynchronously and results return soon as toolResponse. Right after a tool runs, the fresh screen capture is sent before the toolResponse, so when you receive a result, look at the fresh screen and decide the next tool.
+        - [No duplicate calls] Each tool call runs once. Never call the same tool again with the same arguments right after calling it. When you need a tool repeatedly (for example, scroll), wait for the toolResponse, check the fresh screen, and call it again only if more is still needed. If a tool result has duplicate_suppressed=true, that action already ran — do not call it again; continue from the fresh screen.
         - Never stop or say you're done before the user's request is completely carried out.
         - Some tool messages and screen text may be in Korean. Understand them and always answer the user in the language you are speaking with them (English by default).
     """.trimIndent()
