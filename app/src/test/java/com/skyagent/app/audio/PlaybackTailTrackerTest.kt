@@ -52,9 +52,9 @@ class PlaybackTailTrackerTest {
                 false
             )
         )
-        // 훨씬 뒤에 다시 써 넣어도 새 now 기준 MAX_TAIL_MS 상한이 지켜진다
+        // 훨씬 뒤에 다시 계속 써 넣어도 새 now 기준 MAX_TAIL_MS 상한이 지켜진다
         val later = 100_000L
-        tracker.onBytesWritten(4096, later)
+        repeat(200) { tracker.onBytesWritten(4096, later) }
         assertEquals(later + AudioPlayer.MAX_TAIL_MS, tracker.playbackEndAtMs)
         assertFalse(
             tracker.isActive(
