@@ -3,7 +3,7 @@ package com.skyagent.app.overlay
 import kotlin.math.roundToInt
 
 /**
- * v1.2.5: 오버레이 자막 버블의 폭 계산(순수 Kotlin — JVM 단위 테스트 대상).
+ * v1.2.4: 오버레이 자막 버블의 폭 계산(순수 Kotlin — JVM 단위 테스트 대상).
  *
  *  - 세로 폰에서는 기존(v1.1.7)과 똑같이 "화면 폭 - 좌우 여백 32dp"로 화면에 맞춰 꽉 차게 둔다.
  *  - 태블릿·폴더블·가로 회전처럼 넓은 화면에서는 최대 [MAX_WIDTH_DP]로 제한해

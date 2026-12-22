@@ -282,7 +282,7 @@ class OverlayController(
                 cachedScreenH = 0
                 if (!sessionShown) return@postSafe
                 updateStripLayoutLocked()
-                // v1.2.5: 회전·폴더블 펼침/접힘으로 화면 폭이 바뀌면 자막 버블 폭을 다시 계산한다.
+                // v1.2.4: 회전·폴더블 펼침/접힘으로 화면 폭이 바뀌면 자막 버블 폭을 다시 계산한다.
                 applySubtitleWidthLocked()
             }
         }
@@ -605,7 +605,7 @@ class OverlayController(
         try {
             // v1.1.7: 자막 깨짐·잘림 수정 — 창 너비를 화면 폭에 맞춰 고정하고(양옆 16dp 여백),
             // 줄 수를 넉넉히(나 4줄 · Sky 6줄) 잡아 최신 발화가 잘리지 않게 한다.
-            // v1.2.5: 태블릿·폴더블·가로 회전처럼 넓은 화면에서는 최대 480dp로 제한한다.
+            // v1.2.4: 태블릿·폴더블·가로 회전처럼 넓은 화면에서는 최대 480dp로 제한한다.
             //         (세로 폰에서는 기존과 같은 "화면 폭 - 32dp", 창은 CENTER_HORIZONTAL 로 중앙 정렬)
             val bubbleWidth = subtitleBubbleWidthPx()
 
@@ -680,7 +680,7 @@ class OverlayController(
     }
 
     /**
-     * v1.2.5: 현재 화면 폭 기준 자막 버블 폭(px).
+     * v1.2.4: 현재 화면 폭 기준 자막 버블 폭(px).
      *  - 회전·폴더블 상태가 반영된 디스플레이 전체 폭(ScreenMetrics.displaySize)을 쓴다.
      *  - 세로 폰은 기존과 동일하게 "화면 폭 - 32dp", 넓은 화면은 최대 480dp(SubtitleLayout).
      */
@@ -691,7 +691,7 @@ class OverlayController(
     }
 
     /**
-     * v1.2.5: 화면 폭이 바뀌었을 때(회전·폴더블 펼침/접힘) 자막 버블 폭을 다시 계산해 적용한다.
+     * v1.2.4: 화면 폭이 바뀌었을 때(회전·폴더블 펼침/접힘) 자막 버블 폭을 다시 계산해 적용한다.
      * 폭이 바뀌면 창을 다시 배치하고, 배지/입력창 위 10dp 위치도 다시 맞춘다.
      */
     private fun applySubtitleWidthLocked() {

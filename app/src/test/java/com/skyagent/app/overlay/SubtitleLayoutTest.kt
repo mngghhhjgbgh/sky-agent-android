@@ -5,7 +5,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v1.2.5: SubtitleLayout 단위 테스트 — 세로 폰은 기존 폭 그대로, 넓은 화면(가로 회전·태블릿)은
+ * v1.2.4: SubtitleLayout 단위 테스트 — 세로 폰은 기존 폭 그대로, 넓은 화면(가로 회전·태블릿)은
  * 최대 480dp 로 제한되는지 검증한다.
  */
 class SubtitleLayoutTest {
