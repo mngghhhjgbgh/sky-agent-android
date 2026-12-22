@@ -40,10 +40,10 @@ object UiReadPolicy {
     const val MIN_ELEMENT_PX = 8
 
     /** v1.2.7-test (code 48): 라벨 없는 클릭 노드가 화면 면적에서 차지할 수 있는 최대 비율(큰 컨테이너 제외). */
-    const val MAX_UNLABELED_AREA_FRACTION = 0.15
+    const val MAX_UNLABELED_AREA_FRACTION = 0.15f
 
     /** v1.2.7-test (code 48): 라벨 없는 일반 레이아웃 래퍼를 유지하는 최대 면적 비율(≈ 작은 단일 아이콘 버튼). */
-    const val COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION = 0.02
+    const val COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION = 0.02f
 
     /** v1.2.7-test (code 48): 라벨·아이콘 힌트가 없을 때 빈 컨테이너로 볼 일반 레이아웃 클래스. */
     val GENERIC_LAYOUT_CLASSES: Set<String> = setOf(
@@ -374,10 +374,10 @@ object UiReadPolicy {
             if (cls in GENERIC_LAYOUT_CLASSES && !hasIdClue) {
                 // 인스타(Litho)는 clickable FrameLayout + 비클릭 ImageView 1개 구조를 많이 쓴다.
                 // 작은 단일 아이콘 래퍼(≤2% 면적, 자식 1~2개·클릭 자식 없음)만 유지하고 나머지 빈 컨테이너는 제외.
-                if (areaFrac > COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION) return false
+                if (areaFrac > COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION.toDouble()) return false
                 if (c.childClickable) return false
                 if (c.childCount !in 1..2) return false
-            } else if (areaFrac > MAX_UNLABELED_AREA_FRACTION) {
+            } else if (areaFrac > MAX_UNLABELED_AREA_FRACTION.toDouble()) {
                 return false
             }
         }
