@@ -172,7 +172,8 @@ class SomElementMapTest {
         map.update(listOf(input(0, 500, 500)), 1_100L, stateKey = "pkg|ime=-1|focus|222")
         assertEquals(2L, map.revision())
         map.clear()
-        assertFalse(map.stateMatches("pkg|ime=-1|focus|222"))
+        assertEquals("", map.stateKey())
+        assertNull(map.resolve(1, 1_100L))
         assertEquals(2L, map.revision()) // clear 로 리비전은 줄지 않는다
     }
 
