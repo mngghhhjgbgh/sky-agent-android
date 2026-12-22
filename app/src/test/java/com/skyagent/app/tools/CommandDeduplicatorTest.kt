@@ -68,8 +68,9 @@ class CommandDeduplicatorTest {
         // 빈 id 는 id 캐시 대상이 아니지만 이름+인자 창(open_app 1500ms)으로 막힌다
         val second = d.begin("", "open_app", a, 1_300)
         assertTrue(second is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(1500L, (second as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
-        assertEquals(300L, second.elapsedMs)
+        val skip = second as CommandDeduplicator.Decision.SkipSameCommand
+        assertEquals(1500L, skip.windowMs)
+        assertEquals(300L, skip.elapsedMs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("", "open_app", a, 2_501))
     }
 
