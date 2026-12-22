@@ -90,6 +90,12 @@ kotlin {
     }
 }
 
+// v1.2.5-test(테스트 브랜치 전용 검증): CI 가 assembleRelease 를 돌릴 때 JVM 단위 테스트도
+// 컴파일·실행해 CommandDeduplicator 중복 방지 로직을 검증한다.
+tasks.matching { it.name == "assembleRelease" }.configureEach {
+    dependsOn("testDebugUnitTest")
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
