@@ -13,8 +13,10 @@ package com.skyagent.app.tools
  *     - 서비스가 새 사용자 발화/채팅을 받을 때마다 [newUserTurn] 을 호출해 턴 번호가 올라간다.
  *     - 명령 키는 `(tool, normalizedArgs, screenStateToken)` 이다 — 화면이 바뀌면(다른 stateToken)
  *       키가 달라져 `press_back` 두 번, 다음 페이지에서 같은 좌표 tap 같은 정상 반복 동작이 바로 허용된다.
- *     - 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령은 [SAME_STATE_TURN_TTL_MS](4초) 동안만
- *       [Decision.SkipSameCommand] 로 막는다(예전의 턴 내내 120초 차단 → 오탐 제거).
+ *     - 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령은 [SAME_STATE_TURN_TTL_MS](12초) 동안만
+ *       [Decision.SkipSameCommand] 로 막는다(예전의 턴 내내 120초 차단 → 오탐 제거, v1.2.6 의 4초 완화 →
+ *       v1.2.7-test 는 같은 화면에서 같은 엉뚱한 버튼을 연속으로 누르는 오클릭 루프를 막기 위해 12초로 보강).
+ *       화면 해시(stateToken)가 바뀌면 키가 달라져 즉시 허용되는 장점은 그대로다.
  *     - 사용자가 새 턴에서 명시적으로 "다시/한 번 더/again" 등 반복을 요청하면 [newUserTurn] 의
  *       repeatAllowed=true 로 이전 명령 기록을 비워 정상 재실행을 허용한다.
  *  3) 도구별 쿨다운 + 동일 화면 상태 가드
@@ -131,7 +133,7 @@ class CommandDeduplicator(
             val record = commandRecords[commandKey]
             if (record != null && record.resultOk) {
                 val elapsed = nowMs - record.acceptedAtMs
-                // 2) 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령 — 단기 TTL(4초) 동안만 막는다.
+                // 2) 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령 — 단기 TTL(12초) 동안만 막는다.
                 //    (화면이 바뀌면 키가 달라 이 검사에 걸리지 않으므로 press_back 두 번·다음 페이지 같은 좌표 tap 이 허용된다)
                 if (turnScoped && record.turnId == turnId && elapsed in 0 until sameStateTurnTtlMs) {
                     return Decision.SkipSameCommand(REASON_SAME_TURN, sameStateTurnTtlMs, elapsed)
@@ -304,9 +306,11 @@ class CommandDeduplicator(
 
         /**
          * 같은 사용자 턴 + 같은 화면 상태에서 같은 명령을 다시 막는 시간(ms).
-         * v1.2.6 (code 47): 턴 내내 120초 차단 → 4초로 완화(화면이 바뀌면 키가 달라 최대한 즉시 허용).
+         * v1.2.6 (code 47): 턴 내내 120초 차단 → 4초로 완화.
+         * v1.2.7-test (code 48): 같은 화면에서 같은 오클릭 버튼을 연달아 누르는 루프를 막기 위해 4초 → 12초.
+         *  화면 해시(stateToken)가 바뀌면 키가 달라져 즉시 허용된다.
          */
-        const val SAME_STATE_TURN_TTL_MS = 4_000L
+        const val SAME_STATE_TURN_TTL_MS = 12_000L
 
         /** 화면 상태가 바뀌지 않았을 때 scroll·swipe 동일 명령을 막는 시간. */
         const val STATE_UNCHANGED_COOLDOWN_MS = 4_000L
@@ -334,6 +338,7 @@ class CommandDeduplicator(
             "draw_path" to 3000L,
             "draw_shape" to 3000L,
             "tap" to 2500L,
+            "tap_id" to 2500L,
             "tap_text" to 2500L,
             "highlight_screen" to 2000L,
             "clear_highlights" to 2000L,
@@ -352,6 +357,7 @@ class CommandDeduplicator(
             "draw_path",
             "draw_shape",
             "tap",
+            "tap_id",
             "tap_text",
             "highlight_screen",
             "clear_highlights"

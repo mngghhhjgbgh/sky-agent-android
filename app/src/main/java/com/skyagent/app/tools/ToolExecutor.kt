@@ -677,21 +677,24 @@ class ToolExecutor(
             // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소를 toolResponse에 함께 넣어
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
             // v1.2.6(code 44): 14 → 24개(입력창 → 전송 버튼 → 버튼 → 글자 순) + 전송/제출 버튼 후보 action_buttons.
-            // (get_screen_elements·get_ui_tree 는 자기 결과를 그대로 돌려주므로 중복으로 붙이지 않는다)
-            if (name != "get_screen_elements" && name != "get_ui_tree") {
-                try {
-                    val elements = SkyAccessibilityService.instance?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
-                    if (elements != null && elements.length() > 0) {
-                        response.put("ui_elements", elements)
-                    }
-                    if (!response.has("action_buttons")) {
-                        val actions = SkyAccessibilityService.instance?.actionButtonsArray()
-                        if (actions != null && actions.length() > 0) {
-                            response.put("action_buttons", actions)
-                        }
-                    }
-                } catch (_: Throwable) {
+            // v1.2.7-test (code 48): get_screen_elements/get_ui_tree 도 예외 없이 **fresh 캡처 뒤에** 다시 스캔한다.
+            //   (v1.2.6 은 두 도구를 execute() 안에서 미리 스캔해 둔 좌표로 새 JPEG 에 배지를 그려 시점이 어긋났다)
+            //   배지·tap_id 는 항상 방금 캡처한 이 화면과 같은 스캔에서 나온다.
+            try {
+                val svc = SkyAccessibilityService.instance
+                val elements = svc?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
+                if (elements != null && elements.length() > 0) {
+                    response.put("ui_elements", elements)
+                    if (response.has("count")) response.put("count", elements.length())
                 }
+                if (svc != null) response.put("som_rev", svc.somRevision())
+                if (!response.has("action_buttons")) {
+                    val actions = svc?.actionButtonsArray()
+                    if (actions != null && actions.length() > 0) {
+                        response.put("action_buttons", actions)
+                    }
+                }
+            } catch (_: Throwable) {
             }
             // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을
             //  응답의 perf 와 Logcat(SkyPerf)에 남긴다.

@@ -2104,7 +2104,10 @@ class SkyAccessibilityService : AccessibilityService() {
             collectCandidateRec(root, out, counter, 0, screenW, screenH, rect)
             if (out.size >= MAX_ELEMENT_CANDIDATES) break
         }
-        return out
+        // v1.2.7-test (code 48): 초안이 든 입력창 같은 행 오른쪽 끝의 작은 버튼 → 전송 버튼(컴포저 앵커).
+        if (out.isEmpty()) return out
+        val marked = UiReadPolicy.markComposerSend(out.map { it.ui })
+        return out.mapIndexed { i, nc -> NodeCandidate(nc.node, marked[i]) }
     }
 
     private fun collectCandidateRec(
@@ -2176,9 +2179,10 @@ class SkyAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     rect.setEmpty()
                 }
+                // v1.2.7-test (code 48): 라벨 없는 클릭 노드가 차지할 수 있는 면적 상한을 15%로 낮췄다.
                 val tooBigUnlabeled = !hasLabel && !editable &&
                     rect.width().toLong() * rect.height().toLong() >
-                    (screenW.toLong() * screenH.toLong() * 6L / 10L)
+                    (screenW.toLong() * screenH.toLong() * UiReadPolicy.MAX_UNLABELED_AREA_FRACTION).toLong()
                 if (rect.width() > 0 && rect.height() > 0 &&
                     rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH &&
                     !tooBigUnlabeled
@@ -2218,9 +2222,48 @@ class SkyAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         ""
                     }
-                    // v1.2.6 (code 47): 직접 라벨이 없는 버튼·스위치는 형제/자식 텍스트에서 대표 라벨을 추론한다.
-                    val neighborLabel = if (!hasLabel && !editable && iconLike) {
-                        try { inferNeighborLabel(node, text, desc) } catch (_: Throwable) { "" }
+                    // v1.2.7-test (code 48): 라벨 없는 노드의 컨테이너 판정용 자식 정보(필요할 때만).
+                    var childCount = 0
+                    var childClickable = false
+                    if (!hasLabel && iconLike) {
+                        try {
+                            childCount = node.childCount
+                        } catch (_: Throwable) {
+                            childCount = 0
+                        }
+                        val probe = childCount.coerceAtMost(6)
+                        for (ci in 0 until probe) {
+                            val ch = try {
+                                node.getChild(ci)
+                            } catch (_: Throwable) {
+                                null
+                            } ?: continue
+                            val c = try {
+                                ch.isClickable || ch.isEditable || ch.isCheckable
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            if (c) {
+                                childClickable = true
+                                break
+                            }
+                        }
+                    }
+                    // v1.2.7-test (code 48): inferNeighborLabel 은 보수적으로만 —
+                    //  · checkable(스위치·체크박스·라디오) 이거나
+                    //  · iconHint(res_id)가 없고 자식 1~2개인 아주 작은 위젯(면적 ≤ 3%)에만.
+                    //  일반 버튼·컨테이너에는 붙이지 않는다(‘오전 12:41’·‘읽음’ 오매칭 방지).
+                    val iconByResId = UiReadPolicy.iconHint(viewId)
+                    val smallWidget = iconByResId.isEmpty() && childCount in 1..2 &&
+                        rect.width().toLong() * rect.height().toLong() <=
+                        (screenW.toLong() * screenH.toLong() * 3L / 100L)
+                    val allowNeighborLabel = !hasLabel && !editable && iconLike && (checkable || smallWidget)
+                    val neighborLabel = if (allowNeighborLabel) {
+                        try {
+                            inferNeighborLabel(node, text, desc)
+                        } catch (_: Throwable) {
+                            ""
+                        }
                     } else {
                         ""
                     }
@@ -2251,7 +2294,9 @@ class SkyAccessibilityService : AccessibilityService() {
                                 bottom = rect.bottom,
                                 checkable = checkable,
                                 longClickable = longClickable,
-                                neighborLabel = neighborLabel
+                                neighborLabel = neighborLabel,
+                                childCount = childCount,
+                                childClickable = childClickable
                             )
                         )
                     )
@@ -2320,7 +2365,7 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         return found
-            .filter { it.isNotBlank() && it.length <= UiReadPolicy.MAX_LABEL_CHARS }
+            .filter { it.isNotBlank() && it.length <= UiReadPolicy.MAX_LABEL_CHARS && UiReadPolicy.isUsefulNeighborLabel(it) }
             .minByOrNull { it.length }
             ?: ""
     }
@@ -2470,7 +2515,19 @@ class SkyAccessibilityService : AccessibilityService() {
                 )
             )
         }
-        val assigned = somMap.update(inputs, now)
+        val assigned = if (mp.reliable) {
+            // v1.2.7-test (code 48): 이 스냅샷을 만든 화면 상태 키를 함께 저장한다(tap_id 실행 직전 비교용).
+            val stateKey = try {
+                somStateKey()
+            } catch (_: Throwable) {
+                ""
+            }
+            somMap.update(inputs, now, stateKey)
+        } else {
+            // v1.2.7-test (code 48): 캡처 영역 원점을 믿을 수 없으면(단일 앱 공유 등) 배지·tap_id 를 주지 않는다.
+            somMap.clear()
+            emptyMap()
+        }
         for (i in sorted.indices) {
             elements.put(elementJson(i, sorted[i], mp, w, h, assigned[i] ?: 0))
         }
@@ -2565,6 +2622,10 @@ class SkyAccessibilityService : AccessibilityService() {
     /**
      * v1.2.8 (code 46): Set-of-Mark 번호표(tap_id)로 최신 ui_elements 의 요소를 즉시 누른다.
      * 유효하지 않거나 만료된 id 는 errorJson(ok=false, executed_now=false)으로 명확히 돌려준다.
+     *
+     * v1.2.7-test (code 48): 누르기 직전에 화면 상태 키(패키지 + IME + 포커스 + 화면 지문)를 다시 계산해
+     * 번호표 스냅샷 때와 달라졌으면(= 키보드가 올라오거나 화면이 바뀜) 누르지 않고 stale 오류를 돌려준다.
+     * postProcess 가 최신 ui_elements 와 새 배지 스크린샷을 첨부해 모델이 바로 다시 고를 수 있다.
      */
     suspend fun tapById(id: Int): JSONObject {
         val item = somMap.resolve(id, SystemClock.uptimeMillis())
@@ -2572,6 +2633,21 @@ class SkyAccessibilityService : AccessibilityService() {
                 "번호표 $id 는 지금 화면에 없어요(없는 번호이거나 화면이 바뀌어 만료됐어요). 최신 ui_elements 의 tap_id 또는 center [x, y]로 다시 시도해 주세요.",
                 retryable = true
             ).put("tap_id", id)
+        val currentKey = try {
+            somStateKey()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (!somMap.stateMatches(currentKey)) {
+            return errorJson(
+                "tap_id $id 는 화면이 바뀌기 전 번호표예요 — 누르지 않았어요(키보드·화면 변경 감지). 첨부된 최신 ui_elements 의 tap_id 로 다시 골라 주세요.",
+                retryable = true
+            )
+                .put("tap_id", id)
+                .put("stale_tap_id", true)
+                .put("reason", "stale_som_id")
+                .put("executed_now", false)
+        }
         val r = tapNormalized(item.centerX.toFloat(), item.centerY.toFloat())
         r.put("tap_id", id)
         r.put("mark_method", "tap_id")
@@ -2585,6 +2661,76 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 현재 유효한 번호표 개수(진단용). */
     fun somBadgeCount(): Int = somMap.activeItems(SystemClock.uptimeMillis()).size
+
+    /** v1.2.7-test (code 48): 번호표 스냅샷 리비전(som_rev) — 매 uiElementsArray 마다 올라간다. */
+    fun somRevision(): Long = somMap.revision()
+
+    /**
+     * v1.2.7-test (code 48): 화면 상태 키 — 패키지 + IME 상단 + 포커스된 노드 바운드 + 활성 앱 화면 지문.
+     * tap_id 스냅샷 시점과 누르기 직전을 비교해, 키보드가 올라오거나 화면이 바뀐 뒤의 엉뚱한 탭을 막는다.
+     */
+    private fun somStateKey(): String {
+        val (_, h) = screenSize()
+        val active = try {
+            rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+        val pkg = try {
+            active?.packageName?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val imeTop = try {
+            imeTopPx(h)
+        } catch (_: Throwable) {
+            -1
+        }
+        val focus = try {
+            val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (f != null) {
+                val r = Rect()
+                f.getBoundsInScreen(r)
+                "${r.left},${r.top},${r.right},${r.bottom}"
+            } else {
+                ""
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+        val fp = try {
+            activeAppFingerprint(active)
+        } catch (_: Throwable) {
+            -1L
+        }
+        return "$pkg|$imeTop|$focus|$fp"
+    }
+
+    /** 활성 앱(rootInActiveWindow 와 같은 패키지) 노드만 해시한다 — 상태바 시계 등 시스템 UI 변화에 흔들리지 않게. */
+    private fun activeAppFingerprint(active: AccessibilityNodeInfo?): Long {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return -1L
+        val activePkg = try {
+            active?.packageName?.toString()
+        } catch (_: Throwable) {
+            null
+        }
+        val chosen = if (activePkg != null) roots.filter { r ->
+            try {
+                r.packageName?.toString() == activePkg
+            } catch (_: Throwable) {
+                false
+            }
+        }.ifEmpty { roots } else roots
+        val sb = StringBuilder()
+        val counter = intArrayOf(0)
+        val rect = Rect()
+        for (root in chosen) {
+            collectFingerprint(root, sb, counter, 0, rect)
+            if (counter[0] >= FINGERPRINT_MAX_NODES) break
+        }
+        return if (counter[0] == 0) -1L else (sb.toString().hashCode().toLong() and 0xFFFFFFFFL)
+    }
 
     /**
      * v1.2.6(code 44): 화면에서 누를 수 있는 전송/제출 버튼 후보(보내기·전송·Send·검색 버튼 등).
@@ -2669,6 +2815,7 @@ class SkyAccessibilityService : AccessibilityService() {
         response.put("coordinateSystem", "normalized_0_1000")
         response.put("count", elements.length())
         response.put("ui_elements", elements)
+        response.put("som_rev", somMap.revision())
         val actions = actionButtonsArray()
         if (actions.length() > 0) response.put("action_buttons", actions)
         return response

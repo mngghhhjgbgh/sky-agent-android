@@ -349,4 +349,101 @@ class UiReadPolicyTest {
         assertTrue(plan.message.contains("달라요"))
         assertFalse(plan.completedAction)
     }
+
+    // ------------------------------------------------------------ v1.2.7-test (code 48)
+
+    @Test
+    fun unlabeledClickableViewsAreRank4AndEmptyContainersAreExcluded() {
+        assertEquals(0.15f, UiReadPolicy.MAX_UNLABELED_AREA_FRACTION, 0.0001f)
+        // 라벨·iconHint 없는 아이콘 버튼은 포함되지만 rank 4(글자 뒤)로 밀린다.
+        val iconButton = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "ImageButton", left = 900, top = 1900, right = 1000, bottom = 2000
+        )
+        assertTrue(UiReadPolicy.shouldInclude(iconButton, w, h))
+        assertEquals(4, UiReadPolicy.rank(iconButton))
+
+        // 큰 무라벨 레이아웃 컨테이너는 제외
+        val bigLayout = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "FrameLayout", left = 0, top = 0, right = w, bottom = h / 2
+        )
+        assertFalse(UiReadPolicy.shouldInclude(bigLayout, w, h))
+        // 자식 3개 이상·클릭 자식이 있는 레이아웃은 제외
+        val multi = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "LinearLayout", childCount = 3, left = 900, top = 600, right = 1000, bottom = 700
+        )
+        assertFalse(UiReadPolicy.shouldInclude(multi, w, h))
+        val withClickChild = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "FrameLayout", childCount = 1, childClickable = true,
+            left = 900, top = 600, right = 1000, bottom = 700
+        )
+        assertFalse(UiReadPolicy.shouldInclude(withClickChild, w, h))
+        // 작은 단일 아이콘 래퍼(≤2% 면적, 비클릭 자식 1~2개)는 실제 버튼이므로 유지
+        val wrapper = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "FrameLayout", childCount = 1, left = 940, top = 1900, right = 1020, bottom = 1980
+        )
+        assertTrue(UiReadPolicy.shouldInclude(wrapper, w, h))
+        assertEquals(4, UiReadPolicy.rank(wrapper))
+        // 무라벨 스크롤 컨테이너는 제외
+        val scroll = UiReadPolicy.UiCandidate(
+            clickableSelf = true, className = "RecyclerView", left = 100, top = 300, right = 900, bottom = 1500
+        )
+        assertFalse(UiReadPolicy.shouldInclude(scroll, w, h))
+        // res_id 단서가 있으면 레이아웃이어도 유지(전송 버튼 컨테이너)
+        val idLayout = UiReadPolicy.UiCandidate(
+            clickableSelf = true, viewId = "row_thread_composer_button_send", className = "FrameLayout",
+            childCount = 1, left = 960, top = 1980, right = 1060, bottom = 2080
+        )
+        assertTrue(UiReadPolicy.shouldInclude(idLayout, w, h))
+        assertEquals(1, UiReadPolicy.rank(idLayout))
+    }
+
+    @Test
+    fun neighborLabelNeverPollutesSendScoreOrActionKind() {
+        val sw = UiReadPolicy.UiCandidate(
+            viewId = "settings_wifi_switch", checkable = true, neighborLabel = "보내기",
+            left = 800, top = 400, right = 900, bottom = 500
+        )
+        assertEquals(0, UiReadPolicy.sendScore(sw))
+        assertEquals("", UiReadPolicy.actionKind(sw))
+        assertEquals("보내기", UiReadPolicy.displayLabel(sw))
+        assertTrue(UiReadPolicy.shouldInclude(sw, w, h))
+        assertEquals(2, UiReadPolicy.rank(sw))
+    }
+
+    @Test
+    fun neighborLabelFilterRejectsTimestampsAndStatusWords() {
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("오전 12:41"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("12:41"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("읽음"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("전송됨"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("1"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("3분"))
+        assertFalse(UiReadPolicy.isUsefulNeighborLabel("😀"))
+        assertTrue(UiReadPolicy.isUsefulNeighborLabel("Wi‑Fi"))
+        assertTrue(UiReadPolicy.isUsefulNeighborLabel("알림"))
+    }
+
+    @Test
+    fun composerSendAnchorFindsUnlabeledSendButtonBesideDraftField() {
+        val edit = UiReadPolicy.UiCandidate(
+            text = "안녕", hint = "메시지", editable = true, clickableSelf = true,
+            left = 200, top = 1980, right = 800, bottom = 2080
+        )
+        val mic = UiReadPolicy.UiCandidate(clickableSelf = true, left = 830, top = 1980, right = 900, bottom = 2080)
+        val send = UiReadPolicy.UiCandidate(clickableSelf = true, left = 960, top = 1980, right = 1050, bottom = 2080)
+        val marked = UiReadPolicy.markComposerSend(listOf(edit, mic, send))
+        assertEquals(1, marked.count { it.composerSend })
+        assertTrue(marked[2].composerSend) // 입력창 오른쪽 끝의 가장 오른쪽 버튼
+        assertEquals("send", UiReadPolicy.actionKind(marked[2]))
+        assertEquals(1, UiReadPolicy.rank(marked[2]))
+        assertEquals("send", UiReadPolicy.iconHint(marked[2]))
+        assertTrue(UiReadPolicy.isSendSuspect(marked[2]))
+        assertTrue(UiReadPolicy.shouldInclude(marked[2], w, h))
+
+        // 입력창이 비어 있으면(초안 없음) 절대 전송 버튼으로 표시하지 않는다.
+        val emptyEdit = edit.copy(text = "", hint = "메시지")
+        val none = UiReadPolicy.markComposerSend(listOf(emptyEdit, mic, send))
+        assertTrue(none.none { it.composerSend })
+        assertEquals("", UiReadPolicy.actionKind(none[2]))
+    }
 }

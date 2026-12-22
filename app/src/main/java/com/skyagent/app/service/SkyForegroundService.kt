@@ -133,6 +133,14 @@ class SkyForegroundService : Service() {
     @Volatile
     private var pendingToolScreenshotAt: Long = 0L
 
+    /**
+     * v1.2.7-test (code 48): 배지(SoM)가 그려진 toolResponse 를 보낸 시각.
+     * 직후 잠깐(1.5초)은 배지 없는 정기 스트리밍 프레임을 보내지 않아 모델이 최신 무배지 화면에
+     * 이전 번호표를 투사해 엉뚱한 tap_id 를 고르는 일을 막는다(toolResponse 의 배지 스크린샷이 최신).
+     */
+    @Volatile
+    private var lastUiElementsResponseAt: Long = 0L
+
     /** v1.2.7 (code 45): 실기기 진단 지표. */
     @Volatile
     private var framesSentTotal: Long = 0L
@@ -455,6 +463,7 @@ class SkyForegroundService : Service() {
         lastFrameDigest = 0L
         lastSentFrameDigest = 0L
         hasFrameDigest = false
+        lastUiElementsResponseAt = 0L
         videoPacer.onNewSession()
         lastFrameJpeg = null
         lastFrameCw = 0
@@ -873,6 +882,13 @@ class SkyForegroundService : Service() {
         }
         if (!fresh && !force && currentToolName != null) return false
         val now = SystemClock.elapsedRealtime()
+        if (!fresh && !force && lastUiElementsResponseAt > 0L &&
+            now - lastUiElementsResponseAt < SOM_TOOL_FRAME_GUARD_MS
+        ) {
+            lastFrameSkipReason = "som_guard"
+            refreshDiagnostics()
+            return false
+        }
         val kind = when {
             force -> VideoFramePacer.Kind.FORCE
             fresh -> VideoFramePacer.Kind.FRESH
@@ -1098,6 +1114,7 @@ class SkyForegroundService : Service() {
      */
     private fun renderSomScreenshot(jpeg: ByteArray?, response: JSONObject): ByteArray? {
         if (jpeg == null || !response.has("ui_elements")) return jpeg
+        lastUiElementsResponseAt = SystemClock.elapsedRealtime()
         return try {
             val badges = SkyAccessibilityService.instance?.currentSomBadges() ?: emptyList()
             if (badges.isEmpty()) jpeg else SomOverlayRenderer.render(jpeg, badges)
@@ -2522,6 +2539,9 @@ class SkyForegroundService : Service() {
         private const val PENDING_TOOL_TTL_MS = 90_000L
         /** v1.2.7 (code 45): toolResponse 에 첨부하는 도구 직후 스크린샷의 유효 시간. */
         private const val TOOL_SCREENSHOT_TTL_MS = 5_000L
+
+        /** v1.2.7-test (code 48): 배지 toolResponse 직후 배지 없는 정기 프레임을 멀리하는 시간. */
+        private const val SOM_TOOL_FRAME_GUARD_MS = 1_500L
         /** v1.2.6: GoAway timeLeft 해석 실패 시 기본값·재연결 안전 여유·유휴 확인 주기. */
         private const val DEFAULT_GOAWAY_MS = 30_000L
         private const val GOAWAY_SAFETY_MARGIN_MS = 5_000L

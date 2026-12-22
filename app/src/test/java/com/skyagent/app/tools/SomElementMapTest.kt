@@ -1,17 +1,19 @@
 package com.skyagent.app.tools
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v1.2.6 (code 47): SomElementMap 단위 테스트 (Set-of-Mark 번호표 · tap_id).
- *  - 클릭·입력 가능 요소에 1..N 번호를 우선순위 버킷 순으로 부여, 글자 요소는 제외
- *  - 최대 배지 24개, 중심 거리 3 이내 중복 제거, 비활성(disabled)·화면 밖 제외
- *  - 우선순위 버킷: ① 입력창·전송 → ② 상단 내비 → ③ 본문 → ④ 하단 라운드로빈
+ * v1.2.7-test (code 48): SomElementMap 단위 테스트 (Set-of-Mark 번호표 · tap_id).
+ *  - 클릭·입력 가능 요소에 번호 부여, 글자 요소는 제외
+ *  - 최대 배지 16개, 중심 거리 14 이내 또는 IoU 0.7 이상 중복 제거, 비활성(disabled)·화면 밖 제외
+ *  - 우선순위 버킷(① 입력창·전송 → ② 상단 → ③ 본문 → ④ 하단)**선택** 후, 최종 번호는 위→아래(같은 행은 왼→오른쪽) 읽기 순서
  *  - res_id 가 SomItem 에 보존된다(tap_id 전송 버튼 판정용)
+ *  - 화면 상태 키(stateKey)·리비전(som_rev) 추적
  *  - 만료(ttl)된 id·없는 id 는 null → ToolExecutor 가 ok=false, executed_now=false 로 응답
  */
 class SomElementMapTest {
@@ -45,7 +47,7 @@ class SomElementMapTest {
     )
 
     @Test
-    fun assignsIdsByPriorityBuckets() {
+    fun assignsIdsByPrioritySelectionThenReadingOrder() {
         val map = SomElementMap()
         val ids = map.update(
             listOf(
@@ -56,14 +58,14 @@ class SomElementMapTest {
             ),
             1_000L
         )
-        // ① 입력창이 1번, 그다음 라운드로빈(② 없음 → ③ 본문 → ④ 하단)으로 2·3번.
-        assertEquals(1, ids[0])
-        assertEquals(2, ids[3])
-        assertEquals(3, ids[1])
+        // 선택: 입력창 → 본문 → 하단. 번호는 읽기 순서(위→아래, 같은 행 왼→오른쪽).
+        assertEquals(1, ids[3])   // (200,400)
+        assertEquals(2, ids[0])   // (500,900) — 같은 행 왼쪽
+        assertEquals(3, ids[1])   // (900,900) — 같은 행 오른쪽
         assertNull(ids[2])
         assertEquals(3, map.activeItems(1_000L).size)
-        assertEquals("item3", map.resolve(2, 1_000L)?.label)
-        assertEquals(2, map.idForElement(3))
+        assertEquals("item3", map.resolve(1, 1_000L)?.label)
+        assertEquals(2, map.idForElement(0))
         assertEquals(0, map.idForElement(2))
     }
 
@@ -80,22 +82,22 @@ class SomElementMapTest {
             ),
             2_000L
         )
-        // ① 입력창 → ① 전송 → ② 상단 → ③ 본문 → ④ 하단
-        assertEquals(1, ids[3])
-        assertEquals(2, ids[4])
-        assertEquals(3, ids[0])
-        assertEquals(4, ids[1])
-        assertEquals(5, ids[2])
-        val send = map.resolve(2, 2_000L)
+        // 선택은 ①입력창·전송 → ②상단 → ③본문 → ④하단이지만, 번호는 읽기 순서로 매긴다.
+        assertEquals(1, ids[0])   // top (900,100)
+        assertEquals(2, ids[1])   // body (500,500)
+        assertEquals(3, ids[3])   // composer row (500,760) — 왼쪽(입력창)
+        assertEquals(4, ids[4])   // composer row (950,760) — 오른쪽(전송)
+        assertEquals(5, ids[2])   // bottom (100,950)
+        val send = map.resolve(4, 2_000L)
         assertNotNull(send)
         assertEquals("send", send?.action)
         assertEquals("row_thread_composer_button_send", send?.resId)
     }
 
     @Test
-    fun capsBadgesAt24AndDedupesCloseCenters() {
-        assertEquals(24, SomElementMap.MAX_BADGES)
-        assertEquals(3, SomElementMap.DEDUPE_NORM)
+    fun capsBadgesAt16AndDedupesCloseCenters() {
+        assertEquals(16, SomElementMap.MAX_BADGES)
+        assertEquals(14, SomElementMap.DEDUPE_NORM)
         val map = SomElementMap()
         val inputs = ArrayList<SomElementMap.Input>()
         for (i in 0 until 40) {
@@ -108,19 +110,37 @@ class SomElementMapTest {
         assertNull(map.resolve(SomElementMap.MAX_BADGES + 1, 1_000L))
         assertNull(map.resolve(0, 1_000L))
 
-        // 중심 3 이내만 같은 요소로 본다(4 이상 떨어진 이웃 툴바 아이콘은 각각 번호를 받는다).
+        // 중심 거리 14(0~1000) 이내만 같은 요소로 본다 — 15 이상 떨어진 이웃 버튼은 각각 번호를 받는다.
         val m2 = SomElementMap()
         val dupIds = m2.update(
             listOf(
                 input(0, 500, 500),
-                input(1, 502, 501),
-                input(2, 506, 500)
+                input(1, 510, 508),   // dx=10, dy=8 → 중복
+                input(2, 530, 530)    // dx=30, dy=30 → 별개
             ),
             10L
         )
         assertEquals(1, dupIds[0])
         assertNull(dupIds[1])
         assertEquals(2, dupIds[2])
+    }
+
+    @Test
+    fun dedupesOverlappingParentChildBoxesByIou() {
+        // 큰 래퍼(중심 500,500)와 안쪽 버튼(중심 475,475): 중심은 멀지만 IoU 0.77 → 같은 요소로 본다.
+        val wrapper = SomElementMap.Input(
+            elementIndex = 0, centerX = 500, centerY = 500,
+            rectLeft = 300, rectTop = 300, rectRight = 700, rectBottom = 700, type = "button", clickable = true
+        )
+        val inner = SomElementMap.Input(
+            elementIndex = 1, centerX = 475, centerY = 475,
+            rectLeft = 300, rectTop = 300, rectRight = 650, rectBottom = 650, type = "button", clickable = true
+        )
+        val map = SomElementMap()
+        val ids = map.update(listOf(wrapper, inner), 50L)
+        assertEquals(1, ids.size)
+        assertEquals(1, ids[0])
+        assertNull(ids[1])
     }
 
     @Test
@@ -138,6 +158,22 @@ class SomElementMapTest {
         assertNull(ids[1])
         assertEquals(1, ids[2])
         assertEquals(1, map.activeItems(2_000L).size)
+    }
+
+    @Test
+    fun stateKeyAndRevisionTrackSnapshots() {
+        val map = SomElementMap()
+        assertEquals(0L, map.revision())
+        assertTrue(map.stateMatches("anything")) // 키가 없으면 항상 허용
+        map.update(listOf(input(0, 500, 500)), 1_000L, stateKey = "pkg|ime=-1|focus|111")
+        assertEquals(1L, map.revision())
+        assertTrue(map.stateMatches("pkg|ime=-1|focus|111"))
+        assertFalse(map.stateMatches("pkg|ime=1500|focus|222")) // 키보드가 올라오거나 화면이 바뀜
+        map.update(listOf(input(0, 500, 500)), 1_100L, stateKey = "pkg|ime=-1|focus|222")
+        assertEquals(2L, map.revision())
+        map.clear()
+        assertFalse(map.stateMatches("pkg|ime=-1|focus|222"))
+        assertEquals(2L, map.revision()) // clear 로 리비전은 줄지 않는다
     }
 
     @Test

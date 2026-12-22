@@ -39,8 +39,26 @@ object UiReadPolicy {
     /** v1.2.6 (code 47): 라벨 없는 버튼도 포함하되 이보다 작은 찌꺼기 노드는 제외(px). */
     const val MIN_ELEMENT_PX = 8
 
-    /** v1.2.6 (code 47): 라벨 없는 클릭 노드가 화면 면적에서 차지할 수 있는 최대 비율(큰 컨테이너 제외). */
-    const val MAX_UNLABELED_AREA_FRACTION = 0.6
+    /** v1.2.7-test (code 48): 라벨 없는 클릭 노드가 화면 면적에서 차지할 수 있는 최대 비율(큰 컨테이너 제외). */
+    const val MAX_UNLABELED_AREA_FRACTION = 0.15
+
+    /** v1.2.7-test (code 48): 라벨 없는 일반 레이아웃 래퍼를 유지하는 최대 면적 비율(≈ 작은 단일 아이콘 버튼). */
+    const val COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION = 0.02
+
+    /** v1.2.7-test (code 48): 라벨·아이콘 힌트가 없을 때 빈 컨테이너로 볼 일반 레이아웃 클래스. */
+    val GENERIC_LAYOUT_CLASSES: Set<String> = setOf(
+        "ViewGroup", "FrameLayout", "LinearLayout", "RelativeLayout", "ConstraintLayout"
+    )
+
+    /** 라벨이 없으면 버튼이 아니라 스크롤 컨테이너로 보는 클래스. */
+    val SCROLL_CONTAINER_CLASSES: Set<String> = setOf(
+        "RecyclerView", "ScrollView", "HorizontalScrollView", "NestedScrollView", "ListView", "ViewPager", "ViewPager2"
+    )
+
+    /** v1.2.7-test (code 48): 이웃 라벨로 쓰면 안 되는 상태어(채팅의 '읽음·전송됨' 등). */
+    val NEIGHBOR_STATUS_WORDS: Set<String> = setOf(
+        "읽음", "전송됨", "수신됨", "seen", "delivered", "sent", "read", "now", "지금", "방금"
+    )
 
     /** 전송(보내기) 버튼 라벨 키워드. */
     val SEND_KEYWORDS: List<String> = listOf(
@@ -111,7 +129,13 @@ object UiReadPolicy {
         /** v1.2.6 (code 47): 길게 누르기 가능한 위젯. */
         val longClickable: Boolean = false,
         /** v1.2.6 (code 47): 직접 라벨이 없을 때 같은 행/부모의 형제·자식 텍스트에서 추론한 라벨. */
-        val neighborLabel: String = ""
+        val neighborLabel: String = "",
+        /** v1.2.7-test (code 48): 초안이 든 입력창 오른쪽 같은 행의 작은 버튼 → 전송 버튼으로 판정. */
+        val composerSend: Boolean = false,
+        /** v1.2.7-test (code 48): 직접 자식 수(빈 레이아웃 컨테이너 판정용). */
+        val childCount: Int = 0,
+        /** v1.2.7-test (code 48): 직접 자식 중 클릭/입력/체크 가능한 자식이 있는가. */
+        val childClickable: Boolean = false
     ) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
@@ -177,15 +201,21 @@ object UiReadPolicy {
         return ""
     }
 
-    fun iconHint(c: UiCandidate): String = iconHint(c.viewId)
-
-    /** 라벨 목록(text·desc·hint·neighborLabel). */
+    /** 라벨 목록(text·desc·hint·neighborLabel) — 표시용. */
     fun candidateLabels(c: UiCandidate): List<String> =
         listOf(c.text, c.desc, c.hint, c.neighborLabel).map { it.trim() }.filter { it.isNotEmpty() }
 
+    /**
+     * v1.2.7-test (code 48): 액션 판정(sendScore·submitScore·actionKind)에는 **직접 라벨**(text·desc·hint)만
+     * 쓴다 — neighborLabel 은 채팅의 '읽음'·'오전 12:41' 같은 형제 텍스트가 섞일 수 있어 제외한다.
+     */
+    fun directLabels(c: UiCandidate): List<String> =
+        listOf(c.text, c.desc, c.hint).map { it.trim() }.filter { it.isNotEmpty() }
+
     fun sendScore(c: UiCandidate): Int {
-        val labelScore = sendScore(*candidateLabels(c).toTypedArray())
+        val labelScore = sendScore(*directLabels(c).toTypedArray())
         val idScore = when {
+            c.composerSend -> 90
             idActionKind(c.viewId) == "send" -> 80
             iconHint(c.viewId) == "send" -> 80
             else -> 0
@@ -194,10 +224,11 @@ object UiReadPolicy {
     }
 
     fun submitScore(c: UiCandidate): Int {
-        val labelScore = submitScore(*candidateLabels(c).toTypedArray())
-        val idScore = when (idActionKind(c.viewId)) {
-            "send" -> 80
-            "submit" -> 60
+        val labelScore = submitScore(*directLabels(c).toTypedArray())
+        val idScore = when {
+            idActionKind(c.viewId) == "send" -> 80
+            idActionKind(c.viewId) == "submit" -> 60
+            c.composerSend -> 50
             else -> 0
         }
         return maxOf(labelScore, idScore)
@@ -209,31 +240,89 @@ object UiReadPolicy {
 
     /** 직접 라벨 또는 이웃 라벨/아이콘 힌트가 있는가. */
     fun hasAnyLabel(c: UiCandidate): Boolean =
-        hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotBlank()
+        hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c).isNotBlank()
+
+    /** 아이콘 힌트 — res_id 기반, 컴포저 전송 버튼으로 판정됐으면 "send". */
+    fun iconHint(c: UiCandidate): String {
+        val byId = iconHint(c.viewId)
+        if (byId.isNotEmpty()) return byId
+        return if (c.composerSend) "send" else ""
+    }
 
     fun displayLabel(c: UiCandidate): String =
         c.text.trim()
             .ifBlank { c.desc.trim() }
             .ifBlank { c.hint.trim() }
             .ifBlank { c.neighborLabel.trim() }
-            .ifBlank { iconHint(c.viewId) }
+            .ifBlank { iconHint(c) }
 
-    /** "send" | "submit" | "" — 전송 라벨/res_id 가 제출보다 우선한다. */
+    /** "send" | "submit" | "" — 전송 라벨/res_id/컴포저 앵커가 제출보다 우선한다. */
     fun actionKind(c: UiCandidate): String {
-        val labels = candidateLabels(c)
+        val labels = directLabels(c)
         val idKind = idActionKind(c.viewId)
         val labelArr = labels.toTypedArray()
         if (labels.isNotEmpty() && sendScore(*labelArr) > 0) return "send"
+        if (c.composerSend) return "send"
         if (idKind == "send" || iconHint(c.viewId) == "send") return "send"
         if (labels.isNotEmpty() && submitScore(*labelArr) > 0) return "submit"
         if (idKind == "submit") return "submit"
         return ""
     }
 
-    /** v1.2.6 (code 47): 이 요소가 전송 버튼인가(라벨·res_id·icon_hint 기준). */
+    /** v1.2.6 (code 47): 이 요소가 전송 버튼인가(라벨·res_id·icon_hint·컴포저 앵커 기준). */
     fun isSendSuspect(c: UiCandidate): Boolean =
         actionKind(c) == "send" || isSendSuspectId(c.viewId) ||
             isSendSuspectLabel(c.text) || isSendSuspectLabel(c.desc)
+
+    /**
+     * v1.2.7-test (code 48): inferNeighborLabel 후보로 쓸 만한 문자열인가.
+     *  - 타임스탬프("오전 12:41", "12:41"), 숫자만("1", "3분"), 상태어("읽음", "전송됨"), 한 글자·이모지 제외.
+     */
+    fun isUsefulNeighborLabel(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty() || s.length > MAX_LABEL_CHARS) return false
+        if (s.codePointCount(0, s.length) <= 1) return false
+        if (Regex("^[0-9\\s:./~\\-]+$").matches(s)) return false
+        if (Regex("^(오전|오후|AM|PM)\\s*\\d{1,2}:\\d{2}").containsMatchIn(s)) return false
+        if (s.lowercase() in NEIGHBOR_STATUS_WORDS) return false
+        if (Regex("^\\d+\\s*(분|시간|일|초|주|개월|년|m|h|d|s|w)$", RegexOption.IGNORE_CASE).matches(s)) return false
+        return true
+    }
+
+    /**
+     * v1.2.7-test (code 48): 인스타 DM 같은 화면에서 **초안이 든 입력창과 같은 행 오른쪽 끝**의 작은 버튼을
+     * 전송 버튼으로 표시한다. (EditText 가 비어 있으면 절대 적용하지 않아 하트·마이크·스티커 오탐을 막는다.)
+     * 조건: 입력창 text 비어 있지 않음(text != hint) + 버튼이 입력창 오른쪽 + 세로 overlap/하단 정렬 + 소형.
+     */
+    fun markComposerSend(cands: List<UiCandidate>): List<UiCandidate> {
+        val edits = cands.filter { c ->
+            c.visible && c.enabled && !c.password && c.editable &&
+                c.text.isNotBlank() && c.text.trim() != c.hint.trim() &&
+                c.width > 0 && c.height > 0
+        }
+        if (edits.isEmpty()) return cands
+        val edit = edits.maxByOrNull { it.bottom } ?: return cands
+        val editH = edit.height.coerceAtLeast(1)
+        var best = -1
+        var bestX = Int.MIN_VALUE
+        for (i in cands.indices) {
+            val c = cands[i]
+            if (c.editable || c.password || !c.visible || !c.enabled) continue
+            if (!(c.clickableSelf || c.clickableAncestor)) continue
+            if (c.width <= 0 || c.height <= 0) continue
+            val overlap = minOf(c.bottom, edit.bottom) - maxOf(c.top, edit.top)
+            val sameRow = overlap > 0 || kotlin.math.abs(c.centerY - edit.centerY) <= editH * 3 / 4 ||
+                kotlin.math.abs(c.bottom - edit.bottom) <= 30
+            val toRight = c.centerX >= 780 && c.left >= edit.right - 30
+            val compact = c.width <= (editH * 2).coerceAtLeast(160) && c.height <= (editH * 2).coerceAtLeast(160)
+            if (sameRow && toRight && compact && c.centerX > bestX) {
+                best = i
+                bestX = c.centerX
+            }
+        }
+        if (best < 0) return cands
+        return cands.mapIndexed { i, c -> if (i == best) c.copy(composerSend = true) else c }
+    }
 
     fun isSendSuspectLabel(raw: String): Boolean = sendScore(raw) > 0
 
@@ -242,18 +331,19 @@ object UiReadPolicy {
     /**
      * 상한에 걸려 잘려 나가지 않도록 중요한 요소를 앞에 둔다.
      *  0: 입력창(editable — 아직 보내지 않은 초안이 든 곳)
-     *  1: 전송 버튼(보내기/전송/Send 또는 res_id send) — DM·문자·댓글의 마지막 단계라 절대 잘리면 안 된다
-     *  2: 글자·이웃라벨·아이콘 힌트가 있는 클릭 가능한 버튼/항목, 또는 라벨 없는 클릭/체크/롱클릭 아이콘 버튼
+     *  1: 전송 버튼(보내기/전송/Send 또는 res_id send·컴포저 앵커) — DM·문자·댓글의 마지막 단계라 절대 잘리면 안 된다
+     *  2: 글자·이웃라벨·아이콘 힌트가 있는 클릭 가능한 버튼/항목
      *  3: 화면에 보이는 글자(이미 보낸 메시지·검색 결과 등)
+     *  4: 라벨도 iconHint도 없는 순수 무라벨 클릭/체크/롱클릭 뷰 — 라벨 버튼을 밀어내지 못하게 뒤로 민다
      * 99: 제외
      */
     fun rank(c: UiCandidate): Int = when {
         c.editable -> 0
         c.interactive && actionKind(c) == "send" -> 1
         (c.interactive || c.checkable || c.longClickable) &&
-            (hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotEmpty()) -> 2
+            (hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c).isNotEmpty()) -> 2
         hasLabel(c) || c.neighborLabel.isNotBlank() -> 3
-        c.clickableSelf || c.checkable || c.longClickable -> 2
+        c.clickableSelf || c.checkable || c.longClickable -> 4
         else -> 99
     }
 
@@ -269,14 +359,26 @@ object UiReadPolicy {
         if (!isOnScreen(c, screenW, screenH)) return false
         if (c.width < MIN_ELEMENT_PX || c.height < MIN_ELEMENT_PX) return false
         val iconLike = c.clickableSelf || c.checkable || c.longClickable
-        if (!hasLabel(c) && c.neighborLabel.isBlank() && !c.editable && !c.focused) {
-            // v1.2.6 (code 47): 라벨 없는 아이콘 전용 클릭/체크/롱클릭 버튼도 포함.
-            // 단 화면 대부분을 덮는 레이아웃 컨테이너는 제외한다.
+        val labeled = hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c).isNotEmpty()
+        if (!labeled && !c.editable && !c.focused) {
+            // v1.2.7-test (code 48): 라벨·iconHint 없는 클릭/체크/롱클릭 노드는 보수적으로만 포함한다.
             if (!iconLike) return false
-            if (screenW > 0 && screenH > 0) {
-                val area = c.width.toLong() * c.height.toLong()
-                val screenArea = screenW.toLong() * screenH.toLong()
-                if (area > (screenArea * MAX_UNLABELED_AREA_FRACTION).toLong()) return false
+            val areaFrac = if (screenW > 0 && screenH > 0) {
+                c.width.toDouble() * c.height.toDouble() / (screenW.toDouble() * screenH.toDouble())
+            } else {
+                0.0
+            }
+            val cls = c.className.trim()
+            val hasIdClue = c.viewId.isNotBlank()
+            if (cls in SCROLL_CONTAINER_CLASSES && !hasIdClue) return false
+            if (cls in GENERIC_LAYOUT_CLASSES && !hasIdClue) {
+                // 인스타(Litho)는 clickable FrameLayout + 비클릭 ImageView 1개 구조를 많이 쓴다.
+                // 작은 단일 아이콘 래퍼(≤2% 면적, 자식 1~2개·클릭 자식 없음)만 유지하고 나머지 빈 컨테이너는 제외.
+                if (areaFrac > COMPACT_ICON_WRAPPER_MAX_AREA_FRACTION) return false
+                if (c.childClickable) return false
+                if (c.childCount !in 1..2) return false
+            } else if (areaFrac > MAX_UNLABELED_AREA_FRACTION) {
+                return false
             }
         }
         return rank(c) < 99

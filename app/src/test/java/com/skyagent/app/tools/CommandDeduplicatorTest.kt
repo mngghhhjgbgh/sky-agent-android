@@ -87,21 +87,22 @@ class CommandDeduplicatorTest {
         val a = canon(openAppArgs)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-1", "open_app", a, 5_000, stateToken = 100))
         d.complete("c-1", "{\"status\":\"ok\"}", 5_600)
-        // 같은 턴·같은 화면 상태(TTL 4000ms) 안 → SAME_TURN
+        // 같은 턴·같은 화면 상태(TTL 12000ms) 안 → SAME_TURN
         val early = d.begin("c-2", "open_app", a, 5_900, stateToken = 100)
         assertTrue(early is CommandDeduplicator.Decision.SkipSameCommand)
         assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(early))
+        assertEquals(12_000L, CommandDeduplicator.SAME_STATE_TURN_TTL_MS)
         assertEquals(
             CommandDeduplicator.SAME_STATE_TURN_TTL_MS,
             (early as CommandDeduplicator.Decision.SkipSameCommand).windowMs
         )
-        // TTL(4000ms)은 지났지만 교차 턴 쿨다운(open_app 5000ms) 안 → COOLDOWN
+        // v1.2.7-test (code 48): 4초 완화 → 12초 보강 — 9초 뒤에도 같은 화면·같은 턴이면 여전히 SAME_TURN
         val mid = d.begin("c-3", "open_app", a, 9_001, stateToken = 100)
         assertTrue(mid is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(CommandDeduplicator.REASON_COOLDOWN, skipReason(mid))
-        assertEquals(5000L, (mid as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
-        // 쿨다운(5000ms)도 지나면 같은 턴이어도 다시 허용
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-4", "open_app", a, 10_001, stateToken = 100))
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(mid))
+        assertEquals(12_000L, (mid as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        // 12초가 지나면 같은 턴이어도 다시 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-4", "open_app", a, 17_001, stateToken = 100))
     }
 
     @Test
@@ -121,6 +122,26 @@ class CommandDeduplicatorTest {
         d.complete("t-1", "{\"status\":\"ok\"}", 2_100)
         assertTrue(d.begin("t-2", "tap", canon(tapArgs), 2_200, stateToken = 20) is CommandDeduplicator.Decision.SkipSameCommand)
         assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-3", "tap", canon(tapArgs), 2_300, stateToken = 21))
+    }
+
+    @Test
+    fun tapIdSameIdSameScreenIsSuppressedButDifferentIdOrScreenChangePasses() {
+        val d = CommandDeduplicator()
+        assertEquals(2500L, CommandDeduplicator.DEFAULT_COOLDOWNS_MS["tap_id"])
+        assertTrue("tap_id" in CommandDeduplicator.DEFAULT_TURN_SCOPED_TOOLS)
+        val a7 = canon(mapOf("id" to 7))
+        val a8 = canon(mapOf("id" to 8))
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("i-1", "tap_id", a7, 1_000, stateToken = 30))
+        d.complete("i-1", "{\"status\":\"ok\"}", 1_400)
+        // 같은 화면·같은 번호표 재호출 → 억제(같은 턴 12초 TTL) — 엉뚱한 버튼 연속 오클릭 방지
+        val again = d.begin("i-2", "tap_id", a7, 2_000, stateToken = 30)
+        assertTrue(again is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(again))
+        // 다른 번호표는 즉시 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("i-3", "tap_id", a8, 2_100, stateToken = 30))
+        d.complete("i-3", "{\"status\":\"ok\"}", 2_400)
+        // 같은 번호표라도 화면이 바뀌면(새 stateToken) 즉시 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("i-4", "tap_id", a7, 2_500, stateToken = 31))
     }
 
     @Test
