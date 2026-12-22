@@ -26,14 +26,16 @@ import java.io.ByteArrayOutputStream
  */
 object SomOverlayRenderer {
 
-    /** 배지·테두리 색 순환 팔레트(고대비 6색) — 같은 번호의 배지와 박스 테두리는 항상 같은 색. */
+    /**
+     * v1.2.7-test (code 50): 배지·테두리 색 순환 팔레트(고대비 4색 — Gemini 협업 권고).
+     * 밝은 배경·어두운 배경 모두에서 흰 굵은 숫자와 대비가 유지되는 짙은 색만 쓴다.
+     * 같은 번호의 배지와 박스 테두리는 항상 같은 색.
+     */
     private val PALETTE: IntArray = intArrayOf(
-        Color.rgb(0, 229, 255),   // cyan
-        Color.rgb(255, 214, 0),   // amber
-        Color.rgb(255, 64, 129),  // pink
-        Color.rgb(118, 255, 3),   // lime
-        Color.rgb(255, 145, 0),   // orange
-        Color.rgb(179, 136, 255)  // violet
+        Color.rgb(217, 4, 41),    // #D90429 red
+        Color.rgb(0, 80, 157),    // #00509D blue
+        Color.rgb(0, 127, 95),    // #007F5F green
+        Color.rgb(106, 0, 244)    // #6A00F4 purple
     )
 
     fun colorFor(id: Int): Int = PALETTE[((id - 1) % PALETTE.size + PALETTE.size) % PALETTE.size]
@@ -81,11 +83,21 @@ object SomOverlayRenderer {
                     strokeWidth = maxOf(1.4f, radius * 0.16f)
                     color = Color.argb(OUTLINE_ALPHA, 0, 0, 0)
                 }
-                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = Color.BLACK
+                // v1.2.7-test (code 50): 흰 굵은 숫자 + 어두운 외곽선(halo) — 576px JPEG 80 에서도 두 자릿수가 뭉개지지 않게.
+                val textHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(220, 0, 0, 0)
                     textAlign = Paint.Align.CENTER
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textSize = radius * 1.1f
+                    textSize = radius * 1.18f
+                    style = Paint.Style.STROKE
+                    strokeWidth = maxOf(1.6f, radius * 0.24f)
+                    strokeJoin = Paint.Join.ROUND
+                }
+                val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.WHITE
+                    textAlign = Paint.Align.CENTER
+                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                    textSize = radius * 1.18f
                 }
                 val placements = badges.map { it to placementPx(it, w, h, radius) }
                 // 1) 박스 테두리 먼저 — 배지가 그 위에 올라가 숫자가 가려지지 않게.
@@ -101,6 +113,7 @@ object SomOverlayRenderer {
                     canvas.drawCircle(p.x, p.y, radius, fills[idx])
                     canvas.drawCircle(p.x, p.y, radius, badgeOutline)
                     val baseline = p.y - (textPaint.descent() + textPaint.ascent()) / 2f
+                    canvas.drawText(b.id.toString(), p.x, baseline, textHalo)
                     canvas.drawText(b.id.toString(), p.x, baseline, textPaint)
                 }
                 val bos = ByteArrayOutputStream()
@@ -140,7 +153,7 @@ object SomOverlayRenderer {
         )
     }
 
-    private const val FILL_ALPHA = 240
-    private const val BOX_ALPHA = 230
-    private const val OUTLINE_ALPHA = 190
+    private const val FILL_ALPHA = 255
+    private const val BOX_ALPHA = 235
+    private const val OUTLINE_ALPHA = 210
 }

@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.Rect
+import android.graphics.Region
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -22,6 +23,8 @@ import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
+import com.skyagent.app.tools.TapDiagnosticLog
+import com.skyagent.app.tools.TapSnapshotGuard
 import com.skyagent.app.tools.TapTargetSnap
 import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CancellationException
@@ -70,6 +73,17 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 최신 ui_elements 의 Set-of-Mark 번호표(tap_id) 매핑. */
     private val somMap = SomElementMap()
+
+    /** v1.2.7-test (code 50): tap(x,y) 스냅샷 대조 가드용 — 마지막 uiElementsArray 가 모델에게 준 요소 목록. */
+    private class TapSnapshot(
+        val elements: List<TapSnapshotGuard.El>,
+        val pkg: String,
+        val imeTop: Int,
+        val limit: Int
+    )
+
+    @Volatile
+    private var lastTapSnapshot: TapSnapshot? = null
 
     /**
      * v1.2.6 (code 47): 마지막 input_text(submit=false) 초안 — tap/tap_id/tap_text 로 전송 버튼을
@@ -251,50 +265,121 @@ class SkyAccessibilityService : AccessibilityService() {
      * 0~1000 정규화 좌표 (nx, ny)를 실제 화면 픽셀로 변환해 탭한다.
      * 결과 JSON에는 실제 픽셀 좌표(x, y)와 사용한 정규화 좌표(normalizedX/Y), 실패 시 원인(reason)이 담긴다.
      *
-     * v1.2.7-test (code 49): allowSnap=true(모델의 직접 tap)이면 누르기 직전 현재 화면 후보를 스캔해
-     * [TapTargetSnap] 으로 빈 여백 → 작은 클릭 버튼 중심 미세 스냅을 적용하고, 실제 누른 요소를
-     * tapped_target(label·res_id·icon_hint·center·snapped)으로 돌려준다. tapById 는 정확한 중심을
-     * 이미 알고 있으므로 allowSnap=false 로 부른다.
+     * v1.2.7-test (code 50): 직접 tap(x, y) 가드 (allowSnap=true 일 때 — tapById 는 false)
+     *  1) 스냅샷 대조([TapSnapshotGuard]): 마지막 ui_elements 스냅샷과 라이브 스캔을 같은 지점에서 비교해
+     *     패키지·IME·그 지점의 요소가 바뀌었으면 **탭하지 않고** error(reason=stale_*)로 돌려준다.
+     *  2) 보수적 확인([TapTargetSnap]): 자동 스냅 제거. 빈 여백인데 반경 21.6px 안에 작은 버튼이 있으면
+     *     **탭하지 않고** error(reason=tap_needs_confirm / ambiguous) + 가까운 후보(tap_id·center)를 안내한다.
+     *     정말 빈 곳을 눌러야 하면 force=true 로 통과한다.
+     *  3) 통과하면 모델이 요청한 좌표를 한 픽셀도 옮기지 않고 그대로 탭한다.
      */
     suspend fun tapNormalized(
         nx: Float,
         ny: Float,
         durationMs: Long = DEFAULT_TAP_MS,
-        allowSnap: Boolean = true
+        allowSnap: Boolean = true,
+        force: Boolean = false
     ): JSONObject {
         val (w, h) = screenSize()
         val m = mapping()
         val wasClamped = nx < 0f || nx > 1000f || ny < 0f || ny > 1000f
         val cx = nx.coerceIn(0f, 1000f)
         val cy = ny.coerceIn(0f, 1000f)
-        var xf = normToPxX(cx, m)
-        var yf = normToPxY(cy, m)
-        // v1.2.7-test (code 49): 직접 tap(x, y) 오클릭 가드 — 빈 여백을 찔렀으면 가장 가까운 작은 클릭 버튼으로 스냅.
-        val snap = if (allowSnap) {
-            try {
-                resolveTapTarget(xf, yf, w, h)
+        val xf = normToPxX(cx, m)
+        val yf = normToPxY(cy, m)
+        val reqNx = pxToNormX(xf, m)
+        val reqNy = pxToNormY(yf, m)
+        var resolution: TapTargetSnap.Resolution? = null
+        var guard: TapSnapshotGuard.Result? = null
+        if (allowSnap) {
+            val g = try {
+                evaluateDirectTapGuard(xf, yf, w, h, m, force)
             } catch (_: Throwable) {
                 null
             }
-        } else {
-            null
+            resolution = g?.resolution
+            guard = g?.snapshot
         }
-        if (snap != null && snap.snapped) {
-            xf = snap.x
-            yf = snap.y
+        // 1) 스냅샷 대조: 화면·요소가 바뀌어 있으면 누르지 않는다.
+        if (guard != null && guard.stale) {
+            Log.i(
+                TAP_TAG,
+                "tap rejected: ${guard.reason} req=($reqNx,$reqNy) snap=${guard.snapshotEl?.label.orEmpty()}/${guard.snapshotEl?.resId.orEmpty()} " +
+                    "live=${guard.liveEl?.label.orEmpty()}/${guard.liveEl?.resId.orEmpty()}"
+            )
+            val msg = when (guard.verdict) {
+                TapSnapshotGuard.Verdict.STALE_SCREEN ->
+                    "화면이 바뀌어(${guard.reason}) 요청 좌표 ($reqNx, $reqNy)를 누르지 않았어요. 첨부된 최신 ui_elements 와 스크린샷에서 다시 골라 주세요."
+                TapSnapshotGuard.Verdict.STALE_TARGET_GONE ->
+                    "요청 좌표 ($reqNx, $reqNy)에 있던 요소가 지금은 없어요 — 누르지 않았어요. 첨부된 최신 ui_elements 로 다시 골라 주세요."
+                TapSnapshotGuard.Verdict.STALE_TARGET_CHANGED ->
+                    "요청 좌표 ($reqNx, $reqNy)에 다른 요소가 들어와 있어요 — 누르지 않았어요. 첨부된 최신 ui_elements 의 tap_id·center 로 다시 눌러 주세요."
+                else ->
+                    "요청 좌표 ($reqNx, $reqNy)는 비어 있다가 새 요소가 생겼어요 — 누르지 않았어요. 첨부된 최신 ui_elements 의 tap_id·center 로 다시 눌러 주세요."
+            }
+            return errorJson(msg, retryable = true)
+                .put("reason", guard.reason)
+                .put("stale_screen", true)
+                .put("executed_now", false)
+                .put("requested_norm", JSONArray().put(reqNx).put(reqNy))
+                .put("normalizedX", reqNx)
+                .put("normalizedY", reqNy)
+                .put("screenWidth", w)
+                .put("screenHeight", h)
+                .put("captureRegion", mappingJson(m))
+                .put("snapshot_target", snapshotElJson(guard.snapshotEl, m))
+                .put("live_target", snapshotElJson(guard.liveEl, m))
+                .put("live_tap_id", guard.liveTapId)
+                .put(
+                    "next_step_hint",
+                    "The screen changed after the snapshot, so tap did not run (${guard.reason}). " +
+                        "Choose the target again from the fresh ui_elements in this response (tap_id or center) and call tap_id/tap."
+                )
+        }
+        // 2) 빈 여백 + 가까운 버튼: 조용히 옮겨 누르지 않고 확인을 요청한다.
+        if (resolution != null && resolution.blocked) {
+            val sug = resolution.suggested ?: resolution.target
+            val sugTapId = findTapIdForCandidate(sug)
+            Log.i(
+                TAP_TAG,
+                "tap blocked: ${resolution.reason} req=($reqNx,$reqNy) suggest=${sug?.label.orEmpty()}/${sug?.resId.orEmpty()} tap_id=$sugTapId"
+            )
+            val sugName = sug?.let { it.label.ifBlank { it.resId.ifBlank { it.iconHint } } } ?: ""
+            val resp = errorJson(
+                "요청 좌표 ($reqNx, $reqNy)는 버튼 바로 옆 빈 여백이에요 — 누르지 않았어요(${resolution.reason}). " +
+                    (if (sugName.isNotBlank()) "가장 가까운 버튼 '$sugName'을(를) 노린 거라면 안내된 center 로 tap 하거나 " else "") +
+                    "tap_id" + (if (sugTapId > 0) "($sugTapId)" else "") + " 로 누르세요. " +
+                    "정말 빈 곳을 눌러야 하면 tap(force=true)로 다시 호출하세요.",
+                retryable = true
+            )
+                .put("reason", "tap_needs_confirm")
+                .put("blocked", true)
+                .put("executed_now", false)
+                .put("requested_norm", JSONArray().put(reqNx).put(reqNy))
+                .put("normalizedX", reqNx)
+                .put("normalizedY", reqNy)
+                .put("screenWidth", w)
+                .put("screenHeight", h)
+                .put("captureRegion", mappingJson(m))
+                .put("suggested_tap_id", sugTapId)
+                .put("suggested", sug?.let { candidateJson(it, sugTapId, m) })
+                .put("tapped_target", tapTargetJson(sug, snapped = false, reason = resolution.reason, mp = m))
+            resp.put(
+                "next_step_hint",
+                "tap did NOT run: the point is blank space next to a button. If you meant that button, call tap_id(${if (sugTapId > 0) sugTapId else "id"}) " +
+                    "or tap its center; to tap a truly blank area, call tap(x, y, force=true)."
+            )
+            return resp
         }
         val x = xf.roundToInt().coerceIn(0, (w - 1).coerceAtLeast(0))
         val y = yf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
-        val finalNx = pxToNormX(xf, m)
-        val finalNy = pxToNormY(yf, m)
+        val finalNx = reqNx
+        val finalNy = reqNy
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(xf, yf) }
-        // v1.2.7-test (code 49): 탭 길이 50 → 60ms — 웹뷰·커스텀 터치 리스너에서 단일 점 50ms 탭이
-        // 간헐적으로 누락되는 사례를 줄인다(롱프레스 400ms 와 여유 충분).
         // v1.2.6 (code 47): 대기 중인 초안이 있고 이 지점이 전송 버튼으로 보이면 전송 전 스냅샷을 찍어 둔다.
         val sendPre = try { captureSendPreState(nx = finalNx, ny = finalNy) } catch (_: Throwable) { null }
         // 1) v1.2.8 (code 46): 커서 이동(≈220ms)을 기다리지 않고 비동기로 띄우고, 탭은 즉시 병렬 실행한다.
-        //   커서는 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플을 보여 준다(moveCursorForTap).
         startCursorMove(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
         // 2) 실제 탭 제스처
         val outcome = dispatchPath(path, duration)
@@ -313,11 +398,10 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("screenHeight", h)
                 .put("captureRegion", mappingJson(m))
         }
-        val snapped = snap?.snapped == true
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
-        val snapNote = if (snapped) " 빈 여백을 찔러 가장 가까운 버튼 중심으로 미세 조정했어요(snapped)." else ""
+        val forcedNote = if (resolution?.reason == "force") " (빈 곳 강제 탭 force=true)" else ""
         val r = okJson(
-            "화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${finalNx}, ${finalNy})$clampedNote.$snapNote"
+            "화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${finalNx}, ${finalNy})$clampedNote$forcedNote."
         )
         r.put("x", x)
         r.put("y", y)
@@ -329,16 +413,16 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("captureRegion", mappingJson(m))
         r.put("durationMs", duration)
         r.put("clamped", wasClamped)
-        r.put("snapped", snapped)
-        if (snapped) r.put("snap_shift_px", (snap?.shiftPx ?: 0f).roundToInt())
+        r.put("snapped", false)
+        r.put("forced_blank", resolution?.reason == "force")
         r.put(
             "tapped_target",
-            tapTargetJson(snap?.target, snapped = snapped, reason = snap?.reason ?: "unknown", mp = m)
+            tapTargetJson(resolution?.target, snapped = false, reason = resolution?.reason ?: "unknown", mp = m)
         )
         Log.i(
             TAP_TAG,
-            "tap req=(${cx.roundToInt()},${cy.roundToInt()}) pixel=($x,$y) snapped=$snapped reason=${snap?.reason ?: "none"} " +
-                "target=${snap?.target?.label.orEmpty()}/${snap?.target?.resId.orEmpty()}"
+            "tap req=(${cx.roundToInt()},${cy.roundToInt()}) pixel=($x,$y) reason=${resolution?.reason ?: "none"} " +
+                "target=${resolution?.target?.label.orEmpty()}/${resolution?.target?.resId.orEmpty()}"
         )
         // v1.2.6 (code 47): 전송 버튼 tap 이었으면 입력창 소거·내용/화면 변화·오류 여부로 3중 검증한다.
         if (sendPre != null) verifyAndApplySendTap(r, sendPre)
@@ -366,27 +450,206 @@ class SkyAccessibilityService : AccessibilityService() {
         return o
     }
 
-    /** v1.2.7-test (code 49): 현재 화면 후보를 TapTargetSnap.Candidate(px)로 변환한다. */
-    private fun tapSnapCandidates(
-        roots: List<AccessibilityNodeInfo>,
+    /** v1.2.7-test (code 50): tap 확인 안내용 후보 JSON(tap_id·center 포함). */
+    private fun candidateJson(c: TapTargetSnap.Candidate, tapId: Int, mp: CoordinateSpace.Mapping): JSONObject {
+        val o = JSONObject()
+        if (c.label.isNotBlank()) o.put("label", c.label.take(60))
+        if (c.resId.isNotBlank()) o.put("res_id", c.resId.take(60))
+        if (c.iconHint.isNotBlank()) o.put("icon_hint", c.iconHint)
+        o.put("center", JSONArray().put(pxToNormX(c.centerX, mp)).put(pxToNormY(c.centerY, mp)))
+        o.put("bounds", JSONArray().put(c.left).put(c.top).put(c.right).put(c.bottom))
+        if (tapId > 0) o.put("tap_id", tapId)
+        return o
+    }
+
+    /** v1.2.7-test (code 50): TapSnapshotGuard.El JSON(스냅샷/라이브 대상 설명용). */
+    private fun snapshotElJson(e: TapSnapshotGuard.El?, mp: CoordinateSpace.Mapping): JSONObject? {
+        if (e == null) return null
+        val o = JSONObject()
+        if (e.label.isNotBlank()) o.put("label", e.label.take(60))
+        if (e.resId.isNotBlank()) o.put("res_id", e.resId.take(60))
+        if (e.className.isNotBlank()) o.put("class", e.className.take(40))
+        o.put("center", JSONArray().put((e.left + e.right) / 2).put((e.top + e.bottom) / 2))
+        o.put("rect", JSONArray().put(e.left).put(e.top).put(e.right).put(e.bottom))
+        if (e.tapId > 0) o.put("tap_id", e.tapId)
+        return o
+    }
+
+    /**
+     * v1.2.7-test (code 50): 이 후보가 지금 somMap 의 몇 번 tap_id 인가(없으면 0).
+     * res_id 가 있으면 res_id 우선, 없으면 라벨+중심 근접으로 찾는다.
+     */
+    private fun findTapIdForCandidate(c: TapTargetSnap.Candidate?): Int {
+        if (c == null) return 0
+        return try {
+            val mp = mapping()
+            val cx = pxToNormX(c.centerX, mp)
+            val cy = pxToNormY(c.centerY, mp)
+            val lbl = c.label.trim().take(40)
+            val rid = c.resId.trim()
+            val items = somMap.activeItems(SystemClock.uptimeMillis())
+            var best = 0
+            var bestDist = Int.MAX_VALUE
+            for (s in items) {
+                val d = kotlin.math.abs(s.centerX - cx) + kotlin.math.abs(s.centerY - cy)
+                if (d > TAP_ID_MATCH_NORM) continue
+                val ridMatch = rid.isNotEmpty() && s.resId.trim().equals(rid, ignoreCase = true)
+                val lblMatch = lbl.isNotEmpty() && s.label.trim().take(40).equals(lbl, ignoreCase = true)
+                if (rid.isNotEmpty() && lbl.isNotEmpty()) {
+                    if (!(ridMatch && lblMatch)) continue
+                } else if (rid.isNotEmpty()) {
+                    if (!ridMatch) continue
+                } else if (lbl.isNotEmpty()) {
+                    if (!lblMatch) continue
+                }
+                if (d < bestDist) {
+                    bestDist = d
+                    best = s.id
+                }
+            }
+            best
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    /** 직접 tap 가드 결과 묶음. */
+    private class DirectTapGuard(
+        val resolution: TapTargetSnap.Resolution?,
+        val snapshot: TapSnapshotGuard.Result?
+    )
+
+    /**
+     * v1.2.7-test (code 50): 직접 tap(x, y) 직전 가드.
+     *  - 현재 창 스캔(Z-order·가림 필터)으로 TapTargetSnap 후보(무라벨 포함)를 만들고 보수적 확인 판정.
+     *  - 마지막 uiElementsArray 스냅샷과 "지금 ui_elements 가 될 목록"을 같은 지점에서 대조한다.
+     */
+    private fun evaluateDirectTapGuard(
+        xf: Float,
+        yf: Float,
         w: Int,
-        h: Int
-    ): List<TapTargetSnap.Candidate> {
+        h: Int,
+        mp: CoordinateSpace.Mapping,
+        force: Boolean
+    ): DirectTapGuard {
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return DirectTapGuard(null, null)
+        val cands = collectCandidates(scan, w, h)
+        val tapCands = tapCandidatesFrom(cands)
+        val navTop = try {
+            val insetBottom = GestureSafeArea.readSystemInsets(this).bottom
+            if (insetBottom > 0) h - insetBottom - (8f * resources.displayMetrics.density).roundToInt() else -1
+        } catch (_: Throwable) {
+            -1
+        }
+        val resolution = if (tapCands.isEmpty()) {
+            null
+        } else {
+            TapTargetSnap.resolve(
+                tapCands, xf, yf, w, h,
+                keyboardTopPx = scan.imeTop, navBarTopPx = navTop, force = force
+            )
+        }
+        val snap = lastTapSnapshot
+        val guard = if (snap != null) {
+            try {
+                val nx = pxToNormX(xf, mp)
+                val ny = pxToNormY(yf, mp)
+                val liveEls = snapshotElsFromSorted(visibleSortedForSnapshot(cands, scan.imeTop, w, h, snap.limit), mp)
+                val samePkg = snap.pkg.isBlank() || scan.rootPackage.isBlank() || snap.pkg == scan.rootPackage
+                val imeDelta = when {
+                    snap.imeTop <= 0 && scan.imeTop <= 0 -> 0
+                    snap.imeTop <= 0 || scan.imeTop <= 0 -> 9999
+                    else -> kotlin.math.abs(scan.imeTop - snap.imeTop)
+                }
+                TapSnapshotGuard.compare(nx, ny, snap.elements, liveEls, samePackage = samePkg, imeTopDeltaPx = imeDelta)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        return DirectTapGuard(resolution, guard)
+    }
+
+    /** v1.2.7-test (code 50): uiElementsArray 와 같은 파이프라인으로 "지금 ui_elements 가 될 후보"를 만든다. */
+    private fun visibleSortedForSnapshot(
+        cands: List<NodeCandidate>,
+        imeTop: Int,
+        w: Int,
+        h: Int,
+        limit: Int
+    ): List<UiReadPolicy.UiCandidate> {
+        val visibleUi = if (imeTop > 0) {
+            cands.map { it.ui }.filter { c -> (c.top + c.bottom) / 2 < imeTop }
+        } else {
+            cands.map { it.ui }
+        }
+        return UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
+    }
+
+    /** v1.2.7-test (code 50): 후보 목록 → tap 스냅샷 요소(정규화 rect) — 무라벨 클릭 요소도 포함한다. */
+    private fun snapshotElsFromSorted(
+        sorted: List<UiReadPolicy.UiCandidate>,
+        mp: CoordinateSpace.Mapping
+    ): List<TapSnapshotGuard.El> {
+        if (sorted.isEmpty()) return emptyList()
+        val som = try {
+            somMap.activeItems(SystemClock.uptimeMillis())
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val out = ArrayList<TapSnapshotGuard.El>(sorted.size)
+        for (c in sorted) {
+            val label = UiReadPolicy.displayLabel(c).take(40)
+            val resId = c.viewId.take(60)
+            val l = pxToNormX(c.left.toFloat(), mp)
+            val t = pxToNormY(c.top.toFloat(), mp)
+            val r = pxToNormX(c.right.toFloat(), mp)
+            val b = pxToNormY(c.bottom.toFloat(), mp)
+            val cx = (l + r) / 2
+            val cy = (t + b) / 2
+            var tid = 0
+            var best = Int.MAX_VALUE
+            for (s in som) {
+                val d = kotlin.math.abs(s.centerX - cx) + kotlin.math.abs(s.centerY - cy)
+                if (d > TAP_ID_MATCH_NORM || d >= best) continue
+                val ridMatch = resId.isNotEmpty() && s.resId.trim().equals(resId, ignoreCase = true)
+                val lblMatch = label.isNotEmpty() && s.label.trim().take(40).equals(label, ignoreCase = true)
+                if (ridMatch || lblMatch) {
+                    best = d
+                    tid = s.id
+                }
+            }
+            out.add(
+                TapSnapshotGuard.El(
+                    label = label,
+                    resId = resId,
+                    className = c.className,
+                    left = l, top = t, right = r, bottom = b,
+                    clickable = c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable || c.editable,
+                    editable = c.editable,
+                    tapId = tid
+                )
+            )
+        }
+        return out
+    }
+
+    /** v1.2.7-test (code 50): NodeCandidate 목록 → TapTargetSnap.Candidate 목록(무라벨 포함 — "정확히 1개" 판정 정확도). */
+    private fun tapCandidatesFrom(cands: List<NodeCandidate>): List<TapTargetSnap.Candidate> {
         val out = ArrayList<TapTargetSnap.Candidate>()
         try {
-            for (nc in collectCandidates(roots, w, h)) {
+            for (nc in cands) {
                 val ui = nc.ui
                 if (!ui.visible || ui.password || !ui.enabled) continue
                 if (ui.width <= 0 || ui.height <= 0) continue
-                val label = UiReadPolicy.displayLabel(ui).take(60)
-                val resId = ui.viewId.take(60)
-                val icon = UiReadPolicy.iconHint(ui)
-                if (label.isEmpty() && resId.isEmpty() && icon.isEmpty()) continue
                 out.add(
                     TapTargetSnap.Candidate(
-                        label = label,
-                        resId = resId,
-                        iconHint = icon,
+                        label = UiReadPolicy.displayLabel(ui).take(60),
+                        resId = ui.viewId.take(60),
+                        iconHint = UiReadPolicy.iconHint(ui),
+                        className = ui.className,
                         left = ui.left,
                         top = ui.top,
                         right = ui.right,
@@ -402,28 +665,12 @@ class SkyAccessibilityService : AccessibilityService() {
         return out
     }
 
-    /** v1.2.7-test (code 49): 직접 tap 좌표의 스냅·대상 판정(키보드·내비게이션 바 경계 포함). 후보가 없으면 null. */
-    private fun resolveTapTarget(xf: Float, yf: Float, w: Int, h: Int): TapTargetSnap.Resolution? {
+    /** v1.2.7-test (code 50): 현재 화면 후보를 TapTargetSnap.Candidate(px)로 변환한다(Z-order·가림 필터 적용). */
+    private fun tapSnapCandidates(scan: WindowScan, w: Int, h: Int): List<TapTargetSnap.Candidate> {
         return try {
-            val roots = collectWindowRoots()
-            if (roots.isEmpty()) return null
-            val cands = tapSnapCandidates(roots, w, h)
-            if (cands.isEmpty()) return null
-            val imeTop = try {
-                imeTopPx(h)
-            } catch (_: Throwable) {
-                -1
-            }
-            // 하단 내비게이션 바(제스처 바·3버튼 바) 위 경계 — 그 아래 탭은 시스템 버튼이므로 스냅 금지.
-            val navTop = try {
-                val insetBottom = GestureSafeArea.readSystemInsets(this).bottom
-                if (insetBottom > 0) h - insetBottom - (8f * resources.displayMetrics.density).roundToInt() else -1
-            } catch (_: Throwable) {
-                -1
-            }
-            TapTargetSnap.resolve(cands, xf, yf, w, h, keyboardTopPx = imeTop, navBarTopPx = navTop)
+            tapCandidatesFrom(collectCandidates(scan, w, h))
         } catch (_: Throwable) {
-            null
+            emptyList()
         }
     }
 
@@ -1328,7 +1575,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val rect: Rect,
         val score: Int,
         val clickableAncestor: Boolean,
-        val label: String
+        val label: String,
+        val windowIndex: Int = -1
     )
 
     /**
@@ -1340,8 +1588,10 @@ class SkyAccessibilityService : AccessibilityService() {
         val q = query.trim()
         if (q.isEmpty()) return errorJson("tap_text에는 text가 필요해요", retryable = false)
 
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) {
+        // v1.2.7-test (code 50): Z-order·가림 필터를 거친 창만 검색하고 "visible 무시 2차 패스"는 삭제했다.
+        //  (code 49까지는 가려진 뒤 창·숨김 노드를 찾아내 ACTION_CLICK 을 꽂아 화면에 없는 동작이 일어났다)
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) {
             return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.", retryable = true)
         }
 
@@ -1351,18 +1601,14 @@ class SkyAccessibilityService : AccessibilityService() {
         val matches = mutableListOf<NodeMatch>()
         val counter = intArrayOf(0)
 
-        // 1차: visibleToUser 노드만
-        for (root in roots) {
-            collectMatches(root, q, matches, 0, counter, screenRect, requireVisible = true)
+        // visibleToUser 이고 상위 창에 가리지 않았으며 키보드 위에 있는 노드만.
+        for ((winIndex, root) in scan.roots) {
+            collectMatches(
+                root, q, matches, 0, counter, screenRect,
+                requireVisible = true, windowIndex = winIndex,
+                occluders = scan.occludersFor(winIndex), imeTop = scan.imeTop
+            )
             if (matches.size >= MAX_MATCHES) break
-        }
-        // 2차: 화면에 보이는 노드가 없으면 visible 필터 없이 한 번 더 (일부 앱의 접근성 플래그 오류 대비)
-        if (matches.isEmpty()) {
-            counter[0] = 0
-            for (root in roots) {
-                collectMatches(root, q, matches, 0, counter, screenRect, requireVisible = false)
-                if (matches.size >= MAX_MATCHES) break
-            }
         }
 
         if (matches.isEmpty()) {
@@ -1393,27 +1639,65 @@ class SkyAccessibilityService : AccessibilityService() {
         startCursorMove(centerX, centerY, CURSOR_TAP_MOVE_MS)
 
         // 1) ACTION_CLICK: target 또는 클릭 가능한 부모를 타고 올라가 시도
+        //    v1.2.7-test (code 50): ACTION_CLICK 은 창 가림(z-order)을 무시하고 노드에 직접 실행되므로,
+        //    실행 직전 그 노드의 현재 위치가 상위 창·키보드에 가려지지 않았는지 다시 확인한다.
         var method = ""
         var actionReason = ""
+        var actionCovered = false
         val clickable = findClickableSelfOrAncestor(target.node)
         if (clickable != null) {
-            val clicked = try {
-                clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } catch (t: Throwable) {
-                Log.w(TAG, "ACTION_CLICK threw", t)
-                false
+            val cr = Rect()
+            try {
+                clickable.getBoundsInScreen(cr)
+            } catch (_: Throwable) {
+                cr.set(rect)
             }
-            if (clicked) {
-                method = "ACTION_CLICK"
+            val freshScan = try {
+                scanWindows()
+            } catch (_: Throwable) {
+                null
+            }
+            val winIdx = if (target.windowIndex >= 0) target.windowIndex else freshScan?.indexOfRoot(clickable) ?: -1
+            val occ = if (freshScan != null && winIdx >= 0) freshScan.occludersFor(winIdx) else emptyList()
+            val ccx = (cr.left + cr.right) / 2
+            val ccy = (cr.top + cr.bottom) / 2
+            val coveredNow = (freshScan != null && freshScan.imeTop > 0 && ccy >= freshScan.imeTop) ||
+                (occ.isNotEmpty() && !WindowOcclusion.isBoxVisible(
+                    WindowOcclusion.Box(cr.left, cr.top, cr.right, cr.bottom), occ
+                ))
+            if (coveredNow) {
+                actionCovered = true
+                actionReason = "클릭 가능한 노드가 다른 창·키보드에 가려져 ACTION_CLICK을 건너뜀"
             } else {
-                actionReason = "클릭 가능한 노드에 ACTION_CLICK이 false를 반환"
+                val clicked = try {
+                    clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ACTION_CLICK threw", t)
+                    false
+                }
+                if (clicked) {
+                    method = "ACTION_CLICK"
+                } else {
+                    actionReason = "클릭 가능한 노드에 ACTION_CLICK이 false를 반환"
+                }
             }
         } else {
             actionReason = "클릭 가능한 노드/부모를 찾지 못함"
         }
 
-        // 2) 실패 시 boundsInScreen 중심 좌표에 60ms 탭 제스처 폴백
+        // 2) 실패 시 boundsInScreen 중심 좌표에 60ms 탭 제스처 폴백(가려진 노드였으면 제스처도 하지 않는다)
         var gestureReason = ""
+        if (actionCovered) {
+            return errorJson(
+                "'$q' 항목이 다른 창이나 키보드에 가려져 있어 누르지 않았어요. 첨부된 최신 ui_elements 와 스크린샷에서 보이는 버튼을 다시 골라 주세요.",
+                retryable = true
+            )
+                .put("query", q)
+                .put("reason", "target_covered")
+                .put("executed_now", false)
+                .put("matched", sorted.size)
+                .put("index", effectiveIdx)
+        }
         if (method.isEmpty()) {
             val outcome = tapPx(centerX, centerY, DEFAULT_TAP_MS)
             if (outcome.ok) {
@@ -1492,55 +1776,184 @@ class SkyAccessibilityService : AccessibilityService() {
         return response
     }
 
-    private fun collectWindowRoots(): List<AccessibilityNodeInfo> {
-        val roots = mutableListOf<AccessibilityNodeInfo>()
-        val imeRoots = mutableListOf<AccessibilityNodeInfo>()
-        try {
-            // v1.1.7: 채팅 입력창이 포커스를 받으면 rootInActiveWindow 가 우리 오버레이 창을 가리킬 수 있으므로
-            // 우리 앱의 플로팅 오버레이(배지·채팅 입력창) 루트는 ui_elements / ui_tree / tap_text 대상에서 뺀다.
-            val active = rootInActiveWindow
-            if (active != null && !isOwnOverlayWindowRoot(active)) {
-                roots.add(active)
+    // ---------------------------------------------------------------- v1.2.7-test (code 50): 창 Z-order · 가림 스캔
+
+    /**
+     * v1.2.7-test (code 50): 한 번의 창 스캔 결과.
+     *  - ordered: Z-order 위→아래 모든 창(가림 판정용)
+     *  - occluders: 창 index → 그 창보다 위에 있는 창들의 터치 영역 사각형
+     *  - roots: 후보를 낼 수 있는 창만 위→아래 순서로 (index, root) — IME·비활성 SYSTEM·모달 아래 창·자기 오버레이 제외
+     */
+    private class WindowScan(
+        val ordered: List<WindowOcclusion.Win>,
+        val occluders: Map<Int, List<WindowOcclusion.Box>>,
+        val roots: List<Pair<Int, AccessibilityNodeInfo>>,
+        val rootPackage: String,
+        val imeTop: Int
+    ) {
+        val rootList: List<AccessibilityNodeInfo> get() = roots.map { it.second }
+        fun occludersFor(index: Int): List<WindowOcclusion.Box> = occluders[index] ?: emptyList()
+        fun indexOfRoot(root: AccessibilityNodeInfo?): Int {
+            if (root == null) return -1
+            for (p in roots) if (p.second == root) return p.first
+            return -1
+        }
+    }
+
+    /** API 30+: AccessibilityWindowInfo.getRegionInScreen(Region) → 사각형 목록. 실패·미지원이면 빈 목록(bounds 로 대체). */
+    private fun readWindowRegion(win: AccessibilityWindowInfo): List<WindowOcclusion.Box> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        return try {
+            val region = Region()
+            win.getRegionInScreen(region)
+            val out = ArrayList<WindowOcclusion.Box>(4)
+            val it = region.iterator()
+            while (it.hasNext() && out.size < 24) {
+                val r = it.next()
+                out.add(WindowOcclusion.Box(r.left, r.top, r.right, r.bottom))
             }
+            out
         } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * v1.2.7-test (code 50): getWindows() 를 Z-order(layer 내림차순) · 가림 · 종류 기준으로 정리한다.
+     *  - Type_APPLICATION 만 후보를 낸다(단 위에 모달 APP 창이 덮으면 제외).
+     *  - Type_SYSTEM 은 active 일 때만 후보를 낸다(알림창·권한 창이 떠 있을 때). 평소 상태바·내비바 노이즈 제거.
+     *  - Type_INPUT_METHOD·OTHER·자기 앱 오버레이는 후보에서 뺀다(가림 판정에는 IME 를 포함).
+     *  - getWindows() 가 비거나 rootInActiveWindow 가 목록에 없으면 활성 루트로 폴백한다.
+     */
+    private fun scanWindows(): WindowScan {
+        val (dw, dh) = screenSize()
+        val metas = ArrayList<WindowOcclusion.Win>()
+        val rootByIdx = HashMap<Int, AccessibilityNodeInfo>()
+        val active = try {
+            rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+        val activeId = try {
+            active?.windowId ?: -1
+        } catch (_: Throwable) {
+            -1
         }
         try {
             val wins = windows
             if (wins != null) {
                 for (win in wins) {
-                    val type = try {
-                        win.type
+                    try {
+                        val type = win.type
+                        val root = try {
+                            win.root
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val id = try {
+                            win.id
+                        } catch (_: Throwable) {
+                            -1
+                        }
+                        val idx = if (id >= 0) id else 1000 + metas.size
+                        if (metas.any { it.index == idx }) continue
+                        val kind = when (type) {
+                            AccessibilityWindowInfo.TYPE_APPLICATION -> WindowOcclusion.Kind.APP
+                            AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowOcclusion.Kind.IME
+                            AccessibilityWindowInfo.TYPE_SYSTEM -> WindowOcclusion.Kind.SYSTEM
+                            else -> WindowOcclusion.Kind.OTHER
+                        }
+                        val rect = Rect()
+                        try {
+                            win.getBoundsInScreen(rect)
+                        } catch (_: Throwable) {
+                            rect.setEmpty()
+                        }
+                        val bounds = WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom)
+                        val region = readWindowRegion(win)
+                        val layer = try {
+                            win.layer
+                        } catch (_: Throwable) {
+                            0
+                        }
+                        val isActive = try {
+                            win.isActive
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        val isFocused = try {
+                            win.isFocused
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        val pkg = try {
+                            root?.packageName?.toString()
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        // 우리 앱의 플로팅 오버레이(비-애플리케이션 창)는 후보에서 뺀다(가림 판정에도 넣지 않는다).
+                        val ownOverlay = (type != AccessibilityWindowInfo.TYPE_APPLICATION && pkg == packageName) ||
+                            (root != null && isOwnOverlayWindowRoot(root))
+                        metas.add(
+                            WindowOcclusion.Win(
+                                index = idx, layer = layer, kind = kind,
+                                active = isActive, focused = isFocused,
+                                bounds = bounds, region = region, ownPackage = ownOverlay
+                            )
+                        )
+                        if (!ownOverlay && root != null) rootByIdx[idx] = root
                     } catch (_: Throwable) {
-                        -1
                     }
-                    val root = try {
-                        win.root
-                    } catch (_: Throwable) {
-                        null
-                    } ?: continue
-                    // v1.2.6(code 44): 소프트 키보드(IME) 창은 UI 요소·텍스트 읽기에서 뺀다.
-                    //  키보드 키 30여 개가 ui_elements 상한을 채워 인스타 DM '보내기' 버튼·대화 글이 잘려 나가고,
-                    //  글자 하나짜리 키 라벨이 화면 글자 읽기를 어지럽혔다. (키보드 키 입력은 tap 좌표로 한다)
-                    if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                        imeRoots.add(root)
-                        continue
-                    }
-                    // 우리 앱의 플로팅 오버레이 창(시스템 창)은 UI 트리·탭 검색 대상에서 제외한다.
-                    val isOwnOverlay = try {
-                        type != AccessibilityWindowInfo.TYPE_APPLICATION &&
-                            root.packageName?.toString() == packageName
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    if (isOwnOverlay || isOwnOverlayWindowRoot(root)) continue
-                    if (roots.none { it == root }) roots.add(root)
                 }
             }
         } catch (_: Throwable) {
         }
-        // rootInActiveWindow 가 IME 창이었던 경우도 제거한다.
-        return if (imeRoots.isEmpty()) roots else roots.filter { r -> imeRoots.none { it == r } }
+        // getWindows() 에 없거나 목록을 못 읽은 경우: 활성 루트를 최상단 APP 창으로 보완한다.
+        try {
+            if (active != null && !isOwnOverlayWindowRoot(active) && rootByIdx.values.none { it == active }) {
+                val idx = if (activeId >= 0) activeId else 9000
+                if (metas.none { it.index == idx }) {
+                    val maxLayer = metas.maxOfOrNull { it.layer } ?: 0
+                    metas.add(
+                        WindowOcclusion.Win(
+                            index = idx, layer = maxLayer + 1, kind = WindowOcclusion.Kind.APP,
+                            active = true, focused = true,
+                            bounds = WindowOcclusion.Box(0, 0, dw, dh), region = emptyList(), ownPackage = false
+                        )
+                    )
+                    rootByIdx[idx] = active
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        val ordered = WindowOcclusion.order(metas)
+        val eligible = WindowOcclusion.eligibleWindowIndexes(metas, dw, dh).toSet()
+        val roots = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
+        for (w in ordered) {
+            if (!eligible.contains(w.index)) continue
+            val r = rootByIdx[w.index] ?: continue
+            roots.add(w.index to r)
+        }
+        val occluders = WindowOcclusion.occludersAbove(ordered)
+        val pkg = try {
+            active?.packageName?.toString().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val imeTop = try {
+            imeTopPx(dh)
+        } catch (_: Throwable) {
+            -1
+        }
+        return WindowScan(ordered, occluders, roots, pkg, imeTop)
     }
+
+    /**
+     * v1.2.7-test (code 50): 후보를 낼 수 있는 창의 루트만(Z-order·가림 필터 적용 후) 돌려준다.
+     * (code 49까지는 rootInActiveWindow + getWindows() 전부를 그대로 합쳐 덮인 창의 노드까지 섞였다)
+     */
+    private fun collectWindowRoots(): List<AccessibilityNodeInfo> = scanWindows().rootList
 
     /** v1.2.6(code 44): 노드의 hintText (API 26+) — 빈 입력창의 placeholder 로 입력창을 찾을 때도 쓴다. */
     private fun hintTextOf(node: AccessibilityNodeInfo): String = try {
@@ -1612,7 +2025,10 @@ class SkyAccessibilityService : AccessibilityService() {
         depth: Int,
         counter: IntArray,
         screenRect: Rect,
-        requireVisible: Boolean
+        requireVisible: Boolean,
+        windowIndex: Int = -1,
+        occluders: List<WindowOcclusion.Box> = emptyList(),
+        imeTop: Int = -1
     ) {
         if (node == null || depth > 40 || out.size >= MAX_MATCHES || counter[0] >= MAX_SCAN_NODES) return
         counter[0]++
@@ -1628,7 +2044,13 @@ class SkyAccessibilityService : AccessibilityService() {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 val onScreen = rect.width() > 0 && rect.height() > 0 && Rect.intersects(rect, screenRect)
-                if (onScreen) {
+                // v1.2.7-test (code 50): 상위 창에 가려졌거나 키보드 밑에 있는 노드는 찾지 않는다.
+                val centerY = (rect.top + rect.bottom) / 2
+                val underIme = imeTop > 0 && centerY >= imeTop
+                val covered = occluders.isNotEmpty() && !WindowOcclusion.isBoxVisible(
+                    WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom), occluders
+                )
+                if (onScreen && !underIme && !covered) {
                     val label = node.text?.toString()?.trim().orEmpty().ifEmpty {
                         node.contentDescription?.toString()?.trim().orEmpty()
                     }.ifEmpty {
@@ -1640,7 +2062,8 @@ class SkyAccessibilityService : AccessibilityService() {
                             rect = rect,
                             score = score,
                             clickableAncestor = findClickableSelfOrAncestor(node) != null,
-                            label = label
+                            label = label,
+                            windowIndex = windowIndex
                         )
                     )
                 }
@@ -1655,7 +2078,7 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectMatches(child, query, out, depth + 1, counter, screenRect, requireVisible)
+            collectMatches(child, query, out, depth + 1, counter, screenRect, requireVisible, windowIndex, occluders, imeTop)
         }
     }
 
@@ -1938,11 +2361,11 @@ class SkyAccessibilityService : AccessibilityService() {
                 UiReadPolicy.isSendSuspectId(shortId) || UiReadPolicy.isSendSuspectId(rawId)
         }
         if (!suspect && (nx == null || ny == null)) return null
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return null
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
-        val cands = collectCandidates(roots, w, h).map { it.ui }
+        val cands = collectCandidates(scan, w, h).map { it.ui }
         if (!suspect && nx != null && ny != null) {
             val hit = UiReadPolicy.candidateAtNormalizedPoint(cands, nx, ny, w, h) ?: return null
             suspect = UiReadPolicy.isSendSuspect(hit)
@@ -1977,20 +2400,20 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** 화면의 비입력창 글자·설명 목록(전송 전후 비교용). */
     private fun collectScreenTextsSnapshot(): List<String> {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return emptyList()
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return emptyList()
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return emptyList()
-        return extractScreenTexts(collectCandidates(roots, w, h).map { it.ui })
+        return extractScreenTexts(collectCandidates(scan, w, h).map { it.ui })
     }
 
     /** 화면의 send 버튼 활성 상태 목록(전후 비교용). */
     private fun sendButtonStateSnapshot(): List<Boolean> {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return emptyList()
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return emptyList()
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return emptyList()
-        return extractSendButtonStates(collectCandidates(roots, w, h).map { it.ui }, w, h)
+        return extractSendButtonStates(collectCandidates(scan, w, h).map { it.ui }, w, h)
     }
 
     /**
@@ -2000,14 +2423,14 @@ class SkyAccessibilityService : AccessibilityService() {
     private fun readDraftFieldText(d: DraftState): String? {
         val live = readFieldText(d.node)
         if (live != null) return live
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return null
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
         val target = Rect(d.left, d.top, d.right, d.bottom)
         var best: String? = null
         var bestOverlap = 0
-        for (c in collectCandidates(roots, w, h)) {
+        for (c in collectCandidates(scan, w, h)) {
             val ui = c.ui
             if (!ui.editable || ui.password) continue
             val overlap = overlapArea(target, ui.left, ui.top, ui.right, ui.bottom)
@@ -2179,11 +2602,11 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** 화면에서 kind("send"|"submit") 액션 버튼 노드와 라벨을 찾는다. */
     private fun findActionButtonNode(kind: String): Pair<AccessibilityNodeInfo, String>? {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return null
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
-        val candidates = collectCandidates(roots, w, h)
+        val candidates = collectCandidates(scan, w, h)
         val picked = UiReadPolicy.actionButtons(candidates.map { it.ui }, w, h, kind, 1).firstOrNull() ?: return null
         val nc = candidates.getOrNull(picked.index) ?: return null
         return nc.node to UiReadPolicy.displayLabel(picked)
@@ -2247,15 +2670,15 @@ class SkyAccessibilityService : AccessibilityService() {
     private data class NodeCandidate(val node: AccessibilityNodeInfo, val ui: UiReadPolicy.UiCandidate)
 
     private fun collectCandidates(
-        roots: List<AccessibilityNodeInfo>,
+        scan: WindowScan,
         screenW: Int,
         screenH: Int
     ): List<NodeCandidate> {
         val out = ArrayList<NodeCandidate>()
         val counter = intArrayOf(0)
         val rect = Rect()
-        for (root in roots) {
-            collectCandidateRec(root, out, counter, 0, screenW, screenH, rect)
+        for ((winIndex, root) in scan.roots) {
+            collectCandidateRec(root, winIndex, scan.occludersFor(winIndex), out, counter, 0, screenW, screenH, rect)
             if (out.size >= MAX_ELEMENT_CANDIDATES) break
         }
         // v1.2.7-test (code 48): 초안이 든 입력창 같은 행 오른쪽 끝의 작은 버튼 → 전송 버튼(컴포저 앵커).
@@ -2266,6 +2689,8 @@ class SkyAccessibilityService : AccessibilityService() {
 
     private fun collectCandidateRec(
         node: AccessibilityNodeInfo?,
+        windowIndex: Int,
+        occluders: List<WindowOcclusion.Box>,
         out: MutableList<NodeCandidate>,
         counter: IntArray,
         depth: Int,
@@ -2337,9 +2762,14 @@ class SkyAccessibilityService : AccessibilityService() {
                 val tooBigUnlabeled = !hasLabel && !editable &&
                     rect.width().toLong() * rect.height().toLong() >
                     (screenW.toLong() * screenH.toLong() * UiReadPolicy.MAX_UNLABELED_AREA_FRACTION).toLong()
+                // v1.2.7-test (code 50): 상위 창(대화상자·팝업·알림창·IME 등)에 가려진 노드는 후보에서 뺀다.
+                val coveredByHigherWindow = occluders.isNotEmpty() &&
+                    !WindowOcclusion.isBoxVisible(
+                        WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom), occluders
+                    )
                 if (rect.width() > 0 && rect.height() > 0 &&
                     rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH &&
-                    !tooBigUnlabeled
+                    !tooBigUnlabeled && !coveredByHigherWindow
                 ) {
                     val focused = try {
                         node.isFocused
@@ -2469,7 +2899,7 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectCandidateRec(child, out, counter, depth + 1, screenW, screenH, rect)
+            collectCandidateRec(child, windowIndex, occluders, out, counter, depth + 1, screenW, screenH, rect)
         }
     }
 
@@ -2627,22 +3057,20 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun uiElementsArray(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): JSONArray {
         val elements = JSONArray()
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) {
+        // v1.2.7-test (code 50): Z-order·가림 필터를 거친 창 루트만 쓴다(대화상자·알림창에 가려진 뒤 창 제외).
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) {
             somMap.clear()
+            lastTapSnapshot = null
             return elements
         }
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return elements
         val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
-        val candidates = collectCandidates(roots, w, h)
+        val candidates = collectCandidates(scan, w, h)
         // v1.2.7-test (code 49): 키보드가 올라와 있으면 입력창(화면 아래 35~45%)을 덮는다. 그 아래에 깔린
         //  요소는 화면에 보이지 않는데 bounds 중심으로 tap/tap_id 를 주면 키보드 키가 눌린다 → 중심이 IME 위인 것만 남긴다.
-        val imeTopForScan = try {
-            imeTopPx(h)
-        } catch (_: Throwable) {
-            -1
-        }
+        val imeTopForScan = scan.imeTop
         val visibleUi = if (imeTopForScan > 0) {
             candidates.map { it.ui }.filter { c -> (c.top + c.bottom) / 2 < imeTopForScan }
         } else {
@@ -2677,7 +3105,8 @@ class SkyAccessibilityService : AccessibilityService() {
                     clickable = c.clickableSelf || c.clickableAncestor || c.editable || c.checkable || c.longClickable,
                     editable = c.editable,
                     enabled = c.enabled,
-                    resId = c.viewId.take(60)
+                    resId = c.viewId.take(60),
+                    className = c.className
                 )
             )
         }
@@ -2693,6 +3122,13 @@ class SkyAccessibilityService : AccessibilityService() {
             // v1.2.7-test (code 48): 캡처 영역 원점을 믿을 수 없으면(단일 앱 공유 등) 배지·tap_id 를 주지 않는다.
             somMap.clear()
             emptyMap()
+        }
+        // v1.2.7-test (code 50): tap(x,y) 스냅샷 대조 가드용 — 방금 모델에게 준 요소 목록(tap_id 포함)을 보관한다.
+        try {
+            val snapEls = snapshotElsFromSorted(sorted, mp).mapIndexed { i, el -> el.copy(tapId = assigned[i] ?: 0) }
+            lastTapSnapshot = TapSnapshot(snapEls, scan.rootPackage, imeTopForScan, limit)
+        } catch (_: Throwable) {
+            lastTapSnapshot = null
         }
         for (i in sorted.indices) {
             elements.put(elementJson(i, sorted[i], mp, w, h, assigned[i] ?: 0))
@@ -2771,11 +3207,11 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun interactiveElementCount(): Int {
         return try {
-            val roots = collectWindowRoots()
-            if (roots.isEmpty()) return -1
+            val scan = scanWindows()
+            if (scan.roots.isEmpty()) return -1
             val (w, h) = screenSize()
             if (w <= 0 || h <= 0) return -1
-            collectCandidates(roots, w, h).count { c ->
+            collectCandidates(scan, w, h).count { c ->
                 val ui = c.ui
                 !ui.password && ui.enabled && UiReadPolicy.isOnScreen(ui, w, h) &&
                     (ui.editable || ui.clickableSelf || ui.checkable)
@@ -2876,15 +3312,16 @@ class SkyAccessibilityService : AccessibilityService() {
         item: SomElementMap.SomItem,
         mp: CoordinateSpace.Mapping
     ): TapTargetSnap.MoveVerdict? {
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return null
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
-        val cands = tapSnapCandidates(roots, w, h)
+        val cands = tapSnapCandidates(scan, w, h)
         val live = cands.map { c ->
             TapTargetSnap.Live(
                 label = c.label,
                 resId = c.resId,
+                className = c.className,
                 centerX = pxToNormX(c.centerX, mp),
                 centerY = pxToNormY(c.centerY, mp),
                 left = pxToNormX(c.left.toFloat(), mp),
@@ -2895,7 +3332,10 @@ class SkyAccessibilityService : AccessibilityService() {
                 enabled = c.enabled
             )
         }
-        return TapTargetSnap.checkLiveMove(item.label, item.resId, item.centerX, item.centerY, live)
+        return TapTargetSnap.checkLiveMove(
+            item.label, item.resId, item.centerX, item.centerY, live,
+            prevClassName = item.className
+        )
     }
 
     /**
@@ -2930,7 +3370,6 @@ class SkyAccessibilityService : AccessibilityService() {
      * tap_id 스냅샷 시점과 누르기 직전을 비교해, 키보드가 올라오거나 화면이 바뀐 뒤의 엉뚱한 탭을 막는다.
      */
     private fun somStateKey(): String {
-        val (_, h) = screenSize()
         val active = try {
             rootInActiveWindow
         } catch (_: Throwable) {
@@ -2941,11 +3380,12 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             ""
         }
-        val imeTop = try {
-            imeTopPx(h)
+        val scan = try {
+            scanWindows()
         } catch (_: Throwable) {
-            -1
+            null
         }
+        val imeTop = scan?.imeTop ?: -1
         val focus = try {
             val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (f != null) {
@@ -2959,16 +3399,38 @@ class SkyAccessibilityService : AccessibilityService() {
             ""
         }
         val fp = try {
-            activeAppFingerprint(active)
+            activeAppFingerprint(active, scan)
         } catch (_: Throwable) {
             -1L
         }
-        return "$pkg|$imeTop|$focus|$fp"
+        // v1.2.7-test (code 50): 창 구조 요약(Z-order·종류·활성·경계)을 키에 포함 — 팝업·대화상자가 새로 뜨거나
+        //  알림창이 내려오면 노드 해시가 같아도 상태 키가 달라진다.
+        val winSummary = try {
+            if (scan == null) 0L else {
+                val sb = StringBuilder()
+                for (w in scan.ordered) {
+                    if (w.ownPackage) continue
+                    val kind = when (w.kind) {
+                        WindowOcclusion.Kind.APP -> "A"
+                        WindowOcclusion.Kind.SYSTEM -> if (w.active) "S" else continue
+                        WindowOcclusion.Kind.IME -> continue
+                        else -> continue
+                    }
+                    sb.append(w.index).append(':').append(w.layer).append(':').append(kind).append(':')
+                        .append(w.bounds.left).append(',').append(w.bounds.top).append(',')
+                        .append(w.bounds.right).append(',').append(w.bounds.bottom).append(';')
+                }
+                sb.toString().hashCode().toLong() and 0xFFFFFFFFL
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        return "$pkg|$imeTop|$focus|$fp|$winSummary"
     }
 
     /** 활성 앱(rootInActiveWindow 와 같은 패키지) 노드만 해시한다 — 상태바 시계 등 시스템 UI 변화에 흔들리지 않게. */
-    private fun activeAppFingerprint(active: AccessibilityNodeInfo?): Long {
-        val roots = collectWindowRoots()
+    private fun activeAppFingerprint(active: AccessibilityNodeInfo?, scan: WindowScan? = null): Long {
+        val roots = scan?.rootList ?: collectWindowRoots()
         if (roots.isEmpty()) return -1L
         val activePkg = try {
             active?.packageName?.toString()
@@ -2998,11 +3460,11 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun actionButtonsArray(maxButtons: Int = UiReadPolicy.MAX_ACTION_BUTTONS, kind: String? = null): JSONArray {
         val arr = JSONArray()
-        val roots = collectWindowRoots()
-        if (roots.isEmpty()) return arr
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return arr
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return arr
-        val candidates = collectCandidates(roots, w, h)
+        val candidates = collectCandidates(scan, w, h)
         val picked = UiReadPolicy.actionButtons(
             candidates.map { it.ui }, w, h, kind, maxButtons.coerceIn(1, 10)
         )
@@ -3363,6 +3825,9 @@ class SkyAccessibilityService : AccessibilityService() {
 
         /** v1.2.6 (code 47): input_text(submit=false) 초안을 기억하는 유효 시간(ms). */
         private const val DRAFT_TTL_MS = 60_000L
+
+        /** v1.2.7-test (code 50): 후보 ↔ tap_id/스냅샷 요소 매칭 허용 중심 거리(0~1000 정규화 합). */
+        private const val TAP_ID_MATCH_NORM = 8
 
         /** v1.2.6 (code 47): tap 으로 전송 버튼을 누른 뒤 입력창 소거·화면 변화를 확인하는 최대 대기(ms). */
         private const val SEND_TAP_VERIFY_WAIT_MS = 500L

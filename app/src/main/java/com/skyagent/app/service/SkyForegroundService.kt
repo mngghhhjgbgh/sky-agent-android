@@ -47,6 +47,7 @@ import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.ScreenSettlePolicy
+import com.skyagent.app.tools.TapDiagnosticLog
 import com.skyagent.app.tools.TapTargetSnap
 import com.skyagent.app.tools.TextSubmitGate
 import com.skyagent.app.tools.ToolExecutor
@@ -54,6 +55,9 @@ import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.CRC32
 
 /**
@@ -133,6 +137,20 @@ class SkyForegroundService : Service() {
 
     @Volatile
     private var pendingToolScreenshotAt: Long = 0L
+
+    /** v1.2.7-test (code 50): pendingToolScreenshot 이 획득된 시점의 화면 상태 키(옛 캐시 프레임 검출용). */
+    @Volatile
+    private var pendingToolScreenshotStateKey: String = ""
+
+    /** v1.2.7-test (code 50): pendingToolScreenshot 이 캐시 폴백이었는지. */
+    @Volatile
+    private var pendingToolScreenshotFromCache: Boolean = false
+
+    /** v1.2.7-test (code 50): 최근 탭·도구 로그 링 버퍼(최대 10건) — 진단 카드 "복사" 버튼용. */
+    private val tapLog = com.skyagent.app.tools.TapDiagnosticLog(com.skyagent.app.tools.TapDiagnosticLog.DEFAULT_CAPACITY)
+
+    @Volatile
+    private var tapLogAtMs: Long = 0L
 
     /**
      * v1.2.7-test (code 48): 배지(SoM)가 그려진 toolResponse 를 보낸 시각.
@@ -475,6 +493,8 @@ class SkyForegroundService : Service() {
         lastFrameCh = 0
         pendingToolScreenshot = null
         pendingToolScreenshotAt = 0L
+        pendingToolScreenshotStateKey = ""
+        pendingToolScreenshotFromCache = false
         framesSentTotal = 0L
         lastFrameSendAt = 0L
         lastFrameSendReason = "-"
@@ -708,6 +728,8 @@ class SkyForegroundService : Service() {
             frameRevisionProvider = { frameRevision },
             // v1.2.7 (code 45): 도구 후 화면 안정화 대기 중 즉시 1장 캡처해 frameRevision 을 갱신한다.
             probeScreen = { probeScreenCapture() },
+            // v1.2.7-test (code 50): fresh 프레임이 획득된 시점의 화면 상태 키(캐시 폴백 검출).
+            freshFrameStateKeyProvider = { pendingToolScreenshotStateKey },
             // v1.2.6: 접근성 UI 이벤트 시각(uptimeMillis) — 이벤트 기반 화면 안정화(150ms 무변화) 판정용.
             lastUiEventProvider = { SkyAccessibilityService.instance?.lastUiEventAt() ?: 0L },
             // v1.2.6 (code 47): open_app 스플래시/로딩 과도기 판정 — 상호작용 요소가 준비됐는지.
@@ -739,6 +761,13 @@ class SkyForegroundService : Service() {
             maxLongSide = ScreenCapturer.DEFAULT_MAX_LONG_SIDE,
             jpegQuality = ScreenCapturer.DEFAULT_JPEG_QUALITY,
             screenSizeProvider = { ScreenMetrics.displaySize(this) },
+            stateKeyProvider = {
+                try {
+                    SkyAccessibilityService.instance?.screenStateKey() ?: ""
+                } catch (_: Throwable) {
+                    ""
+                }
+            },
             onFrame = { jpeg, cw, ch ->
                 deliverFrame(jpeg, cw, ch, fresh = false)
             },
@@ -801,6 +830,17 @@ class SkyForegroundService : Service() {
         val accepted = try {
             capturer.requestFreshFrame { jpeg, cw, ch ->
                 try {
+                    // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
+                    pendingToolScreenshotStateKey = try {
+                        capturer.frameStateKey()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    pendingToolScreenshotFromCache = try {
+                        capturer.lastDeliveredWasCache()
+                    } catch (_: Throwable) {
+                        false
+                    }
                     // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
                     // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
                     deliverFrame(jpeg, cw, ch, fresh = true)
@@ -1077,6 +1117,8 @@ class SkyForegroundService : Service() {
         recordPerfDiag(response)
         // v1.2.7-test (code 49): 탭 도구 결과를 진단 카드 최근 탭 1줄 + Logcat SkyTap 으로 남긴다.
         recordTapDiag(name, response)
+        // v1.2.7-test (code 50): 모든 도구 결과를 최근 10건 링 버퍼에 남긴다(진단 카드 "최근 로그 10건 복사" 버튼).
+        recordToolLog(name, response)
         // v1.2.6 (code 47): 전송 검증 상태를 클레임 가드에 반영한다(전송 미확인 상태에서 "보냈어요" 자막 방지).
         recordSendStateFromResponse(response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
@@ -1105,6 +1147,68 @@ class SkyForegroundService : Service() {
             pendingToolResponses.add(PendingToolResponse(id, name, response, now, screenshot))
         }
         Log.i(TAG, "toolResponse queued (socket not ready): id=$id name=$name")
+    }
+
+    /**
+     * v1.2.7-test (code 50): 도구 결과 한 줄을 [tapLog] 링 버퍼(최근 10건)에 남기고 AgentState.tapLogText 를 갱신한다.
+     * 실기기에서 또 오클릭이 나면 진단 카드 "최근 로그 10건 복사" 로 이 내용을 그대로 붙여 넣을 수 있다.
+     */
+    private fun recordToolLog(name: String, response: JSONObject) {
+        try {
+            tapLogAtMs = SystemClock.elapsedRealtime()
+            val status = response.optString("status", "?")
+            val reason = response.optString("reason", "")
+            val sb = StringBuilder()
+            sb.append(name).append(' ').append(status)
+            if (reason.isNotBlank()) sb.append(" reason=").append(reason)
+            val req = response.optJSONArray("requested_norm")
+            if (req != null) {
+                val fx = response.optInt("normalizedX", 0)
+                val fy = response.optInt("normalizedY", 0)
+                sb.append(" (").append(req.optInt(0, 0)).append(',').append(req.optInt(1, 0)).append(")->(")
+                    .append(fx).append(',').append(fy).append(')')
+            }
+            val tt = response.optJSONObject("tapped_target")
+            if (tt != null) {
+                val lbl = tt.optString("label", "").replace(' ', '_').take(20)
+                val rid = tt.optString("res_id", "").take(24)
+                if (lbl.isNotBlank() || rid.isNotBlank()) sb.append(" target=").append(lbl).append('/').append(rid)
+                val tr = tt.optString("reason", "")
+                if (tr.isNotBlank()) sb.append(" t=").append(tr)
+            }
+            val sug = response.optJSONObject("suggested")
+            if (sug != null) {
+                sb.append(" suggest=").append(sug.optString("label", "").replace(' ', '_').take(16))
+                    .append(" tap_id=").append(response.optInt("suggested_tap_id", 0))
+            }
+            val perf = response.optJSONObject("perf")
+            if (perf != null) {
+                sb.append(" retries=").append(perf.optInt("capture_retries", 0))
+                    .append(' ').append(perf.optLong("tool_total_ms", 0)).append("ms")
+            }
+            sb.append(" rev=").append(response.optInt("som_rev", 0))
+            sb.append(' ').append(response.optInt("screenWidth", 0)).append('x').append(response.optInt("screenHeight", 0))
+            if (response.has("screen_synced") && !response.optBoolean("screen_synced", true)) sb.append(" UNSYNCED")
+            if (response.has("sent_verified")) sb.append(" sent_verified=").append(response.optBoolean("sent_verified", false))
+            val elems = response.optJSONArray("ui_elements")?.length() ?: 0
+            sb.append(" elems=").append(elems)
+            tapLog.add(System.currentTimeMillis(), sb.toString())
+            publishTapLog()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 진단 카드 "복사" 버튼이 읽는 텍스트(머리말+진단 요약+최근 로그 10건)를 AgentState 에 올린다. */
+    private fun publishTapLog() {
+        try {
+            val d = AgentState.diagnostics.value
+            val header = StringBuilder()
+                .append("Sky Agent v1.2.7-test (code 50) log — ")
+                .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
+            if (d.isNotBlank()) header.append('\n').append(d.replace('\n', ' '))
+            AgentState.setTapLog(tapLog.format(header.toString()))
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -1160,6 +1264,12 @@ class SkyForegroundService : Service() {
     private fun renderSomScreenshot(jpeg: ByteArray?, response: JSONObject): ByteArray? {
         if (jpeg == null || !response.has("ui_elements")) return jpeg
         lastUiElementsResponseAt = SystemClock.elapsedRealtime()
+        // v1.2.7-test (code 50): 캡처 프레임과 ui_elements 스캔이 다른 화면(screen_synced=false)이면
+        //  옛 사진 위에 새 번호 배지를 그리지 않는다(모델이 사진과 번호를 잘못 연결하는 것을 막는다).
+        if (!response.optBoolean("screen_synced", true)) {
+            response.put("badges_omitted", true)
+            return jpeg
+        }
         return try {
             val badges = SkyAccessibilityService.instance?.currentSomBadges() ?: emptyList()
             if (badges.isEmpty()) jpeg else SomOverlayRenderer.render(jpeg, badges)

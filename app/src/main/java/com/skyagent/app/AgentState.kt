@@ -54,6 +54,16 @@ object AgentState {
         diagnostics.value = text
     }
 
+    /**
+     * v1.2.7-test (code 50): 진단 카드 "최근 로그 10건 복사" 버튼이 클립보드로 복사할 텍스트
+     * (머리말 · 진단 요약 · 최근 탭/도구 로그 10건).
+     */
+    val tapLogText = MutableStateFlow("")
+
+    fun setTapLog(text: String) {
+        tapLogText.value = text
+    }
+
     fun recordCrash(where: String, t: Throwable) {
         val sw = java.io.StringWriter()
         t.printStackTrace(java.io.PrintWriter(sw))

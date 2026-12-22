@@ -69,6 +69,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchColors
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -227,6 +228,9 @@ fun MainScreen() {
     val lastCrash by AgentState.lastCrash.collectAsState()
     // v1.2.7 (code 45): 실기기 진단 — 화면 프레임 전송·캡처·도구 상태를 한눈에 보여 준다.
     val diagnostics by AgentState.diagnostics.collectAsState()
+    // v1.2.7-test (code 50): "최근 로그 10건 복사" 버튼이 복사할 텍스트와 방금 복사했는지 표시.
+    val tapLogText by AgentState.tapLogText.collectAsState()
+    var tapLogCopied by remember { mutableStateOf(false) }
     val resumeTick by AgentState.resumeTick.collectAsState()
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -558,6 +562,38 @@ fun MainScreen() {
                         lineHeight = 15.sp,
                         color = TextSecondary
                     )
+                    // v1.2.7-test (code 50): 최근 탭/도구 로그 10건을 클립보드로 복사 — 실기기 오클릭 원인 추적용.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (tapLogCopied) {
+                            Text(
+                                L.t("복사됨 · 채팅에 붙여 넣어 주세요", "Copied · paste it into chat"),
+                                color = AccentLive,
+                                fontSize = 11.sp
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                try {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    val text = tapLogText.ifBlank { diagnostics }
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Sky Agent tap log", text))
+                                    tapLogCopied = true
+                                } catch (t: Throwable) {
+                                    tapLogCopied = false
+                                }
+                            }
+                        ) {
+                            Text(
+                                L.t("최근 로그 10건 복사", "Copy last 10 logs"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
 

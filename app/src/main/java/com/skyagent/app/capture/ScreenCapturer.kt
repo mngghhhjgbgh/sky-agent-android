@@ -34,6 +34,8 @@ class ScreenCapturer(
     maxLongSide: Int = DEFAULT_MAX_LONG_SIDE,
     jpegQuality: Int = DEFAULT_JPEG_QUALITY,
     private val screenSizeProvider: () -> Pair<Int, Int> = { initialWidth to initialHeight },
+    /** v1.2.7-test (code 50): 이미지를 실제로 획득한 시점의 화면 상태 키(캐시 프레임 신선도 판정용). */
+    private val stateKeyProvider: () -> String = { "" },
     private val onFrame: (ByteArray, Int, Int) -> Unit,
     private val onContentSizeChanged: (screenW: Int, screenH: Int, capW: Int, capH: Int) -> Unit = { _, _, _, _ -> }
 ) {
@@ -81,6 +83,28 @@ class ScreenCapturer(
     @Volatile
     private var lastFrameCh: Int = 0
 
+    /** v1.2.7-test (code 50): 마지막으로 실제 획득한(캐시가 아닌) 프레임 시각(capturedAtElapsedMs)과 그때의 화면 상태 키. */
+    @Volatile
+    private var lastFrameAcquiredElapsed: Long = 0L
+
+    @Volatile
+    private var lastFrameStateKey: String = ""
+
+    @Volatile
+    private var lastDeliveredFromCache: Boolean = false
+
+    /** v1.2.7-test (code 50): 방금 전달된(또는 캐시된) 프레임이 획득된 시점의 화면 상태 키. */
+    fun frameStateKey(): String = lastFrameStateKey
+
+    /** v1.2.7-test (code 50): 방금 전달된 fresh 프레임이 캐시 폴백이었는가. */
+    fun lastDeliveredWasCache(): Boolean = lastDeliveredFromCache
+
+    /** v1.2.7-test (code 50): 마지막 실제 프레임 획득 후 경과(ms). */
+    fun frameAgeMs(): Long {
+        val t = lastFrameAcquiredElapsed
+        return if (t <= 0L) Long.MAX_VALUE else (android.os.SystemClock.elapsedRealtime() - t).coerceAtLeast(0L)
+    }
+
     /** v1.2.7 (code 45): 진단 지표 — 캡처 성공/빈 이미지/인코딩 실패 횟수. */
     @Volatile
     var framesCaptured: Long = 0L
@@ -98,7 +122,7 @@ class ScreenCapturer(
 
     fun start(): Boolean {
         return try {
-            val reader = ImageReader.newInstance(initialWidth, initialHeight, PixelFormat.RGBA_8888, 2)
+            val reader = ImageReader.newInstance(initialWidth, initialHeight, PixelFormat.RGBA_8888, MAX_IMAGES)
             imageReader = reader
             val vd = mediaProjection.createVirtualDisplay(
                 "SkyAgentScreen",
@@ -168,6 +192,7 @@ class ScreenCapturer(
         val cached = lastFrameJpeg
         if (cached != null && lastFrameCw > 0 && lastFrameCh > 0) {
             try {
+                lastDeliveredFromCache = true
                 onCaptured(cached, lastFrameCw, lastFrameCh)
             } catch (_: Throwable) {
             }
@@ -218,7 +243,7 @@ class ScreenCapturer(
         }
         Log.i(TAG, "Resize capture ${contentWidth}x${contentHeight} -> ${width}x${height} (dpi=$densityDpi)")
         try {
-            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
             val vd = virtualDisplay
             if (vd != null) {
                 // Android 14+ 회전 시 새 Surface를 붙이기 전에 기존 Surface를 떼어낸다.
@@ -285,6 +310,14 @@ class ScreenCapturer(
         }
         var delivered = false
         try {
+            // v1.2.7-test (code 50): 실제 이미지를 획득한 시점의 화면 상태 키를 기록한다.
+            //  (캐시 폴백으로 전달될 때는 여기서 갱신되지 않으므로 "옛 프레임"임을 구분할 수 있다)
+            try {
+                lastFrameStateKey = stateKeyProvider()
+            } catch (_: Throwable) {
+                lastFrameStateKey = ""
+            }
+            lastFrameAcquiredElapsed = android.os.SystemClock.elapsedRealtime()
             val imgW = image.width
             val imgH = image.height
             if (imgW <= 0 || imgH <= 0) return false
@@ -384,6 +417,7 @@ class ScreenCapturer(
                 lastFrameJpeg = bytes
                 lastFrameCw = outW
                 lastFrameCh = outH
+                lastDeliveredFromCache = false
                 framesCaptured += 1L
                 delivered = true
                 // 이번 캡처를 기다리는 콜백(도구 직후 즉시 전송 등)이 있으면 그쪽으로만 전달하고,
@@ -448,6 +482,9 @@ class ScreenCapturer(
 
         /** v1.2.7 (code 45): 새 이미지가 없을 때 도구 직후 캡처를 한 번 더 기다리는 간격(ms). */
         const val FRESH_RETRY_MS = 120L
+
+        /** v1.2.7-test (code 50): ImageReader maxImages 2 → 3 — acquireLatestImage 가 오래된 버퍼를 버리려면 최소 2장을 동시에 잡을 수 있어야 한다(공식 문서). */
+        const val MAX_IMAGES = 3
 
         /**
          * v1.2.7 (code 45): 캡처 출력 크기는 '긴 변' 기준 1280px 이하 — 공식 Live API 화면 공유 권장

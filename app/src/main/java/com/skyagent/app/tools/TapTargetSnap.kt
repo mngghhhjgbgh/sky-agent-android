@@ -4,48 +4,46 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * v1.2.7-test (code 49): 직접 tap(x, y) 오클릭 가드 + tap_id 라이브 이동 검사 — 순수 Kotlin(Android 의존성 없음).
+ * v1.2.7-test (code 50): 직접 tap(x, y) 보수적 확인 + tap_id 라이브 이동 검사 — 순수 Kotlin(Android 의존성 없음).
  *
- * 남아 있던 간헐적 오클릭의 두 구멍을 막는다.
- *  1) 모델이 tap_id 대신 임의 좌표 tap(x, y)를 던질 때: 그 좌표가 작은 클릭 가능 버튼 바로 옆의
- *     빈 여백이면(허용 [tolerancePx] — 짧은 변×[SNAP_TOLERANCE_FRACTION], 18~36px) 그 버튼 중심으로
- *     미세하게 스냅한다. 단
- *     · 좌표가 이미 클릭 요소 안이면 건드리지 않는다(가장 안쪽 요소를 tapped_target 으로 알려만 준다).
- *     · 스냅 가능한(작은 버튼: 최대 변 ≤ 짧은 변×[SNAP_MAX_BOX_FRACTION], 면적 ≤ [SNAP_MAX_AREA_FRACTION],
- *       중심 이동 ≤ 짧은 변×[SNAP_MAX_SHIFT_FRACTION]) 요소가 허용 거리 안에 **정확히 1개**일 때만 스냅한다.
- *       둘 이상이면 모호하므로 스냅하지 않는다(인접 버튼 오클릭 방지).
- *     · 키보드가 올라와 있으면 키보드 위쪽 경계([keyboardTopPx]) 아래의 탭은 키보드 키 입력이므로,
- *       그리고 하단 시스템 내비게이션 바([navBarTopPx]) 아래의 탭은 홈·뒤로 버튼이므로 절대 스냅하지 않는다.
- *     · 접근성 노드가 없는 게임·캔버스 화면은 후보가 없으니 원래 좌표 그대로 통과한다.
- *  2) tap_id(tapById)로 누르기 직전, 번호표를 만든 뒤 화면이 움직였는지 실제 후보를 다시 스캔해
- *     같은 요소의 현재 중심이 스냅샷과 크게 달라졌거나 사라졌으면 누르지 않는다.([checkLiveMove])
- *     · res_id 와 라벨을 **복합 키**로 매칭한다 — 리스트(DM·피드)에서 같은 res_id 를 공유하는 다른 행이
- *       옆자리로 들어와도 라벨이 다르면 다른 요소로 보고 거부한다.
- *     · 박스 크기를 알면 스냅샷 중심이 라이브 박스(+6 norm) 안에 있고 이동이
- *       dx ≤ min(18, 박스폭×0.35), dy ≤ min(14, 박스높이×0.35) 이내일 때만 허용한다(작은 버튼 빗나감 방지).
+ * code 49 는 빈 여백을 찌른 tap 을 27px 이내 "작은 버튼 정확히 1개"면 **최대 97px까지 그 버튼 중심으로
+ * 자동 스냅**했다. 그런데
+ *  - 97px 는 1080×2400 기준 약 28~37dp 라서 인접 아이콘(간격 32~48dp)의 전혀 다른 버튼을 눌러 버릴 수 있고,
+ *  - 빈 여백 탭(키보드 닫기·팝업 바깥 닫기·영상 컨트롤·포커스 해제)은 정상 조작인데 이를 조용히 다른 버튼
+ *    클릭으로 바꿔치기하면 사용자에게는 이유 없는 오클릭으로 보인다.
+ *  - 후보가 "라벨 있는 것만"이라 실제로는 무라벨 아이콘 버튼이 둘인데 하나만 세어 "정확히 1개"가 되는 착시도 있었다.
+ *
+ * v1.2.7-test (code 50) 부터:
+ *  1) **자동 좌표 이동(스냅)을 완전히 제거**한다. 탭 좌표는 언제나 모델이 요청한 좌표 그대로다.
+ *  2) 요청 점이 어떤 클릭/입력 요소 안에도 없고(빈 여백) 반경 [tolerancePx](짧은 변×0.02 = 1080 기준 21.6px)
+ *     안에 작은 클릭 가능 버튼(무라벨 포함)이 있으면 **탭하지 않고** blocked=true 로 돌려준다.
+ *     호출부는 status=error · reason=tap_needs_confirm · nearest 후보(label/res_id/icon_hint/center/tap_id) 안내를
+ *     돌려주고, 모델은 안내된 tap_id·center 로 다시 누른다. 정말 빈 곳을 눌러야 하면 force=true 로 통과한다.
+ *  3) tap_id 라이브 이동 검사(checkLiveMove)는 라벨·res_id 가 둘 다 없는 요소에 한해서만 className 일치 +
+ *     반경 [BLANK_MATCH_RADIUS_NORM](14 norm) 근접을 허용한다(28 norm 무조건 근접 폴백 제거).
  *
  * JVM 단위 테스트(TapTargetSnapTest)로 검증한다.
  */
 object TapTargetSnap {
 
-    /** 스냅 허용 거리(px)의 기준값 — 실제로는 [tolerancePx] 가 화면 크기에 맞춰 계산한다(FHD+ 1080×2400 ≈ 27px). */
-    const val SNAP_TOLERANCE_PX = 24f
+    /** 확인(blocked) 반경 기준값 — 실제로는 [tolerancePx] 가 화면 크기에 맞춰 계산한다(FHD+ 1080×2400 ≈ 21.6px). */
+    const val CONFIRM_TOLERANCE_PX = 21.6f
 
-    /** 스냅 허용 거리 = 짧은 변 × 이 비율, [SNAP_TOLERANCE_MIN_PX]..[SNAP_TOLERANCE_MAX_PX] 로 clamp. */
-    const val SNAP_TOLERANCE_FRACTION = 0.025f
-    const val SNAP_TOLERANCE_MIN_PX = 18f
-    const val SNAP_TOLERANCE_MAX_PX = 36f
+    /** 확인 반경 = 짧은 변 × 이 비율, [CONFIRM_TOLERANCE_MIN_PX]..[CONFIRM_TOLERANCE_MAX_PX] 로 clamp. */
+    const val CONFIRM_TOLERANCE_FRACTION = 0.02f
+    const val CONFIRM_TOLERANCE_MIN_PX = 14f
+    const val CONFIRM_TOLERANCE_MAX_PX = 28f
 
-    /** 스냅으로 옮길 수 있는 최대 중심 이동 거리(짧은 변 대비 비율) — FHD+ 1080×2400 ≈ 97px. */
+    /** (호환 상수) code 49 자동 스냅의 최대 이동 거리 — 이제 사용하지 않는다(스냅 제거). */
     const val SNAP_MAX_SHIFT_FRACTION = 0.09f
 
-    /** 스냅 대상으로 인정할 박스 최대 변(화면 짧은 변 대비 비율). */
+    /** 확인(blocked) 대상으로 인정할 박스 최대 변(화면 짧은 변 대비 비율). */
     const val SNAP_MAX_BOX_FRACTION = 0.20f
 
-    /** 스냅 대상으로 인정할 박스 최대 면적(화면 대비 비율). */
+    /** 확인(blocked) 대상으로 인정할 박스 최대 면적(화면 대비 비율). */
     const val SNAP_MAX_AREA_FRACTION = 0.08f
 
-    /** 스냅하지 않을 때 "이 좌표 아래 요소"를 알려 주기 위해 찾아보는 거리(px). */
+    /** 탭하지 않을 때 "이 좌표 아래 요소"를 알려 주기 위해 찾아보는 거리(px). */
     const val REPORT_RADIUS_PX = 36f
 
     /** tap_id 라이브 이동 검사: 가로 이동 허용 상한(0~1000 정규화). */
@@ -60,8 +58,8 @@ object TapTargetSnap {
     /** 라이브 요소 매칭 반경(0~1000 정규화) — 같은 res_id+라벨/라벨 요소를 찾을 때의 최대 거리. */
     const val MATCH_RADIUS_NORM = 120
 
-    /** 라벨도 없거나 res_id 만으로 찾을 때의 근접 매칭 반경(0~1000 정규화). */
-    const val BLANK_MATCH_RADIUS_NORM = 28
+    /** 라벨도 res_id 도 없는 요소의 근접 매칭 반경(0~1000 정규화) — code 50: 28 → 14. */
+    const val BLANK_MATCH_RADIUS_NORM = 14
 
     /** 라벨 비교 최대 길이(스냅샷 라벨은 40자로 잘려 있다). */
     const val LABEL_MATCH_CHARS = 40
@@ -71,6 +69,7 @@ object TapTargetSnap {
         val label: String = "",
         val resId: String = "",
         val iconHint: String = "",
+        val className: String = "",
         val left: Int = 0,
         val top: Int = 0,
         val right: Int = 0,
@@ -86,18 +85,22 @@ object TapTargetSnap {
         val area: Long get() = width.toLong() * height.toLong()
     }
 
-    /** tap 좌표 보정 결과. */
+    /** tap 좌표 판정 결과. */
     data class Resolution(
-        /** 최종 탭할 화면 픽셀 좌표. */
+        /** 최종 탭할 화면 픽셀 좌표(자동 이동 없음 — 항상 요청 좌표). */
         val x: Float,
         val y: Float,
-        /** 스냅으로 좌표가 바뀌었는지. */
+        /** (호환 필드) 자동 스냅은 제거됐으므로 항상 false. */
         val snapped: Boolean,
-        /** 실제 누른(또는 누르려던) 요소 — 없으면 null. */
+        /** true 면 탭을 실행하지 말고 확인을 요청해야 한다(status=error, reason=tap_needs_confirm). */
+        val blocked: Boolean = false,
+        /** inside 면 가장 안쪽 요소, 그 밖에는 보고용으로 가장 가까운 요소. */
         val target: Candidate?,
-        /** "inside" | "snapped" | "ambiguous" | "blank" | "ime" | "nav" */
+        /** blocked 일 때 모델에게 제안할 가까운 버튼(없으면 null). */
+        val suggested: Candidate? = null,
+        /** "inside" | "needs_confirm" | "ambiguous" | "blank" | "force" | "ime" | "nav" */
         val reason: String,
-        /** 원래 좌표에서 최종 좌표까지 이동한 픽셀 거리. */
+        /** (호환 필드) 자동 이동이 없으므로 항상 0. */
         val shiftPx: Float
     )
 
@@ -105,6 +108,7 @@ object TapTargetSnap {
     data class Live(
         val label: String = "",
         val resId: String = "",
+        val className: String = "",
         val centerX: Int = 0,
         val centerY: Int = 0,
         val left: Int = 0,
@@ -125,18 +129,18 @@ object TapTargetSnap {
         val liveY: Int,
         val dxNorm: Int,
         val dyNorm: Int,
-        /** "res_id+label" | "res_id" | "label" | "proximity" | "res_id_label_mismatch" | "none" */
+        /** "res_id+label" | "res_id" | "label" | "class+proximity" | "proximity" | "res_id_label_mismatch" | "none" */
         val matchBy: String
     )
 
-    /** 화면 크기에 맞춘 스냅 허용 거리(px). 1080×2400 → 27px, 1440×3200 → 36px, 720×1600 → 18px. */
+    /** 화면 크기에 맞춘 확인(blocked) 반경(px). 1080×2400 → 21.6px, 1440×3200 → 28px, 720×1600 → 14.4px. */
     fun tolerancePx(screenW: Int, screenH: Int): Float {
-        if (screenW <= 0 || screenH <= 0) return SNAP_TOLERANCE_MIN_PX
-        return (minOf(screenW, screenH) * SNAP_TOLERANCE_FRACTION)
-            .coerceIn(SNAP_TOLERANCE_MIN_PX, SNAP_TOLERANCE_MAX_PX)
+        if (screenW <= 0 || screenH <= 0) return CONFIRM_TOLERANCE_MIN_PX
+        return (minOf(screenW, screenH) * CONFIRM_TOLERANCE_FRACTION)
+            .coerceIn(CONFIRM_TOLERANCE_MIN_PX, CONFIRM_TOLERANCE_MAX_PX)
     }
 
-    /** 화면 크기에 맞춘 최대 중심 이동 거리(px). 1080×2400 → 97px. */
+    /** (호환) code 49 자동 스냅의 최대 이동 거리(px). 이제 스냅에 쓰지 않는다. */
     fun maxShiftPx(screenW: Int, screenH: Int): Float {
         if (screenW <= 0 || screenH <= 0) return 0f
         return minOf(screenW, screenH) * SNAP_MAX_SHIFT_FRACTION
@@ -147,6 +151,9 @@ object TapTargetSnap {
         val dy = maxOf(c.top - y, 0f, y - c.bottom)
         return hypot(dx, dy)
     }
+
+    private fun distToCenter(c: Candidate, x: Float, y: Float): Float =
+        hypot(c.centerX - x, c.centerY - y)
 
     /** 박스가 "작은 버튼"으로 볼 만한 크기인가(넓은 바·리스트 행·컨테이너 제외). */
     fun isSnapEligible(c: Candidate, screenW: Int, screenH: Int): Boolean {
@@ -160,10 +167,12 @@ object TapTargetSnap {
     }
 
     /**
-     * 요청 픽셀 좌표 (xPx, yPx)를 실제로 누를 좌표로 확정한다.
+     * 요청 픽셀 좌표 (xPx, yPx)를 어떻게 다룰지 확정한다. **좌표를 옮기지 않는다.**
      * @param tolerancePx <= 0 이면 화면 크기 기준 [tolerancePx] 를 쓴다.
      * @param keyboardTopPx 소프트 키보드 위쪽 경계(px), 없으면 -1 이하.
      * @param navBarTopPx 하단 내비게이션 바 위쪽 경계(px), 없으면 -1 이하.
+     * @param force true 면 빈 여백+근접 버튼이어도 막지 않고 원래 좌표로 통과한다.
+     * @param allowConfirm false 면 blocked 판정을 하지 않는다(tap_id 내부 호출 등).
      */
     fun resolve(
         candidates: List<Candidate>,
@@ -173,45 +182,51 @@ object TapTargetSnap {
         screenH: Int,
         tolerancePx: Float = -1f,
         keyboardTopPx: Int = -1,
-        navBarTopPx: Int = -1
+        navBarTopPx: Int = -1,
+        force: Boolean = false,
+        allowConfirm: Boolean = true
     ): Resolution {
-        if (screenW <= 0 || screenH <= 0) return Resolution(xPx, yPx, false, null, "blank", 0f)
-        // 키보드 영역 탭은 키보드 키 입력이다 — 스냅 금지.
-        if (keyboardTopPx > 0 && yPx >= keyboardTopPx) return Resolution(xPx, yPx, false, null, "ime", 0f)
-        // 하단 내비게이션 바 영역 탭은 시스템 홈/뒤로 버튼이다 — 스냅 금지.
-        if (navBarTopPx > 0 && yPx >= navBarTopPx) return Resolution(xPx, yPx, false, null, "nav", 0f)
+        if (screenW <= 0 || screenH <= 0) {
+            return Resolution(xPx, yPx, false, false, null, null, "blank", 0f)
+        }
+        // 키보드 영역 탭은 키보드 키 입력이다 — 확인(blocked)하지 않는다.
+        if (keyboardTopPx > 0 && yPx >= keyboardTopPx) {
+            return Resolution(xPx, yPx, false, false, null, null, "ime", 0f)
+        }
+        // 하단 내비게이션 바 영역 탭은 시스템 홈/뒤로 버튼이다 — 확인하지 않는다.
+        if (navBarTopPx > 0 && yPx >= navBarTopPx) {
+            return Resolution(xPx, yPx, false, false, null, null, "nav", 0f)
+        }
         val tol = if (tolerancePx > 0f) tolerancePx else tolerancePx(screenW, screenH)
         val valid = candidates.filter { it.enabled && it.width > 0 && it.height > 0 && (it.clickable || it.editable) }
         // 1) 이미 클릭 요소 안: 가장 작은(안쪽) 요소를 그대로 누른다.
         val inside = valid.filter { xPx >= it.left && xPx <= it.right && yPx >= it.top && yPx <= it.bottom }
         if (inside.isNotEmpty()) {
             val t = inside.minWithOrNull(compareBy<Candidate> { it.area }.thenBy { it.width.toLong() })
-            return Resolution(xPx, yPx, false, t, "inside", 0f)
+            return Resolution(xPx, yPx, false, false, t, null, "inside", 0f)
         }
-        // 2) 빈 여백: 작은 클릭 버튼이 허용 거리 안에 정확히 하나면 중심으로 스냅.
+        // 2) 빈 여백: 가까운(허용 거리 안) 작은 버튼이 있으면 탭하지 않고 확인을 요청한다.
         val near = valid.filter { isSnapEligible(it, screenW, screenH) && distToRect(it, xPx, yPx) <= tol }
-        if (near.size == 1) {
-            val t = near[0]
-            val cx = t.centerX.coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
-            val cy = t.centerY.coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
-            val shift = hypot(cx - xPx, cy - yPx)
-            if (shift <= maxShiftPx(screenW, screenH)) {
-                return Resolution(cx, cy, true, t, "snapped", shift)
+        if (near.isNotEmpty()) {
+            val nearest = near.minWithOrNull(compareBy<Candidate> { distToRect(it, xPx, yPx) }.thenBy { distToCenter(it, xPx, yPx) })
+            if (allowConfirm && !force) {
+                val reason = if (near.size >= 2) "ambiguous" else "needs_confirm"
+                return Resolution(xPx, yPx, false, true, nearest, nearest, reason, 0f)
             }
+            return Resolution(xPx, yPx, false, false, nearest, null, "force", 0f)
         }
-        // 3) 스냅하지 않음 — 보고용으로 가장 가까운 요소(클릭 여부 무관)를 찾는다.
+        // 3) 어느 버튼 근처도 아닌 빈 곳 — 원래 좌표로 통과. 보고용으로 가장 가까운 요소만 알려 준다.
         val reportable = candidates.filter { it.enabled && it.width > 0 && it.height > 0 }
         val nearest = reportable.minByOrNull { distToRect(it, xPx, yPx) }
         val report = if (nearest != null && distToRect(nearest, xPx, yPx) <= REPORT_RADIUS_PX) nearest else null
-        val reason = if (near.size >= 2) "ambiguous" else "blank"
-        return Resolution(xPx, yPx, false, report, reason, 0f)
+        return Resolution(xPx, yPx, false, false, report, null, "blank", 0f)
     }
 
     /**
-     * tap_id 스냅샷의 요소(prevLabel/prevResId/prevX/prevY, 정규화 좌표)가 지금 화면에서
+     * tap_id 스냅샷의 요소(prevLabel/prevResId/prevClassName/prevX/prevY, 정규화 좌표)가 지금 화면에서
      * 어디 있는지 라이브 후보에서 찾아 이동 여부를 판정한다.
-     *  - res_id+라벨 복합 키 → (res_id만) → 라벨 → 둘 다 없으면 근접([BLANK_MATCH_RADIUS_NORM]) 순으로 찾는다.
-     *    res_id 가 같아도 라벨이 다르면 리스트의 다른 행으로 보고 거부한다(res_id_label_mismatch).
+     *  - res_id+라벨 복합 키 → (res_id만) → 라벨 → (둘 다 없을 때만) className 일치 + 근접([BLANK_MATCH_RADIUS_NORM]) 순.
+     *  - res_id 가 같아도 라벨이 다르면 리스트의 다른 행으로 보고 거부한다(res_id_label_mismatch).
      *  - 찾지 못하면 found=false·moved=true(사라짐 → 누르지 않는다).
      *  - 박스를 알면: 스냅샷 중심이 라이브 박스(+[RECT_SLOP_NORM]) 안에 있고
      *    dx ≤ min(maxMoveNorm, 박스폭×0.35), dy ≤ min([MAX_MOVE_Y_NORM], 박스높이×0.35) 여야 통과.
@@ -222,7 +237,8 @@ object TapTargetSnap {
         prevX: Int,
         prevY: Int,
         live: List<Live>,
-        maxMoveNorm: Int = MAX_MOVE_NORM
+        maxMoveNorm: Int = MAX_MOVE_NORM,
+        prevClassName: String = ""
     ): MoveVerdict {
         val pool = live.filter { it.enabled && it.clickable }
         fun nearest(predicate: (Live) -> Boolean, radius: Int): Live? =
@@ -234,6 +250,7 @@ object TapTargetSnap {
                 ?.first
         val rid = prevResId.trim()
         val lbl = prevLabel.trim().take(LABEL_MATCH_CHARS)
+        val cls = prevClassName.trim()
         val sameRes: (Live) -> Boolean = { it.resId.trim().equals(rid, ignoreCase = true) }
         val sameLabel: (Live) -> Boolean = {
             it.label.trim().take(LABEL_MATCH_CHARS).equals(lbl, ignoreCase = true)
@@ -262,8 +279,14 @@ object TapTargetSnap {
                 if (m != null) matchBy = "label"
             }
             else -> {
-                m = nearest({ true }, BLANK_MATCH_RADIUS_NORM)
-                if (m != null) matchBy = "proximity"
+                // 라벨·res_id 가 둘 다 없는 무라벨 요소: className 이 같을 때만 근접 허용.
+                if (cls.isNotEmpty()) {
+                    m = nearest({ it.className.trim().equals(cls, ignoreCase = true) }, BLANK_MATCH_RADIUS_NORM)
+                    if (m != null) matchBy = "class+proximity"
+                } else {
+                    m = nearest({ true }, BLANK_MATCH_RADIUS_NORM)
+                    if (m != null) matchBy = "proximity"
+                }
             }
         }
         val hit = m ?: return MoveVerdict(false, true, -1, -1, 0, 0, "none")

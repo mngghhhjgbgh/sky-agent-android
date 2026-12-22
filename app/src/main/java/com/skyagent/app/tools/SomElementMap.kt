@@ -36,7 +36,9 @@ class SomElementMap(
         val clickable: Boolean = false,
         val editable: Boolean = false,
         val enabled: Boolean = true,
-        val resId: String = ""
+        val resId: String = "",
+        /** v1.2.7-test (code 50): 무라벨 요소의 라이브 매칭(class+proximity)에 쓴다. */
+        val className: String = ""
     )
 
     /** 번호표 하나(id = 1..N). */
@@ -52,7 +54,8 @@ class SomElementMap(
         val label: String = "",
         val type: String = "",
         val action: String = "",
-        val resId: String = ""
+        val resId: String = "",
+        val className: String = ""
     )
 
     private var items: List<SomItem> = emptyList()
@@ -139,7 +142,8 @@ class SomElementMap(
                     label = inp.label,
                     type = inp.type,
                     action = inp.action,
-                    resId = inp.resId
+                    resId = inp.resId,
+                    className = inp.className
                 )
             )
         }

@@ -44,6 +44,8 @@ class ToolExecutor(
     private val frameRevisionProvider: () -> Long = { -1L },
     /** v1.2.7 (code 45): 화면 안정화 대기 중 즉시 1장 캡처를 요청한다(캡처 스레드가 revision 을 갱신). */
     private val probeScreen: () -> Unit = {},
+    /** v1.2.7-test (code 50): 방금 fresh 프레임이 **획득된 시점**의 화면 상태 키 — 캐시 폴백(옛 프레임) 검출에 쓴다. */
+    private val freshFrameStateKeyProvider: () -> String = { "" },
     /** v1.2.8 (code 46): 마지막 접근성 UI 이벤트 시각(uptimeMillis, 없으면 0) — 이벤트 기반 화면 안정화 판정용. */
     private val lastUiEventProvider: () -> Long = { 0L },
     /** v1.2.6 (code 47): open_app 스플래시/로딩 판정 — 화면에 상호작용 요소가 준비됐는지 (기본: 준비됨). */
@@ -309,7 +311,8 @@ class ToolExecutor(
                     error("tap에는 x, y(0~1000 정규화 좌표)가 필요해요. 예: 화면 정중앙은 x=500, y=500", retryable = true)
                 } else {
                     // 0~1000 정규화 좌표 → 서비스에서 실제 화면 픽셀로 변환·clamp 후 탭
-                    service.tapNormalized(nx.toFloat(), ny.toFloat())
+                    // v1.2.7-test (code 50): force=true 면 빈 여백+근접 버튼 확인(tap_needs_confirm)을 건너뛰고 그대로 탭한다.
+                    service.tapNormalized(nx.toFloat(), ny.toFloat(), force = args.optBoolean("force", false))
                 }
             }
 
@@ -639,8 +642,11 @@ class ToolExecutor(
         var frameSent = false
         var elements: JSONArray? = null
         var captureRetries = 0
+        var stateBefore = ""
+        var snapshotKey = ""
+        var frameKey = ""
         while (true) {
-            val stateBefore = try {
+            stateBefore = try {
                 svcForScan?.screenStateKey() ?: ""
             } catch (_: Throwable) {
                 ""
@@ -651,18 +657,27 @@ class ToolExecutor(
                 Log.w(TAG, "fresh frame failed after $name", t)
                 false
             }
+            frameKey = try {
+                freshFrameStateKeyProvider()
+            } catch (_: Throwable) {
+                ""
+            }
             elements = try {
                 svcForScan?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
             } catch (_: Throwable) {
                 null
             }
-            val snapshotKey = try {
+            snapshotKey = try {
                 svcForScan?.somSnapshotStateKey() ?: ""
             } catch (_: Throwable) {
                 ""
             }
             if (svcForScan == null || elements == null || !frameSent) break
-            if (!ScreenSettlePolicy.shouldRetryCapture(captureRetries, stateBefore, snapshotKey)) break
+            // v1.2.7-test (code 50): 캡처 프레임이 획득된 시점의 상태 키(frameKey)와 스캔 상태 키(snapshotKey)도 대조한다.
+            //  (cache 폴백으로 옛 JPEG 이 온 경우 stateBefore·snapshotKey 는 둘 다 새 화면이라 같아도 frameKey 가 달라 잡힌다)
+            if (!ScreenSettlePolicy.shouldRetryCapture(captureRetries, stateBefore, snapshotKey) &&
+                !ScreenSettlePolicy.shouldRetryCapture(captureRetries, frameKey, snapshotKey)
+            ) break
             captureRetries++
             Log.i(TAG, "capture/scan mismatch after $name — retry $captureRetries")
             try {
@@ -673,12 +688,17 @@ class ToolExecutor(
                 break
             }
         }
+        // v1.2.7-test (code 50): 재시도 후에도 캡처와 스캔이 다른 화면이면 screen_synced=false (배지 그림 생략).
+        val frameSynced = ScreenSettlePolicy.captureConsistent(stateBefore, snapshotKey) &&
+            ScreenSettlePolicy.captureConsistent(frameKey, snapshotKey)
         val captureMs = (SystemClock.elapsedRealtime() - captureStartAt).coerceAtLeast(0L)
         val revAfter = safeFrameRevision()
         val screenChanged = revBefore >= 0L && revAfter > revBefore
         try {
             response.put("screen_updated", frameSent)
             response.put("screen_changed", screenChanged)
+            // v1.2.7-test (code 50): 캡처 프레임과 ui_elements 스캔이 같은 화면 상태인지(아니면 배지를 그리지 않는다).
+            response.put("screen_synced", frameSynced)
             // v1.2.6(code 44): 탭·스와이프 등은 도구 성공이 목표 달성 증거가 아니므로 화면 확인을 요구한다.
             if (ToolResultPolicy.requiresScreenVerification(name)) {
                 response.put("verify_on_screen", true)
