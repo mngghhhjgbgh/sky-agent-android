@@ -303,7 +303,12 @@ object TapTargetSnap {
             else -> "-"
         }
         val tag = if (snapped) " [snap]" else ""
-        val move = if (reqX != finalX || reqY != finalY) "($reqX,$reqY)→($finalX,$finalY)" else "($finalX,$finalY)"
-        return if (!found) "$move → -$tag" else "$move → $name$tag"
+        val moved = reqX != finalX || reqY != finalY
+        val move = if (moved) "($reqX,$reqY)→($finalX,$finalY)" else "($finalX,$finalY)"
+        return when {
+            !found -> "$move → -$tag"
+            moved -> "$move $name$tag"
+            else -> "$move → $name$tag"
+        }
     }
 }

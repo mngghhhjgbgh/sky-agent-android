@@ -228,7 +228,7 @@ class TapTargetSnapTest {
             TapTargetSnap.diagLine(420, 810, 436, 816, "보내기", "send", snapped = true, found = true)
         )
         assertEquals(
-            "(500,500) 뒤로 [snap]",
+            "(500,500) → 뒤로 [snap]",
             TapTargetSnap.diagLine(500, 500, 500, 500, "뒤로", "", snapped = true, found = true)
         )
         assertEquals(
