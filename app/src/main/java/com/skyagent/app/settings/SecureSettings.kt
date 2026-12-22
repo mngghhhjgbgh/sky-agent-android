@@ -66,7 +66,8 @@ class SecureSettings(context: Context) {
         }
 
     companion object {
-        const val DEFAULT_MODEL = "gemini-live-1"
+        /** v1.2.8 (code 46): 기본 모델 = gemini-4-live (GA). */
+        const val DEFAULT_MODEL = "gemini-4-live"
 
         private const val KEY_API = "gemini_api_key"
         private const val KEY_MODEL = "gemini_model_id"

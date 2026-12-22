@@ -12,7 +12,7 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 45
+        versionCode = 46
         versionName = "1.2.6-test"
     }
 
@@ -111,6 +111,9 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
         includeTestsMatching("com.skyagent.app.live.ConnectionGuardTest")
         includeTestsMatching("com.skyagent.app.live.VideoFramePacerTest")
         includeTestsMatching("com.skyagent.app.tools.ScreenSettlePolicyTest")
+        includeTestsMatching("com.skyagent.app.tools.SomElementMapTest")
+        includeTestsMatching("com.skyagent.app.tools.ActionBatchPolicyTest")
+        includeTestsMatching("com.skyagent.app.audio.HybridVadControllerTest")
     }
 }
 

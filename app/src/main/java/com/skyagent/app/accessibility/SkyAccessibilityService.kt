@@ -9,6 +9,7 @@ import android.graphics.PathMeasure
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -19,6 +20,7 @@ import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
+import com.skyagent.app.tools.SomElementMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -29,6 +31,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -57,9 +60,16 @@ class SkyAccessibilityService : AccessibilityService() {
 
     private val gestureMutex = Mutex()
 
+    /** v1.2.8 (code 46): 화면 안정화 판정용 — 마지막 접근성 UI 이벤트 시각(uptimeMillis). */
+    private val lastUiEventMs = AtomicLong(0L)
+
+    /** v1.2.8 (code 46): 최신 ui_elements 의 Set-of-Mark 번호표(tap_id) 매핑. */
+    private val somMap = SomElementMap()
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        somMap.clear()
         AgentState.accessibilityConnected.value = true
         Log.i(TAG, "Accessibility service connected")
         // v1.0.6: 이제 오버레이 창을 이 서비스의 WindowManager(TYPE_ACCESSIBILITY_OVERLAY 신뢰 창)로
@@ -75,14 +85,20 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // v1.2.1: 가드레일 판정 제거 — 접근성 이벤트는 따로 처리하지 않는다.
+        // v1.2.8 (code 46): 화면 안정화(ScreenSettlePolicy.isSettledByEvents) 판정용으로 마지막 UI 이벤트
+        //  시각만 가볍게 기록한다. 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
+        lastUiEventMs.set(SystemClock.uptimeMillis())
     }
+
+    /** v1.2.8 (code 46): 마지막 UI 이벤트 시각(uptimeMillis). 이벤트가 없었으면 0. */
+    fun lastUiEventAt(): Long = lastUiEventMs.get()
 
     override fun onInterrupt() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        somMap.clear()
         AgentState.accessibilityConnected.value = false
         // 접근성 창은 서비스 해제와 함께 시스템이 제거하므로, 일반 오버레이 창으로 다시 붙이게 알린다.
         notifyOverlayHostChanged()
@@ -91,6 +107,7 @@ class SkyAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        somMap.clear()
         AgentState.accessibilityConnected.value = false
         notifyOverlayHostChanged()
         super.onDestroy()
@@ -186,6 +203,18 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * v1.2.8 (code 46): 커서 이동 애니메이션(≈220ms) 완료를 기다리지 않고 비동기로 띄운다.
+     * 탭 제스처(ACTION_CLICK / dispatchGesture)는 이 호출 직후 병렬로 즉시 실행된다 — 커서는 뒤따라 미끄러져
+     * 도착한 뒤 그 자리에서 톡 눌리는 바운스 + 리플을 보여 준다(OverlayController.moveCursorForTap).
+     */
+    private fun startCursorMove(x: Float, y: Float, durationMs: Long) {
+        try {
+            SkyForegroundService.instance?.moveCursorForTap(x, y, durationMs)
+        } catch (_: Throwable) {
+        }
+    }
+
     // ---------------------------------------------------------------- 제스처 (정규화 좌표)
 
     data class GestureOutcome(val ok: Boolean, val reason: String)
@@ -206,11 +235,10 @@ class SkyAccessibilityService : AccessibilityService() {
         val y = yf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(xf, yf) }
-        // 1) 커서가 현재 위치에서 목표 지점까지 미끄러져 이동(≈220ms)한 뒤
-        awaitCursorAt(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
-        // 2) 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플 (커서는 그 자리에 남는다)
-        SkyForegroundService.instance?.showTapPulse(x.toFloat(), y.toFloat())
-        // 3) 실제 탭 제스처
+        // 1) v1.2.8 (code 46): 커서 이동(≈220ms)을 기다리지 않고 비동기로 띄우고, 탭은 즉시 병렬 실행한다.
+        //   커서는 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플을 보여 준다(moveCursorForTap).
+        startCursorMove(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
+        // 2) 실제 탭 제스처
         val outcome = dispatchPath(path, duration)
         if (!outcome.ok) {
             return errorJson(
@@ -1040,13 +1068,11 @@ class SkyAccessibilityService : AccessibilityService() {
                 val result = withContext(Dispatchers.Main.immediate) {
                     dispatchGestureAndAwait(path, strokeMs)
                 }
-                if (result.ok) {
-                    // 제스처 완료 후 UI가 반영될 짧은 여유
-                    delay(ACTION_SETTLE_MS)
-                }
+                // v1.2.8 (code 46): 제스처 완료 뒤 고정 100ms 대기(ACTION_SETTLE_MS) 제거 —
+                //  ToolExecutor 의 이벤트 기반 화면 안정화(150ms 무변화)가 반영을 기다린다.
                 result
             } finally {
-                // 제스처 완료 뒤 잠깐(총 ACTION_SETTLE_MS + HOLD ≈ 180ms) 더 통과 상태를 유지한 뒤 복원한다.
+                // 제스처 완료 뒤 잠깐(GESTURE_PASS_THROUGH_HOLD_MS) 더 통과 상태를 유지한 뒤 복원한다.
                 withContext(NonCancellable) {
                     try {
                         delay(GESTURE_PASS_THROUGH_HOLD_MS)
@@ -1178,9 +1204,9 @@ class SkyAccessibilityService : AccessibilityService() {
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
 
-        // 커서가 목표 지점까지 미끄러져 이동한 뒤, 실제로 누르는 위치에서 바운스 + 리플을 보여 준다.
-        awaitCursorAt(centerX, centerY, CURSOR_TAP_MOVE_MS)
-        SkyForegroundService.instance?.showTapPulse(centerX, centerY)
+        // v1.2.8 (code 46): 커서 이동을 기다리지 않고 비동기로 띄우며 클릭을 즉시 실행한다(-220ms/탭).
+        //   커서가 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플이 따라온다.
+        startCursorMove(centerX, centerY, CURSOR_TAP_MOVE_MS)
 
         // 1) ACTION_CLICK: target 또는 클릭 가능한 부모를 타고 올라가 시도
         var method = ""
@@ -1225,10 +1251,6 @@ class SkyAccessibilityService : AccessibilityService() {
                     .put("actionClickResult", actionReason)
                     .put("reason", gestureReason)
             }
-        }
-
-        if (method == "ACTION_CLICK") {
-            delay(ACTION_SETTLE_MS)
         }
 
         val response = okJson("'$q' 항목을 눌렀어요 (방식: $method, ${sorted.size}개 중 ${effectiveIdx}번)")
@@ -1508,11 +1530,12 @@ class SkyAccessibilityService : AccessibilityService() {
         if (!ok) {
             return errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 포커스를 준 뒤 다시 시도해 주세요", retryable = true)
         }
-        try {
-            delay(INPUT_COMMIT_WAIT_MS)
-        } catch (_: Throwable) {
+        // v1.2.8 (code 46): 고정 140ms 대기 대신 입력창 글자가 반영되는 즉시(최대 INPUT_COMMIT_WAIT_MS) 다음 단계로 간다.
+        //  입력 글자 검증(text_verified/verification)은 UiReadPolicy.planInputText 가 그대로 판정한다.
+        val fieldText = awaitFieldText(target, INPUT_COMMIT_WAIT_MS) { t ->
+            val v = UiReadPolicy.verifyFieldText(t, text)
+            v == UiReadPolicy.FieldVerify.MATCH || v == UiReadPolicy.FieldVerify.CONTAINS
         }
-        val fieldText = readFieldText(target)
 
         if (!submit) {
             val actions = actionButtonsArray(UiReadPolicy.MAX_ACTION_BUTTONS)
@@ -1529,11 +1552,9 @@ class SkyAccessibilityService : AccessibilityService() {
 
         // submit=true: 전송/제출 버튼을 누르고 입력창이 비었는지 검증한다.
         val method = submitInput(target)
-        try {
-            delay(SUBMIT_VERIFY_WAIT_MS)
-        } catch (_: Throwable) {
-        }
-        val after = readFieldText(target)
+        // v1.2.8 (code 46): 고정 260ms 대기 대신 입력창이 비는 즉시(최대 SUBMIT_VERIFY_WAIT_MS) 다음 단계로 간다.
+        //  field_cleared·sent·submitted 판정은 UiReadPolicy.planInputText 가 그대로 유지한다.
+        val after = awaitFieldText(target, SUBMIT_VERIFY_WAIT_MS) { t -> UiReadPolicy.isFieldCleared(t) == true }
         val cleared = UiReadPolicy.isFieldCleared(after)
         val plan = UiReadPolicy.planInputText(
             submit = true,
@@ -1610,6 +1631,25 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * v1.2.8 (code 46): 입력창 글자가 조건을 만족할 때까지 [FIELD_POLL_MS] 간격으로 다시 읽는다.
+     * 최대 [maxWaitMs] 까지만 기다리고 마지막으로 읽은 값을 돌려준다(판정 자체는 UiReadPolicy 가 한다).
+     */
+    private suspend fun awaitFieldText(
+        target: AccessibilityNodeInfo,
+        maxWaitMs: Long,
+        stopWhen: (String?) -> Boolean
+    ): String? {
+        val deadline = SystemClock.uptimeMillis() + maxWaitMs
+        var last = readFieldText(target)
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (stopWhen(last)) return last
+            delay(FIELD_POLL_MS)
+            last = readFieldText(target)
+        }
+        return last
+    }
+
     /** v1.2.6(code 44): 입력창이 비어 있는지(글자를 읽지 못하면 false = 비었다고 보지 않는다). */
     private fun isFocusedFieldEmpty(target: AccessibilityNodeInfo): Boolean {
         val t = readFieldText(target) ?: return false
@@ -1652,11 +1692,14 @@ class SkyAccessibilityService : AccessibilityService() {
                 }
             }
             if (pressed) {
-                try {
-                    delay(140L)
-                } catch (_: Throwable) {
+                // v1.2.8 (code 46): 고정 140ms 대신 입력창이 비는 즉시 다음 단계로 간다.
+                val deadline = SystemClock.uptimeMillis() + IME_ENTER_VERIFY_MS
+                var cleared = isFocusedFieldEmpty(target)
+                while (!cleared && SystemClock.uptimeMillis() < deadline) {
+                    delay(FIELD_POLL_MS)
+                    cleared = isFocusedFieldEmpty(target)
                 }
-                if (isFocusedFieldEmpty(target)) return "ACTION_IME_ENTER"
+                if (cleared) return "ACTION_IME_ENTER"
             }
         }
         val submit = findActionButtonNode("submit")
@@ -1676,13 +1719,8 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             false
         }
-        if (clicked) {
-            try {
-                delay(ACTION_SETTLE_MS)
-            } catch (_: Throwable) {
-            }
-            return true
-        }
+        // v1.2.8 (code 46): 클릭 뒤 고정 100ms 대기 제거 — 호출자(awaitFieldText/awaitScreenSettle)가 결과를 확인한다.
+        if (clicked) return true
         val rect = Rect()
         try {
             clickable.getBoundsInScreen(rect)
@@ -1925,7 +1963,8 @@ class SkyAccessibilityService : AccessibilityService() {
         c: UiReadPolicy.UiCandidate,
         mp: CoordinateSpace.Mapping,
         screenW: Int,
-        screenH: Int
+        screenH: Int,
+        tapId: Int = 0
     ): JSONObject {
         val o = JSONObject()
         o.put("i", idx)
@@ -1946,6 +1985,8 @@ class SkyAccessibilityService : AccessibilityService() {
             }
         )
         o.put("clickable", c.clickableSelf || c.clickableAncestor)
+        // v1.2.8 (code 46): Set-of-Mark 번호표 — AI 전송 스크린샷의 번호 배지와 같은 값. tap_id(id)로 누른다.
+        if (tapId > 0) o.put("tap_id", tapId)
         if (c.editable) o.put("editable", true)
         if (c.focused) o.put("focused", true)
         if (c.selected) o.put("selected", true)
@@ -1984,18 +2025,76 @@ class SkyAccessibilityService : AccessibilityService() {
     fun uiElementsArray(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): JSONArray {
         val elements = JSONArray()
         val roots = collectWindowRoots()
-        if (roots.isEmpty()) return elements
+        if (roots.isEmpty()) {
+            somMap.clear()
+            return elements
+        }
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return elements
         val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
         val candidates = collectCandidates(roots, w, h)
         val sorted = UiReadPolicy.sortAndLimit(candidates.map { it.ui }, limit, w, h)
         val mp = mapping()
+        // v1.2.8 (code 46): Set-of-Mark 번호표 — 클릭·입력 가능 핵심 요소에 1..N 번호를 새로 매긴다(tap_id).
+        val now = SystemClock.uptimeMillis()
+        val inputs = ArrayList<SomElementMap.Input>(sorted.size)
         for (i in sorted.indices) {
-            elements.put(elementJson(i, sorted[i], mp, w, h))
+            val c = sorted[i]
+            val cx = (c.left + c.width / 2f).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+            val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+            val kind = when {
+                c.editable -> "input"
+                c.clickableSelf || c.clickableAncestor -> "button"
+                else -> "text"
+            }
+            inputs.add(
+                SomElementMap.Input(
+                    elementIndex = i,
+                    centerX = pxToNormX(cx, mp),
+                    centerY = pxToNormY(cy, mp),
+                    rectLeft = pxToNormX(c.left.toFloat(), mp),
+                    rectTop = pxToNormY(c.top.toFloat(), mp),
+                    rectRight = pxToNormX(c.right.toFloat(), mp),
+                    rectBottom = pxToNormY(c.bottom.toFloat(), mp),
+                    label = UiReadPolicy.displayLabel(c).take(40),
+                    type = kind,
+                    action = UiReadPolicy.actionKind(c),
+                    clickable = c.clickableSelf || c.clickableAncestor || c.editable,
+                    editable = c.editable,
+                    enabled = c.enabled
+                )
+            )
+        }
+        val assigned = somMap.update(inputs, now)
+        for (i in sorted.indices) {
+            elements.put(elementJson(i, sorted[i], mp, w, h, assigned[i] ?: 0))
         }
         return elements
     }
+
+    /**
+     * v1.2.8 (code 46): Set-of-Mark 번호표(tap_id)로 최신 ui_elements 의 요소를 즉시 누른다.
+     * 유효하지 않거나 만료된 id 는 errorJson(ok=false, executed_now=false)으로 명확히 돌려준다.
+     */
+    suspend fun tapById(id: Int): JSONObject {
+        val item = somMap.resolve(id, SystemClock.uptimeMillis())
+            ?: return errorJson(
+                "번호표 $id 는 지금 화면에 없어요(없는 번호이거나 화면이 바뀌어 만료됐어요). 최신 ui_elements 의 tap_id 또는 center [x, y]로 다시 시도해 주세요.",
+                retryable = true
+            ).put("tap_id", id)
+        val r = tapNormalized(item.centerX.toFloat(), item.centerY.toFloat())
+        r.put("tap_id", id)
+        r.put("mark_method", "tap_id")
+        if (item.label.isNotBlank()) r.put("label", item.label)
+        return r
+    }
+
+    /** v1.2.8 (code 46): AI 전송용 스크린샷에 그릴 현재 번호표 목록(만료됐으면 빈 목록). */
+    fun currentSomBadges(nowMs: Long = SystemClock.uptimeMillis()): List<SomElementMap.SomItem> =
+        somMap.activeItems(nowMs)
+
+    /** v1.2.8 (code 46): 현재 유효한 번호표 개수(진단용). */
+    fun somBadgeCount(): Int = somMap.activeItems(SystemClock.uptimeMillis()).size
 
     /**
      * v1.2.6(code 44): 화면에서 누를 수 있는 전송/제출 버튼 후보(보내기·전송·Send·검색 버튼 등).
@@ -2065,7 +2164,7 @@ class SkyAccessibilityService : AccessibilityService() {
             w to h
         }
         val response = okJson(
-            "화면의 주요 UI 요소 ${elements.length()}개를 찾았어요(입력창 → 전송 버튼 → 버튼 → 화면 글자 순). 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. w·h는 그 요소 바운딩 박스의 0~1000 정규화 너비·높이이고, rect [left, top, right, bottom]도 0~1000 정규화 좌표입니다. type=\"input\"·editable=true 인 요소의 text는 아직 보내지 않은 입력창 초안이고, 일반 type=\"text\" 요소는 화면에 표시된 글자(이미 보낸 메시지·검색 결과 등)입니다. action=\"send\" 또는 \"submit\" 표시가 붙은 요소는 전송·검색 버튼입니다. focused=true 는 지금 포커스된 입력창, selected·checked 는 선택/체크 상태입니다. highlight_screen으로 표시할 때는 center [x, y]와 w·h를 그대로 width·height에 넣으면 요소에 딱 맞게 그려집니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
+            "화면의 주요 UI 요소 ${elements.length()}개를 찾았어요(입력창 → 전송 버튼 → 버튼 → 화면 글자 순). 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. w·h는 그 요소 바운딩 박스의 0~1000 정규화 너비·높이이고, rect [left, top, right, bottom]도 0~1000 정규화 좌표입니다. type=\"input\"·editable=true 인 요소의 text는 아직 보내지 않은 입력창 초안이고, 일반 type=\"text\" 요소는 화면에 표시된 글자(이미 보낸 메시지·검색 결과 등)입니다. action=\"send\" 또는 \"submit\" 표시가 붙은 요소는 전송·검색 버튼입니다. focused=true 는 지금 포커스된 입력창, selected·checked 는 선택/체크 상태입니다. highlight_screen으로 표시할 때는 center [x, y]와 w·h를 그대로 width·height에 넣으면 요소에 딱 맞게 그려집니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요. 각 요소에 붙은 tap_id(N)은 AI에게 보내는 스크린샷의 번호 배지와 같은 번호이며 tap_id(id=N)으로 즉시 누를 수 있습니다."
         )
         response.put("package", activePkg)
         response.put("screenWidth", w)
@@ -2346,11 +2445,17 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_ELEMENT_SCAN_NODES = 2400
         private const val MAX_ELEMENT_CANDIDATES = 240
 
-        /** v1.2.6(code 44): ACTION_SET_TEXT 직후 입력창 글자가 반영될 때까지 잠깐 기다린다. */
+        /** v1.2.6(code 44): ACTION_SET_TEXT 직후 입력창 글자가 반영될 때까지 기다리는 최대 시간(ms). */
         private const val INPUT_COMMIT_WAIT_MS = 140L
 
-        /** v1.2.6(code 44): 전송/제출 버튼을 누른 뒤 입력창이 비었는지 다시 읽기 전 대기. */
+        /** v1.2.6(code 44): 전송/제출 버튼을 누른 뒤 입력창이 비었는지 다시 읽기 전 대기하는 최대 시간(ms). */
         private const val SUBMIT_VERIFY_WAIT_MS = 260L
+
+        /** v1.2.8 (code 46): 입력창 글자 반영·비움 확인 폴링 간격(ms). */
+        private const val FIELD_POLL_MS = 20L
+
+        /** v1.2.8 (code 46): IME 엔터 후 입력창이 비는지 확인하는 최대 대기(ms). */
+        private const val IME_ENTER_VERIFY_MS = 140L
 
         // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
         const val DEFAULT_TAP_MS = 50L

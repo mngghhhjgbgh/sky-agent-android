@@ -6,9 +6,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v1.2.7 (code 45): ScreenSettlePolicy 단위 테스트.
- *  - 도구별 최소/최대 대기 규격
- *  - revision 이 연속 STABLE_CHECKS 회 그대로일 때만(그리고 최소 대기 뒤에만) '자리 잡음' 판정
+ * v1.2.8 (code 46): ScreenSettlePolicy 단위 테스트.
+ *  - 도구별 최소/최대 대기 규격(입력창 도구는 중복 대기 축소, tap_id 추가, execute_actions 는 자체 대기)
+ *  - revision 이 연속 STABLE_CHECKS 회 그대로일 때만(그리고 최소 대기 뒤에만) '자리 잡음' 판정(기존 폴백)
+ *  - 이벤트 기반 판정: UI 이벤트가 들어온 뒤 150ms 조용하면 즉시 완료, 이벤트가 없으면 판정하지 않는다
  */
 class ScreenSettlePolicyTest {
 
@@ -22,15 +23,21 @@ class ScreenSettlePolicyTest {
         assertEquals(250L, tap.minMs)
         assertEquals(1200L, tap.maxMs)
 
+        // v1.2.8 (code 46): tap_id 는 tap 과 같은 규격.
+        val tapId = ScreenSettlePolicy.specFor("tap_id")
+        assertEquals(250L, tapId.minMs)
+        assertEquals(1200L, tapId.maxMs)
+
         val swipe = ScreenSettlePolicy.specFor("swipe")
         assertEquals(900L, swipe.maxMs)
 
+        // v1.2.8 (code 46): input_text 는 자체 검증(text_verified/field_cleared)이 있어 뒤따르는 안정화 대기를 줄였다.
         val typeOnly = ScreenSettlePolicy.specFor("input_text", submit = false)
         val submit = ScreenSettlePolicy.specFor("input_text", submit = true)
-        assertEquals(250L, typeOnly.minMs)
-        assertEquals(900L, typeOnly.maxMs)
-        assertEquals(350L, submit.minMs)
-        assertEquals(1500L, submit.maxMs)
+        assertEquals(120L, typeOnly.minMs)
+        assertEquals(500L, typeOnly.maxMs)
+        assertEquals(150L, submit.minMs)
+        assertEquals(900L, submit.maxMs)
 
         val draw = ScreenSettlePolicy.specFor("draw_path")
         assertEquals(120L, draw.minMs)
@@ -42,9 +49,11 @@ class ScreenSettlePolicyTest {
         assertEquals(0L, wait.pollMs)
         assertEquals(0, wait.stableChecks)
 
+        // execute_actions 는 스텝마다 ToolExecutor 가 따로 대기하므로 추가 대기 없음.
+        assertFalse(ScreenSettlePolicy.specFor("execute_actions").enabled)
         assertFalse(ScreenSettlePolicy.specFor("get_ui_tree").enabled)
         assertFalse(ScreenSettlePolicy.specFor("highlight_screen").enabled)
-        assertEquals("type_text alias", 1500L, ScreenSettlePolicy.specFor("type_text", submit = true).maxMs)
+        assertEquals("type_text alias", 900L, ScreenSettlePolicy.specFor("type_text", submit = true).maxMs)
     }
 
     @Test
@@ -73,5 +82,22 @@ class ScreenSettlePolicyTest {
         // 중간에 화면이 바뀌었어도 마지막 2회가 같으면 자리 잡은 것.
         assertTrue(ScreenSettlePolicy.isSettled(spec, 550L, listOf(4L, 5L, 5L)))
         assertFalse(ScreenSettlePolicy.isSettled(spec, 550L, listOf(4L, 5L, 6L)))
+    }
+
+    @Test
+    fun eventQuietPeriodSettlesImmediately() {
+        assertEquals(150L, ScreenSettlePolicy.EVENT_QUIET_MS)
+        val spec = ScreenSettlePolicy.specFor("tap")
+        // UI 이벤트가 들어온 뒤 150ms 동안 변화가 없으면 최소 대기와 무관하게 즉시 자리 잡음.
+        assertFalse(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 149L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 100L, sawUiEvent = true, sinceLastEventMs = 150L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(spec, 160L, sawUiEvent = true, sinceLastEventMs = 200L))
+        // 이벤트가 없으면 false — 호출자는 기존 revision 폴백을 계속 쓴다.
+        assertFalse(ScreenSettlePolicy.isSettledByEvents(spec, 400L, sawUiEvent = false, sinceLastEventMs = 999L))
+        // wait·execute_actions·읽기 전용 도구처럼 probe 가 없는 규격은 항상 완료.
+        val wait = ScreenSettlePolicy.specFor("wait", waitMs = 300L)
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(wait, 0L, sawUiEvent = false, sinceLastEventMs = 0L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(ScreenSettlePolicy.specFor("get_ui_tree"), 0L, false, 0L))
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(ScreenSettlePolicy.specFor("execute_actions"), 0L, false, 0L))
     }
 }

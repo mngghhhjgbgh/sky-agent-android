@@ -43,7 +43,9 @@ class ToolExecutor(
     /** v1.2.6: 현재 화면 프레임 revision — scroll/swipe 상태 가드와 screen_changed 판정에 쓴다. */
     private val frameRevisionProvider: () -> Long = { -1L },
     /** v1.2.7 (code 45): 화면 안정화 대기 중 즉시 1장 캡처를 요청한다(캡처 스레드가 revision 을 갱신). */
-    private val probeScreen: () -> Unit = {}
+    private val probeScreen: () -> Unit = {},
+    /** v1.2.8 (code 46): 마지막 접근성 UI 이벤트 시각(uptimeMillis, 없으면 0) — 이벤트 기반 화면 안정화 판정용. */
+    private val lastUiEventProvider: () -> Long = { 0L }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -130,18 +132,24 @@ class ToolExecutor(
         val job = scope.launch {
             onToolStarted(name)
             val revBefore = safeFrameRevision()
+            // v1.2.8 (code 46): 도구 총 소요 시간(tool_total_ms) 계측 시작.
+            val toolStartAt = SystemClock.elapsedRealtime()
             val response = try {
                 actionMutex.withLock {
                     if (id.isNotBlank() && staleResponseIds.contains(id)) {
                         throw CancellationException("tool call interrupted before execution")
                     }
                     if (id.isNotBlank()) startedIds.add(id)
+                    // v1.2.8 (code 46): 이벤트 기반 안정화 판정의 기준 시각(액션 시작 전 uptimeMillis).
+                    val actionEventBaseline = SystemClock.uptimeMillis()
+                    val actionStartAt = SystemClock.elapsedRealtime()
                     val result = execute(name, args)
+                    val actionMs = SystemClock.elapsedRealtime() - actionStartAt
                     // v1.2.6: OS 동작이 실제로 실행됐음을 표시 — 이후 인터럽트/취소에서 중복 재실행을 막는다.
                     if (id.isNotBlank()) executedIds.add(id)
                     deduplicator.markExecuted(id)
                     // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
-                    postProcess(name, args, result, revBefore)
+                    postProcess(name, args, result, revBefore, actionMs, toolStartAt, actionEventBaseline)
                 }
             } catch (ce: CancellationException) {
                 // toolCallCancellation / interrupted — 응답하지 않고 취소 상태만 정리한다.
@@ -266,6 +274,8 @@ class ToolExecutor(
             // v1.1.4: 영구 메모리 도구 — 접근성 서비스 없이도 동작한다.
             "remember_memory", "remember", "save_memory" -> return handleRememberMemory(args)
             "forget_memory", "forget", "delete_memory" -> return handleForgetMemory(args)
+            // v1.2.8 (code 46): 묶음 실행(fail-fast) — 스텝마다 execute() 가 필요한 서비스를 스스로 확인한다.
+            "execute_actions", "execute_action_batch" -> return handleExecuteActions(args)
         }
 
         val service = SkyAccessibilityService.instance
@@ -295,6 +305,22 @@ class ToolExecutor(
                 val text = args.optString("text", "")
                 if (text.isBlank()) error("tap_text에는 text가 필요해요", retryable = false)
                 else service.tapText(text, args.optInt("index", 0))
+            }
+
+            // v1.2.8 (code 46): Set-of-Mark 번호표(tap_id)로 최신 ui_elements 의 요소를 즉시 누른다.
+            //  없는 번호이거나 만료된 id 는 ok=false, executed_now=false 로 명확히 돌려준다.
+            "tap_id" -> {
+                val rawId = args.opt("id") ?: args.opt("tap_id")
+                val tapId = when (rawId) {
+                    is Number -> rawId.toInt()
+                    is String -> rawId.trim().toIntOrNull() ?: -1
+                    else -> -1
+                }
+                if (tapId <= 0) {
+                    error("tap_id에는 최신 ui_elements의 tap_id(1 이상 정수)가 필요해요. 예: tap_id(id=3)", retryable = true)
+                } else {
+                    service.tapById(tapId)
+                }
             }
 
             "swipe" -> {
@@ -466,19 +492,22 @@ class ToolExecutor(
     }
 
     /**
-     * v1.2.7 (code 45): 고정 delay 대신 화면이 자리를 잡을 때까지 기다린다.
-     *  - 최소 [ScreenSettlePolicy.Spec.minMs] 대기 후 probeScreen()으로 즉시 1장 캡처하고 200ms 간격으로
-     *    frameRevision 을 지켜보다가 연속 2회 변하지 않으면 종료, 최대 [ScreenSettlePolicy.Spec.maxMs] 를 넘기면 그대로 진행한다.
-     *  - code 44 의 고정 250~800ms 는 앱 전환·IME 애니메이션이 끝나기 전의 반쪽 화면을 찍어
-     *    모델에게 잘못된 좌표·이전 화면을 보게 만들었다.
+     * v1.2.8 (code 46): 화면이 자리를 잡을 때까지 기다리고 실제 대기 시간(ms)을 돌려준다.
+     *  1) 이벤트 기반(우선): 액션 시작([eventBaselineUptime]) 이후 접근성 UI 이벤트가 들어오고
+     *     [ScreenSettlePolicy.EVENT_QUIET_MS](150ms) 동안 추가 변화가 없으면 즉시 종료한다.
+     *  2) 이벤트가 전혀 오지 않는 앱(게임·캔버스 등): v1.2.7 의 revision 폴백 — 최소 대기 뒤
+     *     probeScreen() 으로 1장 캡처하고 [ScreenSettlePolicy.POLL_MS](200ms) 간격으로 revision 을
+     *     지켜보다 연속 [ScreenSettlePolicy.STABLE_CHECKS]회 변하지 않으면 종료, 최대 maxMs 에서 그대로 진행.
+     *  3) wait 도구는 지정 시간 그대로 쉰다(추가 안정화 없음).
      */
-    private suspend fun awaitScreenSettle(name: String, args: JSONObject) {
+    private suspend fun awaitScreenSettle(name: String, args: JSONObject, eventBaselineUptime: Long): Long {
         val spec = ScreenSettlePolicy.specFor(
             name,
             submit = args.optBoolean("submit", false),
             waitMs = args.optLong("duration_ms", 800L)
         )
-        if (!spec.enabled) return
+        if (!spec.enabled) return 0L
+        val startedAt = SystemClock.uptimeMillis()
         if (spec.pollMs <= 0L || spec.stableChecks <= 0) {
             // wait 도구: 지정 시간 그대로 쉰다.
             try {
@@ -487,35 +516,65 @@ class ToolExecutor(
                 throw ce
             } catch (_: Throwable) {
             }
-            return
+            return (SystemClock.uptimeMillis() - startedAt).coerceAtLeast(0L)
         }
-        try {
-            delay(spec.minMs)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-        }
-        val start = SystemClock.elapsedRealtime()
-        val remainingBudget = spec.maxMs - spec.minMs
         val revs = ArrayList<Long>()
-        while (SystemClock.elapsedRealtime() - start < remainingBudget) {
-            // 캡처 스레드에 지금 화면을 즉시 1장 찍게 한 뒤 pollMs 뒤에 revision 을 본다.
-            // (revision 은 프레임 내용이 바뀔 때만 오르므로, 전환 중이면 다음 확인에서 값이 바뀐다)
-            try {
-                probeScreen()
-            } catch (_: Throwable) {
+        while (true) {
+            val now = SystemClock.uptimeMillis()
+            val elapsed = now - startedAt
+            if (elapsed >= spec.maxMs) break
+            val lastEvent = safeLastUiEvent()
+            val sawUiEvent = lastEvent > eventBaselineUptime && lastEvent <= now
+            if (sawUiEvent) {
+                val sinceLastEvent = now - lastEvent
+                if (ScreenSettlePolicy.isSettledByEvents(spec, elapsed, true, sinceLastEvent)) break
+                try {
+                    delay(EVENT_POLL_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    break
+                }
+                continue
             }
-            try {
-                delay(spec.pollMs)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                break
+            if (elapsed >= spec.minMs) {
+                // 이벤트가 오지 않는 앱: 기존 revision 폴백 (probe → poll → revision 비교).
+                try {
+                    probeScreen()
+                } catch (_: Throwable) {
+                }
+                try {
+                    delay(spec.pollMs)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    break
+                }
+                // poll 대기 중 UI 이벤트가 들어왔으면 다음 루프에서 이벤트 판정을 먼저 본다.
+                val lastEventAfterPoll = safeLastUiEvent()
+                if (lastEventAfterPoll > eventBaselineUptime && lastEventAfterPoll <= SystemClock.uptimeMillis()) {
+                    continue
+                }
+                revs.add(safeFrameRevision())
+                val totalElapsed = spec.minMs + (SystemClock.uptimeMillis() - startedAt)
+                if (ScreenSettlePolicy.isSettled(spec, totalElapsed, revs)) break
+            } else {
+                try {
+                    delay(EVENT_POLL_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    break
+                }
             }
-            revs.add(safeFrameRevision())
-            val totalElapsed = spec.minMs + (SystemClock.elapsedRealtime() - start)
-            if (ScreenSettlePolicy.isSettled(spec, totalElapsed, revs)) break
         }
+        return (SystemClock.uptimeMillis() - startedAt).coerceAtLeast(0L)
+    }
+
+    private fun safeLastUiEvent(): Long = try {
+        lastUiEventProvider()
+    } catch (_: Throwable) {
+        0L
     }
 
     /**
@@ -524,7 +583,15 @@ class ToolExecutor(
      *  2) 최신 화면 캡처 1장을 즉시 Live API로 먼저 전송 (onFreshFrame → GeminiLiveClient.sendVideoFrame)
      *  3) toolResponse에 다음 단계 안내(next_step_hint)·현재 포그라운드 앱(foreground_app)을 담는다.
      */
-    private suspend fun postProcess(name: String, args: JSONObject, response: JSONObject, revBefore: Long): JSONObject {
+    private suspend fun postProcess(
+        name: String,
+        args: JSONObject,
+        response: JSONObject,
+        revBefore: Long,
+        actionMs: Long,
+        toolStartAtElapsed: Long,
+        eventBaselineUptime: Long
+    ): JSONObject {
         // v1.1.4: 메모리 도구는 화면을 바꾸지 않으므로 화면 대기·재캡처 없이 바로 돌려준다.
         if (isMemoryTool(name)) {
             try {
@@ -532,17 +599,21 @@ class ToolExecutor(
                     "next_step_hint",
                     "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
                 )
+                attachPerf(response, name, actionMs, 0L, 0L, toolStartAtElapsed)
             } catch (_: Throwable) {
             }
             return response
         }
-        awaitScreenSettle(name, args)
+        // v1.2.8 (code 46): 이벤트 기반 안정화(150ms 무변화) 우선, 없으면 revision 폴백. 대기 시간(settle_ms)을 잰다.
+        val settleMs = awaitScreenSettle(name, args, eventBaselineUptime)
+        val captureStartAt = SystemClock.elapsedRealtime()
         val frameSent = try {
             onFreshFrame(name)
         } catch (t: Throwable) {
             Log.w(TAG, "fresh frame failed after $name", t)
             false
         }
+        val captureMs = (SystemClock.elapsedRealtime() - captureStartAt).coerceAtLeast(0L)
         val revAfter = safeFrameRevision()
         val screenChanged = revBefore >= 0L && revAfter > revBefore
         try {
@@ -602,9 +673,173 @@ class ToolExecutor(
                 } catch (_: Throwable) {
                 }
             }
+            // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을
+            //  응답의 perf 와 Logcat(SkyPerf)에 남긴다.
+            attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed)
         } catch (_: Throwable) {
+            try {
+                attachPerf(response, name, actionMs, settleMs, captureMs, toolStartAtElapsed)
+            } catch (_: Throwable) {
+            }
         }
         return response
+    }
+
+    /** v1.2.8 (code 46): 응답의 perf(ms 계측)를 붙이고 Logcat SkyPerf 로 기록한다. */
+    private fun attachPerf(
+        response: JSONObject,
+        name: String,
+        actionMs: Long,
+        settleMs: Long,
+        captureMs: Long,
+        toolStartAtElapsed: Long
+    ) {
+        val somCount = countTapIds(response.optJSONArray("ui_elements"))
+        val totalMs = (SystemClock.elapsedRealtime() - toolStartAtElapsed).coerceAtLeast(0L)
+        val perf = JSONObject()
+            .put("action_ms", actionMs)
+            .put("settle_ms", settleMs)
+            .put("capture_ms", captureMs)
+            .put("som_count", somCount)
+            .put("tool_total_ms", totalMs)
+        response.put("perf", perf)
+        Log.i(
+            PERF_TAG,
+            "tool=$name action_ms=$actionMs settle_ms=$settleMs capture_ms=$captureMs som_count=$somCount tool_total_ms=$totalMs"
+        )
+    }
+
+    private fun countTapIds(elements: JSONArray?): Int {
+        if (elements == null) return 0
+        var count = 0
+        for (i in 0 until elements.length()) {
+            val o = elements.optJSONObject(i) ?: continue
+            if (o.optInt("tap_id", 0) > 0) count++
+        }
+        return count
+    }
+
+    /**
+     * v1.2.8 (code 46): 묶음 실행 도구 `execute_actions(steps)` — 서버 왕복 1회로 앱 안에서 최대
+     * [ActionBatchPolicy.MAX_STEPS]개 스텝을 순서대로 실행한다. 중간 스텝이 ok=false / ambiguous /
+     * 미완료(not_done_yet, completed_action=false, executed_now=false)면 즉시 멈춘다(fail-fast).
+     * 응답에는 completed_steps·failed_step·failed_result·not_done_yet 를 담고, 최신 스크린샷(inlineData)과
+     * 최신 ui_elements 는 postProcess 가 모든 도구 결과에 붙여 준다.
+     */
+    private suspend fun handleExecuteActions(args: JSONObject): JSONObject {
+        val steps = args.optJSONArray("steps")
+            ?: return error("execute_actions에는 steps 배열이 필요해요", retryable = true)
+        if (steps.length() <= 0) return error("execute_actions의 steps가 비어 있어요", retryable = true)
+        if (steps.length() > ActionBatchPolicy.MAX_STEPS) {
+            return error(
+                "execute_actions는 한 번에 최대 ${ActionBatchPolicy.MAX_STEPS}스텝까지예요(요청 ${steps.length()}스텝)",
+                retryable = true
+            )
+        }
+        val completed = JSONArray()
+        var failedStep = -1
+        var failedAction = ""
+        var failureReason = ""
+        var failureResult: JSONObject? = null
+        var lastCompletedAction = ""
+        for (i in 0 until steps.length()) {
+            val step = steps.optJSONObject(i)
+            if (step == null) {
+                failedStep = i
+                failedAction = "?"
+                failureReason = "invalid_step"
+                failureResult = error("${i}번째 스텝이 객체가 아니에요", retryable = true)
+                break
+            }
+            val rawName = step.optString("action", "").ifBlank { step.optString("tool", "") }
+            val stepName = ActionBatchPolicy.canonicalAction(rawName)
+            if (!ActionBatchPolicy.isAllowed(stepName)) {
+                failedStep = i
+                failedAction = rawName.ifBlank { "?" }
+                failureReason = "not_allowed"
+                failureResult = error(
+                    "${i}번째 스텝 '$rawName'은(는) execute_actions에서 허용되지 않아요. 허용: tap, tap_id, tap_text, input_text, press_back, press_home, scroll, wait, open_app",
+                    retryable = false
+                )
+                break
+            }
+            val stepArgs = stepArgsOf(step)
+            val stepStartUptime = SystemClock.uptimeMillis()
+            val res = try {
+                execute(stepName, stepArgs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "execute_actions step $i ($stepName) failed", t)
+                error("스텝 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
+            }
+            val verdict = ActionBatchPolicy.evaluateStep(
+                status = res.optString("status", ""),
+                ok = res.optBoolean("ok", false),
+                ambiguous = res.optBoolean("ambiguous", false),
+                notDoneYet = res.optBoolean("not_done_yet", false),
+                completedAction = res.optBoolean("completed_action", false),
+                executedNow = res.optBoolean("executed_now", false)
+            )
+            if (!verdict.ok) {
+                failedStep = i
+                failedAction = stepName
+                failureReason = verdict.reason
+                failureResult = res
+                break
+            }
+            completed.put(
+                JSONObject()
+                    .put("step", i)
+                    .put("action", stepName)
+                    .put("ok", true)
+                    .put("message", res.optString("message", "").take(120))
+            )
+            lastCompletedAction = stepName
+            // 다음 스텝(또는 최종 스크린샷) 전에 화면이 자리 잡을 때까지 기다린다 — 이벤트 기반은 ≈150ms.
+            awaitScreenSettle(stepName, stepArgs, stepStartUptime)
+        }
+        val doneAll = failedStep < 0
+        val completedCount = completed.length()
+        val total = steps.length()
+        val out: JSONObject = if (doneAll) {
+            ok("${total}개 스텝을 순서대로 모두 실행했어요. 결과는 최신 화면·ui_elements에서 확인하세요.")
+                .put("completed_steps", completedCount)
+                .put("total_steps", total)
+                .put("failed_step", -1)
+                .put("not_done_yet", false)
+        } else {
+            error(
+                "${completedCount}개 스텝까지 성공했고 ${failedStep}번째 스텝($failedAction)에서 멈췄어요($failureReason). " +
+                    "아직 ${total - completedCount}개 스텝은 실행하지 않았어요.",
+                retryable = failureResult?.optBoolean("retryable", false) ?: false
+            )
+                .put("completed_steps", completedCount)
+                .put("total_steps", total)
+                .put("failed_step", failedStep)
+                .put("failed_action", failedAction)
+                .put("failure_reason", failureReason)
+                .put("not_done_yet", true)
+                .put("completed_action", false)
+        }
+        out.put("completed_actions", completed)
+        if (lastCompletedAction.isNotBlank()) out.put("last_completed_action", lastCompletedAction)
+        if (!doneAll && failureResult != null) out.put("failed_result", failureResult)
+        return out
+    }
+
+    /** execute_actions 스텝 객체에서 action/tool/args 키를 뺀 인자 JSONObject 를 만든다. */
+    private fun stepArgsOf(step: JSONObject): JSONObject {
+        val out = JSONObject()
+        val nested = step.optJSONObject("args")
+        if (nested != null) {
+            for (key in nested.keys()) out.put(key, nested.opt(key))
+        }
+        for (key in step.keys()) {
+            if (key == "action" || key == "tool" || key == "args") continue
+            out.put(key, step.opt(key))
+        }
+        return out
     }
 
     private fun isMemoryTool(name: String): Boolean = when (name) {
@@ -640,7 +875,11 @@ class ToolExecutor(
 
     companion object {
         private const val TAG = "SkyToolExecutor"
+        /** v1.2.8 (code 46): 단계별 ms 계측 로그 태그. */
+        private const val PERF_TAG = "SkyPerf"
         /** v1.2.6(code 44): 모든 도구 결과에 붙이는 ui_elements 상한. */
         private const val UI_ELEMENTS_IN_RESULT = 24
+        /** v1.2.8 (code 46): 이벤트 기반 화면 안정화 확인 간격(ms). */
+        private const val EVENT_POLL_MS = 40L
     }
 }

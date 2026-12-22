@@ -41,7 +41,14 @@ class FullDuplexAudioRouter(
     private val echoCooldownMs: Long = ECHO_COOLDOWN_MS,
     private val gate: EchoGate = EchoGate(),
     /** v1.2.7: 단위 테스트에서 시각을 주입할 수 있는 단조 시계(기본 uptimeMillis). */
-    private val clock: () -> Long = { SystemClock.uptimeMillis() }
+    private val clock: () -> Long = { SystemClock.uptimeMillis() },
+    /**
+     * v1.2.8 (code 46): 조건부 Hybrid VAD 가 사용자 발화의 끝을 감지했을 때 딱 1회 호출된다.
+     * 서비스가 `liveClient?.sendAudioStreamEnd()` 로 연결한다.
+     */
+    private val onAudioStreamEnd: () -> Unit = {},
+    /** v1.2.8 (code 46): 조건부 Hybrid VAD 제어기(순수 로직). 에코 윈도우에서는 절대 동작하지 않는다. */
+    private val hybridVad: HybridVadController = HybridVadController()
 ) {
 
     @Volatile
@@ -72,6 +79,7 @@ class FullDuplexAudioRouter(
         inEchoWindow = false
         lastSpeaker = null
         gate.reset()
+        hybridVad.reset()
         // v1.2.6(code 44): 스피커에서도 강제 차단하지 않는다.
         gate.setHardMute(false)
     }
@@ -79,6 +87,7 @@ class FullDuplexAudioRouter(
     fun stop() {
         running = false
         inEchoWindow = false
+        hybridVad.reset()
         gate.endWindow()
     }
 
@@ -90,6 +99,7 @@ class FullDuplexAudioRouter(
         gatedFrames = 0L
         passedDuringEcho = 0L
         gate.reset()
+        hybridVad.reset()
     }
 
     /** 서버가 interrupted:true 를 보냈을 때 호출 — 재생이 즉시 멈추므로 에코 윈도우도 즉시 끝낸다. */
@@ -97,14 +107,26 @@ class FullDuplexAudioRouter(
         lastSpeakingAt = 0L
         inEchoWindow = false
         gate.endWindow()
+        hybridVad.reset()
     }
 
     /** 서버가 모델 응답을 만들고 있음. (재생 여부는 isAiSpeaking 프로바이더로 판단) */
     fun onModelActivity() {
     }
 
+    /** v1.2.8 (code 46): 서버 modelTurn 수신 — Hybrid VAD 대기 상태를 즉시 취소·리셋한다. */
+    fun onModelTurn() {
+        hybridVad.onModelTurn()
+    }
+
+    /** v1.2.8 (code 46): toolCall 수신 — Hybrid VAD 대기 상태를 즉시 취소·리셋한다. */
+    fun onToolCall() {
+        hybridVad.onToolCall()
+    }
+
     /** 서버 turnComplete 수신. 재생이 끝난 뒤 쿨다운이 지나야 게이트가 열린다. */
     fun onTurnComplete() {
+        hybridVad.reset()
     }
 
     /** 사용자 음소거 등으로 비울 대기 프레임이 없다. */
@@ -118,6 +140,7 @@ class FullDuplexAudioRouter(
     fun onAudioChunkFromMic(frame: ByteArray) {
         if (!running || frame.isEmpty()) return
         val now = clock()
+        val rms = rmsOf(frame)
         val speakingNow = try {
             isAiSpeaking()
         } catch (_: Throwable) {
@@ -134,8 +157,25 @@ class FullDuplexAudioRouter(
             // v1.2.6(code 44): 평상시 프레임마다 학습한 에코 피크를 빠르게 식힌다.
             gate.onIdleFrame()
             sendFrame(frame)
+            // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서만, 200ms 이상 사용자 발화 뒤
+            //  380ms 무음이 이어지면 audioStreamEnd 를 발화당 정확히 1회 보낸다.
+            val endNow = try {
+                hybridVad.onMicFrame(rms, now)
+            } catch (_: Throwable) {
+                false
+            }
+            if (endNow) {
+                Log.i(TAG, "hybrid vad: audioStreamEnd sent once after user speech + silence")
+                try {
+                    onAudioStreamEnd()
+                } catch (_: Throwable) {
+                }
+            }
             return
         }
+
+        // v1.2.8 (code 46): 에코 윈도우(AI 발화·잔향) 중에는 Hybrid VAD 를 절대 활성화하지 않는다.
+        hybridVad.onEchoWindow()
 
         val speaker = try {
             isSpeakerOutput()
@@ -164,7 +204,6 @@ class FullDuplexAudioRouter(
         }
 
         val wasOpen = gate.isOpen
-        val rms = rmsOf(frame)
         val out = gate.onFrame(frame, rms)
 
         if (out.isEmpty()) {

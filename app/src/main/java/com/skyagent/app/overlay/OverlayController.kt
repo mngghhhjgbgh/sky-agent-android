@@ -2643,6 +2643,27 @@ class OverlayController(
         }
     }
 
+    /**
+     * v1.2.8 (code 46): 탭용 커서 이동 — 애니메이션은 비동기로 띄우고 호출자는 기다리지 않는다.
+     * 실제 탭 제스처는 이 호출 직후 병렬로 즉시 실행된다. 커서가 목표에 도착하면 그 자리에서
+     * 톡 눌리는 바운스 + 원형 리플을 보여 준다.
+     */
+    fun moveCursorForTap(x: Float, y: Float, durationMs: Long = 220L) {
+        postSafe {
+            cursorPlaced = true
+            cursorScreenX = x
+            cursorScreenY = y
+            pulseGlowLocked(0.85f)
+            val cv = cursorView ?: return@postSafe
+            cv.moveTo(x, y, durationMs) {
+                postSafe {
+                    pulseGlowLocked(1f)
+                    cursorView?.pulseTap(x, y)
+                }
+            }
+        }
+    }
+
     /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. (커서는 그 자리에 계속 남는다) */
     fun playTapPulse(x: Float, y: Float) {
         postSafe {

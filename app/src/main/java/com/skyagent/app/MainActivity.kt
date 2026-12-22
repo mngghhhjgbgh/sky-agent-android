@@ -742,7 +742,7 @@ fun MainScreen() {
                             if (modelId.isNotBlank()) settings.modelId = modelId
                         },
                         label = { Text(L.t("모델 ID 직접 입력", "Enter model ID")) },
-                        placeholder = { Text(L.t("예: gemini-live-1", "e.g. gemini-live-1")) },
+                        placeholder = { Text(L.t("예: gemini-4-live", "e.g. gemini-4-live")) },
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = skyTextFieldColors(),

@@ -1,13 +1,17 @@
 package com.skyagent.app.tools
 
 /**
- * v1.2.7 (code 45): 도구 실행 후 '화면이 자리를 잡을 때까지' 기다리는 규칙 — 순수 Kotlin.
+ * v1.2.8 (code 46): 도구 실행 후 '화면이 자리를 잡을 때까지' 기다리는 규칙 — 순수 Kotlin.
  *
- * 근본 원인: code 44 까지는 고정 delay(250~800ms) 뒤에 바로 캡처했다. 앱 전환·채팅방 이동·IME
- * 키보드 팝업은 800ms를 넘기는 경우가 흔해, 전환 도중의 반쪽 화면을 모델에게 보내 잘못된 좌표나
- * 이전 화면을 보게 만들었다. 이제 최소 대기 뒤 [pollMs](200ms) 간격으로 서비스가 화면을 즉시 1장
- * 캡처해(probeScreen) 프레임 revision(내용이 바뀔 때 증가)을 지켜보다가, 연속 [STABLE_CHECKS]회
- * 변하지 않으면 '화면이 자리를 잡았다'고 보고 캡처한다. 최대 대기([maxMs])를 넘기면 그대로 진행한다.
+ * v1.2.7 (code 45)는 고정 delay 대신 200ms 간격 revision 폴링(STABLE_CHECKS=2 → 약 400ms+)만 썼다.
+ * 이제 [lastUiEventMs] 기반 이벤트 판정을 먼저 본다:
+ *  - 액션 이후 접근성 UI 이벤트(typeWindowStateChanged/typeWindowContentChanged)가 들어오고
+ *    [EVENT_QUIET_MS](150ms) 동안 추가 변화가 없으면 즉시 '자리 잡음'으로 판정해 캡처한다.
+ *  - 이벤트가 전혀 오지 않는 앱(게임·캔버스 등)은 기존 revision 폴백([isSettled])으로 안전하게 돌아간다.
+ *
+ * 입력창 도구(input_text)는 SkyAccessibilityService 가 입력 글자(text_verified)와 전송 후
+ * 입력창 비움(field_cleared)을 이미 폴링으로 확인하므로, 뒤따르는 화면 안정화 대기 규격을
+ * v1.2.7(code 45) 250~900 / 350~1500ms → 120~500 / 150~900ms 로 줄였다(검증 단계는 그대로 유지).
  *
  * Android 의존성이 없어 JVM 단위 테스트(ScreenSettlePolicyTest)에서 검증한다.
  */
@@ -19,6 +23,12 @@ object ScreenSettlePolicy {
     /** 자리 잡음으로 판정하기 위한 연속 무변화 확인 횟수(2회 = 400ms). */
     const val STABLE_CHECKS = 2
 
+    /**
+     * v1.2.8 (code 46): 액션 이후 UI 이벤트가 들어온 뒤 이 시간(ms) 동안 추가 변화가 없으면
+     * 화면이 자리 잡은 것으로 본다.
+     */
+    const val EVENT_QUIET_MS = 150L
+
     data class Spec(val minMs: Long, val maxMs: Long, val pollMs: Long = POLL_MS, val stableChecks: Int = STABLE_CHECKS) {
         val enabled: Boolean get() = maxMs > 0L
     }
@@ -26,28 +36,30 @@ object ScreenSettlePolicy {
     /**
      * 도구별 대기 규격.
      *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 500ms, 최대 2000ms
-     *  - tap/tap_text/back/home: 최소 250ms, 최대 1200ms
+     *  - tap/tap_id/tap_text/back/home: 최소 250ms, 최대 1200ms
      *  - swipe/scroll: 최소 250ms, 최대 900ms
-     *  - input_text(submit=false): 최소 250ms, 최대 900ms / submit=true: 최소 350ms, 최대 1500ms
+     *  - input_text(submit=false): 최소 120ms, 최대 500ms / submit=true: 최소 150ms, 최대 900ms
      *  - draw_path/draw_shape: 최소 120ms, 최대 600ms
      *  - wait: 지정 시간 그대로(추가 안정화 없음)
+     *  - execute_actions: 스텝마다 ToolExecutor 가 자체 대기 — 추가 대기 없음
      *  - 그 밖(읽기 전용 도구 등): 0ms
      */
     fun specFor(toolName: String, submit: Boolean = false, waitMs: Long = 800L): Spec = when (canonical(toolName)) {
         "open_app" -> Spec(500L, 2000L)
-        "tap", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
+        "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
         "swipe", "scroll" -> Spec(250L, 900L)
-        "input_text" -> if (submit) Spec(350L, 1500L) else Spec(250L, 900L)
+        "input_text" -> if (submit) Spec(150L, 900L) else Spec(120L, 500L)
         "draw_path", "draw_shape" -> Spec(120L, 600L)
         "wait" -> {
             val ms = waitMs.coerceIn(100L, 5000L)
             Spec(ms, ms, pollMs = 0L, stableChecks = 0)
         }
+        "execute_actions" -> Spec(0L, 0L)
         else -> Spec(0L, 0L)
     }
 
     /**
-     * 순수 판정기 — revision 시계열을 주입해 '자리 잡음'을 판정한다.
+     * 순수 판정기(기존 revision 폴백) — revision 시계열을 주입해 '자리 잡음'을 판정한다.
      * @param elapsedMs 최소 대기 후 흐른 시간(ms)
      * @param revs 매 폴링마다 관측한 revision 값들
      */
@@ -61,6 +73,26 @@ object ScreenSettlePolicy {
         return tail.size == spec.stableChecks && tail.all { it == tail.first() }
     }
 
+    /**
+     * v1.2.8 (code 46): 이벤트 기반 안정화 판정.
+     *  - 액션 이후 UI 이벤트가 들어왔고(sawUiEvent), 마지막 이벤트로부터 [quietMs] 이상 추가 변화가 없으면 true.
+     *  - 이벤트가 없으면 false — 호출자는 기존 revision 폴백([isSettled])을 계속 쓴다.
+     *  - wait·execute_actions 처럼 probe 가 없는 규격, 쓰지 않는 도구는 항상 true.
+     */
+    fun isSettledByEvents(
+        spec: Spec,
+        elapsedMs: Long,
+        sawUiEvent: Boolean,
+        sinceLastEventMs: Long,
+        quietMs: Long = EVENT_QUIET_MS
+    ): Boolean {
+        if (!spec.enabled) return true
+        if (spec.pollMs <= 0L || spec.stableChecks <= 0) return true
+        if (!sawUiEvent) return false
+        if (elapsedMs < 0L || sinceLastEventMs < 0L) return false
+        return sinceLastEventMs >= quietMs
+    }
+
     private fun canonical(name: String): String = when (name.trim().lowercase()) {
         "click_text" -> "tap_text"
         "back" -> "press_back"
@@ -68,6 +100,7 @@ object ScreenSettlePolicy {
         "type_text" -> "input_text"
         "draw_paths", "draw", "free_draw", "draw_strokes" -> "draw_path"
         "draw_shape_outline" -> "draw_shape"
+        "execute_action_batch" -> "execute_actions"
         else -> name.trim().lowercase()
     }
 }

@@ -22,6 +22,8 @@ class GeminiLiveClient(private val listener: Listener) {
         fun onOpen()
         fun onSetupComplete()
         fun onAudioData(pcm: ByteArray)
+        /** v1.2.8 (code 46): serverContent.modelTurn 수신 — 조건부 Hybrid VAD 대기 상태를 즉시 취소한다. */
+        fun onModelTurn() {}
         fun onInterrupted()
         /** v1.2.6: 모델이 현재 세그먼트 생성을 끝냈을 때(오디오 재생만 남음). */
         fun onGenerationComplete()
@@ -394,7 +396,15 @@ class GeminiLiveClient(private val listener: Listener) {
             }
 
             // v1.2.6: interrupted 가 true 인 같은 프레임의 오디오는 끊긴 이전 응답 조각이므로 재생하지 않는다.
-            val parts = if (interrupted) null else sc.optJSONObject("modelTurn")?.optJSONArray("parts")
+            // v1.2.8 (code 46): modelTurn 을 받으면 조건부 Hybrid VAD 대기 상태를 즉시 취소한다.
+            val modelTurn = sc.optJSONObject("modelTurn")
+            if (modelTurn != null) {
+                try {
+                    listener.onModelTurn()
+                } catch (_: Throwable) {
+                }
+            }
+            val parts = if (interrupted) null else modelTurn?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue

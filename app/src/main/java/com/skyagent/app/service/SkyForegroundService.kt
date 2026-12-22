@@ -34,6 +34,7 @@ import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.capture.SomOverlayRenderer
 import com.skyagent.app.i18n.L
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
@@ -147,6 +148,10 @@ class SkyForegroundService : Service() {
 
     @Volatile
     private var lastInputDiag: String = ""
+
+    /** v1.2.8 (code 46): 마지막 도구의 단계별 ms 계측 요약(action/settle/capture/SoM/total). */
+    @Volatile
+    private var lastPerfDiag: String = ""
 
     /** v1.2.6: 소켓이 준비되지 않았을 때 잃어버린 toolResponse 를 재연결 직후 다시 보낸다. */
     private data class PendingToolResponse(
@@ -457,6 +462,7 @@ class SkyForegroundService : Service() {
         lastFrameSentBytes = 0
         lastToolDiag = "-"
         lastInputDiag = ""
+        lastPerfDiag = ""
         AgentState.setDiagnostics("")
         modelGenerating = false
         pendingGoAwayReconnect = false
@@ -624,7 +630,10 @@ class SkyForegroundService : Service() {
             //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
             // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
             //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
-            isSpeakerOutput = { isSpeakerOrBuiltinOutput() }
+            isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
+            // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서 200ms 이상 사용자 발화 뒤 380ms 무음이면
+            //         audioStreamEnd 를 발화당 정확히 1회 보내 서버 VAD 가 발화 끝을 더 빨리 확정하게 한다.
+            onAudioStreamEnd = { liveClient?.sendAudioStreamEnd() }
         )
         audioRouter = router
         router.start()
@@ -677,7 +686,9 @@ class SkyForegroundService : Service() {
             onFreshFrame = { sendFreshScreenFrame() },
             frameRevisionProvider = { frameRevision },
             // v1.2.7 (code 45): 도구 후 화면 안정화 대기 중 즉시 1장 캡처해 frameRevision 을 갱신한다.
-            probeScreen = { probeScreenCapture() }
+            probeScreen = { probeScreenCapture() },
+            // v1.2.8 (code 46): 접근성 UI 이벤트 시각(uptimeMillis) — 이벤트 기반 화면 안정화(150ms 무변화) 판정용.
+            lastUiEventProvider = { SkyAccessibilityService.instance?.lastUiEventAt() ?: 0L }
         )
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
@@ -934,6 +945,9 @@ class SkyForegroundService : Service() {
                 .append(L.t(" · 보관 프레임 ", " · cached ")).append((lastFrameJpeg?.size ?: 0) / 1024)
                 .append("KB(").append(lastFrameCw).append("×").append(lastFrameCh).append(")")
             sb.append("\n").append(L.t("마지막 도구: ", "Last tool: ")).append(lastToolDiag)
+            if (lastPerfDiag.isNotBlank()) {
+                sb.append("\n").append(L.t("최근 실행: ", "Last timing: ")).append(lastPerfDiag)
+            }
             if (lastInputDiag.isNotBlank()) {
                 sb.append("\n").append(L.t("마지막 입력: ", "Last input: ")).append(lastInputDiag)
             }
@@ -988,8 +1002,11 @@ class SkyForegroundService : Service() {
      */
     private fun sendOrQueueToolResponse(id: String, name: String, response: JSONObject) {
         val now = SystemClock.elapsedRealtime()
+        // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을 진단 카드에 반영한다.
+        recordPerfDiag(response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
-        val screenshot = takePendingToolScreenshot(now)
+        // v1.2.8 (code 46): AI에게 보내는 JPEG 사본에만 Set-of-Mark 번호 배지를 그린다(사용자 화면에는 절대 안 그림).
+        val screenshot = renderSomScreenshot(takePendingToolScreenshot(now), response)
         val client = liveClient
         val sent = try {
             client?.sendToolResponse(id, name, response, screenshot) ?: false
@@ -1013,6 +1030,32 @@ class SkyForegroundService : Service() {
             pendingToolResponses.add(PendingToolResponse(id, name, response, now, screenshot))
         }
         Log.i(TAG, "toolResponse queued (socket not ready): id=$id name=$name")
+    }
+
+    /**
+     * v1.2.8 (code 46): toolResponse 의 perf(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)를
+     * 진단 카드용 최근 실행 요약으로 남긴다.
+     */
+    private fun recordPerfDiag(response: JSONObject) {
+        val perf = response.optJSONObject("perf") ?: return
+        lastPerfDiag = "action ${perf.optLong("action_ms", 0L)}ms · settle ${perf.optLong("settle_ms", 0L)}ms · " +
+            "capture ${perf.optLong("capture_ms", 0L)}ms · SoM ${perf.optInt("som_count", 0)} · " +
+            "total ${perf.optLong("tool_total_ms", 0L)}ms"
+        refreshDiagnostics()
+    }
+
+    /**
+     * v1.2.8 (code 46): ui_elements 가 함께 오는 toolResponse 스크린샷에만 Set-of-Mark 번호 배지를 그린 사본을 만든다.
+     * 원본 해상도(긴 변 1280px)·JPEG 품질(80)은 그대로 유지한다. 사용자 화면에는 아무것도 그리지 않는다.
+     */
+    private fun renderSomScreenshot(jpeg: ByteArray?, response: JSONObject): ByteArray? {
+        if (jpeg == null || !response.has("ui_elements")) return jpeg
+        return try {
+            val badges = SkyAccessibilityService.instance?.currentSomBadges() ?: emptyList()
+            if (badges.isEmpty()) jpeg else SomOverlayRenderer.render(jpeg, badges)
+        } catch (_: Throwable) {
+            jpeg
+        }
     }
 
     /** 재연결 직후: 재개된 세션이면 보관해 둔 toolResponse 를 다시 보내고, 새 세션이면 버린다. */
@@ -1436,10 +1479,17 @@ class SkyForegroundService : Service() {
                 overlay.updateTranscript(AgentState.turns.value)
             }
 
+            /** v1.2.8 (code 46): serverContent.modelTurn 수신 — 조건부 Hybrid VAD 대기 상태를 즉시 취소한다. */
+            override fun onModelTurn() {
+                if (!isCurrent()) return
+                audioRouter?.onModelTurn()
+            }
+
             override fun onToolCall(id: String, name: String, args: JSONObject) {
                 if (!isCurrent()) return
                 liveGotResponse = true
                 modelGenerating = true
+                audioRouter?.onToolCall()
                 noteMemoryToolCallStart()
                 toolExecutor?.handleToolCall(id, name, args)
             }
@@ -1991,6 +2041,14 @@ class SkyForegroundService : Service() {
      */
     fun moveCursorTo(x: Float, y: Float, durationMs: Long, onArrived: () -> Unit) {
         overlay.moveCursorTo(x, y, durationMs, onArrived)
+    }
+
+    /**
+     * v1.2.8 (code 46): 탭용 커서 이동 — 애니메이션 완료를 기다리지 않고 비동기로 띄운다.
+     * 실제 탭 제스처는 호출 측(SkyAccessibilityService)이 이 호출 직후 병렬로 즉시 실행한다.
+     */
+    fun moveCursorForTap(x: Float, y: Float, durationMs: Long) {
+        overlay.moveCursorForTap(x, y, durationMs)
     }
 
     /** 클릭 순간 커서가 톡 눌리는 바운스 + 원형 리플을 표시한다. */

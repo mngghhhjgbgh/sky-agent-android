@@ -16,10 +16,10 @@ data class PresetModel(
 }
 
 object ModelPresets {
-    /** 권장 · 기본 = gemini-live-1. 할당량 초과 시 자동 전환은 이 순서대로 아직 시도하지 않은 모델을 고른다. */
+    /** v1.2.8 (code 46): 권장 · 기본 = gemini-4-live(GA). 할당량 초과 시 자동 전환은 이 순서대로 아직 시도하지 않은 모델을 고른다. */
     val ALL: List<PresetModel> = listOf(
-        PresetModel("gemini-live-1", "권장 · 최신", "Recommended · Latest"),
-        PresetModel("gemini-4-live", "빠른 응답", "Fast response"),
+        PresetModel("gemini-4-live", "권장 · 기본", "Recommended · Default"),
+        PresetModel("gemini-live-1", "최신", "Latest"),
         PresetModel("gemini-3.8-live", "초저지연", "Ultra-low latency"),
         PresetModel("gemini-3.8-live-extended-thinking", "깊은 추론", "Deep reasoning"),
         PresetModel("gemini-3.1-flash-live-preview", "구형 프리뷰", "Older preview"),
