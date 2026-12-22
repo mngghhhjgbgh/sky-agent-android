@@ -20,7 +20,9 @@ import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
+import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
+import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -32,6 +34,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -65,6 +68,29 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 최신 ui_elements 의 Set-of-Mark 번호표(tap_id) 매핑. */
     private val somMap = SomElementMap()
+
+    /**
+     * v1.2.6 (code 47): 마지막 input_text(submit=false) 초안 — tap/tap_id/tap_text 로 전송 버튼을
+     * 눌렀을 때 3중 전송 검증을 자동으로 실행하기 위한 기록.
+     */
+    private class DraftState(
+        val text: String,
+        val node: AccessibilityNodeInfo,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+        val atUptimeMs: Long
+    )
+
+    private val lastDraft = AtomicReference<DraftState?>(null)
+
+    /** tap 전송 검증을 위한 전송 전 스냅샷. */
+    private class SendPreState(
+        val draft: DraftState,
+        val beforeTexts: List<String>,
+        val beforeButtons: List<Boolean>
+    )
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -235,6 +261,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val y = yf.roundToInt().coerceIn(0, (h - 1).coerceAtLeast(0))
         val duration = durationMs.coerceIn(MIN_STROKE_MS, MAX_TAP_MS)
         val path = Path().apply { moveTo(xf, yf) }
+        // v1.2.6 (code 47): 대기 중인 초안이 있고 이 지점이 전송 버튼으로 보이면 전송 전 스냅샷을 찍어 둔다.
+        val sendPre = try { captureSendPreState(nx = cx.roundToInt(), ny = cy.roundToInt()) } catch (_: Throwable) { null }
         // 1) v1.2.8 (code 46): 커서 이동(≈220ms)을 기다리지 않고 비동기로 띄우고, 탭은 즉시 병렬 실행한다.
         //   커서는 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플을 보여 준다(moveCursorForTap).
         startCursorMove(x.toFloat(), y.toFloat(), CURSOR_TAP_MOVE_MS)
@@ -266,7 +294,24 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("captureRegion", mappingJson(m))
         r.put("durationMs", duration)
         r.put("clamped", wasClamped)
+        // v1.2.6 (code 47): 전송 버튼 tap 이었으면 입력창 소거·내용/화면 변화·오류 여부로 3중 검증한다.
+        if (sendPre != null) verifyAndApplySendTap(r, sendPre)
         return r
+    }
+
+    /**
+     * v1.2.6 (code 47): tap/tap_id/tap_text 로 전송 버튼을 누른 뒤의 3중 전송 검증.
+     * 실패해도 탭 결과는 그대로 돌려준다(검증은 보조 신호일 뿐 탭을 먹지 않는다).
+     */
+    private suspend fun verifyAndApplySendTap(r: JSONObject, pre: SendPreState) {
+        try {
+            val cleared = awaitDraftFieldCleared(pre.draft, SEND_TAP_VERIFY_WAIT_MS)
+            val evidence = buildSendEvidence(pre.draft.text, cleared, pre.beforeTexts, pre.beforeButtons)
+            val verdict = SendVerificationPolicy.verify(evidence)
+            applySendVerdict(r, pre.draft.text, verdict)
+            if (verdict.sentVerified) clearDraftIfCurrent(pre.draft)
+        } catch (_: Throwable) {
+        }
     }
 
     /** v1.2.4: 스와이프·스크롤이 머물러야 하는 시스템 제스처 안전 영역. (탭·그리기에는 적용하지 않는다) */
@@ -1204,6 +1249,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
 
+        // v1.2.6 (code 47): 대기 중인 초안이 있고 이 항목이 전송 버튼으로 보이면 전송 전 스냅샷을 찍어 둔다.
+        val sendPre = try { captureSendPreState(suspectByLabel = UiReadPolicy.isSendSuspectLabel(q), node = target.node) } catch (_: Throwable) { null }
         // v1.2.8 (code 46): 커서 이동을 기다리지 않고 비동기로 띄우며 클릭을 즉시 실행한다(-220ms/탭).
         //   커서가 도착하면 그 자리에서 톡 눌리는 바운스 + 원형 리플이 따라온다.
         startCursorMove(centerX, centerY, CURSOR_TAP_MOVE_MS)
@@ -1287,6 +1334,7 @@ class SkyAccessibilityService : AccessibilityService() {
             candidates.put(o)
         }
         response.put("candidates", candidates)
+        if (sendPre != null) verifyAndApplySendTap(response, sendPre)
         return response
     }
 
@@ -1545,25 +1593,40 @@ class SkyAccessibilityService : AccessibilityService() {
                 fieldText = fieldText,
                 hasActionButton = actions.length() > 0
             )
+            // v1.2.6 (code 47): 다음 tap 이 전송 버튼이면 자동 검증하도록 초안을 기억한다.
+            rememberDraft(text, target)
             val response = buildInputTextResponse(plan, text, fieldText, null, "", null)
             if (actions.length() > 0) response.put("action_buttons", actions)
             return response
         }
 
-        // submit=true: 전송/제출 버튼을 누르고 입력창이 비었는지 검증한다.
+        // submit=true: 3중 검증(입력창 소거 + 화면/내용 변화 + 오류 미출현)으로 전송 여부를 판정한다.
+        val beforeTexts = collectScreenTextsSnapshot()
+        val beforeButtons = sendButtonStateSnapshot()
         val method = submitInput(target)
         // v1.2.8 (code 46): 고정 260ms 대기 대신 입력창이 비는 즉시(최대 SUBMIT_VERIFY_WAIT_MS) 다음 단계로 간다.
-        //  field_cleared·sent·submitted 판정은 UiReadPolicy.planInputText 가 그대로 유지한다.
         val after = awaitFieldText(target, SUBMIT_VERIFY_WAIT_MS) { t -> UiReadPolicy.isFieldCleared(t) == true }
         val cleared = UiReadPolicy.isFieldCleared(after)
+        val evidence = if (method.isNotBlank()) {
+            buildSendEvidence(text, cleared, beforeTexts, beforeButtons)
+        } else {
+            null
+        }
         val plan = UiReadPolicy.planInputText(
             submit = true,
             requested = text,
             fieldText = fieldText,
             submitMethod = method,
-            fieldCleared = cleared
+            fieldCleared = cleared,
+            evidence = evidence
         )
         val response = buildInputTextResponse(plan, text, fieldText, after, method, cleared)
+        if (plan.sentVerified) {
+            lastDraft.set(null)
+        } else {
+            // 미확인·미전송이면 초안을 유지해 다음 tap 전송 검증으로 이어간다.
+            rememberDraft(text, target)
+        }
         if (!plan.completedAction) {
             val actions = actionButtonsArray(UiReadPolicy.MAX_ACTION_BUTTONS)
             if (actions.length() > 0) response.put("action_buttons", actions)
@@ -1594,7 +1657,15 @@ class SkyAccessibilityService : AccessibilityService() {
             .put("text_verified", plan.textVerified)
             .put("verification", plan.verification)
             .put("sent", plan.sent)
+            .put("sent_verified", plan.sentVerified)
+            .put("send_checked", true)
             .put("submitted", plan.submitted)
+            .put("next_action_hint", plan.nextActionHint)
+        if (plan.failedChecks.isNotEmpty()) {
+            val failed = JSONArray()
+            for (f in plan.failedChecks) failed.put(f)
+            r.put("failed_checks", failed)
+        }
         if (plan.remainingStep.isNotEmpty()) r.put("remaining_step", plan.remainingStep)
         if (fieldText != null) r.put("field_text", fieldText.take(UiReadPolicy.MAX_TEXT_CHARS))
         if (fieldCleared != null) r.put("field_cleared", fieldCleared)
@@ -1609,23 +1680,22 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * v1.2.6(code 44): ACTION_SET_TEXT 후 입력창의 실제 글자를 다시 읽는다.
+     * v1.2.6(code 44) + v1.2.6(code 47): ACTION_SET_TEXT 후 입력창의 실제 글자를 다시 읽는다.
      * null 이면 읽지 못함(검증 불가), "" 이면 비어 있음.
+     *
+     * v1.2.6 (code 47): `findFocus(FOCUS_INPUT)` 폴백을 삭제했다. 화면 전환·뷰 재활용으로 포커스가 다른
+     * 빈 입력창으로 넘어가면 ""를 읽어 `fieldCleared=true` 로 오판할 수 있었기 때문이다.
+     * 이제는 대상 노드 자체를 refresh 해서 같은 노드의 글자만 읽는다. 읽을 수 없으면 null → send_uncertain.
      */
     private fun readFieldText(target: AccessibilityNodeInfo): String? {
-        try {
+        val alive = try {
             target.refresh()
         } catch (_: Throwable) {
+            false
         }
-        val direct = try {
-            target.text?.toString()
-        } catch (_: Throwable) {
-            null
-        }
-        if (direct != null) return direct
+        if (!alive) return null
         return try {
-            val f = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            if (f != null && f.isEditable) (f.text?.toString() ?: "") else null
+            target.text?.toString()
         } catch (_: Throwable) {
             null
         }
@@ -1654,6 +1724,227 @@ class SkyAccessibilityService : AccessibilityService() {
     private fun isFocusedFieldEmpty(target: AccessibilityNodeInfo): Boolean {
         val t = readFieldText(target) ?: return false
         return t.trim().isEmpty()
+    }
+
+    // ---------------------------------------------------------------- v1.2.6 (code 47) 전송 3중 검증
+
+    private fun rememberDraft(text: String, target: AccessibilityNodeInfo) {
+        if (text.isBlank()) return
+        val rect = Rect()
+        try {
+            target.getBoundsInScreen(rect)
+        } catch (_: Throwable) {
+            rect.setEmpty()
+        }
+        lastDraft.set(
+            DraftState(text, target, rect.left, rect.top, rect.right, rect.bottom, SystemClock.uptimeMillis())
+        )
+    }
+
+    private fun pendingDraft(nowMs: Long): DraftState? {
+        val d = lastDraft.get() ?: return null
+        if (d.text.isBlank()) return null
+        if (nowMs - d.atUptimeMs > DRAFT_TTL_MS) {
+            lastDraft.compareAndSet(d, null)
+            return null
+        }
+        return d
+    }
+
+    private fun clearDraftIfCurrent(d: DraftState?) {
+        if (d != null && lastDraft.get() === d) lastDraft.set(null)
+    }
+
+    /**
+     * v1.2.6 (code 47): tap 직전에 호출 — 대기 중인 초안이 있고 이 지점/라벨/노드가 전송 버튼으로 보이면
+     * 전송 전 화면 글자·전송 버튼 상태를 스냅샷해 둔다. 아니면 null.
+     */
+    private fun captureSendPreState(
+        nx: Int? = null,
+        ny: Int? = null,
+        suspectByLabel: Boolean = false,
+        node: AccessibilityNodeInfo? = null
+    ): SendPreState? {
+        val now = SystemClock.uptimeMillis()
+        val draft = pendingDraft(now) ?: return null
+        var suspect = suspectByLabel
+        if (!suspect && node != null) {
+            val desc = try {
+                node.contentDescription?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val rawId = try {
+                node.viewIdResourceName.orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val shortId = rawId.substringAfterLast('/')
+            suspect = UiReadPolicy.isSendSuspectLabel(desc) ||
+                UiReadPolicy.isSendSuspectId(shortId) || UiReadPolicy.isSendSuspectId(rawId)
+        }
+        if (!suspect && (nx == null || ny == null)) return null
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return null
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return null
+        val cands = collectCandidates(roots, w, h).map { it.ui }
+        if (!suspect && nx != null && ny != null) {
+            val hit = UiReadPolicy.candidateAtNormalizedPoint(cands, nx, ny, w, h) ?: return null
+            suspect = UiReadPolicy.isSendSuspect(hit)
+        }
+        if (!suspect) return null
+        return SendPreState(draft, extractScreenTexts(cands), extractSendButtonStates(cands, w, h))
+    }
+
+    private fun extractScreenTexts(cands: List<UiReadPolicy.UiCandidate>): List<String> {
+        val out = ArrayList<String>()
+        for (ui in cands) {
+            if (ui.password || ui.editable) continue
+            val t = ui.text.trim()
+            if (t.isNotEmpty()) out.add(t.take(UiReadPolicy.MAX_TEXT_CHARS))
+            val d = ui.desc.trim()
+            if (d.isNotEmpty() && d != t) out.add(d.take(UiReadPolicy.MAX_TEXT_CHARS))
+        }
+        return out
+    }
+
+    private fun extractSendButtonStates(cands: List<UiReadPolicy.UiCandidate>, w: Int, h: Int): List<Boolean> {
+        val out = ArrayList<Boolean>()
+        for (ui in cands) {
+            if (ui.password || ui.editable) continue
+            if (!(ui.clickableSelf || ui.clickableAncestor)) continue
+            if (!UiReadPolicy.isOnScreen(ui, w, h)) continue
+            if (UiReadPolicy.actionKind(ui) != "send") continue
+            out.add(ui.enabled)
+        }
+        return out
+    }
+
+    /** 화면의 비입력창 글자·설명 목록(전송 전후 비교용). */
+    private fun collectScreenTextsSnapshot(): List<String> {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return emptyList()
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return emptyList()
+        return extractScreenTexts(collectCandidates(roots, w, h).map { it.ui })
+    }
+
+    /** 화면의 send 버튼 활성 상태 목록(전후 비교용). */
+    private fun sendButtonStateSnapshot(): List<Boolean> {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return emptyList()
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return emptyList()
+        return extractSendButtonStates(collectCandidates(roots, w, h).map { it.ui }, w, h)
+    }
+
+    /**
+     * 저장한 초안 입력창의 글자를 다시 읽는다(없으면 null).
+     * 같은 노드를 먼저 읽고, 노드가 재활용됐으면 같은 위치(겹치는 영역이 가장 큰) 편집 가능 후보에서 찾는다.
+     */
+    private fun readDraftFieldText(d: DraftState): String? {
+        val live = readFieldText(d.node)
+        if (live != null) return live
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return null
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return null
+        val target = Rect(d.left, d.top, d.right, d.bottom)
+        var best: String? = null
+        var bestOverlap = 0
+        for (c in collectCandidates(roots, w, h)) {
+            val ui = c.ui
+            if (!ui.editable || ui.password) continue
+            val overlap = overlapArea(target, ui.left, ui.top, ui.right, ui.bottom)
+            if (overlap > bestOverlap) {
+                bestOverlap = overlap
+                best = ui.text.trim()
+            }
+        }
+        return best
+    }
+
+    private fun overlapArea(a: Rect, l: Int, t: Int, r: Int, b: Int): Int {
+        val x1 = maxOf(a.left, l)
+        val y1 = maxOf(a.top, t)
+        val x2 = minOf(a.right, r)
+        val y2 = minOf(a.bottom, b)
+        return maxOf(0, x2 - x1) * maxOf(0, y2 - y1)
+    }
+
+    /** 초안 입력창이 빌 때까지 [maxWaitMs] 폴링. 읽지 못하면 null. */
+    private suspend fun awaitDraftFieldCleared(d: DraftState, maxWaitMs: Long): Boolean? {
+        val deadline = SystemClock.uptimeMillis() + maxWaitMs
+        var last: Boolean? = UiReadPolicy.isFieldCleared(readDraftFieldText(d))
+        while (last != true && SystemClock.uptimeMillis() < deadline) {
+            delay(FIELD_POLL_MS)
+            last = UiReadPolicy.isFieldCleared(readDraftFieldText(d))
+        }
+        return last
+    }
+
+    private fun buildSendEvidence(
+        sentText: String,
+        fieldCleared: Boolean?,
+        beforeTexts: List<String>,
+        beforeButtons: List<Boolean>
+    ): SendVerificationPolicy.Evidence {
+        val afterTexts = collectScreenTextsSnapshot()
+        val afterButtons = sendButtonStateSnapshot()
+        val newTexts = SendVerificationPolicy.newScreenTexts(beforeTexts, afterTexts)
+        val appeared = SendVerificationPolicy.sentTextAppears(sentText, afterTexts)
+        val contentChanged = appeared || newTexts.isNotEmpty()
+        val screenChanged = afterTexts != beforeTexts || afterButtons != beforeButtons
+        val buttonChanged = beforeButtons.isNotEmpty() && beforeButtons != afterButtons
+        val errorShown = SendVerificationPolicy.containsErrorSign(newTexts)
+        return SendVerificationPolicy.Evidence(
+            fieldCleared = fieldCleared,
+            screenChanged = screenChanged,
+            contentChanged = contentChanged,
+            sendButtonStateChanged = buttonChanged,
+            errorShown = errorShown
+        )
+    }
+
+    /** tap 응답에 전송 검증 결과를 반영한다. */
+    private fun applySendVerdict(target: JSONObject, sentText: String, verdict: SendVerificationPolicy.Verdict) {
+        target.put("send_checked", true)
+        target.put("sent_verified", verdict.sentVerified)
+        target.put("sent", verdict.sentVerified)
+        if (verdict.fieldCleared != null) target.put("field_cleared", verdict.fieldCleared)
+        target.put("content_changed", verdict.contentChanged)
+        target.put("send_button_changed", verdict.sendButtonStateChanged)
+        target.put("send_error_shown", verdict.errorShown)
+        val failed = JSONArray()
+        for (f in verdict.failedChecks) failed.put(f)
+        target.put("failed_checks", failed)
+        target.put("next_action_hint", verdict.nextActionHint)
+        if (verdict.sentVerified) {
+            target.put("status", ToolStatus.OK)
+            target.put("ok", true)
+            target.put("executed_now", true)
+            target.put("completed_action", true)
+            target.put("not_done_yet", false)
+            target.put("retryable", false)
+            target.put(
+                "message",
+                "전송 버튼을 눌렀고 전송이 확인됐어요(sent_verified=true, text=\"${sentText.take(30)}\"). 최신 화면에서 한 번 더 확인한 뒤 짧게 보고하세요."
+            )
+            target.put("next_step_hint", "Send verified (sent_verified=true). Tell the user briefly that it was sent; do not repeat the send.")
+        } else {
+            target.put("status", ToolStatus.SEND_UNCERTAIN)
+            target.put("ok", false)
+            target.put("executed_now", true)
+            target.put("completed_action", false)
+            target.put("not_done_yet", true)
+            target.put("retryable", true)
+            target.put(
+                "message",
+                "전송 버튼으로 보이는 것을 눌렀지만 전송을 확인하지 못했어요(send_uncertain: ${verdict.failedChecks.joinToString(",")}). 아직 전송되지 않았을 수 있어요."
+            )
+            target.put("next_step_hint", verdict.nextActionHint)
+        }
     }
 
     /**
@@ -1848,6 +2139,17 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 false
             }
+            // v1.2.6 (code 47): 라벨 없는 스위치·체크박스·롱클릭 버튼도 후보가 된다.
+            val checkable = try {
+                node.isCheckable
+            } catch (_: Throwable) {
+                false
+            }
+            val longClickable = try {
+                node.isLongClickable
+            } catch (_: Throwable) {
+                false
+            }
             val password = try {
                 node.isPassword
             } catch (_: Throwable) {
@@ -1866,14 +2168,20 @@ class SkyAccessibilityService : AccessibilityService() {
             val hint = if (password) "" else hintTextOf(node)
             val pane = if (password) "" else paneTitleOf(node)
             val hasLabel = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || pane.isNotEmpty()
-            if (hasLabel || editable) {
+            // v1.2.6 (code 47): 라벨 없는 아이콘 전용 클릭·체크·롱클릭 버튼도 포함한다(화면 전체 컨테이너 제외).
+            val iconLike = clickableSelf || checkable || longClickable
+            if (hasLabel || editable || iconLike) {
                 try {
                     node.getBoundsInScreen(rect)
                 } catch (_: Throwable) {
                     rect.setEmpty()
                 }
+                val tooBigUnlabeled = !hasLabel && !editable &&
+                    rect.width().toLong() * rect.height().toLong() >
+                    (screenW.toLong() * screenH.toLong() * 6L / 10L)
                 if (rect.width() > 0 && rect.height() > 0 &&
-                    rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
+                    rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH &&
+                    !tooBigUnlabeled
                 ) {
                     val focused = try {
                         node.isFocused
@@ -1910,6 +2218,12 @@ class SkyAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         ""
                     }
+                    // v1.2.6 (code 47): 직접 라벨이 없는 버튼·스위치는 형제/자식 텍스트에서 대표 라벨을 추론한다.
+                    val neighborLabel = if (!hasLabel && !editable && iconLike) {
+                        try { inferNeighborLabel(node, text, desc) } catch (_: Throwable) { "" }
+                    } else {
+                        ""
+                    }
                     out.add(
                         NodeCandidate(
                             node,
@@ -1934,7 +2248,10 @@ class SkyAccessibilityService : AccessibilityService() {
                                 left = rect.left,
                                 top = rect.top,
                                 right = rect.right,
-                                bottom = rect.bottom
+                                bottom = rect.bottom,
+                                checkable = checkable,
+                                longClickable = longClickable,
+                                neighborLabel = neighborLabel
                             )
                         )
                     )
@@ -1957,6 +2274,86 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * v1.2.6 (code 47): 직접 라벨이 없는 요소(스위치·체크박스·무라벨 아이콘 버튼)의 대표 라벨을
+     * 같은 행의 형제 텍스트나 자식 텍스트 중 가장 짧은 것으로 추론한다.
+     */
+    private fun inferNeighborLabel(
+        node: AccessibilityNodeInfo,
+        selfText: String,
+        selfDesc: String
+    ): String {
+        val found = ArrayList<String>()
+        // 1) 자식 텍스트(깊이 3까지)
+        collectShortTexts(node, found, 0, 3, selfText, selfDesc)
+        // 2) 같은 부모의 형제 텍스트 — 세로 범위가 겹치는 같은 행만 본다
+        try {
+            val parent = node.parent
+            if (parent != null) {
+                val count = parent.childCount.coerceAtMost(24)
+                val rect = Rect()
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    rect.setEmpty()
+                }
+                for (i in 0 until count) {
+                    val sib = try {
+                        parent.getChild(i)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    if (sib == node) continue
+                    val sr = Rect()
+                    try {
+                        sib.getBoundsInScreen(sr)
+                    } catch (_: Throwable) {
+                        continue
+                    }
+                    if (rect.height() > 0 && sr.height() > 0) {
+                        val overlap = minOf(rect.bottom, sr.bottom) - maxOf(rect.top, sr.top)
+                        if (overlap <= 0) continue
+                    }
+                    collectShortTexts(sib, found, 1, 1, selfText, selfDesc)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return found
+            .filter { it.isNotBlank() && it.length <= UiReadPolicy.MAX_LABEL_CHARS }
+            .minByOrNull { it.length }
+            ?: ""
+    }
+
+    private fun collectShortTexts(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<String>,
+        depth: Int,
+        maxDepth: Int,
+        selfText: String,
+        selfDesc: String
+    ) {
+        if (node == null || depth > maxDepth || out.size >= 8) return
+        try {
+            if (node.isPassword) return
+            val t = node.text?.toString()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() && t != selfText && t.length <= UiReadPolicy.MAX_LABEL_CHARS) out.add(t)
+            if (d.isNotEmpty() && d != t && d != selfDesc && d.length <= UiReadPolicy.MAX_LABEL_CHARS) out.add(d)
+            val count = node.childCount.coerceAtMost(12)
+            for (i in 0 until count) {
+                if (out.size >= 8) break
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Throwable) {
+                    null
+                } ?: continue
+                collectShortTexts(child, out, depth + 1, maxDepth, selfText, selfDesc)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /** v1.2.6(code 44): 후보 하나를 ui_elements 요소 JSON 으로 바꾼다. */
     private fun elementJson(
         idx: Int,
@@ -1975,19 +2372,26 @@ class SkyAccessibilityService : AccessibilityService() {
         if (desc.isNotEmpty() && desc != text) o.put("desc", desc)
         if (hint.isNotEmpty() && hint != text && hint != desc) o.put("hint", hint)
         if (c.stateDesc.isNotEmpty()) o.put("state", c.stateDesc.take(60))
+        // v1.2.6 (code 47): viewId(res_id)·icon_hint·neighbor_label 로 아이콘 전용 버튼을 이해한다.
+        if (c.viewId.isNotEmpty()) o.put("res_id", c.viewId.take(60))
+        val icon = UiReadPolicy.iconHint(c)
+        if (icon.isNotEmpty()) o.put("icon_hint", icon)
+        if (c.neighborLabel.isNotEmpty()) o.put("neighbor_label", c.neighborLabel.take(60))
         val kind = UiReadPolicy.actionKind(c)
         o.put(
             "type",
             when {
                 c.editable -> "input"
-                c.clickableSelf || c.clickableAncestor -> "button"
+                c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable -> "button"
                 else -> "text"
             }
         )
-        o.put("clickable", c.clickableSelf || c.clickableAncestor)
+        o.put("clickable", c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable)
         // v1.2.8 (code 46): Set-of-Mark 번호표 — AI 전송 스크린샷의 번호 배지와 같은 값. tap_id(id)로 누른다.
         if (tapId > 0) o.put("tap_id", tapId)
         if (c.editable) o.put("editable", true)
+        if (c.checkable) o.put("checkable", true)
+        if (c.longClickable) o.put("long_clickable", true)
         if (c.focused) o.put("focused", true)
         if (c.selected) o.put("selected", true)
         if (c.checked) o.put("checked", true)
@@ -2044,7 +2448,7 @@ class SkyAccessibilityService : AccessibilityService() {
             val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
             val kind = when {
                 c.editable -> "input"
-                c.clickableSelf || c.clickableAncestor -> "button"
+                c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable -> "button"
                 else -> "text"
             }
             inputs.add(
@@ -2059,9 +2463,10 @@ class SkyAccessibilityService : AccessibilityService() {
                     label = UiReadPolicy.displayLabel(c).take(40),
                     type = kind,
                     action = UiReadPolicy.actionKind(c),
-                    clickable = c.clickableSelf || c.clickableAncestor || c.editable,
+                    clickable = c.clickableSelf || c.clickableAncestor || c.editable || c.checkable || c.longClickable,
                     editable = c.editable,
-                    enabled = c.enabled
+                    enabled = c.enabled,
+                    resId = c.viewId.take(60)
                 )
             )
         }
@@ -2070,6 +2475,91 @@ class SkyAccessibilityService : AccessibilityService() {
             elements.put(elementJson(i, sorted[i], mp, w, h, assigned[i] ?: 0))
         }
         return elements
+    }
+
+    // ---------------------------------------------------------------- v1.2.6 (code 47) 화면 지문 · 스플래시 판정
+
+    /**
+     * v1.2.6 (code 47): execute_actions 배치 중 화면이 바뀌었는지 비교하는 가벼운 화면 지문.
+     * 활성 패키지 + 일부 노드의 text/desc/class/bounds 를 해시한다(최대 [FINGERPRINT_MAX_NODES]개).
+     * 알 수 없으면 -1.
+     */
+    fun screenFingerprint(): Long {
+        return try {
+            val roots = collectWindowRoots()
+            if (roots.isEmpty()) return -1L
+            val sb = StringBuilder()
+            val counter = intArrayOf(0)
+            val rect = Rect()
+            for (root in roots) {
+                sb.append(root.packageName?.toString().orEmpty()).append('|')
+                collectFingerprint(root, sb, counter, 0, rect)
+                if (counter[0] >= FINGERPRINT_MAX_NODES) break
+            }
+            if (counter[0] == 0) -1L else (sb.toString().hashCode().toLong() and 0xFFFFFFFFL)
+        } catch (_: Throwable) {
+            -1L
+        }
+    }
+
+    private fun collectFingerprint(
+        node: AccessibilityNodeInfo?,
+        sb: StringBuilder,
+        counter: IntArray,
+        depth: Int,
+        rect: Rect
+    ) {
+        if (node == null || depth > 24 || counter[0] >= FINGERPRINT_MAX_NODES) return
+        counter[0]++
+        try {
+            val t = node.text?.toString()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty() || d.isNotEmpty()) {
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    rect.setEmpty()
+                }
+                sb.append(t.take(40)).append('~').append(d.take(40)).append('~')
+                    .append(rect.left).append(',').append(rect.top).append(',')
+                    .append(rect.right).append(',').append(rect.bottom).append(';')
+            }
+        } catch (_: Throwable) {
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            if (counter[0] >= FINGERPRINT_MAX_NODES) break
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            collectFingerprint(child, sb, counter, depth + 1, rect)
+        }
+    }
+
+    /**
+     * v1.2.6 (code 47): open_app 직후 스플래시·로딩 판정용 — 화면에 보이는 상호작용 요소 수.
+     * 알 수 없으면 -1.
+     */
+    fun interactiveElementCount(): Int {
+        return try {
+            val roots = collectWindowRoots()
+            if (roots.isEmpty()) return -1
+            val (w, h) = screenSize()
+            if (w <= 0 || h <= 0) return -1
+            collectCandidates(roots, w, h).count { c ->
+                val ui = c.ui
+                !ui.password && ui.enabled && UiReadPolicy.isOnScreen(ui, w, h) &&
+                    (ui.editable || ui.clickableSelf || ui.checkable)
+            }
+        } catch (_: Throwable) {
+            -1
+        }
     }
 
     /**
@@ -2117,6 +2607,10 @@ class SkyAccessibilityService : AccessibilityService() {
             if (c.text.isNotBlank()) o.put("text", c.text.take(UiReadPolicy.MAX_TEXT_CHARS))
             if (c.desc.isNotBlank() && c.desc != c.text) o.put("desc", c.desc.take(UiReadPolicy.MAX_TEXT_CHARS))
             if (label.isNotBlank()) o.put("label", label.take(80))
+            if (c.viewId.isNotBlank()) o.put("res_id", c.viewId.take(60))
+            val icon = UiReadPolicy.iconHint(c)
+            if (icon.isNotBlank()) o.put("icon_hint", icon)
+            if (c.neighborLabel.isNotBlank()) o.put("neighbor_label", c.neighborLabel.take(60))
             o.put("kind", UiReadPolicy.actionKind(c))
             o.put("clickable", true)
             if (!c.enabled) o.put("enabled", false)
@@ -2456,6 +2950,15 @@ class SkyAccessibilityService : AccessibilityService() {
 
         /** v1.2.8 (code 46): IME 엔터 후 입력창이 비는지 확인하는 최대 대기(ms). */
         private const val IME_ENTER_VERIFY_MS = 140L
+
+        /** v1.2.6 (code 47): input_text(submit=false) 초안을 기억하는 유효 시간(ms). */
+        private const val DRAFT_TTL_MS = 60_000L
+
+        /** v1.2.6 (code 47): tap 으로 전송 버튼을 누른 뒤 입력창 소거·화면 변화를 확인하는 최대 대기(ms). */
+        private const val SEND_TAP_VERIFY_WAIT_MS = 500L
+
+        /** v1.2.6 (code 47): 화면 지문 계산 시 방문할 최대 노드 수. */
+        private const val FINGERPRINT_MAX_NODES = 180
 
         // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
         const val DEFAULT_TAP_MS = 50L

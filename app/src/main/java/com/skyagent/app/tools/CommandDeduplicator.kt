@@ -9,19 +9,21 @@ package com.skyagent.app.tools
  *  1) `call.id` 캐시(TTL [CALL_ID_TTL_MS] = 120초, 최대 [MAX_ENTRIES]개 LRU)
  *     - 같은 toolCall id 가 실행 중에 다시 들어오면 [Decision.SkipInFlight] → 실행하지 않고 무시(원래 요청이 응답).
  *     - 같은 id 가 이미 완료된 뒤 다시 들어오면 [Decision.Replay] → 다시 실행하지 않고 저장해 둔 기존 응답을 재전송.
- *  2) 사용자 턴 단위 중복 차단(turn-scoped)
+ *  2) 사용자 턴 단위 중복 차단(turn-scoped, v1.2.6 code 47: 화면 상태 해시 포함 + 단기 TTL)
  *     - 서비스가 새 사용자 발화/채팅을 받을 때마다 [newUserTurn] 을 호출해 턴 번호가 올라간다.
- *     - 같은 사용자 턴 안에서 이미 성공한 같은 명령([DEFAULT_TURN_SCOPED_TOOLS])이 다시 들어오면
- *       창(cooldown)이 지났어도 [Decision.SkipSameCommand] 로 막는다. (예: 이미 실행된 open_app·tap·
- *       input_text·press_back 등이 같은 턴에서 화면 변경을 기다리며 재호출되는 문제)
+ *     - 명령 키는 `(tool, normalizedArgs, screenStateToken)` 이다 — 화면이 바뀌면(다른 stateToken)
+ *       키가 달라져 `press_back` 두 번, 다음 페이지에서 같은 좌표 tap 같은 정상 반복 동작이 바로 허용된다.
+ *     - 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령은 [SAME_STATE_TURN_TTL_MS](4초) 동안만
+ *       [Decision.SkipSameCommand] 로 막는다(예전의 턴 내내 120초 차단 → 오탐 제거).
  *     - 사용자가 새 턴에서 명시적으로 "다시/한 번 더/again" 등 반복을 요청하면 [newUserTurn] 의
  *       repeatAllowed=true 로 이전 명령 기록을 비워 정상 재실행을 허용한다.
  *  3) 도구별 쿨다운 + 동일 화면 상태 가드
- *     - 턴이 바뀌어도 [DEFAULT_COOLDOWNS_MS] 안의 동일 명령은 막는다(인터럽트·재연결 롤백으로 서버가
+ *     - 턴이 바뀌어도 [DEFAULT_COOLDOWNS_MS] 안의 동일 명령(같은 화면 상태 키)은 막는다(인터럽트·재연결 롤백으로 서버가
  *       같은 call을 다른 id로 재발행하는 알려진 버그 대응).
  *     - scroll·swipe([DEFAULT_STATEFUL_TOOLS])는 정상적인 연속 동작이 필요하므로 턴 단위로 막지 않고,
  *       기본 쿨다운이 지났더라도 호출자가 넘긴 화면 상태 토큰(stateToken)이 그대로면 [STATE_UNCHANGED_COOLDOWN_MS]
  *       동안 막는다. 화면이 바뀌었으면 바로 다음 scroll/swipe 를 허용한다.
+ *     - 같은 call.id 의 in-flight 차단과 120초 응답 재사용(Replay)은 그대로 유지한다.
  *
  * 모든 메서드는 동기화되어 있고, 시간(nowMs)은 호출자가 넘긴다 — JVM 단위 테스트에서 가짜 시계로 검증할 수 있다.
  * Android 의존성이 없어 `./gradlew testDebugUnitTest` 에서 그대로 실행된다.
@@ -31,7 +33,7 @@ class CommandDeduplicator(
     private val maxEntries: Int = MAX_ENTRIES,
     private val cooldownsMs: Map<String, Long> = DEFAULT_COOLDOWNS_MS,
     private val turnScopedTools: Set<String> = DEFAULT_TURN_SCOPED_TOOLS,
-    private val turnDedupeMaxMs: Long = TURN_DEDUPE_MAX_MS,
+    private val sameStateTurnTtlMs: Long = SAME_STATE_TURN_TTL_MS,
     private val statefulTools: Set<String> = DEFAULT_STATEFUL_TOOLS,
     private val stateUnchangedCooldownMs: Long = STATE_UNCHANGED_COOLDOWN_MS
 ) {
@@ -115,7 +117,8 @@ class CommandDeduplicator(
         val turnScoped = tool in turnScopedTools
         val stateful = tool in statefulTools
         val tracked = cooldown > 0L || turnScoped || stateful
-        val commandKey = if (tracked) tool + "|" + canonicalArgs else null
+        // v1.2.6 (code 47): 명령 키에 화면 상태 토큰을 포함한다 — 화면이 바뀌면 다른 명령이 된다.
+        val commandKey = if (tracked) CommandDeduplicator.commandKey(tool, canonicalArgs, stateToken) else null
 
         if (commandKey != null) {
             // 1) 같은 명령이 아직 실행 중이면(긴 draw_path·swipe 등) 창이 지났어도 끝날 때까지 막는다.
@@ -128,9 +131,10 @@ class CommandDeduplicator(
             val record = commandRecords[commandKey]
             if (record != null && record.resultOk) {
                 val elapsed = nowMs - record.acceptedAtMs
-                // 2) 같은 사용자 턴에서 이미 성공한 같은 명령 — 턴이 끝날 때까지(또는 TURN_DEDUPE_MAX_MS) 막는다.
-                if (turnScoped && record.turnId == turnId && elapsed in 0 until turnDedupeMaxMs) {
-                    return Decision.SkipSameCommand(REASON_SAME_TURN, turnDedupeMaxMs, elapsed)
+                // 2) 같은 사용자 턴 + 같은 화면 상태에서 이미 성공한 같은 명령 — 단기 TTL(4초) 동안만 막는다.
+                //    (화면이 바뀌면 키가 달라 이 검사에 걸리지 않으므로 press_back 두 번·다음 페이지 같은 좌표 tap 이 허용된다)
+                if (turnScoped && record.turnId == turnId && elapsed in 0 until sameStateTurnTtlMs) {
+                    return Decision.SkipSameCommand(REASON_SAME_TURN, sameStateTurnTtlMs, elapsed)
                 }
                 // 3) 턴이 바뀌어도 짧은 쿨다운 동안은 같은 명령을 다시 실행하지 않는다.
                 if (cooldown > 0L && elapsed in 0 until cooldown) {
@@ -271,7 +275,7 @@ class CommandDeduplicator(
             if (e.value <= staleBefore) staleActive.remove()
         }
         val maxRecordAge = maxOf(
-            turnDedupeMaxMs,
+            sameStateTurnTtlMs,
             stateUnchangedCooldownMs,
             cooldownsMs.values.maxOrNull() ?: 0L
         )
@@ -298,8 +302,11 @@ class CommandDeduplicator(
         /** call.id·명령 캐시 최대 항목 수(LRU). */
         const val MAX_ENTRIES = 128
 
-        /** 같은 명령을 한 사용자 턴 안에서 기억하는 최대 시간(턴이 바뀌면 즉시 풀린다). */
-        const val TURN_DEDUPE_MAX_MS = 120_000L
+        /**
+         * 같은 사용자 턴 + 같은 화면 상태에서 같은 명령을 다시 막는 시간(ms).
+         * v1.2.6 (code 47): 턴 내내 120초 차단 → 4초로 완화(화면이 바뀌면 키가 달라 최대한 즉시 허용).
+         */
+        const val SAME_STATE_TURN_TTL_MS = 4_000L
 
         /** 화면 상태가 바뀌지 않았을 때 scroll·swipe 동일 명령을 막는 시간. */
         const val STATE_UNCHANGED_COOLDOWN_MS = 4_000L
@@ -378,9 +385,12 @@ class CommandDeduplicator(
             return TOOL_ALIASES[n] ?: n
         }
 
-        /** ToolExecutor 가 complete() 에 넘길 명령 키를 미리 계산할 때 쓴다. */
-        fun commandKey(name: String, canonicalArgs: String): String =
-            canonicalToolName(name) + "|" + canonicalArgs
+        /** ToolExecutor 가 complete() 에 넘길 명령 키를 미리 계산할 때 쓴다. (화면 상태 토큰 포함) */
+        fun commandKey(name: String, canonicalArgs: String, stateToken: Long = -1L): String =
+            canonicalToolName(name) + "|" + canonicalArgs + "|" + stateKey(stateToken)
+
+        /** 화면 상태 토큰을 키 조각으로 바꾼다(모르면 "*" — 예전과 같은 단일 키). */
+        fun stateKey(stateToken: Long): String = if (stateToken >= 0L) stateToken.toString() else "*"
 
         /**
          * 인자 맵을 순서·숫자 표기·공백 차이와 무관한 하나의 문자열 키로 만든다.

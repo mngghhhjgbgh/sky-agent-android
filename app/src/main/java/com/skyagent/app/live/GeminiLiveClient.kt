@@ -244,6 +244,18 @@ class GeminiLiveClient(private val listener: Listener) {
         val t = text.trim()
         if (t.isEmpty()) return false
         if (!isReady()) return false
+        return sendClientContent(t, turnComplete = true)
+    }
+
+    /**
+     * v1.2.6 (code 47): 짧은 사실 정정(예: 전송 미확인 시 모델의 "보냈어요" 정정) 같은 시스템 메시지를
+     * `clientContent`(user turn)로 주입한다. turnComplete=true 면 모델의 다음 응답을 요청한다.
+     *  {"clientContent":{"turns":[{"role":"user","parts":[{"text":"..."}]}],"turnComplete":true}}
+     */
+    fun sendClientContent(text: String, turnComplete: Boolean = true): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (!isReady()) return false
         val turn = JSONObject()
             .put("role", "user")
             .put("parts", JSONArray().put(JSONObject().put("text", t)))
@@ -251,7 +263,7 @@ class GeminiLiveClient(private val listener: Listener) {
             "clientContent",
             JSONObject()
                 .put("turns", JSONArray().put(turn))
-                .put("turnComplete", true)
+                .put("turnComplete", turnComplete)
         )
         return sendRaw(msg.toString())
     }
@@ -286,10 +298,15 @@ class GeminiLiveClient(private val listener: Listener) {
                 val inline = JSONObject()
                     .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
                     .put("data", Base64.encodeToString(screenshotJpeg, Base64.NO_WRAP))
+                    // v1.2.6 (code 47): FunctionResponseBlob.displayName + response 의 {"$ref": displayName} 연결.
+                    .put("displayName", SCREENSHOT_DISPLAY_NAME)
                 functionResponse.put(
                     "parts",
                     JSONArray().put(JSONObject().put("inlineData", inline))
                 )
+                if (!response.has("screen_after")) {
+                    response.put("screen_after", JSONObject().put("\$ref", SCREENSHOT_DISPLAY_NAME))
+                }
             } catch (t: Throwable) {
                 Log.w(TAG, "toolResponse screenshot attach failed", t)
             }
@@ -456,6 +473,9 @@ class GeminiLiveClient(private val listener: Listener) {
 
     companion object {
         private const val TAG = "SkyLiveClient"
+
+        /** v1.2.6 (code 47): toolResponse 첨부 스크린샷의 displayName (response.screen_after.$ref 와 같은 값). */
+        const val SCREENSHOT_DISPLAY_NAME = "after_action_screen"
 
         // 세션을 여러 번 열고 닫아도 스레드가 쌓이지 않도록 OkHttpClient 하나를 공유한다.
         // v1.1.5: 느린 모바일 망에서도 버티도록 연결/쓰기 타임아웃을 넉넉히 두고 ping(20s)으로

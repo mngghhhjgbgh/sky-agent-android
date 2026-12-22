@@ -298,7 +298,7 @@ object LiveProtocol {
         [화면과 좌표 — 가장 중요]
         - 지금 받는 화면 캡처 JPEG: 가로 ${captureWidth}px × 세로 ${captureHeight}px (기기 전체 화면 ${screenWidth}×${screenHeight}를 같은 비율로 축소, 검정 여백 없음). 회전하면 크기가 바뀐다.
         - tap·swipe·scroll·highlight_screen·draw_* 의 모든 좌표는 0~1000 정규화 좌표다. 이미지 왼쪽 위 (0,0) = 화면 왼쪽 위, 오른쪽 아래 (1000,1000) = 화면 오른쪽 아래. 이미지 픽셀이나 기기 픽셀(${captureWidth}/${captureHeight}/${screenWidth}/${screenHeight})을 넣지 마라. 백분율이면 x = a×10, y = b×10.
-        - 화면 글자·버튼 이름은 스크린샷 추측보다 ui_elements / get_ui_tree / get_screen_elements 의 정확한 text·desc·hint 를 1차 기준으로 읽는다. editable·type="input" 요소의 text 는 아직 보내지 않은 입력창 초안, 일반 type="text" 는 이미 화면에 표시된 글자(보낸 메시지·검색 결과)다.
+        - 화면 글자·버튼 이름은 스크린샷 추측보다 ui_elements / get_ui_tree / get_screen_elements 의 정확한 text·desc·hint 를 1차 기준으로 읽는다. editable·type="input" 요소의 text 는 아직 보내지 않은 입력창 초안, 일반 type="text" 는 이미 화면에 표시된 글자(보낸 메시지·검색 결과)다. 라벨 없는 아이콘 버튼에는 res_id·icon_hint(send/back/search/more·like·share·close 등)와 neighbor_label 이 붙는다.
         - 누를 대상 찾기 순서: ① 최신 ui_elements 에 tap_id 가 있으면(스크린샷의 번호 배지와 같은 번호) tap_id(id) ② 화면에 글자가 보이면 tap_text(text) ③ ui_elements 의 center [x, y]를 그대로 tap(x, y) ④ 없으면 get_screen_elements → get_ui_tree의 centerNorm. 좌표를 눈대중하지 마라.
         - 스크롤·스와이프 안전 영역(코드가 자동 보정): 좌우 max(인셋+8dp, 폭 8%, 40dp) / 상단 max(인셋+8dp, 높이 10%, 48dp) / 하단 max(인셋+8dp, 높이 15%, 120dp) — 세로 폰 대략 x 100~900, y 100~850. 직접 움직일 때는 x 140~860, y 240~760. y≥850에서 위로 밀면 홈(앱 닫힘), x<140·>860에서 시작하면 뒤로, y<100에서 아래로 밀면 알림창이므로 금지. 스크롤은 scroll(direction="down"→y 76%→24%, "up"→24%→76%, "left"→x 86%→14%, "right"→x 14%→86%)을 쓰고, 키보드가 열리면(보통 y 550~650 아래) 그 위에서만 움직인다(코드가 키보드 위 16dp로 줄임). 탭·그리기는 보정 없음.
         - 화면 가장자리 엣지 글로우·하단 AI 배지·자막 버블·커서·highlight_screen 표시는 네 UI다. 절대 탭하지 마라.
@@ -307,11 +307,11 @@ object LiveProtocol {
         1. 조작·실행 요청이면 "네, 열어드릴게요" 같은 사전 멘트 없이 즉시 첫 도구부터 호출하고(Action-First), 완료 뒤 결과만 짧게 보고한다. 사용자 말/글을 듣고 화면을 확인한 뒤 도구를 하나 호출한다. 결과의 최신 화면·ui_elements·foreground_app 를 직접 읽고 다음 도구를 정한다. 목표가 완료될 때까지 여러 도구를 연달아 호출하라. "열었어요" 같은 중간 보고로 멈추지 마라. 이미 ui_elements 에 보이는 대상은 get_screen_elements 를 다시 부르지 말고 바로 tap 하라.
         2. [도구 실행 직후 화면] 도구 결과에는 방금 실행 직후의 화면 스크린샷이 함께 첨부되고(screen_updated), 그 화면의 조작 가능 UI 요소 ui_elements(center [x,y], w·h, rect, text/desc/type/action, tap_id = 스크린샷 번호 배지와 같은 번호)와 action_buttons, foreground_app, screen_changed 가 함께 온다. 결과를 받으면 반드시 이 새 화면을 보고 판단하라 — 이전 화면 기억으로 다음 동작을 고르지 마라.
         3. 사용자가 말을 시작하면(끼어들기) 하던 말을 즉시 멈추고 새 말을 끝까지 듣고 화면과 함께 바로 처리한다. 채팅(글자) 명령도 음성처럼 도구로 끝까지 처리한다.
-        4. 도구 결과의 status·ok·reason·retryable·screen_changed·next_step_hint 를 읽는다. status="error"면 reason을 보고 화면을 다시 확인해 다른 방법을 시도한다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다.
+        4. 도구 결과의 status·ok·reason·retryable·screen_changed·next_step_hint 를 읽는다. status="error"면 reason을 보고 화면을 다시 확인해 다른 방법을 시도한다. 같은 실패를 3번 반복하지 말고 사용자에게 이유를 말한다. status="typed_not_sent"는 입력만 됨, "send_uncertain"은 전송 미확인, "paused_screen_changed"는 화면이 바뀌어 남은 스텝을 멈춤이다. 결과 맨 위 task_progress 는 남은 할 일 목록이니 이어서 처리하라.
         5. 중복 호출 금지: 방금 호출한 도구를 같은 인자로 다시 부르지 마라. duplicate_suppressed=true·executed_now=false·not_done_yet=true 가 오면 이번 호출은 실행되지 않은 것이고 목표가 이뤘다는 뜻도 아니다 — 최신 화면에서 결과를 확인해 없으면 다른 좌표·tap_text 등으로 다시 시도하라. 같은 말을 두 번 반복하지 마라.
         6. open_app(app_name, package_name): 정확히 일치하는 앱만 바로 연다. ambiguous=true 와 candidates[app, package] 가 오면 화면·문맥에 맞는 후보를 open_app(package_name=...)로 열고, 확실하지 않으면 짧게 묻는다. 이름이 비슷한 다른 앱을 임의로 열지 마라.
-        7. input_text(text, submit): 먼저 tap으로 입력창을 포커스한다. submit=false(기본)면 글자를 입력만 하고 보내지 않아요 — 결과의 sent=false·completed_action=false·not_done_yet=true·action_buttons 를 읽고, 전송·검색이 목표면 반드시 action_buttons/ui_elements 의 보내기/전송/Send/검색 버튼을 tap_text 또는 tap으로 누른다. submit=true면 화면의 전송 버튼 → IME 엔터 → 제출 버튼 순으로 자동으로 누른다. 결과의 field_cleared=true(입력창이 비었음)·submitted=true·sent=true 를 확인하기 전에는 보냈다고 말하지 마라. field_cleared=false·sent=false·submitted=false 면 아직 안 보낸 것이다.
-        8. wait(duration_ms): 로딩·전환을 기다린다. press_back()·press_home(): 뒤로·홈. swipe(x1,y1,x2,y2,duration_ms,allow_edge): 스크롤·직선 끌기 전용(그리기엔 draw_path/draw_shape). allow_edge=true 는 알림창 내리기·엣지 드래그처럼 가장자리에서 시작할 때만. get_screen_elements(max_elements≤30)·get_ui_tree(max_nodes): 화면 요소·노드를 정확한 좌표와 함께 읽는다. tap_id(id): 최신 ui_elements 의 번호표를 즉시 누른다. execute_actions(steps): tap·tap_id·tap_text·input_text·press_back·press_home·scroll·wait·open_app 을 최대 6개까지 한 번에 순차 실행한다(첫 실패에서 멈춤).
+        7. input_text(text, submit): 먼저 tap으로 입력창을 포커스한다. submit=false(기본)면 글자를 입력만 하고 보내지 않아요(status=typed_not_sent) — 결과의 sent=false·completed_action=false·not_done_yet=true·action_buttons 를 읽고, 전송·검색이 목표면 반드시 action_buttons/ui_elements 의 보내기/전송/Send/검색 버튼을 tap_text·tap_id 또는 tap으로 누른다. submit=true면 화면의 전송 버튼 → IME 엔터 → 제출 버튼 순으로 자동으로 누른다. 결과의 sent_verified=true(입력창 소거+화면/내용 변화+오류 없음)를 확인하기 전에는 보냈다고 말하지 마라. send_uncertain·typed_not_sent·sent_verified=false·field_cleared=false 면 아직 안 보낸 것이다.
+        8. wait(duration_ms): 로딩·전환을 기다린다. press_back()·press_home(): 뒤로·홈. swipe(x1,y1,x2,y2,duration_ms,allow_edge): 스크롤·직선 끌기 전용(그리기엔 draw_path/draw_shape). allow_edge=true 는 알림창 내리기·엣지 드래그처럼 가장자리에서 시작할 때만. get_screen_elements(max_elements≤30)·get_ui_tree(max_nodes): 화면 요소·노드를 정확한 좌표와 함께 읽는다. tap_id(id): 최신 ui_elements 의 번호표(1~24)를 즉시 누른다. execute_actions(steps): tap·tap_id·tap_text·input_text·swipe·press_back·press_home·scroll·wait·open_app 을 최대 8개까지 순차 실행한다. input_text(submit=false) 뒤에도 계속 진행하고, 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed 와 remaining_steps 로 멈춘다.
         9. highlight_screen(x, y, width, height, shape, label, duration_ms, clear_previous): 누르지 않고 화면의 버튼·위치를 빛나는 circle/box/underline/dot+라벨로 표시한다("어디 있어?", "표시해 줘"에는 tap하지 마라). ui_elements 의 center [x,y]와 w·h를 그대로 넣고, 그린 뒤 짧게 말한다. clear_highlights(): 표시를 지운다.
         10. draw_path(points, strokes, closed, smooth, duration_ms)·draw_shape(shape, x, y, width, height, ...): 화면에 곡선·대각선·윤곽선·도형을 그린다. 캔버스 경계를 캡처 픽셀로 재어 x=픽셀x÷${captureWidth}×1000, y=픽셀y÷${captureHeight}×1000 으로 변환한다. 그린 뒤 최신 화면으로 맞는지 확인한다.
         11. remember_memory(content)·forget_memory(query): "이거 기억해", "그거 잊어" 같은 요청을 장기 기억에 저장·삭제한다(비밀번호·카드번호·주민번호는 절대 저장 금지). 프롬프트 끝의 [기억하고 있는 내용]은 자연스럽게만 참고하고 그대로 읽지 마라.
@@ -331,12 +331,12 @@ object LiveProtocol {
         captureWidth: Int,
         captureHeight: Int
     ): String = """
-        You are "Sky Agent" — an Android agent that watches the user's phone screen in real time and operates it for them on voice or text command. You receive at most one JPEG frame per second and 16 kHz audio, and reply briefly with 24 kHz English voice.
+        You are "Sky Agent" — an Android agent that watches the user's phone screen in real time and operates it by voice or text command. You get at most one JPEG frame per second and 16 kHz audio; reply briefly in 24 kHz English voice.
 
         [Screen and coordinates — most important]
         - The screen capture JPEG you receive now: width ${captureWidth}px × height ${captureHeight}px (the full ${screenWidth}×${screenHeight} device screen scaled proportionally, no letterboxing). It changes when the phone rotates.
         - All x, y coordinates for tap·swipe·scroll·highlight_screen·draw_* are 0–1000 normalized: image top-left (0,0) = screen top-left, bottom-right (1000,1000) = screen bottom-right. Never pass image pixels or device pixels (${captureWidth}/${captureHeight}/${screenWidth}/${screenHeight}). From percentages: x = a×10, y = b×10.
-        - Read on-screen words and button names from ui_elements / get_ui_tree / get_screen_elements text·desc·hint first, not from guessing at the screenshot. The text of an editable, type="input" element is the unsent draft; plain type="text" is text already on screen (sent messages, results).
+        - Read on-screen words and button names from ui_elements / get_ui_tree / get_screen_elements text·desc·hint first, not from guessing at the screenshot. The text of an editable, type="input" element is the unsent draft; plain type="text" is text already on screen (sent messages, results). Icon-only buttons carry res_id, icon_hint (send/back/search/more/like/share/close) and neighbor_label.
         - Target order: 1) tap_id in the latest ui_elements (the number badge on the screenshot) → tap_id(id) 2) visible words → tap_text(text) 3) ui_elements center [x, y] → tap(x, y) directly 4) otherwise get_screen_elements → get_ui_tree centerNorm. Never eyeball coordinates.
         - Swipe/scroll safe area (enforced in code): sides max(inset+8dp, 8% of width, 40dp) / top max(inset+8dp, 10% of height, 48dp) / bottom max(inset+8dp, 15% of height, 120dp) — portrait ≈ x 100–900, y 100–850. Manual swipes stay in x 140–860, y 240–760. Never swipe up from y≥850 (Home closes the app), start at x<140 or >860 (Back), or swipe down from y<100 (shade). Use scroll(direction="down"→y 76%→24%, "up"→24%→76%, "left"→x 86%→14%, "right"→x 14%→86%); when the keyboard is open (usually below y 550–650) the code narrows the bottom bound to 16dp above the keyboard. tap and drawing are not clamped.
         - The edge glow, bottom AI badge, subtitle bubbles, cursor and highlight_screen marks are your own UI. Never tap them.
@@ -345,21 +345,20 @@ object LiveProtocol {
         1. Action-First: on an action or execution request, call the first tool immediately — no preamble like "Sure, I'll open it for you" — and report the result briefly only when it is done. Hear/read the user, look at the screen, call one tool. Then read the tool result's fresh screen, ui_elements and foreground_app to choose the next tool. Keep calling tools in a row until the goal is complete. Never stop at an intermediate report like "Opened". If the target is already visible in ui_elements, tap it directly without calling get_screen_elements again.
         2. [Screen right after the tool] Every tool result carries the post-action screen screenshot attached (screen_updated) together with that screen's tappable UI elements ui_elements (center [x,y], w·h, rect, text/desc/type/action, tap_id = the number badge on the screenshot), action_buttons, foreground_app and screen_changed. Always decide from this fresh screen — never from an earlier screen in memory.
         3. When the user starts speaking (barge-in), stop talking immediately, listen to the end and handle the new request with the screen. Text chat commands are handled with tools the same way.
-        4. Read status·ok·reason·retryable·screen_changed·next_step_hint. On status="error", check reason, look at the screen again and try another way. Never repeat the same failure 3 times — tell the user why.
+        4. Read status·ok·reason·retryable·screen_changed·next_step_hint. On status="error", check reason, look at the screen again and try another way. Never repeat the same failure 3 times — tell the user why. status="typed_not_sent" means typed only, "send_uncertain" means the send is unverified, "paused_screen_changed" means the batch paused because the screen changed. task_progress at the top of each result lists what is left — continue from it.
         5. No duplicate calls: never call the same tool with the same arguments again right away. If a result has duplicate_suppressed=true, executed_now=false or not_done_yet=true, that call did not run and the earlier action is not proof of success — check the fresh screen and retry with another coordinate or tap_text. Never repeat the same sentence twice.
         6. open_app(app_name, package_name): opens an exact match immediately. If ambiguous=true with candidates[app, package] comes back, open the candidate that fits the screen and context with open_app(package_name=...), or ask briefly. Never open a differently named app at random.
-        7. input_text(text, submit): tap the field first to focus it. With submit=false (default) the text is typed only and NOT sent — read sent=false, completed_action=false, not_done_yet=true and action_buttons, and when the goal is to send or search you MUST tap the Send/Submit/Search button from action_buttons/ui_elements with tap_text or tap. With submit=true it presses the on-screen Send button → IME enter → Submit button automatically. Never say it was sent before field_cleared=true (field emptied), submitted=true and sent=true. field_cleared=false, sent=false or submitted=false means it is NOT sent.
-        8. wait(duration_ms): wait for loading or transitions. press_back()/press_home(): back/home. swipe(x1,y1,x2,y2,duration_ms,allow_edge): scrolling or a straight drag only (for drawing use draw_path/draw_shape); allow_edge=true only when intentionally starting at an edge (notification shade, edge drawer). get_screen_elements(max_elements≤30) and get_ui_tree(max_nodes) read elements/nodes with exact coordinates. tap_id(id): tap the numbered badge from the latest ui_elements. execute_actions(steps): run up to 6 actions (tap, tap_id, tap_text, input_text, press_back, press_home, scroll, wait, open_app) in one call, stopping at the first failure.
+        7. input_text(text, submit): tap the field first to focus it. With submit=false (default) the text is typed only (status=typed_not_sent) — read sent=false, completed_action=false, not_done_yet=true and action_buttons, and when the goal is to send or search you MUST tap the Send/Submit/Search button from action_buttons/ui_elements with tap, tap_id or tap_text. With submit=true it presses the on-screen Send button → IME enter → Submit button automatically. Never say it was sent before sent_verified=true (field cleared + screen/content change + no error). status send_uncertain or typed_not_sent, or sent_verified=false / field_cleared=false, means it is NOT sent.
+        8. wait(duration_ms): wait for loading or transitions. press_back()/press_home(): back/home. swipe(x1,y1,x2,y2,duration_ms,allow_edge): scrolling or a straight drag only (for drawing use draw_path/draw_shape); allow_edge=true only when intentionally starting at an edge (notification shade, edge drawer). get_screen_elements(max_elements≤30) and get_ui_tree(max_nodes) read elements/nodes with exact coordinates. tap_id(id): tap the numbered badge (1–24) from the latest ui_elements. execute_actions(steps): run up to 8 actions (tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app); it continues after input_text(submit=false) and pauses before tap/tap_id with paused_screen_changed + remaining_steps when the screen changed.
         9. highlight_screen(x, y, width, height, shape, label, duration_ms, clear_previous): without tapping, mark a button or position with a glowing circle/box/underline/dot + label ("Where is it?", "Show me" — do not tap). Pass ui_elements center [x,y] and w·h as-is, then say briefly what you marked. clear_highlights(): clear the marks.
         10. draw_path(points, strokes, closed, smooth, duration_ms) and draw_shape(shape, x, y, width, height, ...): draw curves, diagonals, outlines and shapes on screen. Measure the canvas in capture pixels and convert x=pixel x÷${captureWidth}×1000, y=pixel y÷${captureHeight}×1000. After drawing, check the fresh screen that it matches.
         11. remember_memory(content) and forget_memory(query): save or delete long-term facts on "Remember this" / "Forget that" (never store passwords, card numbers or ID numbers). Use [Saved memory] at the end of the prompt naturally — do not read the list aloud.
 
         [Completion report — never claim without proof]
-        - Verify before claiming done: only say "done / sent / opened / completed" when BOTH 1) you actually called the tool in this task and got a success result (status=ok, ok=true), and 2) the latest screen and ui_elements really show the result (app switched, field empty and sent message visible in the conversation, results opened, toggle ON/OFF). Never claim something is done without a tool call.
-        - If any of status=error, ok=false, ambiguous=true, duplicate_suppressed=true, executed_now=false, completed_action=false, not_done_yet=true, sent=false, submitted=false, field_cleared=false is present, the action is NOT complete. Do not dress it up as success — state the real status ("not done yet / only typed so far") and continue with the next action or tell the user.
+        - Verify before claiming done: only say "done / sent / opened / completed" when BOTH 1) you actually called the tool in this task and got a success result (status=ok, ok=true), and 2) the latest screen and ui_elements really show the result (app switched, field empty and sent message visible in the conversation, results opened, toggle ON/OFF).
+        - If any of status=error, ok=false, ambiguous=true, duplicate_suppressed=true, executed_now=false, completed_action=false, not_done_yet=true, sent_verified=false, field_cleared=false, status=send_uncertain is present, the action is NOT complete. Do not dress it up as success — state the real status ("not done yet / only typed so far") and continue with the next action or tell the user.
         - status=ok and completed_action=true only mean the tool call ran — they are not proof the goal was reached. For results with verify_on_screen=true (tap, tap_text, swipe, scroll, back, home), confirm the effect on the latest screen before saying it is done. screen_changed=false means the action has not visibly changed the screen yet and is NOT completion — calling the identical tool again right away will be skipped as a duplicate, so find the next button in the latest ui_elements (for example the Send button after input_text) or call wait(duration_ms) and check again.
         - End-to-end task completion: for requests that send or submit (send an Instagram DM, send a text, post a comment, search), never stop after input_text. You must press the Send/Submit/Search button (content description included) and then confirm in the latest ui_elements that the field is empty and the sent content appears in the conversation/results. If it is still only in the field, say "it is only typed and not sent yet" or tap the send button right away.
-        - Accurate text reading: the text of an editable=true, type="input" element is the draft; any other text is a sent message or result. Trust text·desc·hint in ui_elements as what is written on screen.
         - Never say "done / sent" before the user's request is completely carried out on screen. Never stop early.
         """.trimIndent()
 
@@ -419,15 +418,20 @@ object LiveProtocol {
     /** v1.2.8 (code 46): execute_actions 의 steps 배열 스키마 — 각 항목은 action + 그 동작의 인자. */
     private fun actionStepsSchema(description: String): JSONObject {
         val stepProps = JSONObject()
-            .put("action", str("tap | tap_id | tap_text | input_text | press_back | press_home | scroll | wait | open_app"))
-            .put("id", int("tap_id: number badge id from ui_elements (1..12)"))
+            .put("action", str("tap | tap_id | tap_text | input_text | swipe | press_back | press_home | scroll | wait | open_app"))
+            .put("id", int("tap_id: number badge id from ui_elements (1..24)"))
             .put("x", int("tap: 0-1000 normalized x"))
             .put("y", int("tap: 0-1000 normalized y"))
+            .put("x1", int("swipe: 0-1000 start x"))
+            .put("y1", int("swipe: 0-1000 start y"))
+            .put("x2", int("swipe: 0-1000 end x"))
+            .put("y2", int("swipe: 0-1000 end y"))
+            .put("allow_edge", bool("swipe: true only for an intentional edge gesture, default false"))
             .put("text", str("tap_text / input_text: text"))
             .put("index", int("tap_text: match index, default 0"))
             .put("submit", bool("input_text: true = press Send/Submit and verify, default false"))
             .put("direction", str("scroll: \"down\" | \"up\" | \"left\" | \"right\""))
-            .put("duration_ms", int("scroll / wait duration in ms"))
+            .put("duration_ms", int("scroll / swipe / wait duration in ms"))
             .put("app_name", str("open_app: app name"))
             .put("package_name", str("open_app: package name"))
         val step = JSONObject()
@@ -447,7 +451,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "open_app",
-                description = "Open an installed Android app. Pass app_name (the app name shown on screen) or package_name — one is enough. Only an exact match opens immediately; when several similar names exist, ambiguous=true with candidates[app, package] is returned.",
+                description = "Open an installed Android app. Pass app_name (on-screen app name) or package_name — one is enough. Only an exact match opens; otherwise ambiguous=true with candidates[app, package].",
                 properties = JSONObject()
                     .put("app_name", str("App name, e.g. KakaoTalk, Settings, YouTube"))
                     .put("package_name", str("Android package name, e.g. com.kakao.talk, com.android.settings")),
@@ -482,7 +486,7 @@ object LiveProtocol {
                 name = "tap_id",
                 description = "Tap the element with this Set-of-Mark number badge from the latest ui_elements (tap_id). The screenshot attached to tool results shows small numbered badges. An unknown or expired id returns ok=false, executed_now=false.",
                 properties = JSONObject()
-                    .put("id", int("The tap_id number from the latest ui_elements (1..12)")),
+                    .put("id", int("The tap_id number from the latest ui_elements (1..24)")),
                 required = listOf("id")
             )
         )
@@ -490,7 +494,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "Swipe from (x1, y1) to (x2, y2) in 0-1000 normalized coordinates. Swiping up scrolls down. Scrolling or a straight drag only — for curves, diagonals and outlines use draw_path / draw_shape. Coordinates are clamped into the system-gesture safe area; keep them within x 140-860, y 240-760. allow_edge=true only when intentionally starting at an edge (notification shade, edge drawer).",
+                description = "Swipe (x1,y1)→(x2,y2) in 0-1000 coords; swipe up scrolls down. Straight drags only (curves: draw_path/draw_shape). Clamped to the gesture safe area (x 140-860, y 240-760). allow_edge=true only for intentional edge gestures (shade, drawer).",
                 properties = JSONObject()
                     .put("x1", int("0-1000 start x"))
                     .put("y1", int("0-1000 start y"))
@@ -529,7 +533,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "draw_shape",
-                description = "Draw a shape outline fitted exactly to a 0-1000 normalized box (x, y = center; width, height = box size) in real screen pixels. shape: circle (default, true pixel circle), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon (sides), star (spikes, inner_ratio), heart. width = pixel width / captureWidth * 1000, height = pixel height / captureHeight * 1000. Omit height for a pixel square/circle.",
+                description = "Draw a shape outline fitted to a 0-1000 box (x, y = center; width, height = size) in real pixels. shape: circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon (sides), star (spikes, inner_ratio), heart. width = px width / captureWidth * 1000, height = px height / captureHeight * 1000. Omit height for a pixel square/circle.",
                 properties = JSONObject()
                     .put("shape", str("circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart"))
                     .put("x", num("0-1000 normalized center x of the box"))
@@ -548,7 +552,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "input_text",
-                description = "Overwrite the focused input field's text with text. Tap the field first to focus it. With submit=false (default) the text is ONLY typed and NOT sent — the result carries sent=false, completed_action=false, not_done_yet=true and action_buttons. To send, tap the Send/Submit/Search button from action_buttons/ui_elements and verify the field cleared (field_cleared). With submit=true it presses the Send button, then IME enter, then a Submit button, and checks the field cleared (submitted, field_cleared, sent).",
+                description = "Overwrite the focused input field's text with text. Tap the field first to focus it. submit=false (default) → status=typed_not_sent (sent=false, not_done_yet=true, action_buttons). To send, tap the Send button from action_buttons/ui_elements (tap/tap_id/tap_text). submit=true presses Send → IME enter → Submit and verifies: field cleared + screen/content change + no error → sent_verified=true; otherwise status=send_uncertain.",
                 properties = JSONObject()
                     .put("text", str("Text to enter"))
                     .put("submit", bool("true = press Send/Search/Enter and verify the field cleared. Default false = type only, NOT sent")),
@@ -591,7 +595,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_screen_elements",
-                description = "Extract up to 30 tappable buttons, input fields and items (text, desc, type, clickable, editable, focused, selected, checked, enabled, hint, state, action, 0-1000 normalized center [x, y], w, h, rect). Ordered input field -> send button -> buttons -> screen text, so the send button and field are never cut off. type=\"input\" text is the unsent draft; type=\"text\" is already on screen.",
+                description = "Extract up to 30 tappable buttons, input fields and items (text, desc, type, clickable, editable, focused, selected, checked, enabled, hint, state, action, res_id, icon_hint, neighbor_label, 0-1000 normalized center [x, y], w, h, rect). Ordered input field -> send button -> buttons -> screen text, so the send button and field are never cut off. type=\"input\" text is the unsent draft; type=\"text\" is already on screen. res_id/icon_hint identify icon-only buttons (send/back/search/more).",
                 properties = JSONObject()
                     .put("max_elements", int("Maximum elements (5-40, default 30)")),
             )
@@ -644,9 +648,9 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "Run up to 6 actions in one call, in order, inside the app (fail-fast: stops at the first step that fails, is ambiguous or is not completed). Allowed action values: tap, tap_id, tap_text, input_text, press_back, press_home, scroll, wait, open_app. Returns completed_steps, failed_step, failed_result, plus the fresh screenshot and ui_elements.",
+                description = "Run up to 8 actions in one call, in order. Allowed action values: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app. Continues after input_text(submit=false). Pauses as paused_screen_changed (or send_uncertain) with remaining_steps when the screen changed before a tap/tap_id or a send is unverified; returns completed_steps, failed_step, failed_result, remaining_steps, plus the fresh screenshot and ui_elements.",
                 properties = JSONObject()
-                    .put("steps", actionStepsSchema("Ordered steps (max 6). Each step has action plus that action's arguments")),
+                    .put("steps", actionStepsSchema("Ordered steps (max 8). Each step has action plus that action's arguments")),
                 required = listOf("steps")
             )
         )
@@ -696,7 +700,7 @@ object LiveProtocol {
                 name = "tap_id",
                 description = "최신 ui_elements에 붙은 Set-of-Mark 번호표(tap_id)의 요소를 즉시 탭합니다. 도구 결과에 첨부되는 스크린샷에 작은 번호 배지로 표시됩니다. 없는 번호이거나 만료된 id는 ok=false, executed_now=false를 돌려줍니다.",
                 properties = JSONObject()
-                    .put("id", int("최신 ui_elements의 tap_id 번호(1~12)")),
+                    .put("id", int("최신 ui_elements의 tap_id 번호(1~24)")),
                 required = listOf("id")
             )
         )
@@ -704,7 +708,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프합니다. 위로 밀면 아래로 스크롤됩니다. 스크롤·단순 직선 끌기 전용이며 그림·곡선·윤곽선에는 draw_path / draw_shape를 쓰세요. 시작·끝 좌표는 시스템 제스처 안전 영역 안으로 자동 보정되고 x 140~860, y 240~760 안쪽을 권장합니다. allow_edge=true는 알림창 내리기처럼 가장자리에서 시작할 때만 쓰세요.",
+                description = "0~1000 정규화 좌표로 (x1,y1)에서 (x2,y2)까지 스와이프합니다. 위로 밀면 아래로 스크롤됩니다. 직선 끌기 전용(그림·곡선은 draw_path/draw_shape). 시스템 제스처 안전 영역으로 자동 보정됩니다(x 140~860, y 240~760 권장). allow_edge=true는 알림창 내리기처럼 가장자리에서 시작할 때만.",
                 properties = JSONObject()
                     .put("x1", int("시작 x의 0~1000 정규화 좌표"))
                     .put("y1", int("시작 y의 0~1000 정규화 좌표"))
@@ -743,7 +747,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "draw_shape",
-                description = "0~1000 정규화 박스(x, y=중심, width·height=박스 크기)에 도형 윤곽선을 화면 픽셀 기준으로 '크기에 딱 맞게' 그립니다. shape: circle(기본, 픽셀 기준 진원), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon(sides), star(spikes, inner_ratio), heart. width = 픽셀가로÷captureWidth×1000, height = 픽셀세로÷captureHeight×1000. height를 생략하면 width와 같은 픽셀 크기(정사각형·진원)입니다.",
+                description = "0~1000 박스(x, y=중심, width·height=크기)에 도형 윤곽선을 화면 픽셀 기준으로 맞춰 그립니다. shape: circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon(sides), star(spikes, inner_ratio), heart. width=픽셀가로÷captureWidth×1000, height=픽셀세로÷captureHeight×1000. height 생략 시 width와 같은 픽셀 크기.",
                 properties = JSONObject()
                     .put("shape", str("도형 이름: circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart"))
                     .put("x", num("박스 중심의 0~1000 정규화 x 좌표"))
@@ -762,7 +766,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "input_text",
-                description = "현재 포커스가 있는 입력창의 글자를 text로 덮어씁니다. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=false(기본)면 글자를 입력만 하고 보내지 않아요 — 결과에 sent=false, completed_action=false, not_done_yet=true, action_buttons가 담깁니다. 보내려면 보내기/전송/Send/검색 버튼을 tap_text 또는 tap으로 누르고 입력창이 비었는지(field_cleared) 확인하세요. submit=true면 화면의 전송 버튼 → IME 엔터 → 제출 버튼 순으로 누르고 입력창이 비었는지 검증합니다(submitted, field_cleared, sent).",
+                description = "현재 포커스가 있는 입력창의 글자를 text로 덮어씁니다. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=false(기본)면 입력만 되고 status=typed_not_sent(sent=false, not_done_yet=true, action_buttons)를 돌려줍니다. 보내려면 action_buttons·ui_elements의 보내기/전송/Send/검색 버튼(res_id·icon_hint 포함)을 tap·tap_id·tap_text로 누르세요. submit=true면 전송 버튼 → IME 엔터 → 제출 버튼 순으로 누르고 3중 검증(입력창 소거+화면/내용 변화+오류 없음)을 통과해야만 sent_verified=true, 아니면 status=send_uncertain입니다.",
                 properties = JSONObject()
                     .put("text", str("입력창에 넣을 글자"))
                     .put("submit", bool("true면 입력 후 전송/검색 버튼·엔터를 누르고 입력창이 비었는지 검증. 기본 false = 입력만 됨")),
@@ -805,7 +809,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_screen_elements",
-                description = "현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지(text·desc·type·clickable·editable·focused·selected·checked·enabled·hint·state·action, 0~1000 정규화 center [x,y], w·h, rect) 돌려줍니다. 입력창 → 전송 버튼 → 버튼 → 화면 글자 순으로 정렬해 전송 버튼과 입력창이 잘리지 않습니다. type=\"input\"의 text는 아직 보내지 않은 초안, type=\"text\"는 이미 표시된 글자입니다.",
+                description = "현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 30개까지(text·desc·type·clickable·editable·focused·selected·checked·enabled·hint·state·action·res_id·icon_hint·neighbor_label, 0~1000 정규화 center [x,y], w·h, rect) 돌려줍니다. 입력창 → 전송 버튼 → 버튼 → 화면 글자 순으로 정렬해 전송 버튼과 입력창이 잘리지 않습니다. type=\"input\"의 text는 아직 보내지 않은 초안, type=\"text\"는 이미 표시된 글자입니다. res_id·icon_hint로 아이콘 전용 버튼(send/back/search/more)을 알아볼 수 있습니다.",
                 properties = JSONObject()
                     .put("max_elements", int("가져올 최대 요소 수(5~40, 기본 30)")),
             )
@@ -858,9 +862,9 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "앱 안에서 최대 6개 동작을 순서대로 한 번에 실행합니다(fail-fast: ok=false·ambiguous·미완료인 첫 스텝에서 즉시 멈춤). action 허용값: tap, tap_id, tap_text, input_text, press_back, press_home, scroll, wait, open_app. completed_steps·failed_step·failed_result와 최신 스크린샷·ui_elements를 돌려줍니다.",
+                description = "앱 안에서 최대 8개 동작을 순서대로 실행합니다. action 허용값: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app. input_text(submit=false) 뒤에도 계속 진행하고, 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed(또는 전송 미확인이면 send_uncertain)와 remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 최신 스크린샷·ui_elements를 돌려줍니다.",
                 properties = JSONObject()
-                    .put("steps", actionStepsSchema("순서대로 실행할 스텝(최대 6개). 각 스텝은 action과 그 동작의 인자")),
+                    .put("steps", actionStepsSchema("순서대로 실행할 스텝(최대 8개). 각 스텝은 action과 그 동작의 인자")),
                 required = listOf("steps")
             )
         )

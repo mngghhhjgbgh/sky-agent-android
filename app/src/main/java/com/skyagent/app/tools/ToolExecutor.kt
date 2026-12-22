@@ -45,7 +45,9 @@ class ToolExecutor(
     /** v1.2.7 (code 45): 화면 안정화 대기 중 즉시 1장 캡처를 요청한다(캡처 스레드가 revision 을 갱신). */
     private val probeScreen: () -> Unit = {},
     /** v1.2.8 (code 46): 마지막 접근성 UI 이벤트 시각(uptimeMillis, 없으면 0) — 이벤트 기반 화면 안정화 판정용. */
-    private val lastUiEventProvider: () -> Long = { 0L }
+    private val lastUiEventProvider: () -> Long = { 0L },
+    /** v1.2.6 (code 47): open_app 스플래시/로딩 판정 — 화면에 상호작용 요소가 준비됐는지 (기본: 준비됨). */
+    private val openAppContentReady: () -> Boolean = { true }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -54,6 +56,9 @@ class ToolExecutor(
 
     /** v1.2.5: 같은 call.id 재수신·같은 도구+인자 단시간 재호출(모델 중복 호출)을 걸러 한 명령이 한 번만 실행되게 한다. */
     private val deduplicator = CommandDeduplicator()
+
+    /** v1.2.6 (code 47): 긴 세션에서 남은 일을 기억하는 로컬 체크리스트 — 모든 toolResponse 상단에 task_progress 로 주입. */
+    private val checklist = TaskChecklist()
 
     /** v1.2.6: 실제로 OS 동작을 실행한 call.id 와, interrupted 로 응답이 폐기된 call.id. */
     private val startedIds = ConcurrentHashMap.newKeySet<String>()
@@ -67,9 +72,15 @@ class ToolExecutor(
     fun isBusy(): Boolean = jobs.isNotEmpty()
 
     /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
-    fun onNewUserTurn(repeatAllowed: Boolean) {
+    fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "") {
         deduplicator.newUserTurn(repeatAllowed)
-        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$repeatAllowed)")
+        // v1.2.6 (code 47): 전혀 다른 새 요청이 오면 작업 체크리스트를 깔끔하게 리셋한다.
+        val reset = try {
+            checklist.onUserUtterance(userText)
+        } catch (_: Throwable) {
+            false
+        }
+        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$repeatAllowed, checklistReset=$reset)")
     }
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {
@@ -81,7 +92,7 @@ class ToolExecutor(
         when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken)) {
             CommandDeduplicator.Decision.Execute -> {
                 Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
-                launchToolCall(id, name, args, canonicalArgs)
+                launchToolCall(id, name, args, canonicalArgs, stateToken)
             }
 
             CommandDeduplicator.Decision.SkipInFlight -> {
@@ -105,7 +116,7 @@ class ToolExecutor(
                 cached.put("completed_action", false)
                 cached.put("not_done_yet", true)
                 cached.put("next_step_hint", rp.nextStepHint)
-                onToolResult(id, name, cached)
+                onToolResult(id, name, attachTaskProgress(cached, ToolStatus.SKIPPED))
             }
 
             is CommandDeduplicator.Decision.SkipSameCommand -> {
@@ -116,7 +127,7 @@ class ToolExecutor(
                 )
                 val synth = duplicateSuppressed(name, decision)
                 deduplicator.rememberSuppressed(id, synth.toString(), now)
-                onToolResult(id, name, synth)
+                onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
             }
         }
     }
@@ -127,8 +138,8 @@ class ToolExecutor(
         -1L
     }
 
-    private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String) {
-        val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs)
+    private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String, stateToken: Long) {
+        val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs, stateToken)
         val job = scope.launch {
             onToolStarted(name)
             val revBefore = safeFrameRevision()
@@ -168,7 +179,8 @@ class ToolExecutor(
             }
             // v1.2.5: 응답을 보내기 전에 완료 캐시에 저장해, 곧바로 같은 id 가 다시 와도 재실행 없이 같은 응답을 재사용한다.
             //  실패(status=error)면 같은 명령 기록을 지워 모델이 바로 재시도할 수 있게 한다.
-            deduplicator.complete(id, response.toString(), clock(), response.optString("status", "") == "ok", commandKey)
+            //  v1.2.6 (code 47): ToolStatus 호환 헬퍼로 판정한다(ok·typed_not_sent 만 실행 성공으로 기록).
+            deduplicator.complete(id, response.toString(), clock(), ToolStatus.isExecSucceeded(response.optString("status", "")), commandKey)
             startedIds.remove(id)
             executedIds.remove(id)
             val stale = id.isNotBlank() && staleResponseIds.remove(id)
@@ -527,7 +539,9 @@ class ToolExecutor(
             val sawUiEvent = lastEvent > eventBaselineUptime && lastEvent <= now
             if (sawUiEvent) {
                 val sinceLastEvent = now - lastEvent
-                if (ScreenSettlePolicy.isSettledByEvents(spec, elapsed, true, sinceLastEvent)) break
+                // v1.2.6 (code 47): open_app 은 스플래시/로딩 과도기에 끝나지 않도록 상호작용 요소 준비도 확인한다.
+                val contentReady = if (spec.requireContentReady) safeOpenAppContentReady() else true
+                if (ScreenSettlePolicy.isSettledByEvents(spec, elapsed, true, sinceLastEvent, contentReady = contentReady)) break
                 try {
                     delay(EVENT_POLL_MS)
                 } catch (ce: CancellationException) {
@@ -577,6 +591,12 @@ class ToolExecutor(
         0L
     }
 
+    private fun safeOpenAppContentReady(): Boolean = try {
+        openAppContentReady()
+    } catch (_: Throwable) {
+        true
+    }
+
     /**
      * v1.0.5: 도구 실행 후처리.
      *  1) 화면 전환이 반영되도록 잠깐 대기
@@ -602,7 +622,7 @@ class ToolExecutor(
                 attachPerf(response, name, actionMs, 0L, 0L, toolStartAtElapsed)
             } catch (_: Throwable) {
             }
-            return response
+            return attachTaskProgress(response, response.optString("status", ""))
         }
         // v1.2.8 (code 46): 이벤트 기반 안정화(150ms 무변화) 우선, 없으면 revision 폴백. 대기 시간(settle_ms)을 잰다.
         val settleMs = awaitScreenSettle(name, args, eventBaselineUptime)
@@ -682,7 +702,74 @@ class ToolExecutor(
             } catch (_: Throwable) {
             }
         }
-        return response
+        // v1.2.6 (code 47): 모든 toolResponse 최상단에 컴팩트 task_progress 를 자동 주입한다.
+        return attachTaskProgress(response, response.optString("status", ""))
+    }
+
+    /**
+     * v1.2.6 (code 47): 체크리스트 스냅샷을 응답 최상단(task_progress 키)으로 옮긴 새 JSONObject 를 돌려준다.
+     * 체크리스트가 비어 있으면 원본을 그대로 돌려준다.
+     */
+    private fun attachTaskProgress(response: JSONObject, status: String): JSONObject {
+        val progress = try {
+            checklist.progressFor(status)
+        } catch (_: Throwable) {
+            null
+        } ?: return response
+        val pj = try {
+            JSONObject()
+                .put("total", progress.total)
+                .put("completed", progress.completed)
+                .apply {
+                    progress.current?.let { put("current", stepViewJson(it)) }
+                    val arr = JSONArray()
+                    for (r in progress.remaining) arr.put(stepViewJson(r))
+                    put("remaining", arr)
+                    if (progress.lastVerifiedState.isNotBlank()) put("last_verified_state", progress.lastVerifiedState)
+                    if (progress.allDone) put("all_done", true)
+                }
+        } catch (_: Throwable) {
+            return response
+        }
+        val out = JSONObject().put("task_progress", pj)
+        try {
+            for (key in response.keys()) {
+                if (key == "task_progress") continue
+                out.put(key, response.get(key))
+            }
+            return out
+        } catch (_: Throwable) {
+            return response
+        }
+    }
+
+    private fun stepViewJson(v: TaskChecklist.StepView): JSONObject = JSONObject()
+        .put("step", v.step)
+        .put("action", v.action)
+        .put("label", v.label)
+        .put("state", v.state)
+
+    /** execute_actions 스텝을 체크리스트 라벨 문자열로 요약한다. */
+    private fun describeStep(action: String, args: JSONObject?): String {
+        if (args == null) return action
+        val detail = when (action) {
+            "tap_id" -> args.opt("id")?.let { "id=$it" } ?: ""
+            "tap" -> if (args.has("x") && args.has("y")) "(${args.opt("x")},${args.opt("y")})" else ""
+            "tap_text" -> args.optString("text", "").trim().take(30)
+            "input_text" -> {
+                val t = args.optString("text", "").trim().take(30)
+                if (args.optBoolean("submit", false)) "text=\"$t\" submit=true" else "text=\"$t\""
+            }
+            "swipe" -> if (args.has("x1") && args.has("y1") && args.has("x2") && args.has("y2")) {
+                "(${args.opt("x1")},${args.opt("y1")})→(${args.opt("x2")},${args.opt("y2")})"
+            } else ""
+            "scroll" -> args.optString("direction", "")
+            "wait" -> args.opt("duration_ms")?.toString() ?: ""
+            "open_app" -> args.optString("app_name", "").ifBlank { args.optString("package_name", "") }
+            else -> ""
+        }
+        val d = detail.trim()
+        return if (d.isBlank()) action else "$action $d"
     }
 
     /** v1.2.8 (code 46): 응답의 perf(ms 계측)를 붙이고 Logcat SkyPerf 로 기록한다. */
@@ -720,11 +807,16 @@ class ToolExecutor(
     }
 
     /**
-     * v1.2.8 (code 46): 묶음 실행 도구 `execute_actions(steps)` — 서버 왕복 1회로 앱 안에서 최대
-     * [ActionBatchPolicy.MAX_STEPS]개 스텝을 순서대로 실행한다. 중간 스텝이 ok=false / ambiguous /
-     * 미완료(not_done_yet, completed_action=false, executed_now=false)면 즉시 멈춘다(fail-fast).
-     * 응답에는 completed_steps·failed_step·failed_result·not_done_yet 를 담고, 최신 스크린샷(inlineData)과
-     * 최신 ui_elements 는 postProcess 가 모든 도구 결과에 붙여 준다.
+     * v1.2.6 (code 46/47): 묶음 실행 도구 `execute_actions(steps)` — 서버 왕복 1회로 앱 안에서 최대
+     * [ActionBatchPolicy.MAX_STEPS]개 스텝을 순서대로 실행한다.
+     *
+     * v1.2.6 (code 47):
+     *  - 스텝을 [TaskChecklist] 에 등록하고 완료/일시정지/실패를 기록한다 → task_progress 자동 주입.
+     *  - `input_text(submit=false)`(typed_not_sent)는 다음 스텝으로 계속 진행한다.
+     *  - 스텝 사이에 화면 지문이 바뀌었고 다음 스텝이 tap/tap_id 면 `paused_screen_changed` 로 멈추고
+     *    remaining_steps 와 최신 ui_elements·스크린샷을 돌려준다(오클릭 방지).
+     *  - 전송 미확인(send_uncertain)이면 `send_uncertain` 으로 일시정지한다.
+     *  - 그 밖의 실패·ambiguous·미완료는 즉시 중단(fail-fast).
      */
     private suspend fun handleExecuteActions(args: JSONObject): JSONObject {
         val steps = args.optJSONArray("steps")
@@ -736,12 +828,37 @@ class ToolExecutor(
                 retryable = true
             )
         }
+        // v1.2.6 (code 47): 배치 스텝을 로컬 체크리스트에 등록 — 남은 일이 모든 toolResponse 의 task_progress 에 담긴다.
+        val plan = ArrayList<TaskChecklist.StepInput>(steps.length())
+        for (i in 0 until steps.length()) {
+            val s = steps.optJSONObject(i)
+            val raw = if (s != null) s.optString("action", "").ifBlank { s.optString("tool", "") } else ""
+            val act = ActionBatchPolicy.canonicalAction(raw)
+            val sa = if (s != null) stepArgsOf(s) else null
+            plan.add(TaskChecklist.StepInput(action = act.ifBlank { "?" }, label = describeStep(act, sa)))
+        }
+        checklist.registerBatch(plan)
+
+        val service = try {
+            SkyAccessibilityService.instance
+        } catch (_: Throwable) {
+            null
+        }
         val completed = JSONArray()
         var failedStep = -1
         var failedAction = ""
         var failureReason = ""
         var failureResult: JSONObject? = null
+        var pausedStep = -1
+        var pausedAction = ""
+        var pausedReason = ""
+        var pausedResult: JSONObject? = null
         var lastCompletedAction = ""
+        var prevFp = try {
+            service?.screenFingerprint() ?: -1L
+        } catch (_: Throwable) {
+            -1L
+        }
         for (i in 0 until steps.length()) {
             val step = steps.optJSONObject(i)
             if (step == null) {
@@ -749,6 +866,7 @@ class ToolExecutor(
                 failedAction = "?"
                 failureReason = "invalid_step"
                 failureResult = error("${i}번째 스텝이 객체가 아니에요", retryable = true)
+                checklist.markFailed(i, failureReason)
                 break
             }
             val rawName = step.optString("action", "").ifBlank { step.optString("tool", "") }
@@ -758,10 +876,27 @@ class ToolExecutor(
                 failedAction = rawName.ifBlank { "?" }
                 failureReason = "not_allowed"
                 failureResult = error(
-                    "${i}번째 스텝 '$rawName'은(는) execute_actions에서 허용되지 않아요. 허용: tap, tap_id, tap_text, input_text, press_back, press_home, scroll, wait, open_app",
+                    "${i}번째 스텝 '$rawName'은(는) execute_actions에서 허용되지 않아요. 허용: " +
+                        ActionBatchPolicy.ALLOWED_ACTIONS.joinToString(", "),
                     retryable = false
                 )
+                checklist.markFailed(i, failureReason)
                 break
+            }
+            // v1.2.6 (code 47): 앞 스텝이 화면을 바꿨는데 이 스텝이 tap_id/tap(x,y) 라면 stale 위험 → 안전 일시정지.
+            if (i > 0 && ActionBatchPolicy.requiresFreshScreen(stepName)) {
+                val curFp = try {
+                    service?.screenFingerprint() ?: -1L
+                } catch (_: Throwable) {
+                    -1L
+                }
+                if (ActionBatchPolicy.screenChanged(prevFp, curFp)) {
+                    pausedStep = i
+                    pausedAction = stepName
+                    pausedReason = ToolStatus.PAUSED_SCREEN_CHANGED
+                    checklist.markPaused(i, ToolStatus.PAUSED_SCREEN_CHANGED)
+                    break
+                }
             }
             val stepArgs = stepArgsOf(step)
             val stepStartUptime = SystemClock.uptimeMillis()
@@ -781,35 +916,57 @@ class ToolExecutor(
                 completedAction = res.optBoolean("completed_action", false),
                 executedNow = res.optBoolean("executed_now", false)
             )
-            if (!verdict.ok) {
-                failedStep = i
-                failedAction = stepName
-                failureReason = verdict.reason
-                failureResult = res
-                break
+            when (verdict.decision) {
+                ToolStatus.BatchDecision.STOP -> {
+                    failedStep = i
+                    failedAction = stepName
+                    failureReason = verdict.reason
+                    failureResult = res
+                    checklist.markFailed(i, verdict.reason)
+                    break
+                }
+                ToolStatus.BatchDecision.PAUSE_FOR_MODEL -> {
+                    pausedStep = i
+                    pausedAction = stepName
+                    pausedReason = verdict.reason
+                    pausedResult = res
+                    checklist.markPaused(i, verdict.reason)
+                    break
+                }
+                ToolStatus.BatchDecision.CONTINUE -> {
+                    completed.put(
+                        JSONObject()
+                            .put("step", i)
+                            .put("action", stepName)
+                            .put("ok", true)
+                            .put("status", res.optString("status", "ok"))
+                            .put("message", res.optString("message", "").take(120))
+                    )
+                    checklist.markStepDone(i, res.optString("status", "ok"))
+                    lastCompletedAction = stepName
+                    // 다음 스텝(또는 최종 스크린샷) 전에 화면이 자리 잡을 때까지 기다린다 — 이벤트 기반은 ≈150ms.
+                    awaitScreenSettle(stepName, stepArgs, stepStartUptime)
+                    prevFp = try {
+                        service?.screenFingerprint() ?: -1L
+                    } catch (_: Throwable) {
+                        -1L
+                    }
+                }
             }
-            completed.put(
-                JSONObject()
-                    .put("step", i)
-                    .put("action", stepName)
-                    .put("ok", true)
-                    .put("message", res.optString("message", "").take(120))
-            )
-            lastCompletedAction = stepName
-            // 다음 스텝(또는 최종 스크린샷) 전에 화면이 자리 잡을 때까지 기다린다 — 이벤트 기반은 ≈150ms.
-            awaitScreenSettle(stepName, stepArgs, stepStartUptime)
         }
-        val doneAll = failedStep < 0
-        val completedCount = completed.length()
         val total = steps.length()
-        val out: JSONObject = if (doneAll) {
-            ok("${total}개 스텝을 순서대로 모두 실행했어요. 결과는 최신 화면·ui_elements에서 확인하세요.")
+        val completedCount = completed.length()
+        val doneAll = failedStep < 0 && pausedStep < 0
+        val out: JSONObject = when {
+            doneAll -> ok("${total}개 스텝을 순서대로 모두 실행했어요. 결과는 최신 화면·ui_elements에서 확인하세요.")
                 .put("completed_steps", completedCount)
                 .put("total_steps", total)
                 .put("failed_step", -1)
                 .put("not_done_yet", false)
-        } else {
-            error(
+            pausedStep >= 0 -> pausedResponse(
+                pausedReason, pausedStep, pausedAction, completedCount, total, steps, pausedResult
+            )
+            else -> error(
                 "${completedCount}개 스텝까지 성공했고 ${failedStep}번째 스텝($failedAction)에서 멈췄어요($failureReason). " +
                     "아직 ${total - completedCount}개 스텝은 실행하지 않았어요.",
                 retryable = failureResult?.optBoolean("retryable", false) ?: false
@@ -819,13 +976,80 @@ class ToolExecutor(
                 .put("failed_step", failedStep)
                 .put("failed_action", failedAction)
                 .put("failure_reason", failureReason)
+                .put("remaining_steps", remainingStepsJson(steps, failedStep))
                 .put("not_done_yet", true)
                 .put("completed_action", false)
         }
         out.put("completed_actions", completed)
         if (lastCompletedAction.isNotBlank()) out.put("last_completed_action", lastCompletedAction)
-        if (!doneAll && failureResult != null) out.put("failed_result", failureResult)
+        if (failedStep >= 0 && failureResult != null) out.put("failed_result", failureResult)
+        if (pausedStep >= 0 && pausedResult != null) out.put("paused_result", pausedResult)
         return out
+    }
+
+    /** v1.2.6 (code 47): 배치 일시정지(paused_screen_changed · send_uncertain) 응답. */
+    private fun pausedResponse(
+        reason: String,
+        pausedStep: Int,
+        pausedAction: String,
+        completedCount: Int,
+        total: Int,
+        steps: JSONArray,
+        pausedResult: JSONObject?
+    ): JSONObject {
+        val isSend = reason == ToolStatus.SEND_UNCERTAIN
+        val remaining = remainingStepsJson(steps, pausedStep)
+        val message = if (isSend) {
+            "${completedCount}개 스텝 뒤 ${pausedStep}번째 스텝($pausedAction)에서 전송을 확인하지 못해 일시정지했어요(send_uncertain). " +
+                "아직 전송되지 않았을 수 있으니 최신 화면을 확인하세요."
+        } else {
+            "${completedCount}개 스텝 뒤 화면이 바뀌어 ${pausedStep}번째 스텝($pausedAction)부터 안전하게 일시정지했어요(paused_screen_changed). " +
+                "최신 ui_elements의 새 tap_id/center 로 남은 스텝을 이어가세요."
+        }
+        val hint = if (isSend) {
+            "The batch paused because a send could NOT be verified (status=send_uncertain, sent_verified=false). " +
+                "Read the latest ui_elements/action_buttons on the attached screen: if the text is still in the input field, " +
+                "tap the Send button (tap_id / tap_text / tap) and check sent_verified=true; or tell the user plainly it is not sent yet. " +
+                "remaining_steps lists what is left."
+        } else {
+            "The screen changed after an earlier step, so this step stopped safely before using a stale tap_id/tap coordinate " +
+                "(status=paused_screen_changed). Use the fresh ui_elements tap_id / center on the attached screen to continue with remaining_steps. " +
+                "Do not reuse old ids or coordinates."
+        }
+        return JSONObject()
+            .put("status", reason)
+            .put("ok", !isSend)
+            .put("executed_now", true)
+            .put("completed_action", false)
+            .put("not_done_yet", true)
+            .put("retryable", true)
+            .put("completed_steps", completedCount)
+            .put("total_steps", total)
+            .put("paused_step", pausedStep)
+            .put("paused_action", pausedAction)
+            .put("pause_reason", reason)
+            .put("failed_step", -1)
+            .put("remaining_steps", remaining)
+            .put("message", message)
+            .put("next_step_hint", hint)
+            .put("next_action_hint", hint)
+    }
+
+    /** v1.2.6 (code 47): fromIndex 부터 끝까지 남은 스텝을 응답용 JSON 배열로 만든다. */
+    private fun remainingStepsJson(steps: JSONArray, fromIndex: Int): JSONArray {
+        val arr = JSONArray()
+        for (j in fromIndex.coerceAtLeast(0) until steps.length()) {
+            val s = steps.optJSONObject(j) ?: continue
+            val raw = s.optString("action", "").ifBlank { s.optString("tool", "") }
+            val act = ActionBatchPolicy.canonicalAction(raw)
+            val o = JSONObject()
+                .put("step", j)
+                .put("action", act)
+            val a = stepArgsOf(s)
+            for (key in a.keys()) o.put(key, a.opt(key))
+            arr.put(o)
+        }
+        return arr
     }
 
     /** execute_actions 스텝 객체에서 action/tool/args 키를 뺀 인자 JSONObject 를 만든다. */

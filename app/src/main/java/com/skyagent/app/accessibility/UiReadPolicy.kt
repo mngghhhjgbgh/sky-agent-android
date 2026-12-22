@@ -1,16 +1,25 @@
 package com.skyagent.app.accessibility
 
+import com.skyagent.app.tools.SendVerificationPolicy
+import com.skyagent.app.tools.ToolStatus
+
 /**
  * v1.2.6(code 44): 화면 텍스트·버튼 읽기와 input_text 결과 판정을 담당하는 순수 Kotlin 정책.
  *
- * 사용자 피드백: "인스타로 디엠 보내라 하면 쓰기만 하고 안 보내고 보냈다 하고, 글을 잘못 읽는 것 같다."
- *  - ui_elements 가 화면 트리 순서(DFS)로 상한(14~28개)까지 채워져, 인스타 DM 처럼 요소가 많은 화면에서는
- *    '보내기' 버튼과 대화 글이 잘려 나갔다. (키보드 창의 키 라벨 30여 개가 상한을 먹기도 했다)
- *  - 노드의 focused/selected/checked/hint/stateDescription 을 넘기지 않아 '입력창에 남은 초안'과
- *    '이미 보낸 메시지'를 구분하기 어려웠다.
- *  - input_text 결과가 그냥 ok 여서 "입력만 됨(아직 전송 안 됨)"을 모델에 분명히 알리지 못했다.
+ * v1.2.6(code 47) 개선:
+ *  - 라벨 없는 아이콘 전용 버튼(종이비행기·뒤로·돋보기·⋮·하트)도 `clickableSelf`·`checkable`·
+ *    `longClickable` 이고 화면 내 유효 크기이면 후보에 포함한다(화면 전체를 덮는 컨테이너는 제외).
+ *  - `viewIdResourceName`(축약 res_id)을 `idActionKind`·`iconHint` 로 활용한다:
+ *    예) `row_thread_composer_button_send` → action="send", icon_hint="send".
+ *  - 직접 라벨이 없는 스위치·체크박스·버튼은 같은 행/부모의 형제·자식 텍스트에서
+ *    가장 짧은 대표 라벨을 `neighborLabel` 로 보강한다(수집은 SkyAccessibilityService).
+ *  - `planInputText`: 전송 3중 검증([SendVerificationPolicy])을 사용해
+ *      · submit=false → status `typed_not_sent`
+ *      · 전송 시도 후 확인 실패 → status `send_uncertain`
+ *      · 검증 통과 시에만 sent=true·sent_verified=true·completed_action=true
+ *  - 대신 `FOCUS_INPUT` 폴백 제거는 SkyAccessibilityService.readFieldText 쪽에서 처리한다.
  *
- * 이 파일은 Android 의존성이 없어 JVM 단위 테스트(UiReadPolicyTest)에서 그대로 검증된다.
+ * Android 의존성이 없어 JVM 단위 테스트(UiReadPolicyTest)에서 그대로 검증된다.
  */
 object UiReadPolicy {
 
@@ -27,6 +36,12 @@ object UiReadPolicy {
     const val DEFAULT_ELEMENT_LIMIT = 30
     const val MAX_ELEMENT_LIMIT = 40
 
+    /** v1.2.6 (code 47): 라벨 없는 버튼도 포함하되 이보다 작은 찌꺼기 노드는 제외(px). */
+    const val MIN_ELEMENT_PX = 8
+
+    /** v1.2.6 (code 47): 라벨 없는 클릭 노드가 화면 면적에서 차지할 수 있는 최대 비율(큰 컨테이너 제외). */
+    const val MAX_UNLABELED_AREA_FRACTION = 0.6
+
     /** 전송(보내기) 버튼 라벨 키워드. */
     val SEND_KEYWORDS: List<String> = listOf(
         "보내기", "전송", "보냄", "전송하기", "send"
@@ -37,6 +52,36 @@ object UiReadPolicy {
         "검색", "찾기", "search", "제출", "submit", "게시", "올리기", "등록", "답글", "댓글",
         "reply", "comment", "post", "확인", "완료", "done", "go", "enter", "이동", "다음", "next",
         "저장", "save"
+    )
+
+    /** v1.2.6 (code 47): viewId(res_id) 토큰으로 보는 전송 버튼 키워드. */
+    val SEND_ID_KEYWORDS: List<String> = listOf("send", "submit", "post", "reply", "comment")
+
+    /** v1.2.6 (code 47): viewId(res_id) 토큰으로 보는 제출·검색 버튼 키워드. */
+    val SUBMIT_ID_KEYWORDS: List<String> = listOf("search", "go", "done", "next", "enter", "confirm")
+
+    /**
+     * v1.2.6 (code 47): 흔한 아이콘 버튼의 res_id 키워드 → icon_hint 매핑.
+     * 앞쪽 규칙이 우선한다(예: "menu_more" 는 more, "close" 는 close).
+     */
+    private val ICON_HINT_RULES: List<Pair<String, List<String>>> = listOf(
+        "send" to listOf("send", "submit", "paperplane", "paper_plane"),
+        "search" to listOf("search", "magnify"),
+        "more" to listOf("more", "overflow", "ellipsis"),
+        "close" to listOf("close", "cancel", "dismiss", "exit"),
+        "back" to listOf("back", "navigate_up", "arrow"),
+        "like" to listOf("like", "favorite", "heart", "love"),
+        "share" to listOf("share", "forward", "repost"),
+        "menu" to listOf("menu", "drawer", "hamburger"),
+        "settings" to listOf("settings", "preference", "gear"),
+        "camera" to listOf("camera", "photo", "image", "picture"),
+        "attach" to listOf("attach", "clip", "paperclip", "attach"),
+        "mic" to listOf("mic", "voice", "record"),
+        "emoji" to listOf("emoji", "smiley", "sticker"),
+        "profile" to listOf("profile", "avatar", "account"),
+        "home" to listOf("home"),
+        "call" to listOf("call", "phone", "dial"),
+        "video" to listOf("video", "reel", "play")
     )
 
     data class UiCandidate(
@@ -60,7 +105,13 @@ object UiReadPolicy {
         val left: Int = 0,
         val top: Int = 0,
         val right: Int = 0,
-        val bottom: Int = 0
+        val bottom: Int = 0,
+        /** v1.2.6 (code 47): 체크 가능한 위젯(스위치·체크박스). */
+        val checkable: Boolean = false,
+        /** v1.2.6 (code 47): 길게 누르기 가능한 위젯. */
+        val longClickable: Boolean = false,
+        /** v1.2.6 (code 47): 직접 라벨이 없을 때 같은 행/부모의 형제·자식 텍스트에서 추론한 라벨. */
+        val neighborLabel: String = ""
     ) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
@@ -93,42 +144,115 @@ object UiReadPolicy {
     fun submitScore(vararg labels: String): Int =
         maxOf(sendScore(*labels), labels.maxOfOrNull { scoreLabel(it, SUBMIT_KEYWORDS) } ?: 0)
 
+    // ------------------------------------------------------------ v1.2.6 (code 47): res_id · icon_hint
+
+    /** res_id 토큰 목록(소문자). 예: "row_thread_composer_button_send" → [row, thread, composer, button, send]. */
+    fun idTokens(viewId: String): List<String> =
+        viewId.trim().lowercase().split('_', '-', '/', ' ').filter { it.isNotEmpty() }
+
+    /** res_id 로 본 액션 종류: "send" | "submit" | "". */
+    fun idActionKind(viewId: String): String {
+        val id = viewId.trim().lowercase()
+        if (id.isEmpty()) return ""
+        val tokens = idTokens(id)
+        if (tokens.any { t -> SEND_ID_KEYWORDS.any { k -> t == k || t == k + "btn" || t == k + "button" || t.startsWith(k) } }) {
+            return "send"
+        }
+        if (tokens.any { t -> SUBMIT_ID_KEYWORDS.any { k -> t == k || t.startsWith(k) } }) {
+            return "submit"
+        }
+        if (id.contains("send") || id.contains("submit")) return "send"
+        if (id.contains("search")) return "submit"
+        return ""
+    }
+
+    /** res_id 로 추론한 아이콘 이름(예: send / back / search / more / close / like / share / menu …). */
+    fun iconHint(viewId: String): String {
+        val id = viewId.trim().lowercase()
+        if (id.isEmpty()) return ""
+        val tokens = idTokens(id)
+        for ((hint, keys) in ICON_HINT_RULES) {
+            if (tokens.any { tok -> keys.any { k -> tok == k || tok.startsWith(k) } }) return hint
+        }
+        return ""
+    }
+
+    fun iconHint(c: UiCandidate): String = iconHint(c.viewId)
+
+    /** 라벨 목록(text·desc·hint·neighborLabel). */
     fun candidateLabels(c: UiCandidate): List<String> =
-        listOf(c.text, c.desc, c.hint).map { it.trim() }.filter { it.isNotEmpty() }
+        listOf(c.text, c.desc, c.hint, c.neighborLabel).map { it.trim() }.filter { it.isNotEmpty() }
 
-    fun sendScore(c: UiCandidate): Int = sendScore(*candidateLabels(c).toTypedArray())
+    fun sendScore(c: UiCandidate): Int {
+        val labelScore = sendScore(*candidateLabels(c).toTypedArray())
+        val idScore = when {
+            idActionKind(c.viewId) == "send" -> 80
+            iconHint(c.viewId) == "send" -> 80
+            else -> 0
+        }
+        return maxOf(labelScore, idScore)
+    }
 
-    fun submitScore(c: UiCandidate): Int = submitScore(*candidateLabels(c).toTypedArray())
+    fun submitScore(c: UiCandidate): Int {
+        val labelScore = submitScore(*candidateLabels(c).toTypedArray())
+        val idScore = when (idActionKind(c.viewId)) {
+            "send" -> 80
+            "submit" -> 60
+            else -> 0
+        }
+        return maxOf(labelScore, idScore)
+    }
 
+    /** 직접 라벨(text/desc/hint)이 있는가. */
     fun hasLabel(c: UiCandidate): Boolean =
         c.text.isNotBlank() || c.desc.isNotBlank() || c.hint.isNotBlank()
 
-    fun displayLabel(c: UiCandidate): String =
-        c.text.trim().ifBlank { c.desc.trim() }.ifBlank { c.hint.trim() }
+    /** 직접 라벨 또는 이웃 라벨/아이콘 힌트가 있는가. */
+    fun hasAnyLabel(c: UiCandidate): Boolean =
+        hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotBlank()
 
-    /** "send" | "submit" | "" — 전송 라벨이 제출 라벨보다 우선한다. */
+    fun displayLabel(c: UiCandidate): String =
+        c.text.trim()
+            .ifBlank { c.desc.trim() }
+            .ifBlank { c.hint.trim() }
+            .ifBlank { c.neighborLabel.trim() }
+            .ifBlank { iconHint(c.viewId) }
+
+    /** "send" | "submit" | "" — 전송 라벨/res_id 가 제출보다 우선한다. */
     fun actionKind(c: UiCandidate): String {
         val labels = candidateLabels(c)
-        if (labels.isEmpty()) return ""
-        val arr = labels.toTypedArray()
-        if (sendScore(*arr) > 0) return "send"
-        if (submitScore(*arr) > 0) return "submit"
+        val idKind = idActionKind(c.viewId)
+        val labelArr = labels.toTypedArray()
+        if (labels.isNotEmpty() && sendScore(*labelArr) > 0) return "send"
+        if (idKind == "send" || iconHint(c.viewId) == "send") return "send"
+        if (labels.isNotEmpty() && submitScore(*labelArr) > 0) return "submit"
+        if (idKind == "submit") return "submit"
         return ""
     }
+
+    /** v1.2.6 (code 47): 이 요소가 전송 버튼인가(라벨·res_id·icon_hint 기준). */
+    fun isSendSuspect(c: UiCandidate): Boolean =
+        actionKind(c) == "send" || isSendSuspectId(c.viewId) ||
+            isSendSuspectLabel(c.text) || isSendSuspectLabel(c.desc)
+
+    fun isSendSuspectLabel(raw: String): Boolean = sendScore(raw) > 0
+
+    fun isSendSuspectId(viewId: String): Boolean = idActionKind(viewId) == "send"
 
     /**
      * 상한에 걸려 잘려 나가지 않도록 중요한 요소를 앞에 둔다.
      *  0: 입력창(editable — 아직 보내지 않은 초안이 든 곳)
-     *  1: 전송 버튼(보내기/전송/Send) — DM·문자·댓글의 마지막 단계라 절대 잘리면 안 된다
-     *  2: 글자가 있는 클릭 가능한 버튼/항목
+     *  1: 전송 버튼(보내기/전송/Send 또는 res_id send) — DM·문자·댓글의 마지막 단계라 절대 잘리면 안 된다
+     *  2: 글자·이웃라벨·아이콘 힌트가 있는 클릭 가능한 버튼/항목, 또는 라벨 없는 클릭/체크/롱클릭 아이콘 버튼
      *  3: 화면에 보이는 글자(이미 보낸 메시지·검색 결과 등)
      * 99: 제외
      */
     fun rank(c: UiCandidate): Int = when {
         c.editable -> 0
         c.interactive && actionKind(c) == "send" -> 1
-        c.interactive && hasLabel(c) -> 2
-        hasLabel(c) -> 3
+        c.interactive && (hasLabel(c) || c.neighborLabel.isNotBlank() || iconHint(c.viewId).isNotEmpty()) -> 2
+        hasLabel(c) || c.neighborLabel.isNotBlank() -> 3
+        c.clickableSelf || c.checkable || c.longClickable -> 2
         else -> 99
     }
 
@@ -142,18 +266,31 @@ object UiReadPolicy {
         // 비밀번호 입력창의 글자는 절대 모델에 보내지 않는다.
         if (c.password) return false
         if (!isOnScreen(c, screenW, screenH)) return false
-        if (!hasLabel(c) && !c.editable && !c.focused) return false
+        if (c.width < MIN_ELEMENT_PX || c.height < MIN_ELEMENT_PX) return false
+        val iconLike = c.clickableSelf || c.checkable || c.longClickable
+        if (!hasLabel(c) && c.neighborLabel.isBlank() && !c.editable && !c.focused) {
+            // v1.2.6 (code 47): 라벨 없는 아이콘 전용 클릭/체크/롱클릭 버튼도 포함.
+            // 단 화면 대부분을 덮는 레이아웃 컨테이너는 제외한다.
+            if (!iconLike) return false
+            if (screenW > 0 && screenH > 0) {
+                val area = c.width.toLong() * c.height.toLong()
+                val screenArea = screenW.toLong() * screenH.toLong()
+                if (area > (screenArea * MAX_UNLABELED_AREA_FRACTION).toLong()) return false
+            }
+        }
         return rank(c) < 99
     }
 
     /**
-     * 후보를 우선순위 → 읽기 순서(위→아래, 왼→오른쪽)로 정렬하고, 중심 3px 이내 중복을 제거한 뒤 limit 개를 남긴다.
+     * 후보를 우선순위 → (라벨 있는 요소 먼저) → 읽기 순서(위→아래, 왼→오른쪽)로 정렬하고,
+     * 중심 3px 이내 중복을 제거한 뒤 limit 개를 남긴다.
      */
     fun sortAndLimit(cands: List<UiCandidate>, limit: Int, screenW: Int, screenH: Int): List<UiCandidate> {
         val lim = limit.coerceIn(5, MAX_ELEMENT_LIMIT)
         val kept = cands.filter { shouldInclude(it, screenW, screenH) }
             .sortedWith(
                 compareBy<UiCandidate> { rank(it) }
+                    .thenBy { if (hasLabel(it) || it.editable || it.neighborLabel.isNotBlank()) 0 else 1 }
                     .thenBy { it.top }
                     .thenBy { it.left }
                     .thenBy { it.width.toLong() * it.height.toLong() }
@@ -180,7 +317,7 @@ object UiReadPolicy {
 
     /**
      * 화면에서 누를 수 있는 전송/제출 버튼 후보.
-     *  - kind == "send": 보내기/전송/Send 라벨만
+     *  - kind == "send": 보내기/전송/Send 라벨 또는 res_id send
      *  - kind == "submit": 검색/제출 라벨(전송 라벨 제외)
      *  - kind == null: 둘 다
      * 클릭 가능(자신 또는 부모)·활성·화면 안·편집창 아님 조건. 점수 높은 순 → 화면 아래쪽 → 오른쪽 순.
@@ -229,6 +366,42 @@ object UiReadPolicy {
         return out
     }
 
+    /**
+     * v1.2.6 (code 47): 0~1000 정규화 좌표 (x, y)에 닿는 후보 하나를 찾는다(tap 좌표가 전송 버튼인지 판정용).
+     * 후보 박스를 tolerance 만큼 넓혀 보고, 클릭/입력 가능한 요소를 우선하고, 그다음 중심이 가까운 순으로 고른다.
+     */
+    fun candidateAtNormalizedPoint(
+        cands: List<UiCandidate>,
+        x: Int,
+        y: Int,
+        screenW: Int,
+        screenH: Int,
+        tolerance: Int = 20
+    ): UiCandidate? {
+        if (screenW <= 0 || screenH <= 0) return null
+        var best: UiCandidate? = null
+        var bestScore = Long.MAX_VALUE
+        for (c in cands) {
+            if (!c.visible || c.password) continue
+            if (c.width <= 0 || c.height <= 0) continue
+            val left = c.left.toLong() * 1000L / screenW
+            val top = c.top.toLong() * 1000L / screenH
+            val right = c.right.toLong() * 1000L / screenW
+            val bottom = c.bottom.toLong() * 1000L / screenH
+            if (x < left - tolerance || x > right + tolerance || y < top - tolerance || y > bottom + tolerance) continue
+            val cx = (left + right) / 2L
+            val cy = (top + bottom) / 2L
+            var score = kotlin.math.abs(cx - x) + kotlin.math.abs(cy - y)
+            if (c.clickableSelf || c.editable || c.checkable) score -= 1000L
+            if (rank(c) < 99) score -= 10L
+            if (score < bestScore) {
+                bestScore = score
+                best = c
+            }
+        }
+        return best
+    }
+
     // ------------------------------------------------------------ 필드 텍스트 검증 · input_text 결과 판정
 
     enum class FieldVerify { MATCH, CONTAINS, MISMATCH, EMPTY, UNAVAILABLE }
@@ -255,20 +428,26 @@ object UiReadPolicy {
         val textVerified: Boolean,
         val verification: String,
         val sent: Boolean,
+        val sentVerified: Boolean = false,
         val submitted: Boolean,
         val fieldCleared: Boolean?,
         val completedAction: Boolean,
         val notDoneYet: Boolean,
         val remainingStep: String,
+        val failedChecks: List<String> = emptyList(),
         val message: String,
-        val nextStepHint: String
+        val nextStepHint: String,
+        val nextActionHint: String = ""
     )
 
     /**
      * input_text 결과를 만든다.
-     *  - submit=false: 글자는 입력창에만 있다(sent=false, completed_action=false, not_done_yet=true).
-     *  - submit=true: 전송/제출 후 입력창이 비었을 때만 completed_action=true.
-     *    버튼을 눌렀는데도 입력창에 글자가 남아 있거나 버튼을 못 찾았으면 아직 전송되지 않은 것이다.
+     *  - submit=false: 글자는 입력창에만 있다 → status=typed_not_sent, sent=false, sent_verified=false,
+     *    completed_action=false, not_done_yet=true, next_action_hint 부여.
+     *  - submit=true: 전송 시도 뒤 [SendVerificationPolicy] 3중 검증(입력창 비움 + 화면/내용 변화 + 오류 없음).
+     *      · 모두 충족 → status=ok, sent=true, sent_verified=true, completed_action=true, not_done_yet=false
+     *      · 하나라도 미충족/확인 불가 → status=send_uncertain, sent=false, sent_verified=false, not_done_yet=true
+     *      · 전송 버튼을 찾지 못해 아무것도 누르지 못함 → status=typed_not_sent (입력만 됨)
      */
     fun planInputText(
         submit: Boolean,
@@ -276,7 +455,8 @@ object UiReadPolicy {
         fieldText: String?,
         submitMethod: String = "",
         fieldCleared: Boolean? = null,
-        hasActionButton: Boolean = false
+        hasActionButton: Boolean = false,
+        evidence: SendVerificationPolicy.Evidence? = null
     ): InputTextPlan {
         val v = verifyFieldText(fieldText, requested)
         val verified = v == FieldVerify.MATCH || v == FieldVerify.CONTAINS
@@ -290,88 +470,107 @@ object UiReadPolicy {
         if (!submit) {
             val hint = buildString {
                 append("Text was entered into the input field ONLY — it is NOT sent/submitted yet ")
-                append("(sent=false, completed_action=false, not_done_yet=true). ")
+                append("(status=typed_not_sent, sent=false, sent_verified=false, completed_action=false, not_done_yet=true). ")
                 append("If the user asked to send/post/search it, you MUST now tap the send/submit button ")
-                append("(see action_buttons / ui_elements; the button labelled Send/Submit/Search) with tap or tap_text, ")
+                append("(see action_buttons / ui_elements; the button labelled Send/Submit/Search) with tap, tap_id or tap_text, ")
                 append("then verify the input field is empty and the sent text appears on screen. ")
                 append("Do NOT say it was sent or done before that.")
                 if (!hasActionButton) {
                     append(" No send/submit button was found in the UI tree — check the latest screenshot/ui_elements ")
-                    append("for an icon button (content description may be the Send label) or call input_text(submit=true).")
+                    append("for an icon button (content description / res_id may be the Send label) or call input_text(submit=true).")
                 }
             }
             return InputTextPlan(
                 ok = true,
-                status = "ok",
+                status = ToolStatus.TYPED_NOT_SENT,
                 textEntered = true,
                 textVerified = verified,
                 verification = verification,
                 sent = false,
+                sentVerified = false,
                 submitted = false,
                 fieldCleared = null,
                 completedAction = false,
                 notDoneYet = true,
                 remainingStep = "send",
-                message = "입력창에 글자를 넣었어요 — 아직 보내지 않았어요(입력만 됨).$note",
-                nextStepHint = hint
+                message = "입력창에 글자를 넣었어요 — 아직 보내지 않았어요(입력만 됨, status=typed_not_sent).$note",
+                nextStepHint = hint,
+                nextActionHint = "Tap the Send/Submit button (action_buttons / ui_elements tap_id / tap_text) or call input_text(submit=true), then require sent_verified=true."
             )
         }
-        if (submitMethod.isNotBlank() && fieldCleared == true) {
+        if (submitMethod.isBlank()) {
             return InputTextPlan(
                 ok = true,
-                status = "ok",
-                textEntered = true,
-                textVerified = verified,
-                verification = verification,
-                sent = true,
-                submitted = true,
-                fieldCleared = true,
-                completedAction = true,
-                notDoneYet = false,
-                remainingStep = "",
-                message = "입력 후 전송/제출($submitMethod)을 눌렀고 입력창이 비었어요. 대화·결과 화면에 실제로 나타났는지 최신 화면에서 확인한 뒤에만 완료라고 말하세요.$note",
-                nextStepHint = "A send/submit action ($submitMethod) was performed and the input field is now empty. " +
-                    "Now verify in the latest ui_elements/screen that the sent text actually appears in the conversation/results " +
-                    "(or that the results opened) before telling the user it is done. If it does not appear, do not claim success — " +
-                    "tap the send button from action_buttons/ui_elements or tell the user it did not go through."
-            )
-        }
-        if (submitMethod.isNotBlank() && fieldCleared != true) {
-            return InputTextPlan(
-                ok = true,
-                status = "ok",
+                status = ToolStatus.TYPED_NOT_SENT,
                 textEntered = true,
                 textVerified = verified,
                 verification = verification,
                 sent = false,
+                sentVerified = false,
                 submitted = false,
                 fieldCleared = fieldCleared,
                 completedAction = false,
                 notDoneYet = true,
                 remainingStep = "send",
-                message = "전송/제출($submitMethod)을 눌렀지만 입력창에 글자가 남아 있어요 — 아직 전송되지 않았어요.$note",
-                nextStepHint = "A send/submit action ($submitMethod) was attempted, but the input field is NOT empty " +
-                    "(field_cleared=false) — the text is NOT sent. Do NOT say it was sent. Tap the send button in " +
-                    "action_buttons/ui_elements with tap(x,y) or tap_text and check again; if the field stays filled, " +
-                    "tell the user plainly that it has not been sent yet."
+                message = "글자는 넣었지만 전송/검색 버튼을 찾지 못했어요 — 아직 전송되지 않았어요(status=typed_not_sent).$note",
+                nextStepHint = "Text is in the field, but no IME enter or send/submit button was pressed — NOT sent. " +
+                    "Use action_buttons/ui_elements to find the Send/Submit/Search button (icon buttons carry res_id/icon_hint) " +
+                    "and tap it with tap(x,y), tap_id or tap_text, then verify sent_verified=true. Do NOT say it was sent yet.",
+                nextActionHint = "Tap the Send/Submit button from action_buttons/ui_elements (tap_id / tap_text) and verify sent_verified=true."
             )
         }
+        val ev = evidence ?: SendVerificationPolicy.Evidence(
+            fieldCleared = fieldCleared,
+            screenChanged = false,
+            contentChanged = false,
+            sendButtonStateChanged = false,
+            errorShown = false
+        )
+        val verdict = SendVerificationPolicy.verify(ev)
+        if (verdict.sentVerified) {
+            return InputTextPlan(
+                ok = true,
+                status = ToolStatus.OK,
+                textEntered = true,
+                textVerified = verified,
+                verification = verification,
+                sent = true,
+                sentVerified = true,
+                submitted = true,
+                fieldCleared = ev.fieldCleared,
+                completedAction = true,
+                notDoneYet = false,
+                remainingStep = "",
+                failedChecks = emptyList(),
+                message = "입력 후 전송/제출($submitMethod)을 눌렀고 입력창이 비었어요(sent_verified=true). " +
+                    "화면에서 전송 결과도 확인됐어요. 최신 화면에서 한 번 더 눈으로 확인한 뒤 짧게 보고하세요.$note",
+                nextStepHint = "Send verified (sent_verified=true, submit=$submitMethod, field_cleared=true, content/screen change observed). " +
+                    "Tell the user briefly that it was sent. Do not repeat the send.",
+                nextActionHint = verdict.nextActionHint
+            )
+        }
+        val failed = verdict.failedChecks.joinToString(",")
         return InputTextPlan(
-            ok = true,
-            status = "ok",
+            ok = false,
+            status = ToolStatus.SEND_UNCERTAIN,
             textEntered = true,
             textVerified = verified,
             verification = verification,
             sent = false,
+            sentVerified = false,
             submitted = false,
-            fieldCleared = fieldCleared,
+            fieldCleared = ev.fieldCleared,
             completedAction = false,
             notDoneYet = true,
             remainingStep = "send",
-            message = "글자는 넣었지만 전송/검색 버튼을 찾지 못했어요 — 아직 전송되지 않았어요.$note",
-            nextStepHint = "Text is in the field, but no IME enter or send/submit button was pressed — NOT sent. " +
-                "Use action_buttons/ui_elements to find the Send/Submit/Search button and tap it with tap(x,y) or tap_text, " +
-                "then verify the field cleared. Do NOT say it was sent yet."
+            failedChecks = verdict.failedChecks,
+            message = "전송/제출($submitMethod)을 시도했지만 전송을 확인하지 못했어요(send_uncertain: $failed) — 아직 전송되지 않았어요.$note",
+            nextStepHint = "A send/submit action ($submitMethod) was attempted but NOT verified " +
+                "(status=send_uncertain, sent=false, sent_verified=false, failed=$failed). Do NOT say it was sent — it is NOT sent until verified. " +
+                "Check the latest ui_elements/action_buttons — if the field still has the text tap the Send button again " +
+                "(tap/tap_id/tap_text) and check sent_verified=true; if an error is shown report it; " +
+                "if it still cannot be confirmed, tell the user plainly that it has not been sent yet.",
+            nextActionHint = verdict.nextActionHint
         )
     }
 }

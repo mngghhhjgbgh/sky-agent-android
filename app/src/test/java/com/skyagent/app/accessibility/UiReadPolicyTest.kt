@@ -1,5 +1,7 @@
 package com.skyagent.app.accessibility
 
+import com.skyagent.app.tools.SendVerificationPolicy
+import com.skyagent.app.tools.ToolStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -146,10 +148,11 @@ class UiReadPolicyTest {
             hasActionButton = true
         )
         assertTrue(plan.ok)
-        assertEquals("ok", plan.status)
+        assertEquals(ToolStatus.TYPED_NOT_SENT, plan.status)
         assertTrue(plan.textEntered)
         assertTrue(plan.textVerified)
         assertFalse(plan.sent)
+        assertFalse(plan.sentVerified)
         assertFalse(plan.submitted)
         assertFalse(plan.completedAction)
         assertTrue(plan.notDoneYet)
@@ -158,6 +161,7 @@ class UiReadPolicyTest {
         assertTrue(plan.nextStepHint.contains("NOT sent"))
         assertTrue(plan.nextStepHint.contains("action_buttons"))
         assertTrue(plan.nextStepHint.contains("Do NOT say it was sent"))
+        assertTrue(plan.nextActionHint.isNotEmpty())
     }
 
     @Test
@@ -173,37 +177,84 @@ class UiReadPolicyTest {
     }
 
     @Test
-    fun submitPlanCompletedOnlyWhenFieldCleared() {
+    fun submitPlanCompletedOnlyWhenTripleCheckVerified() {
         val done = UiReadPolicy.planInputText(
             submit = true,
             requested = "안녕",
             fieldText = "안녕",
             submitMethod = "전송 버튼 클릭: 보내기",
-            fieldCleared = true
+            fieldCleared = true,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = true,
+                screenChanged = true,
+                contentChanged = true,
+                sendButtonStateChanged = true,
+                errorShown = false
+            )
         )
         assertTrue(done.sent)
+        assertTrue(done.sentVerified)
+        assertEquals(ToolStatus.OK, done.status)
         assertTrue(done.submitted)
         assertTrue(done.completedAction)
         assertFalse(done.notDoneYet)
         assertEquals("", done.remainingStep)
-        assertTrue(done.nextStepHint.contains("verify"))
+        assertTrue(done.nextStepHint.contains("verified"))
         assertTrue(done.message.contains("입력창이 비었어요"))
 
+        // 눌렀는데 입력창이 안 비었음 → send_uncertain
         val stuck = UiReadPolicy.planInputText(
             submit = true,
             requested = "안녕",
             fieldText = "안녕",
             submitMethod = "ACTION_IME_ENTER",
-            fieldCleared = false
+            fieldCleared = false,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = false, screenChanged = false, contentChanged = false, errorShown = false
+            )
         )
+        assertEquals(ToolStatus.SEND_UNCERTAIN, stuck.status)
         assertFalse(stuck.sent)
+        assertFalse(stuck.sentVerified)
         assertFalse(stuck.submitted)
         assertFalse(stuck.completedAction)
         assertTrue(stuck.notDoneYet)
         assertEquals(false, stuck.fieldCleared)
+        assertTrue(stuck.failedChecks.contains("field_not_cleared"))
         assertTrue(stuck.message.contains("아직 전송되지 않았어요"))
+        assertTrue(stuck.nextStepHint.contains("NOT verified"))
         assertTrue(stuck.nextStepHint.contains("NOT sent"))
 
+        // 입력창만 비고 화면·내용 변화 증거가 없음 → 3중 검증 미충족 → send_uncertain
+        val clearedOnly = UiReadPolicy.planInputText(
+            submit = true,
+            requested = "안녕",
+            fieldText = "안녕",
+            submitMethod = "전송 버튼 클릭: 보내기",
+            fieldCleared = true,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = true, screenChanged = false, contentChanged = false, errorShown = false
+            )
+        )
+        assertFalse(clearedOnly.sentVerified)
+        assertEquals(ToolStatus.SEND_UNCERTAIN, clearedOnly.status)
+        assertTrue(clearedOnly.failedChecks.contains("no_screen_or_content_change"))
+
+        // 오류 토스트가 뜸 → send_uncertain
+        val errored = UiReadPolicy.planInputText(
+            submit = true,
+            requested = "안녕",
+            fieldText = "안녕",
+            submitMethod = "전송 버튼 클릭: 보내기",
+            fieldCleared = true,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = true, contentChanged = true, errorShown = true
+            )
+        )
+        assertFalse(errored.sentVerified)
+        assertTrue(errored.failedChecks.contains("error_shown"))
+
+        // 전송 버튼을 못 찾아 아무것도 누르지 못함 → typed_not_sent
         val noButton = UiReadPolicy.planInputText(
             submit = true,
             requested = "안녕",
@@ -214,7 +265,75 @@ class UiReadPolicyTest {
         assertFalse(noButton.sent)
         assertFalse(noButton.completedAction)
         assertTrue(noButton.notDoneYet)
+        assertEquals(ToolStatus.TYPED_NOT_SENT, noButton.status)
         assertTrue(noButton.message.contains("버튼을 찾지 못했어요"))
+    }
+
+    @Test
+    fun unlabeledIconButtonsAreIncludedByResIdAndIconHint() {
+        val sendIcon = UiReadPolicy.UiCandidate(
+            viewId = "row_thread_composer_button_send", clickableSelf = true,
+            left = 960, top = 1980, right = 1060, bottom = 2080
+        )
+        assertTrue(UiReadPolicy.shouldInclude(sendIcon, w, h))
+        assertEquals(1, UiReadPolicy.rank(sendIcon))
+        assertEquals("send", UiReadPolicy.actionKind(sendIcon))
+        assertEquals("send", UiReadPolicy.iconHint(sendIcon))
+        assertEquals("send", UiReadPolicy.displayLabel(sendIcon))
+        assertTrue(UiReadPolicy.isSendSuspect(sendIcon))
+        assertTrue(UiReadPolicy.sendScore(sendIcon) > 0)
+
+        val backIcon = UiReadPolicy.UiCandidate(
+            viewId = "navigate_up_back", clickableSelf = true,
+            left = 20, top = 80, right = 120, bottom = 180
+        )
+        assertTrue(UiReadPolicy.shouldInclude(backIcon, w, h))
+        assertEquals(2, UiReadPolicy.rank(backIcon))
+        assertEquals("back", UiReadPolicy.iconHint(backIcon))
+
+        // res_id 토큰 기반 판정
+        assertEquals("send", UiReadPolicy.idActionKind("row_thread_composer_button_send"))
+        assertEquals("send", UiReadPolicy.idActionKind("comment_post_button"))
+        assertEquals("submit", UiReadPolicy.idActionKind("toolbar_search"))
+        assertEquals("", UiReadPolicy.idActionKind("avatar_image"))
+        assertEquals("more", UiReadPolicy.iconHint("menu_more"))
+        assertEquals("like", UiReadPolicy.iconHint("favorite_heart"))
+        assertEquals("search", UiReadPolicy.iconHint("main_search"))
+    }
+
+    @Test
+    fun unlabeledHugeContainerIsExcludedButCheckableSwitchIsIncluded() {
+        val huge = UiReadPolicy.UiCandidate(
+            clickableSelf = true, left = 0, top = 0, right = w, bottom = h
+        )
+        assertFalse(UiReadPolicy.shouldInclude(huge, w, h))
+
+        val toggle = UiReadPolicy.UiCandidate(
+            viewId = "settings_wifi_switch", checkable = true, checked = true, neighborLabel = "Wi‑Fi",
+            left = 800, top = 400, right = 900, bottom = 500
+        )
+        assertTrue(UiReadPolicy.shouldInclude(toggle, w, h))
+        assertEquals(2, UiReadPolicy.rank(toggle))
+        assertEquals("Wi‑Fi", UiReadPolicy.displayLabel(toggle))
+
+        // 라벨 없는 아주 작은 찌꺼기 노드는 제외
+        val tiny = UiReadPolicy.UiCandidate(clickableSelf = true, left = 100, top = 100, right = 103, bottom = 103)
+        assertFalse(UiReadPolicy.shouldInclude(tiny, w, h))
+    }
+
+    @Test
+    fun candidateAtNormalizedPointFindsSendIcon() {
+        val tx = UiReadPolicy.UiCandidate(text = "이전 메시지", left = 40, top = 300, right = 640, bottom = 380)
+        val send = UiReadPolicy.UiCandidate(
+            viewId = "row_thread_composer_button_send", clickableSelf = true,
+            left = 960, top = 2160, right = 1060, bottom = 2260
+        )
+        // send 중심: x=1010/1080*1000≈935, y=2210/2400*1000≈921
+        val hit = UiReadPolicy.candidateAtNormalizedPoint(listOf(tx, send), 935, 921, w, h)
+        assertEquals("row_thread_composer_button_send", hit?.viewId)
+        assertTrue(UiReadPolicy.isSendSuspect(hit!!))
+        val miss = UiReadPolicy.candidateAtNormalizedPoint(listOf(tx, send), 500, 500, w, h)
+        assertEquals(null, miss)
     }
 
     @Test

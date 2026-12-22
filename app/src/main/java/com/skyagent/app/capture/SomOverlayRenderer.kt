@@ -10,14 +10,15 @@ import com.skyagent.app.tools.SomElementMap
 import java.io.ByteArrayOutputStream
 
 /**
- * v1.2.8 (code 46): Set-of-Mark(SoM) 번호 배지 렌더러 — **AI 에게 보내는 JPEG 사본에만** 그린다.
+ * v1.2.6 (code 47): Set-of-Mark(SoM) 번호 배지 렌더러 — **AI 에게 보내는 JPEG 사본에만** 그린다.
  *
  *  - 사용자 화면(오버레이 창 등)에는 절대 그리지 않는다. 이미 캡처된 JPEG 바이트를 디코딩해
  *    픽셀 사본 위에 그린 뒤 다시 JPEG 로 압축한 새 바이트 배열을 돌려준다.
  *  - 화질 유지: 원본 해상도(긴 변 1280px — ScreenCapturer 가 이미 축소)는 그대로 두고,
  *    재압축 품질도 [ScreenCapturer.DEFAULT_JPEG_QUALITY](80) 를 그대로 쓴다.
- *  - 작고 깔끔한 반투명 원형 배지(어두운 원 + 가는 흰 테두리 + 흰 굵은 숫자)를 요소 박스의
- *    왼쪽 위 모서리 안쪽에 그린다. 글자·버튼 이름을 가리지 않는다.
+ *  - v1.2.6 (code 47) 비폐색 배지: 기존의 큰 배지가 아이콘 그림을 가리던 문제를 고쳐,
+ *    더 작고 선명한 반투명 배지(지름 약 16~30px, [SomBadgeLayout] clamp)를 요소 **바깥쪽 모서리**에
+ *    놓는다(화면 경계 안으로 clamp). 반투명·고대비 테두리·굵은 숫자.
  *  - 디코딩/그리기/압축이 실패하면 원본 JPEG 를 그대로 돌려준다(도구 응답은 절대 막지 않는다).
  */
 object SomOverlayRenderer {
@@ -40,21 +41,21 @@ object SomOverlayRenderer {
                 val canvas = Canvas(mutable)
                 val w = mutable.width.toFloat()
                 val h = mutable.height.toFloat()
-                val radius = maxOf(MIN_RADIUS_PX, minOf(w, h) * RADIUS_FRACTION)
+                val radius = SomBadgeLayout.radiusPx(w, h)
                 val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.FILL
                     color = Color.argb(FILL_ALPHA, 17, 17, 17)
                 }
                 val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
-                    strokeWidth = maxOf(1.5f, radius * 0.12f)
+                    strokeWidth = maxOf(1.4f, radius * 0.16f)
                     color = Color.argb(STROKE_ALPHA, 255, 255, 255)
                 }
                 val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.WHITE
                     textAlign = Paint.Align.CENTER
                     typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-                    textSize = radius * 1.25f
+                    textSize = radius * 1.15f
                 }
                 for (b in badges) {
                     val anchored = anchorPx(b, w, h, radius)
@@ -81,22 +82,23 @@ object SomOverlayRenderer {
     }
 
     /**
-     * 번호 배지 중심(px) — 요소 박스 왼쪽 위 모서리 안쪽에 놓고, 배지가 화면 밖으로 나가지 않게 clamp.
-     * 요소 rect 가 비정상(폭/높이 0 이하)이면 중심 좌표를 쓴다.
+     * 번호 배지 중심(px) — v1.2.6(code 47): 요소 박스 **바깥쪽** 왼쪽 위 모서리에 놓고
+     * 배지가 화면 밖으로 나가지 않게 clamp 한다(계산은 [SomBadgeLayout]).
      */
     fun anchorPx(item: SomElementMap.SomItem, w: Float, h: Float, radius: Float): Pair<Float, Float> {
         val hasRect = item.rectRight > item.rectLeft && item.rectBottom > item.rectTop
-        val nx = if (hasRect) item.rectLeft else item.centerX
-        val ny = if (hasRect) item.rectTop else item.centerY
-        val px = nx.coerceIn(0, 1000) / 1000f * w + radius * 0.35f
-        val py = ny.coerceIn(0, 1000) / 1000f * h + radius * 0.35f
-        val maxX = (w - radius).coerceAtLeast(radius)
-        val maxY = (h - radius).coerceAtLeast(radius)
-        return px.coerceIn(radius, maxX) to py.coerceIn(radius, maxY)
+        return SomBadgeLayout.anchorPx(
+            rectLeft = item.rectLeft,
+            rectTop = item.rectTop,
+            centerX = item.centerX,
+            centerY = item.centerY,
+            hasRect = hasRect,
+            width = w,
+            height = h,
+            radius = radius
+        )
     }
 
-    private const val MIN_RADIUS_PX = 10f
-    private const val RADIUS_FRACTION = 0.022f
-    private const val FILL_ALPHA = 200
-    private const val STROKE_ALPHA = 230
+    private const val FILL_ALPHA = 205
+    private const val STROKE_ALPHA = 235
 }

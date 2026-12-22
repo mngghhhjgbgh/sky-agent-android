@@ -39,14 +39,17 @@ import com.skyagent.app.i18n.L
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.SelfHeardFilter
+import com.skyagent.app.live.SendClaimGuard
 import com.skyagent.app.live.UserTurnTracker
 import com.skyagent.app.live.VideoFramePacer
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
+import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.TextSubmitGate
 import com.skyagent.app.tools.ToolExecutor
+import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
@@ -93,6 +96,9 @@ class SkyForegroundService : Service() {
 
     /** v1.2.6: 새 사용자 발화/채팅 턴 판정 — 같은 턴 안의 도구 중복 재실행을 막는다. */
     private val userTurnTracker = UserTurnTracker()
+
+    /** v1.2.6 (code 47): 자막의 "보냈어요" 허위 전송 클레임 경보·1회 정정 가드. */
+    private val sendClaimGuard = SendClaimGuard()
 
     /** v1.2.6: 화면 프레임이 바뀔 때만 올라가는 revision (scroll/swipe 상태 가드·screen_changed 판정). */
     @Volatile
@@ -687,8 +693,13 @@ class SkyForegroundService : Service() {
             frameRevisionProvider = { frameRevision },
             // v1.2.7 (code 45): 도구 후 화면 안정화 대기 중 즉시 1장 캡처해 frameRevision 을 갱신한다.
             probeScreen = { probeScreenCapture() },
-            // v1.2.8 (code 46): 접근성 UI 이벤트 시각(uptimeMillis) — 이벤트 기반 화면 안정화(150ms 무변화) 판정용.
-            lastUiEventProvider = { SkyAccessibilityService.instance?.lastUiEventAt() ?: 0L }
+            // v1.2.6: 접근성 UI 이벤트 시각(uptimeMillis) — 이벤트 기반 화면 안정화(150ms 무변화) 판정용.
+            lastUiEventProvider = { SkyAccessibilityService.instance?.lastUiEventAt() ?: 0L },
+            // v1.2.6 (code 47): open_app 스플래시/로딩 과도기 판정 — 상호작용 요소가 준비됐는지.
+            openAppContentReady = {
+                val svc = SkyAccessibilityService.instance
+                if (svc == null) true else ScreenSettlePolicy.openAppContentReady(svc.interactiveElementCount())
+            }
         )
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
@@ -956,6 +967,41 @@ class SkyForegroundService : Service() {
         }
     }
 
+    /**
+     * v1.2.6 (code 47): 도구 응답의 전송 검증 상태(sent_verified / send_checked / status)를
+     * [SendClaimGuard] 에 반영한다.
+     *  - sent_verified=true → SENT_VERIFIED (경고 대상 아님)
+     *  - status=typed_not_sent → DRAFT_READY (입력만 됨)
+     *  - send_checked=true 또는 status=send_uncertain → SEND_UNCERTAIN (전송 미확인)
+     */
+    private fun recordSendStateFromResponse(response: JSONObject) {
+        try {
+            val status = response.optString("status", "")
+            val verified = response.optBoolean("sent_verified", false)
+            val checked = response.optBoolean("send_checked", false)
+            val now = SystemClock.uptimeMillis()
+            when {
+                verified -> sendClaimGuard.onSendAttempt(true, now)
+                status == ToolStatus.TYPED_NOT_SENT -> sendClaimGuard.onDraftTyped(now)
+                status == ToolStatus.SEND_UNCERTAIN || checked -> sendClaimGuard.onSendAttempt(false, now)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.6 (code 47): 전송 미확인 상태에서 자막이 전송 완료를 단정할 때 오버레이·상태에 짧은 경고를 띄운다. */
+    private fun showSendClaimWarning() {
+        val warn = SendClaimGuard.warningText(L.isKo)
+        try {
+            updateStatus(warn, COLOR_ORANGE)
+            AgentState.addToolLog("⚠ $warn")
+            // 자막 버블에도 짧게 알린다(모델이 계속 말하면 다음 조각이 새 턴으로 이어 붙는다).
+            AgentState.addNoticeTurn("⚠ $warn")
+            overlay.updateTranscript(AgentState.turns.value)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun frameDigest(jpeg: ByteArray): Long {
         return try {
             val crc = CRC32()
@@ -1004,6 +1050,8 @@ class SkyForegroundService : Service() {
         val now = SystemClock.elapsedRealtime()
         // v1.2.8 (code 46): 단계별 ms 계측(action_ms/settle_ms/capture_ms/som_count/tool_total_ms)을 진단 카드에 반영한다.
         recordPerfDiag(response)
+        // v1.2.6 (code 47): 전송 검증 상태를 클레임 가드에 반영한다(전송 미확인 상태에서 "보냈어요" 자막 방지).
+        recordSendStateFromResponse(response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
         // v1.2.8 (code 46): AI에게 보내는 JPEG 사본에만 Set-of-Mark 번호 배지를 그린다(사용자 화면에는 절대 안 그림).
         val screenshot = renderSomScreenshot(takePendingToolScreenshot(now), response)
@@ -1395,6 +1443,7 @@ class SkyForegroundService : Service() {
                 audioRouter?.onInterrupted()
                 toolExecutor?.onInterrupted()
                 userTurnTracker.onModelInterrupted()
+                sendClaimGuard.onModelTurnComplete()
                 modelGenerating = false
                 speakingNotified = false
                 // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
@@ -1419,6 +1468,8 @@ class SkyForegroundService : Service() {
                 speakingNotified = false
                 modelGenerating = false
                 userTurnTracker.onModelTurnComplete()
+                // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
+                sendClaimGuard.onModelTurnComplete()
                 // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
                 recordMemoryTurn()
                 synchronized(memoryLock) { memoryAwaitingUser = true }
@@ -1447,7 +1498,11 @@ class SkyForegroundService : Service() {
                 // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
                 val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
                 if (turnEvent.newTurn || turnEvent.repeatAllowed) {
-                    toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed)
+                    if (turnEvent.newTurn) {
+                        // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
+                        sendClaimGuard.onNewUserTurn()
+                    }
+                    toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, clean)
                 }
                 // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
                 // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).
@@ -1477,6 +1532,18 @@ class SkyForegroundService : Service() {
                 noteMemoryOutput(clean)
                 AgentState.appendAgentText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
+                // v1.2.6 (code 47): 아직 전송이 확인되지 않았는데 자막이 "보냈/전송했/sent"라고 단정하면
+                //  오버레이·상태에 경고를 띄우고, 턴당 정확히 1회만 짧은 사실 정정을 send_client_content 로 주입한다.
+                try {
+                    val claim = sendClaimGuard.inspect(clean, nowMs, L.isKo)
+                    if (claim.shouldWarn) showSendClaimWarning()
+                    if (claim.correctionText != null) {
+                        val injected = liveClient?.sendClientContent(claim.correctionText, turnComplete = true) ?: false
+                        Log.i(TAG, "send claim correction injected=$injected matched=${claim.matched.take(20)}")
+                        if (!injected) sendClaimGuard.onModelTurnComplete()
+                    }
+                } catch (_: Throwable) {
+                }
             }
 
             /** v1.2.8 (code 46): serverContent.modelTurn 수신 — 조건부 Hybrid VAD 대기 상태를 즉시 취소한다. */
@@ -2127,7 +2194,9 @@ class SkyForegroundService : Service() {
                 chatSubmitGate.record(t, now)
                 // v1.2.6: 채팅 명령도 새 사용자 턴으로 기록한다(반복 표현이면 동일 명령 재실행 허용).
                 val turnEvent = userTurnTracker.onChatText(t, now)
-                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed)
+                // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
+                sendClaimGuard.onNewUserTurn()
+                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t)
             }
             if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok

@@ -29,13 +29,29 @@ object ScreenSettlePolicy {
      */
     const val EVENT_QUIET_MS = 150L
 
-    data class Spec(val minMs: Long, val maxMs: Long, val pollMs: Long = POLL_MS, val stableChecks: Int = STABLE_CHECKS) {
+    /**
+     * v1.2.6 (code 47): open_app 이 화면에 자리를 잡았다고 보기 위한 최소 상호작용 요소 수.
+     * 스플래시/로딩 화면처럼 버튼·입력창이 거의 없는 정적 화면에서는 maxMs 까지 기다린다(최대 2초).
+     */
+    const val OPEN_APP_MIN_INTERACTIVE_ELEMENTS = 2
+
+    data class Spec(
+        val minMs: Long,
+        val maxMs: Long,
+        val pollMs: Long = POLL_MS,
+        val stableChecks: Int = STABLE_CHECKS,
+        /** v1.2.6 (code 47): 이벤트 기반 판정에서도 최소 이만큼은 기다린다(0 이면 기존처럼 즉시). */
+        val eventMinMs: Long = 0L,
+        /** v1.2.6 (code 47): 화면에 상호작용 요소가 준비돼야 자리 잡음으로 본다(스플래시 대기). */
+        val requireContentReady: Boolean = false
+    ) {
         val enabled: Boolean get() = maxMs > 0L
     }
 
     /**
      * 도구별 대기 규격.
      *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 500ms, 최대 2000ms
+     *    (v1.2.6 code 47: 스플래시/로딩 과도기에는 상호작용 요소가 준비될 때까지 최대 2초까지 대기)
      *  - tap/tap_id/tap_text/back/home: 최소 250ms, 최대 1200ms
      *  - swipe/scroll: 최소 250ms, 최대 900ms
      *  - input_text(submit=false): 최소 120ms, 최대 500ms / submit=true: 최소 150ms, 최대 900ms
@@ -45,7 +61,7 @@ object ScreenSettlePolicy {
      *  - 그 밖(읽기 전용 도구 등): 0ms
      */
     fun specFor(toolName: String, submit: Boolean = false, waitMs: Long = 800L): Spec = when (canonical(toolName)) {
-        "open_app" -> Spec(500L, 2000L)
+        "open_app" -> Spec(500L, 2000L, eventMinMs = 500L, requireContentReady = true)
         "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
         "swipe", "scroll" -> Spec(250L, 900L)
         "input_text" -> if (submit) Spec(150L, 900L) else Spec(120L, 500L)
@@ -74,9 +90,11 @@ object ScreenSettlePolicy {
     }
 
     /**
-     * v1.2.8 (code 46): 이벤트 기반 안정화 판정.
+     * v1.2.8 (code 46) + v1.2.6 (code 47) 이벤트 기반 안정화 판정.
      *  - 액션 이후 UI 이벤트가 들어왔고(sawUiEvent), 마지막 이벤트로부터 [quietMs] 이상 추가 변화가 없으면 true.
      *  - 이벤트가 없으면 false — 호출자는 기존 revision 폴백([isSettled])을 계속 쓴다.
+     *  - v1.2.6 (code 47): [Spec.eventMinMs] 전에는 이벤트가 조용해도 완료로 보지 않는다(open_app 은 500ms).
+     *    [Spec.requireContentReady] 이면 [contentReady] 가 true 여야 한다(open_app 스플래시 대기).
      *  - wait·execute_actions 처럼 probe 가 없는 규격, 쓰지 않는 도구는 항상 true.
      */
     fun isSettledByEvents(
@@ -84,14 +102,24 @@ object ScreenSettlePolicy {
         elapsedMs: Long,
         sawUiEvent: Boolean,
         sinceLastEventMs: Long,
-        quietMs: Long = EVENT_QUIET_MS
+        quietMs: Long = EVENT_QUIET_MS,
+        contentReady: Boolean = true
     ): Boolean {
         if (!spec.enabled) return true
         if (spec.pollMs <= 0L || spec.stableChecks <= 0) return true
         if (!sawUiEvent) return false
         if (elapsedMs < 0L || sinceLastEventMs < 0L) return false
+        if (elapsedMs < spec.eventMinMs) return false
+        if (spec.requireContentReady && !contentReady) return false
         return sinceLastEventMs >= quietMs
     }
+
+    /**
+     * v1.2.6 (code 47): open_app 직후 화면에 상호작용 요소가 충분한지(스플래시·로딩 과도기가 아닌지).
+     * interactiveCount < 0 이면 알 수 없는 값 → 막지 않는다(준비된 것으로 본다).
+     */
+    fun openAppContentReady(interactiveCount: Int): Boolean =
+        interactiveCount < 0 || interactiveCount >= OPEN_APP_MIN_INTERACTIVE_ELEMENTS
 
     private fun canonical(name: String): String = when (name.trim().lowercase()) {
         "click_text" -> "tap_text"

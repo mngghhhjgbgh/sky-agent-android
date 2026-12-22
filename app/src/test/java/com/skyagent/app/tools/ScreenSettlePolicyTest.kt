@@ -85,6 +85,41 @@ class ScreenSettlePolicyTest {
     }
 
     @Test
+    fun openAppWaitsForMinimumTimeAndContentReadiness() {
+        val open = ScreenSettlePolicy.specFor("open_app")
+        assertEquals(500L, open.eventMinMs)
+        assertTrue(open.requireContentReady)
+        // 이벤트가 조용해도 이벤트 최소 시간(500ms) 전에는 완료하지 않는다
+        assertFalse(
+            ScreenSettlePolicy.isSettledByEvents(
+                open, elapsedMs = 300L, sawUiEvent = true, sinceLastEventMs = 200L, contentReady = true
+            )
+        )
+        // 500ms 이후에도 상호작용 요소가 없으면(스플래시/로딩) 아직 완료하지 않는다
+        assertFalse(
+            ScreenSettlePolicy.isSettledByEvents(
+                open, elapsedMs = 600L, sawUiEvent = true, sinceLastEventMs = 200L, contentReady = false
+            )
+        )
+        // 500ms 이후 + 내용 준비 + 이벤트 조용 → 완료
+        assertTrue(
+            ScreenSettlePolicy.isSettledByEvents(
+                open, elapsedMs = 600L, sawUiEvent = true, sinceLastEventMs = 200L, contentReady = true
+            )
+        )
+        // 일반 도구는 기본값 그대로(contentReady 기본 true, eventMinMs 0)
+        val tap = ScreenSettlePolicy.specFor("tap")
+        assertEquals(0L, tap.eventMinMs)
+        assertFalse(tap.requireContentReady)
+        assertTrue(ScreenSettlePolicy.isSettledByEvents(tap, 100L, sawUiEvent = true, sinceLastEventMs = 150L))
+        // 상호작용 요소 수 판정: 2개 미만은 스플래시, 알 수 없음(-1)은 막지 않는다
+        assertFalse(ScreenSettlePolicy.openAppContentReady(0))
+        assertFalse(ScreenSettlePolicy.openAppContentReady(1))
+        assertTrue(ScreenSettlePolicy.openAppContentReady(2))
+        assertTrue(ScreenSettlePolicy.openAppContentReady(-1))
+    }
+
+    @Test
     fun eventQuietPeriodSettlesImmediately() {
         assertEquals(150L, ScreenSettlePolicy.EVENT_QUIET_MS)
         val spec = ScreenSettlePolicy.specFor("tap")

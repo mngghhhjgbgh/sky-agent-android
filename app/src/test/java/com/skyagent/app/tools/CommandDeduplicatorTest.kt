@@ -82,23 +82,45 @@ class CommandDeduplicatorTest {
     // ---- 2) 사용자 턴 단위 중복 차단 + 교차 턴 쿨다운
 
     @Test
-    fun sameOpenAppInSameTurnIsSuppressedEvenAfterCooldown() {
+    fun sameCommandInSameTurnAndSameStateIsSuppressedOnlyWithinShortTtl() {
         val d = CommandDeduplicator()
         val a = canon(openAppArgs)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-1", "open_app", a, 5_000))
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-1", "open_app", a, 5_000, stateToken = 100))
         d.complete("c-1", "{\"status\":\"ok\"}", 5_600)
-        // 쿨다운(5초) 안
-        val early = d.begin("c-2", "open_app", a, 5_900)
+        // 같은 턴·같은 화면 상태(TTL 4000ms) 안 → SAME_TURN
+        val early = d.begin("c-2", "open_app", a, 5_900, stateToken = 100)
         assertTrue(early is CommandDeduplicator.Decision.SkipSameCommand)
         assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(early))
-        // 쿨다운(5초)이 지났어도 같은 사용자 턴이면 아직 막는다 (모델이 화면 변경을 기다리며 재호출하는 경우)
-        val late = d.begin("c-3", "open_app", a, 12_000)
-        assertTrue(late is CommandDeduplicator.Decision.SkipSameCommand)
-        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(late))
-        assertEquals(CommandDeduplicator.TURN_DEDUPE_MAX_MS, (late as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
-        // 새 사용자 턴이 시작되면 정상 실행
-        d.newUserTurn(false)
-        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-4", "open_app", a, 12_100))
+        assertEquals(
+            CommandDeduplicator.SAME_STATE_TURN_TTL_MS,
+            (early as CommandDeduplicator.Decision.SkipSameCommand).windowMs
+        )
+        // TTL(4000ms)은 지났지만 교차 턴 쿨다운(open_app 5000ms) 안 → COOLDOWN
+        val mid = d.begin("c-3", "open_app", a, 9_001, stateToken = 100)
+        assertTrue(mid is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_COOLDOWN, skipReason(mid))
+        assertEquals(5000L, (mid as CommandDeduplicator.Decision.SkipSameCommand).windowMs)
+        // 쿨다운(5000ms)도 지나면 같은 턴이어도 다시 허용
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-4", "open_app", a, 10_001, stateToken = 100))
+    }
+
+    @Test
+    fun screenChangeAllowsSameCommandRepeatedInSameTurn() {
+        val d = CommandDeduplicator()
+        // 같은 턴에서 press_back 두 번 — 화면이 바뀌어 stateToken 이 다르면 바로 허용된다.
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("b-1", "press_back", "{}", 1_000, stateToken = 10))
+        d.complete("b-1", "{\"status\":\"ok\"}", 1_200)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("b-2", "press_back", "{}", 1_500, stateToken = 11))
+        d.complete("b-2", "{\"status\":\"ok\"}", 1_600)
+        // 그러나 같은 화면 상태에서 연타하면 여전히 막힌다
+        val spam = d.begin("b-3", "press_back", "{}", 1_800, stateToken = 11)
+        assertTrue(spam is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, skipReason(spam))
+        // 같은 좌표 tap 도 다음 페이지(stateToken 변경)에서는 허용된다
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-1", "tap", canon(tapArgs), 2_000, stateToken = 20))
+        d.complete("t-1", "{\"status\":\"ok\"}", 2_100)
+        assertTrue(d.begin("t-2", "tap", canon(tapArgs), 2_200, stateToken = 20) is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("t-3", "tap", canon(tapArgs), 2_300, stateToken = 21))
     }
 
     @Test
