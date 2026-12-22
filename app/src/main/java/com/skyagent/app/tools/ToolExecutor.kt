@@ -87,12 +87,20 @@ class ToolExecutor(
 
             is CommandDeduplicator.Decision.Replay -> {
                 // 재연결(sessionResumption) 후 같은 call.id 가 다시 내려온 경우 — 다시 실행하지 않고 기존 응답을 재사용한다.
+                // v1.2.6(code 44): 캐시 응답을 그대로 "방금 실행됨"으로 오해하지 않도록 executed_now=false·replayed 와
+                // 새 next_step_hint 를 덮어쓴다. (실패 응답을 재전송한 경우 status=error 도 그대로 살아 있다)
                 Log.i(TAG, "duplicate toolCall ignored (completed) — replaying cached response: id=$id name=$name")
+                val rp = ToolResultPolicy.replay()
                 val cached = try {
                     JSONObject(decision.response)
                 } catch (_: Throwable) {
                     ok("이미 처리한 작업이에요")
                 }
+                cached.put("executed_now", rp.executedNow)
+                cached.put("replayed", rp.replayed)
+                cached.put("completed_action", false)
+                cached.put("not_done_yet", true)
+                cached.put("next_step_hint", rp.nextStepHint)
                 onToolResult(id, name, cached)
             }
 
@@ -195,36 +203,25 @@ class ToolExecutor(
         }
     }
 
-    /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. */
+    /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. (v1.2.6 code 44: executed_now=false 등 미완료 표시) */
     private fun duplicateSuppressed(name: String, decision: CommandDeduplicator.Decision.SkipSameCommand): JSONObject {
-        val detail = when (decision.reason) {
-            CommandDeduplicator.REASON_SCREEN_UNCHANGED ->
-                "화면이 바뀌지 않아 같은 $name 동작을 다시 실행하지 않았습니다. 최신 화면을 확인하고 다른 방법을 시도하세요."
-            CommandDeduplicator.REASON_SAME_TURN ->
-                "이번 요청에서 같은 $name 동작을 이미 실행했습니다. 다시 실행하지 않았습니다."
-            CommandDeduplicator.REASON_IN_FLIGHT ->
-                "같은 $name 동작이 아직 실행 중입니다. 중복 실행하지 않았습니다."
-            else ->
-                "방금 같은 $name 동작을 이미 실행했어요. 중복 실행을 막기 위해 이번 호출은 건너뛰었어요."
-        }
+        val s = ToolResultPolicy.suppressed(decision.reason, decision.windowMs, decision.elapsedMs)
         return JSONObject()
-            .put("status", "ok")
-            .put("duplicate_suppressed", true)
-            .put("already_executed", true)
-            .put("reason", decision.reason)
-            .put("window_ms", decision.windowMs)
-            .put("elapsed_ms", decision.elapsedMs)
+            .put("status", s.status)
+            .put("ok", s.ok)
+            .put("executed_now", s.executedNow)
+            .put("completed_action", s.completedAction)
+            .put("not_done_yet", s.notDoneYet)
+            .put("duplicate_suppressed", s.duplicateSuppressed)
+            .put("already_executed", s.alreadyExecuted)
+            .put("reason", s.reason)
+            .put("window_ms", s.windowMs)
+            .put("elapsed_ms", s.elapsedMs)
             .put("retryable", false)
             .put("announce", false)
-            .put("message", detail + " 이미 실행된 동작이므로 같은 동작을 다시 호출하거나 완료를 다시 알리지 말고 최신 화면에서 다음 단계를 진행하세요.")
-            .put(
-                "instruction",
-                "Do not repeat this action or re-announce it. Check the latest screen and continue with the next needed step."
-            )
-            .put(
-                "next_step_hint",
-                "This duplicate tool call was not executed because the same action already ran. Check the freshly updated screen and continue with the next needed step."
-            )
+            .put("message", s.message)
+            .put("instruction", s.instruction)
+            .put("next_step_hint", s.nextStepHint)
     }
 
     /** JSONObject 를 순수 Kotlin Map/List 값으로 바꿔 인자 정규화 키를 만든다. */
@@ -343,10 +340,11 @@ class ToolExecutor(
                 ok("${ms}ms 기다렸어요")
             }
 
-            "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 60))
+            "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 100))
 
             // v1.0.6: 누를 수 있는 버튼·입력창의 정확한 0~1000 정규화 중심 좌표 목록
-            "get_screen_elements" -> service.dumpUiElements(args.optInt("max_elements", 24))
+            // v1.2.6(code 44): 기본 24 → 30개 (입력창 → 전송 버튼 → 버튼 → 글자 순)
+            "get_screen_elements" -> service.dumpUiElements(args.optInt("max_elements", 30))
 
             else -> error("알 수 없는 도구예요: $name", retryable = false)
         }
@@ -513,14 +511,20 @@ class ToolExecutor(
         try {
             response.put("screen_updated", frameSent)
             response.put("screen_changed", screenChanged)
-            response.put(
-                "next_step_hint",
-                if (revBefore >= 0L && !screenChanged) {
-                    "The screen has not changed yet (screen_changed=false). Do not retry the same tool call immediately; call wait(duration_ms) or check the latest screen and try another approach."
-                } else {
-                    "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
-                }
-            )
+            // v1.2.6(code 44): 탭·스와이프 등은 도구 성공이 목표 달성 증거가 아니므로 화면 확인을 요구한다.
+            if (ToolResultPolicy.requiresScreenVerification(name)) {
+                response.put("verify_on_screen", true)
+            }
+            // v1.2.6(code 44): 도구가 직접 넣은 next_step_hint(input_text 미전송 안내·errorJson 의 미완료 안내 등)는
+            // 덮어쓰지 않는다. 예전에는 여기서 일반 문구로 바꿔 "입력만 됨" 안내가 사라졌다.
+            val hasToolHint = response.optString("next_step_hint", "").isNotBlank()
+            if (!hasToolHint) {
+                response.put(
+                    "next_step_hint",
+                    if (revBefore >= 0L && !screenChanged) ToolResultPolicy.unchangedScreenHint()
+                    else ToolResultPolicy.nextStepHint()
+                )
+            }
             // v1.2.2: 현재 좌표 매핑(디스플레이·캡처 영역·원점)을 항상 최신 값으로 싣는다.
             // 회전·해상도 변경·단일 앱 공유 감지 시에도 모델이 즉시 바른 좌표를 계산할 수 있다.
             try {
@@ -542,14 +546,21 @@ class ToolExecutor(
                 response.put("foreground_package", fg.first)
                 response.put("foreground_app", fg.second)
             }
-            // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소(상위 14개)를 toolResponse에 함께 넣어
+            // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소를 toolResponse에 함께 넣어
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
+            // v1.2.6(code 44): 14 → 24개(입력창 → 전송 버튼 → 버튼 → 글자 순) + 전송/제출 버튼 후보 action_buttons.
             // (get_screen_elements·get_ui_tree 는 자기 결과를 그대로 돌려주므로 중복으로 붙이지 않는다)
             if (name != "get_screen_elements" && name != "get_ui_tree") {
                 try {
-                    val elements = SkyAccessibilityService.instance?.uiElementsArray(14)
+                    val elements = SkyAccessibilityService.instance?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
                     if (elements != null && elements.length() > 0) {
                         response.put("ui_elements", elements)
+                    }
+                    if (!response.has("action_buttons")) {
+                        val actions = SkyAccessibilityService.instance?.actionButtonsArray()
+                        if (actions != null && actions.length() > 0) {
+                            response.put("action_buttons", actions)
+                        }
                     }
                 } catch (_: Throwable) {
                 }
@@ -564,26 +575,35 @@ class ToolExecutor(
         else -> false
     }
 
-    private fun ok(message: String): JSONObject = JSONObject()
-        .put("status", "ok")
-        .put("retryable", false)
-        .put("message", message)
+    private fun ok(message: String): JSONObject {
+        val s = ToolResultPolicy.success()
+        return JSONObject()
+            .put("status", ToolResultPolicy.STATUS_OK)
+            .put("ok", s.ok)
+            .put("executed_now", s.executedNow)
+            .put("completed_action", s.completedAction)
+            .put("not_done_yet", s.notDoneYet)
+            .put("retryable", false)
+            .put("message", message)
+    }
 
-    private fun error(message: String, retryable: Boolean = false): JSONObject = JSONObject()
-        .put("status", "error")
-        .put("retryable", retryable)
-        .put("message", message)
-        .put(
-            "hint",
-            if (retryable) "get_screen_elements로 현재 화면의 버튼·입력창 center [x,y](0~1000 정규화 좌표)를 받아 tap_text 또는 tap(x, y)으로 다시 시도하세요."
-            else "화면 상태를 확인한 뒤 다시 시도하세요."
-        )
-        .put(
-            "next_step_hint",
-            "Check the newly updated screen and continue calling tools until the user's entire multi-step request is completed."
-        )
+    private fun error(message: String, retryable: Boolean = false): JSONObject {
+        val f = ToolResultPolicy.failure(retryable)
+        return JSONObject()
+            .put("status", ToolResultPolicy.STATUS_ERROR)
+            .put("ok", f.ok)
+            .put("executed_now", f.executedNow)
+            .put("completed_action", f.completedAction)
+            .put("not_done_yet", f.notDoneYet)
+            .put("retryable", retryable)
+            .put("message", message)
+            .put("hint", f.hint)
+            .put("next_step_hint", f.nextStepHint)
+    }
 
     companion object {
         private const val TAG = "SkyToolExecutor"
+        /** v1.2.6(code 44): 모든 도구 결과에 붙이는 ui_elements 상한. */
+        private const val UI_ELEMENTS_IN_RESULT = 24
     }
 }

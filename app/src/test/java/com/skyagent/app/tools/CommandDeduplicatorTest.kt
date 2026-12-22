@@ -424,4 +424,44 @@ class CommandDeduplicatorTest {
         assertTrue(gate.isDuplicate("스크롤해", 300))
         assertFalse(gate.isDuplicate("스크롤해", 1_700))
     }
+
+    // ---- 7) v1.2.6(code 44): input_text 뒤의 전송 버튼 tap / tap_text 를 막지 않는다
+
+    @Test
+    fun tapOnSendButtonAfterInputTextIsNotBlocked() {
+        val d = CommandDeduplicator()
+        val inputArgs = mapOf("text" to "안녕", "submit" to false)
+        val focusTapArgs = mapOf("x" to 400, "y" to 800)
+        val sendTapArgs = mapOf("x" to 940, "y" to 830)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-input", "input_text", canon(inputArgs), 1_000))
+        d.complete("c-input", "{\"status\":\"ok\",\"sent\":false}", 1_300)
+        // 입력창 포커스용 tap 은 이전에 실행됐어도, 전송 버튼의 다른 좌표 tap 은 실행된다.
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-focus", "tap", canon(focusTapArgs), 1_400))
+        d.complete("c-focus", "{\"status\":\"ok\"}", 1_600)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-send", "tap", canon(sendTapArgs), 1_700))
+    }
+
+    @Test
+    fun tapTextSendAfterInputTextIsNotBlocked() {
+        val d = CommandDeduplicator()
+        val inputArgs = mapOf("text" to "안녕", "submit" to false)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-input2", "input_text", canon(inputArgs), 1_000))
+        d.complete("c-input2", "{\"status\":\"ok\",\"sent\":false}", 1_300)
+        val tapField = mapOf("text" to "메시지")
+        val tapSend = mapOf("text" to "보내기")
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-field", "tap_text", canon(tapField), 1_400))
+        d.complete("c-field", "{\"status\":\"ok\"}", 1_600)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("c-sendtxt", "tap_text", canon(tapSend), 1_700))
+    }
+
+    @Test
+    fun secondTapOnSameSendCoordinateInSameTurnIsSuppressedWithReason() {
+        val d = CommandDeduplicator()
+        val sendTapArgs = mapOf("x" to 940, "y" to 830)
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("s-1", "tap", canon(sendTapArgs), 1_000))
+        d.complete("s-1", "{\"status\":\"ok\"}", 1_200)
+        val again = d.begin("s-2", "tap", canon(sendTapArgs), 2_000)
+        assertTrue(again is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, (again as CommandDeduplicator.Decision.SkipSameCommand).reason)
+    }
 }

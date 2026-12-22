@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.Process
 import android.util.Log
 import kotlin.concurrent.thread
 
@@ -14,23 +15,25 @@ import kotlin.concurrent.thread
  * v1.0.2:
  *  - 통화 모드(MODE_IN_COMMUNICATION, VOICE_COMMUNICATION)를 완전히 제거하고
  *    VOICE_RECOGNITION(음성 인식용 입력, 통화 대역폭 제한 없음) → MIC 순으로 연다.
- *    통화 경로의 협대역 뭉개짐·과도한 통화용 노이즈 억제가 사라져 한국어 인식이 깨끗해진다.
- *  - v1.1.1: AudioRecord.audioSessionId 에 하드웨어 AcousticEchoCanceler 와 NoiseSuppressor 를
- *    명시적으로 붙이고 enabled=true 로 켜, 폰 스피커 소리가 마이크로 되돌아오는 에코를 줄인다. (전화 UI 없이)
- *  - v1.2.3: NoiseSuppressor 를 더 이상 붙이지 않는다. Android CDD/AOSP 는 VOICE_RECOGNITION 입력에
- *    대해 노이즈 억제·AGC 를 기본으로 켜지 말라고 요구한다(음성 인식용 입력은 원음 그대로가 정확).
- *    VOICE_RECOGNITION 에 NS 효과를 덧붙이면 기기에 따라 조용히 무시되거나 이중 처리되어
- *    한국어 파찰음·마찰음(ㅅ·ㅈ·ㅊ·ㅋ·ㅌ·ㅍ·ㅎ)과 말끝의 작은 음절이 깎여 인식률을 떨어뜨린다.
- *    서버(Gemini Live)가 자체 잡음 처리를 하므로 원음에 가까운 16kHz PCM 을 보낸다.
- *    AcousticEchoCanceler 는 계속 시도하되(일부 기기는 VOICE_RECOGNITION 에서도 적용), 실제 적용 여부는
- *    기기마다 달라 소프트웨어 에코 게이트(FullDuplexAudioRouter/EchoGate)가 항상 함께 동작한다.
+ *  - v1.1.1: AudioRecord.audioSessionId 에 하드웨어 AcousticEchoCanceler 를 명시적으로 붙이고 enabled=true 로 켠다.
+ *  - v1.2.3: NoiseSuppressor 는 더 이상 붙이지 않는다. (CDD/AOSP: VOICE_RECOGNITION 에서 NS/AGC 금지)
  *  - read()가 부분만 돌려줘도 항상 640바이트(20ms) 단위로 맞춰 내보내 VAD 타이밍을 일정하게 유지한다.
- *  - v1.0.7: 모델 발화 중에도 마이크 프레임을 게이팅·버퍼링 없이 그대로 실시간 전송한다.
  *  - v1.2.3: 버퍼를 320ms(FRAME_BYTES×16)로 넉넉히 잡아 GC·스케줄링 지연 중에도 PCM 이 유실(오버런)되지 않게 한다.
+ *
+ * v1.2.6(code 44) — "마이크 인식을 못할 때가 많다" 대응:
+ *  - AudioSource 순서: UNPROCESSED(원음, 지원 기기에서만 초기화됨) → VOICE_RECOGNITION → MIC → DEFAULT.
+ *    삼성 One UI 에서 VOICE_RECOGNITION 의 처리로 소리가 작게 잡히거나 초기화가 안 되는 경우 다음 소스로 넘어간다.
+ *  - 읽기 루프가 read() 오류·예외에서 조용히 죽지 않는다: 백오프 후 AudioRecord 를 다시 열어 이어 간다.
+ *    (AudioRecoveryPolicy — 연속 실패가 한도를 넘을 때만 로그를 남기고 종료)
+ *  - read()==0 이 계속되면 바쁜 루프 대신 5ms 쉬고, 1초쯤 쌓이면 레코드를 다시 연다.
+ *  - 마이크 스레드 우선순위 THREAD_PRIORITY_URGENT_AUDIO.
+ *  - start() 마다 muted=false 로 초기화해 음소거 플래그가 남은 채 시작하지 않게 한다.
  *  - 전송 포맷: 16000Hz, mono, 16-bit little-endian PCM.
  */
 class AudioStreamer(
-    private val onAudioChunk: (ByteArray) -> Unit
+    private val onAudioChunk: (ByteArray) -> Unit,
+    /** v1.2.6(code 44): 마이크가 오류에서 복구돼 다시 열렸을 때 알림(진단·로그용). */
+    private val onMicRestart: (String) -> Unit = {}
 ) {
 
     @Volatile
@@ -44,6 +47,7 @@ class AudioStreamer(
     @Volatile
     private var running: Boolean = false
 
+    @Volatile
     private var record: AudioRecord? = null
     private var worker: Thread? = null
     private var aec: AcousticEchoCanceler? = null
@@ -51,54 +55,10 @@ class AudioStreamer(
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (running) return true
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            Log.e(TAG, "Invalid min buffer size: $minBuf")
-            return false
-        }
-        // v1.2.3: 최소 320ms 버퍼 — 프레임 단위(20ms)로 읽으므로 지연은 그대로이고 오버런만 줄어든다.
-        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 16)
-
-        var created: AudioRecord? = null
-        // VOICE_RECOGNITION: 통화 경로가 아닌 음성 인식 최적화 입력(통화 대역폭 제한 없음).
-        // 지원하지 않는 기기에서는 MIC 순으로 폴백한다. VOICE_COMMUNICATION은 통화 모드로 보이므로 쓰지 않는다.
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
-        )
-        for (source in sources) {
-            try {
-                val r = AudioRecord(
-                    source,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize
-                )
-                if (r.state == AudioRecord.STATE_INITIALIZED) {
-                    created = r
-                    Log.i(
-                        TAG,
-                        "AudioRecord initialized (source=$source, rate=$SAMPLE_RATE, mono, 16-bit LE, buffer=$bufferSize bytes)"
-                    )
-                    break
-                } else {
-                    r.release()
-                }
-            } catch (t: Throwable) {
-                Log.e(TAG, "AudioRecord init failed (source=$source)", t)
-            }
-        }
-        val rec = created ?: return false
-
-        // 스피커로 나가는 모델 음성이 마이크로 되돌아오는 것을 줄여, 모델이 말하는 중에도
-        // 사용자 목소리가 에코에 묻히지 않게 한다. (전화 모드/통화 UI 없이 하드웨어 효과만 사용)
+        // 음소거는 세션마다 새로 시작한다 — 이전 세션의 플래그가 남아 마이크가 묵묵부답이 되지 않게 한다.
+        muted = false
+        val rec = createRecord() ?: return false
         enableAudioEffects(rec)
-
         record = rec
         running = true
         try {
@@ -112,6 +72,56 @@ class AudioStreamer(
         }
         worker = thread(start = true, name = "SkyAudioInput", isDaemon = true) { loop(rec) }
         return true
+    }
+
+    /**
+     * v1.2.6(code 44): AudioRecord 를 연다. UNPROCESSED(원음) → VOICE_RECOGNITION → MIC → DEFAULT 순으로
+     * 지원되는 첫 소스를 쓴다. (UNPROCESSED 는 지원하지 않는 기기에서는 초기화에 실패해 자동으로 넘어간다)
+     */
+    @SuppressLint("MissingPermission")
+    private fun createRecord(): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            Log.e(TAG, "Invalid min buffer size: $minBuf")
+            return null
+        }
+        // v1.2.3: 최소 320ms 버퍼 — 프레임 단위(20ms)로 읽으므로 지연은 그대로이고 오버런만 줄어든다.
+        val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 16)
+
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT
+        )
+        for (source in sources) {
+            try {
+                val r = AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+                if (r.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(
+                        TAG,
+                        "AudioRecord initialized (source=$source, rate=$SAMPLE_RATE, mono, 16-bit LE, buffer=$bufferSize bytes)"
+                    )
+                    return r
+                } else {
+                    r.release()
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "AudioRecord init failed (source=$source)", t)
+            }
+        }
+        Log.e(TAG, "AudioRecord init failed for every audio source")
+        return null
     }
 
     private fun enableAudioEffects(rec: AudioRecord) {
@@ -139,21 +149,118 @@ class AudioStreamer(
         // AGC 도 켜지 않는다 — 서버가 레벨을 정규화하므로 작은 소리를 억지로 키우면 잡음까지 커진다.
     }
 
-    private fun loop(rec: AudioRecord) {
+    /**
+     * v1.2.6(code 44): 읽기 오류·0 읽기 누적으로 AudioRecord 를 다시 연다.
+     * @return 다음 시도 횟수(성공 시 0), 포기해야 하면 -1.
+     */
+    private fun tryRecover(attempt: Int): Int {
+        val nextAttemptNumber = attempt + 1
+        sleepQuietly(AudioRecoveryPolicy.recoveryDelayMs(nextAttemptNumber))
+        if (!running) return -1
+        val reopened = reopenRecord()
+        val next = AudioRecoveryPolicy.nextAttempt(attempt, reopened != null)
+        if (reopened != null) {
+            Log.i(TAG, "AudioRecord reopened after read error")
+            try {
+                onMicRestart("reopened")
+            } catch (_: Throwable) {
+            }
+            return next
+        }
+        Log.e(TAG, "AudioRecord reopen failed (attempt=$next)")
+        if (AudioRecoveryPolicy.giveUp(next)) {
+            Log.e(TAG, "AudioRecord giving up after $next failed reopen attempts")
+            return -1
+        }
+        return next
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun reopenRecord(): AudioRecord? {
+        try {
+            aec?.enabled = false
+            aec?.release()
+        } catch (_: Throwable) {
+        }
+        aec = null
+        aecEnabled = false
+        val old = record
+        try {
+            old?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            old?.release()
+        } catch (_: Throwable) {
+        }
+        record = null
+        val fresh = createRecord() ?: return null
+        enableAudioEffects(fresh)
+        try {
+            fresh.startRecording()
+        } catch (t: Throwable) {
+            Log.e(TAG, "startRecording failed on reopen", t)
+            try {
+                fresh.release()
+            } catch (_: Throwable) {
+            }
+            return null
+        }
+        record = fresh
+        return fresh
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        if (ms <= 0L) return
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+        }
+    }
+
+    private fun loop(initial: AudioRecord) {
+        try {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Throwable) {
+        }
+        var rec = initial
         val frame = ByteArray(FRAME_BYTES)
         var filled = 0
+        var consecutiveFailures = 0
+        var zeroReads = 0
         while (running) {
             val n = try {
                 rec.read(frame, filled, FRAME_BYTES - filled)
             } catch (t: Throwable) {
                 Log.w(TAG, "read failed", t)
-                break
+                READ_FAILED
             }
             if (n < 0) {
-                Log.w(TAG, "AudioRecord.read error=$n")
-                break
+                Log.w(TAG, "AudioRecord.read error=$n (failures=$consecutiveFailures)")
+                consecutiveFailures = tryRecover(consecutiveFailures)
+                if (consecutiveFailures < 0) break
+                rec = record ?: rec
+                filled = 0
+                zeroReads = 0
+                continue
             }
-            if (n == 0) continue
+            if (n == 0) {
+                // 오버런·일시정지 등: 바쁜 루프를 막고, 이어지면 레코드를 다시 연다.
+                zeroReads++
+                if (AudioRecoveryPolicy.shouldReopenAfterZeros(zeroReads)) {
+                    Log.w(TAG, "AudioRecord returned 0 for $zeroReads reads — reopening")
+                    consecutiveFailures = tryRecover(consecutiveFailures)
+                    if (consecutiveFailures < 0) break
+                    rec = record ?: rec
+                    filled = 0
+                    zeroReads = 0
+                    continue
+                }
+                sleepQuietly(AudioRecoveryPolicy.ZERO_READ_SLEEP_MS)
+                continue
+            }
+            zeroReads = 0
+            consecutiveFailures = 0
             filled += n
             if (filled < FRAME_BYTES) continue
             filled = 0
@@ -198,5 +305,8 @@ class AudioStreamer(
         const val SAMPLE_RATE = 16000
         const val FRAME_SAMPLES = 320 // 20 ms
         const val FRAME_BYTES = FRAME_SAMPLES * 2
+
+        /** read() 가 예외를 던졌을 때의 내부 표시값. */
+        private const val READ_FAILED = Int.MIN_VALUE
     }
 }

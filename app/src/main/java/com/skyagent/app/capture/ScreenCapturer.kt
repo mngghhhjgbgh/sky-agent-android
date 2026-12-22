@@ -391,8 +391,9 @@ class ScreenCapturer(
          */
         const val DEFAULT_MAX_SHORT_SIDE = 1080
         // v1.2.2: JPEG 75 → 85 — 얇은 선·윤곽선 끝 좌표가 크로마 서브샘플링/양자화로 1~2px 번지는 것을 줄인다.
+        // v1.2.6(code 44): JPEG 85 → 90 — 작은 한글 글자(메시지 본문·버튼 이름)가 뭉개져 모델이 글을 잘못 읽는 일을 줄인다.
         // (해상도는 그대로라 비전 토큰 수는 변하지 않는다.)
-        const val DEFAULT_JPEG_QUALITY = 85
+        const val DEFAULT_JPEG_QUALITY = 90
 
         /**
          * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서

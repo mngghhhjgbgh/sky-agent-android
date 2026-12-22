@@ -1270,6 +1270,7 @@ class SkyAccessibilityService : AccessibilityService() {
 
     private fun collectWindowRoots(): List<AccessibilityNodeInfo> {
         val roots = mutableListOf<AccessibilityNodeInfo>()
+        val imeRoots = mutableListOf<AccessibilityNodeInfo>()
         try {
             // v1.1.7: 채팅 입력창이 포커스를 받으면 rootInActiveWindow 가 우리 오버레이 창을 가리킬 수 있으므로
             // 우리 앱의 플로팅 오버레이(배지·채팅 입력창) 루트는 ui_elements / ui_tree / tap_text 대상에서 뺀다.
@@ -1283,14 +1284,26 @@ class SkyAccessibilityService : AccessibilityService() {
             val wins = windows
             if (wins != null) {
                 for (win in wins) {
+                    val type = try {
+                        win.type
+                    } catch (_: Throwable) {
+                        -1
+                    }
                     val root = try {
                         win.root
                     } catch (_: Throwable) {
                         null
                     } ?: continue
+                    // v1.2.6(code 44): 소프트 키보드(IME) 창은 UI 요소·텍스트 읽기에서 뺀다.
+                    //  키보드 키 30여 개가 ui_elements 상한을 채워 인스타 DM '보내기' 버튼·대화 글이 잘려 나가고,
+                    //  글자 하나짜리 키 라벨이 화면 글자 읽기를 어지럽혔다. (키보드 키 입력은 tap 좌표로 한다)
+                    if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                        imeRoots.add(root)
+                        continue
+                    }
                     // 우리 앱의 플로팅 오버레이 창(시스템 창)은 UI 트리·탭 검색 대상에서 제외한다.
                     val isOwnOverlay = try {
-                        win.type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                        type != AccessibilityWindowInfo.TYPE_APPLICATION &&
                             root.packageName?.toString() == packageName
                     } catch (_: Throwable) {
                         false
@@ -1301,7 +1314,37 @@ class SkyAccessibilityService : AccessibilityService() {
             }
         } catch (_: Throwable) {
         }
-        return roots
+        // rootInActiveWindow 가 IME 창이었던 경우도 제거한다.
+        return if (imeRoots.isEmpty()) roots else roots.filter { r -> imeRoots.none { it == r } }
+    }
+
+    /** v1.2.6(code 44): 노드의 hintText (API 26+) — 빈 입력창의 placeholder 로 입력창을 찾을 때도 쓴다. */
+    private fun hintTextOf(node: AccessibilityNodeInfo): String = try {
+        node.hintText?.toString()?.trim().orEmpty()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.6(code 44): 노드의 stateDescription (API 30+) — 켜짐/꺼짐·선택됨 같은 상태 읽기. */
+    private fun stateDescriptionOf(node: AccessibilityNodeInfo): String = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            node.stateDescription?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.6(code 44): 노드의 paneTitle (API 28+) — 창·패널 제목. */
+    private fun paneTitleOf(node: AccessibilityNodeInfo): String = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            node.paneTitle?.toString()?.trim().orEmpty()
+        } else {
+            ""
+        }
+    } catch (_: Throwable) {
+        ""
     }
 
     /** v1.1.7: 이 노드가 우리 앱(com.skyagent.app)의 플로팅 오버레이 창(배지·채팅 입력창 등)의 루트인지. */
@@ -1325,6 +1368,7 @@ class SkyAccessibilityService : AccessibilityService() {
     private fun matchScore(node: AccessibilityNodeInfo, query: String): Int {
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        val hint = hintTextOf(node)
         fun scoreOf(s: String): Int = when {
             s.isEmpty() -> 0
             s.equals(query, ignoreCase = true) -> 100
@@ -1332,7 +1376,9 @@ class SkyAccessibilityService : AccessibilityService() {
             s.contains(query, ignoreCase = true) -> 60
             else -> 0
         }
-        return maxOf(scoreOf(text), scoreOf(desc))
+        // hint(빈 입력창의 placeholder)는 약간 낮은 점수로 매칭한다.
+        val hintScore = scoreOf(hint).let { if (it > 0) it - 5 else 0 }
+        return maxOf(scoreOf(text), scoreOf(desc), hintScore)
     }
 
     private fun collectMatches(
@@ -1361,6 +1407,8 @@ class SkyAccessibilityService : AccessibilityService() {
                 if (onScreen) {
                     val label = node.text?.toString()?.trim().orEmpty().ifEmpty {
                         node.contentDescription?.toString()?.trim().orEmpty()
+                    }.ifEmpty {
+                        hintTextOf(node)
                     }
                     out.add(
                         NodeMatch(
@@ -1412,7 +1460,13 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /**
      * 현재 포커스된 입력창의 글자를 text로 덮어쓴다.
-     * v1.0.5: submit=true 면 입력 후 검색/엔터(IME 검색·이동 액션, 불가 시 화면의 '검색/검색 버튼' 클릭)를 누른다.
+     * v1.2.6(code 44):
+     *  - 입력 직후 입력창을 다시 읽어 실제로 그 글자가 들어갔는지 검증한다(text_verified, verification, field_text).
+     *  - submit=false(기본)면 결과에 sent=false·completed_action=false·not_done_yet=true 와
+     *    "아직 보내지 않았어요(입력만 됨)" 메시지, action_buttons(보내기/전송/Search 버튼 후보)를 담아
+     *    모델이 '입력만 하고 보냈다고 말하는' 일을 막는다.
+     *  - submit=true 면 ① 화면의 보내기/전송 버튼 클릭 → ② IME 엔터 → ③ 검색/제출 버튼 순으로 누르고,
+     *    누른 뒤 입력창이 실제로 비었는지 확인한다(field_cleared). 비지 않았으면 아직 전송되지 않은 것이다.
      */
     suspend fun inputText(text: String, submit: Boolean = false): JSONObject {
         val roots = collectWindowRoots()
@@ -1454,101 +1508,202 @@ class SkyAccessibilityService : AccessibilityService() {
         if (!ok) {
             return errorJson("입력창에 글자를 넣지 못했어요. 입력창을 먼저 tap으로 눌러 포커스를 준 뒤 다시 시도해 주세요", retryable = true)
         }
-        val response = okJson("입력창에 글자를 넣었어요").put("text", text)
-        if (submit) {
-            // 입력이 반영된 뒤 검색/엔터를 누른다.
-            delay(180L)
-            val method = submitInput(target)
-            if (method.isNotEmpty()) {
-                response.put("submitted", true)
-                response.put("submit_method", method)
-                response.put("message", "입력창에 글자를 넣고 검색/엔터를 눌렀어요 (${method})")
-            } else {
-                response.put("submitted", false)
-                response.put(
-                    "hint",
-                    "글자는 넣었지만 검색/엔터 버튼을 자동으로 누르지 못했어요. get_ui_tree로 '검색' 버튼을 찾아 tap_text('검색') 또는 tap으로 직접 누르세요."
-                )
-            }
+        try {
+            delay(INPUT_COMMIT_WAIT_MS)
+        } catch (_: Throwable) {
+        }
+        val fieldText = readFieldText(target)
+
+        if (!submit) {
+            val actions = actionButtonsArray(UiReadPolicy.MAX_ACTION_BUTTONS)
+            val plan = UiReadPolicy.planInputText(
+                submit = false,
+                requested = text,
+                fieldText = fieldText,
+                hasActionButton = actions.length() > 0
+            )
+            val response = buildInputTextResponse(plan, text, fieldText, null, "", null)
+            if (actions.length() > 0) response.put("action_buttons", actions)
+            return response
+        }
+
+        // submit=true: 전송/제출 버튼을 누르고 입력창이 비었는지 검증한다.
+        val method = submitInput(target)
+        try {
+            delay(SUBMIT_VERIFY_WAIT_MS)
+        } catch (_: Throwable) {
+        }
+        val after = readFieldText(target)
+        val cleared = UiReadPolicy.isFieldCleared(after)
+        val plan = UiReadPolicy.planInputText(
+            submit = true,
+            requested = text,
+            fieldText = fieldText,
+            submitMethod = method,
+            fieldCleared = cleared
+        )
+        val response = buildInputTextResponse(plan, text, fieldText, after, method, cleared)
+        if (!plan.completedAction) {
+            val actions = actionButtonsArray(UiReadPolicy.MAX_ACTION_BUTTONS)
+            if (actions.length() > 0) response.put("action_buttons", actions)
         }
         return response
     }
 
+    /** v1.2.6(code 44): input_text 결과 JSON. 판정 자체는 UiReadPolicy.planInputText 가 만든다. */
+    private fun buildInputTextResponse(
+        plan: UiReadPolicy.InputTextPlan,
+        requested: String,
+        fieldText: String?,
+        fieldTextAfter: String?,
+        submitMethod: String,
+        fieldCleared: Boolean?
+    ): JSONObject {
+        val r = JSONObject()
+            .put("status", plan.status)
+            .put("ok", plan.ok)
+            .put("retryable", false)
+            .put("executed_now", true)
+            .put("completed_action", plan.completedAction)
+            .put("not_done_yet", plan.notDoneYet)
+            .put("message", plan.message)
+            .put("next_step_hint", plan.nextStepHint)
+            .put("text", requested)
+            .put("text_entered", plan.textEntered)
+            .put("text_verified", plan.textVerified)
+            .put("verification", plan.verification)
+            .put("sent", plan.sent)
+            .put("submitted", plan.submitted)
+        if (plan.remainingStep.isNotEmpty()) r.put("remaining_step", plan.remainingStep)
+        if (fieldText != null) r.put("field_text", fieldText.take(UiReadPolicy.MAX_TEXT_CHARS))
+        if (fieldCleared != null) r.put("field_cleared", fieldCleared)
+        if (submitMethod.isNotBlank()) r.put("submit_method", submitMethod)
+        if (fieldTextAfter != null && submitMethod.isNotBlank()) {
+            r.put("field_text_after", fieldTextAfter.take(UiReadPolicy.MAX_TEXT_CHARS))
+        }
+        if (fieldCleared == false || plan.verification == "mismatch" || plan.verification == "empty") {
+            r.put("hint", plan.nextStepHint)
+        }
+        return r
+    }
+
     /**
-     * 입력 후 검색/엔터를 실행한다.
-     *  1) API 30+: AccessibilityNodeInfo.ACTION_IME_ENTER (imeOptions=actionSearch/Go/Done 처리)
-     *  2) 불가하면 화면에서 클릭 가능한 '검색/Search/확인/Go' 버튼을 찾아 ACTION_CLICK
+     * v1.2.6(code 44): ACTION_SET_TEXT 후 입력창의 실제 글자를 다시 읽는다.
+     * null 이면 읽지 못함(검증 불가), "" 이면 비어 있음.
+     */
+    private fun readFieldText(target: AccessibilityNodeInfo): String? {
+        try {
+            target.refresh()
+        } catch (_: Throwable) {
+        }
+        val direct = try {
+            target.text?.toString()
+        } catch (_: Throwable) {
+            null
+        }
+        if (direct != null) return direct
+        return try {
+            val f = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+            if (f != null && f.isEditable) (f.text?.toString() ?: "") else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** v1.2.6(code 44): 입력창이 비어 있는지(글자를 읽지 못하면 false = 비었다고 보지 않는다). */
+    private fun isFocusedFieldEmpty(target: AccessibilityNodeInfo): Boolean {
+        val t = readFieldText(target) ?: return false
+        return t.trim().isEmpty()
+    }
+
+    /**
+     * v1.2.6(code 44): 입력 후 전송/제출을 실행한다.
+     *  1) 화면의 전송 버튼(보내기/전송/Send — contentDescription 포함) 클릭. DM·문자는 IME 엔터가 줄바꿈일 수 있어 먼저 본다.
+     *  2) API 30+: ACTION_IME_ENTER. 눌렀는데 입력창이 그대로면 다음 단계로 넘어간다.
+     *  3) 화면의 검색/제출/확인/게시 버튼 클릭.
      */
     private suspend fun submitInput(target: AccessibilityNodeInfo): String {
+        val send = findActionButtonNode("send")
+        if (send != null) {
+            if (clickNodeOrTap(send.first)) {
+                return "전송 버튼 클릭: ${send.second.take(40).ifBlank { "Send" }}"
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // AccessibilityAction.ACTION_IME_ENTER (API 30+) — imeOptions=actionSearch/Go/Done 입력창에 엔터/검색을 보낸다.
+            // AccessibilityAction.ACTION_IME_ENTER (API 30+) — imeOptions=actionSearch/Go/Done/Send 입력창에 엔터를 보낸다.
             val imeEnterActionId = AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id
-            val ok = try {
+            var pressed = try {
                 target.performAction(imeEnterActionId)
             } catch (_: Throwable) {
                 false
             }
-            if (ok) return "ACTION_IME_ENTER"
-            val focused = try {
-                rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            } catch (_: Throwable) {
-                null
-            }
-            if (focused != null) {
-                val ok2 = try {
-                    focused.performAction(imeEnterActionId)
+            if (!pressed) {
+                val focused = try {
+                    rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 } catch (_: Throwable) {
-                    false
+                    null
                 }
-                if (ok2) return "ACTION_IME_ENTER"
+                if (focused != null) {
+                    pressed = try {
+                        focused.performAction(imeEnterActionId)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            }
+            if (pressed) {
+                try {
+                    delay(140L)
+                } catch (_: Throwable) {
+                }
+                if (isFocusedFieldEmpty(target)) return "ACTION_IME_ENTER"
             }
         }
-        // 폴백: 화면에서 클릭 가능한 검색/확인 버튼을 찾아 클릭 (입력창 자체는 제외)
-        val labels = listOf("검색", "search", "확인", "enter", "go", "이동", "완료")
-        for (root in collectWindowRoots()) {
-            val hit = findClickableByLabels(root, labels, 0) ?: continue
-            val rawLabel = hit.text?.toString() ?: hit.contentDescription?.toString() ?: "버튼"
-            val label = rawLabel.trim().ifBlank { "버튼" }
-            val clicked = try {
-                hit.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            } catch (_: Throwable) {
-                false
+        val submit = findActionButtonNode("submit")
+        if (submit != null) {
+            if (clickNodeOrTap(submit.first)) {
+                return "제출 버튼 클릭: ${submit.second.take(40).ifBlank { "Submit" }}"
             }
-            if (clicked) return "검색 버튼 클릭: $label"
         }
         return ""
     }
 
-    /** 화면 트리에서 클릭 가능하고 편집 가능하지 않은(입력창이 아닌) 노드 중 라벨이 일치하는 첫 노드를 찾는다. */
-    private fun findClickableByLabels(node: AccessibilityNodeInfo?, labels: List<String>, depth: Int): AccessibilityNodeInfo? {
-        if (node == null || depth > 30) return null
-        try {
-            val editable = node.isEditable
-            val clickable = node.isClickable && node.isEnabled && !editable
-            if (clickable) {
-                val text = node.text?.toString()?.trim().orEmpty().lowercase()
-                val desc = node.contentDescription?.toString()?.trim().orEmpty().lowercase()
-                if (labels.any { text == it || desc == it || text.contains(it) || desc.contains(it) }) {
-                    return node
-                }
-            }
+    /** 클릭 가능한 노드(자신/부모)에 ACTION_CLICK, 실패하면 중심 좌표 탭으로 폴백. */
+    private suspend fun clickNodeOrTap(node: AccessibilityNodeInfo): Boolean {
+        val clickable = findClickableSelfOrAncestor(node) ?: node
+        val clicked = try {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         } catch (_: Throwable) {
+            false
         }
-        val count = try {
-            node.childCount
-        } catch (_: Throwable) {
-            0
-        }
-        for (i in 0 until count) {
-            val child = try {
-                node.getChild(i)
+        if (clicked) {
+            try {
+                delay(ACTION_SETTLE_MS)
             } catch (_: Throwable) {
-                null
-            } ?: continue
-            val found = findClickableByLabels(child, labels, depth + 1)
-            if (found != null) return found
+            }
+            return true
         }
-        return null
+        val rect = Rect()
+        try {
+            clickable.getBoundsInScreen(rect)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (rect.width() <= 0 || rect.height() <= 0) return false
+        val outcome = tapPx(rect.exactCenterX(), rect.exactCenterY(), DEFAULT_TAP_MS)
+        return outcome.ok
+    }
+
+    /** 화면에서 kind("send"|"submit") 액션 버튼 노드와 라벨을 찾는다. */
+    private fun findActionButtonNode(kind: String): Pair<AccessibilityNodeInfo, String>? {
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return null
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return null
+        val candidates = collectCandidates(roots, w, h)
+        val picked = UiReadPolicy.actionButtons(candidates.map { it.ui }, w, h, kind, 1).firstOrNull() ?: return null
+        val nc = candidates.getOrNull(picked.index) ?: return null
+        return nc.node to UiReadPolicy.displayLabel(picked)
     }
 
     /**
@@ -1603,43 +1758,293 @@ class SkyAccessibilityService : AccessibilityService() {
         return null
     }
 
-    // ---------------------------------------------------------------- get_screen_elements (v1.0.6)
+    // ---------------------------------------------------------------- get_screen_elements (v1.0.6 · v1.2.6 code 44 개선)
+
+    /** v1.2.6(code 44): 화면에 보이는 후보(입력창·버튼·글자)와 원본 노드 쌍. */
+    private data class NodeCandidate(val node: AccessibilityNodeInfo, val ui: UiReadPolicy.UiCandidate)
+
+    private fun collectCandidates(
+        roots: List<AccessibilityNodeInfo>,
+        screenW: Int,
+        screenH: Int
+    ): List<NodeCandidate> {
+        val out = ArrayList<NodeCandidate>()
+        val counter = intArrayOf(0)
+        val rect = Rect()
+        for (root in roots) {
+            collectCandidateRec(root, out, counter, 0, screenW, screenH, rect)
+            if (out.size >= MAX_ELEMENT_CANDIDATES) break
+        }
+        return out
+    }
+
+    private fun collectCandidateRec(
+        node: AccessibilityNodeInfo?,
+        out: MutableList<NodeCandidate>,
+        counter: IntArray,
+        depth: Int,
+        screenW: Int,
+        screenH: Int,
+        rect: Rect
+    ) {
+        if (node == null || depth > 40 || out.size >= MAX_ELEMENT_CANDIDATES || counter[0] >= MAX_ELEMENT_SCAN_NODES) return
+        counter[0]++
+        val visible = try {
+            node.isVisibleToUser
+        } catch (_: Throwable) {
+            true
+        }
+        if (visible) {
+            val editable = try {
+                node.isEditable
+            } catch (_: Throwable) {
+                false
+            }
+            val clickableSelf = try {
+                node.isClickable && node.isEnabled
+            } catch (_: Throwable) {
+                false
+            }
+            val clickableAncestor = if (clickableSelf) true else try {
+                findClickableSelfOrAncestor(node, 4) != null
+            } catch (_: Throwable) {
+                false
+            }
+            val password = try {
+                node.isPassword
+            } catch (_: Throwable) {
+                false
+            }
+            val text = if (password) "" else try {
+                node.text?.toString()?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val desc = if (password) "" else try {
+                node.contentDescription?.toString()?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val hint = if (password) "" else hintTextOf(node)
+            val pane = if (password) "" else paneTitleOf(node)
+            val hasLabel = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || pane.isNotEmpty()
+            if (hasLabel || editable) {
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                    rect.setEmpty()
+                }
+                if (rect.width() > 0 && rect.height() > 0 &&
+                    rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
+                ) {
+                    val focused = try {
+                        node.isFocused
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val selected = try {
+                        node.isSelected
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val checked = try {
+                        node.isChecked
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val enabled = try {
+                        node.isEnabled
+                    } catch (_: Throwable) {
+                        true
+                    }
+                    val scrollable = try {
+                        node.isScrollable
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val viewId = try {
+                        node.viewIdResourceName?.substringAfterLast('/') ?: ""
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val className = try {
+                        node.className?.toString()?.substringAfterLast('.') ?: ""
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    out.add(
+                        NodeCandidate(
+                            node,
+                            UiReadPolicy.UiCandidate(
+                                index = out.size,
+                                text = text,
+                                desc = desc,
+                                hint = hint,
+                                stateDesc = stateDescriptionOf(node),
+                                viewId = viewId,
+                                className = className,
+                                editable = editable,
+                                clickableSelf = clickableSelf,
+                                clickableAncestor = clickableAncestor,
+                                enabled = enabled,
+                                focused = focused,
+                                selected = selected,
+                                checked = checked,
+                                scrollable = scrollable,
+                                visible = visible,
+                                password = password,
+                                left = rect.left,
+                                top = rect.top,
+                                right = rect.right,
+                                bottom = rect.bottom
+                            )
+                        )
+                    )
+                }
+            }
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            if (out.size >= MAX_ELEMENT_CANDIDATES || counter[0] >= MAX_ELEMENT_SCAN_NODES) break
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            collectCandidateRec(child, out, counter, depth + 1, screenW, screenH, rect)
+        }
+    }
+
+    /** v1.2.6(code 44): 후보 하나를 ui_elements 요소 JSON 으로 바꾼다. */
+    private fun elementJson(
+        idx: Int,
+        c: UiReadPolicy.UiCandidate,
+        mp: CoordinateSpace.Mapping,
+        screenW: Int,
+        screenH: Int
+    ): JSONObject {
+        val o = JSONObject()
+        o.put("i", idx)
+        val text = c.text.take(UiReadPolicy.MAX_TEXT_CHARS)
+        val desc = c.desc.take(UiReadPolicy.MAX_TEXT_CHARS)
+        val hint = c.hint.take(UiReadPolicy.MAX_TEXT_CHARS)
+        if (text.isNotEmpty()) o.put("text", text)
+        if (desc.isNotEmpty() && desc != text) o.put("desc", desc)
+        if (hint.isNotEmpty() && hint != text && hint != desc) o.put("hint", hint)
+        if (c.stateDesc.isNotEmpty()) o.put("state", c.stateDesc.take(60))
+        val kind = UiReadPolicy.actionKind(c)
+        o.put(
+            "type",
+            when {
+                c.editable -> "input"
+                c.clickableSelf || c.clickableAncestor -> "button"
+                else -> "text"
+            }
+        )
+        o.put("clickable", c.clickableSelf || c.clickableAncestor)
+        if (c.editable) o.put("editable", true)
+        if (c.focused) o.put("focused", true)
+        if (c.selected) o.put("selected", true)
+        if (c.checked) o.put("checked", true)
+        if (!c.enabled) o.put("enabled", false)
+        if (c.scrollable) o.put("scrollable", true)
+        if (kind.isNotEmpty()) o.put("action", kind)
+        val cx = (c.left + c.width / 2f).coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
+        val cy = (c.top + c.height / 2f).coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
+        val nx = pxToNormX(cx, mp)
+        val ny = pxToNormY(cy, mp)
+        o.put("center", JSONArray().put(nx).put(ny))
+        o.put("centerNorm", JSONArray().put(nx).put(ny))
+        o.put("w", CoordinateSpace.normLenX(c.width.toFloat(), mp))
+        o.put("h", CoordinateSpace.normLenY(c.height.toFloat(), mp))
+        o.put(
+            "rect",
+            JSONArray()
+                .put(pxToNormX(c.left.toFloat(), mp))
+                .put(pxToNormY(c.top.toFloat(), mp))
+                .put(pxToNormX(c.right.toFloat(), mp))
+                .put(pxToNormY(c.bottom.toFloat(), mp))
+        )
+        o.put("bounds", JSONArray().put(c.left).put(c.top).put(c.right).put(c.bottom))
+        return o
+    }
 
     /**
-     * v1.0.6: 현재 화면에서 누를 수 있는 버튼·입력창·항목을 최대 [maxElements] 개까지 뽑아
-     * 각 요소의 정확한 0~1000 정규화 중심 좌표(center / centerNorm [x, y])를 돌려준다.
-     *  - 1차 패스: 편집 가능(input) 또는 자체 클릭 가능(button) 노드 중 글자·설명이 있는 것
-     *  - 1차 결과가 8개 미만이면 2차 패스: 클릭 가능한 부모 안의 글자 노드나 일반 텍스트까지 포함
-     *  - 같은 중심(3px 이내)의 중복은 하나만 남긴다.
-     * 모델은 이 center [x, y]를 tap(x, y)에 그대로 넣어 눈대중 없이 정확히 누를 수 있다.
+     * v1.2.6(code 44): 현재 화면의 주요 요소(입력창·전송 버튼·버튼·글자)를 [maxElements] 개까지 돌려준다.
+     *  - 우선순위: 입력창(editable) → 전송 버튼(보내기/전송/Send) → 버튼 → 화면 글자(이미 보낸 메시지 등)
+     *    순으로 정렬하고, 같은 순위 안에서는 위→아래·왼→오른쪽 읽기 순서로 정렬한다.
+     *    상한에 걸려도 '보내기' 버튼과 입력창은 항상 앞에 남는다.
+     *  - 상태 플래그(focused/selected/checked/enabled/hint/state/action)를 포함해
+     *    '입력창에 남은 초안(editable=true)'과 '이미 보낸 메시지(일반 text)'를 구분할 수 있다.
      */
-    fun uiElementsArray(maxElements: Int = 28): JSONArray {
+    fun uiElementsArray(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): JSONArray {
         val elements = JSONArray()
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return elements
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return elements
-        val limit = maxElements.coerceIn(5, 40)
-        val counter = intArrayOf(0)
-        val centers = ArrayList<Pair<Int, Int>>()
+        val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
+        val candidates = collectCandidates(roots, w, h)
+        val sorted = UiReadPolicy.sortAndLimit(candidates.map { it.ui }, limit, w, h)
         val mp = mapping()
-        for (root in roots) {
-            collectElements(root, elements, counter, limit, 0, w, h, mp, centers, mode = 0)
-            if (elements.length() >= limit) break
-        }
-        // 조작 가능한 요소가 적으면(예: 웹뷰·게임 등) 글자 있는 요소까지 채워 넣는다.
-        if (elements.length() < minOf(8, limit)) {
-            counter[0] = 0
-            for (root in roots) {
-                collectElements(root, elements, counter, limit, 0, w, h, mp, centers, mode = 1)
-                if (elements.length() >= limit) break
-            }
+        for (i in sorted.indices) {
+            elements.put(elementJson(i, sorted[i], mp, w, h))
         }
         return elements
     }
 
+    /**
+     * v1.2.6(code 44): 화면에서 누를 수 있는 전송/제출 버튼 후보(보내기·전송·Send·검색 버튼 등).
+     * input_text 결과의 action_buttons, 도구 결과의 action_buttons 에 쓰인다.
+     */
+    fun actionButtonsArray(maxButtons: Int = UiReadPolicy.MAX_ACTION_BUTTONS, kind: String? = null): JSONArray {
+        val arr = JSONArray()
+        val roots = collectWindowRoots()
+        if (roots.isEmpty()) return arr
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return arr
+        val candidates = collectCandidates(roots, w, h)
+        val picked = UiReadPolicy.actionButtons(
+            candidates.map { it.ui }, w, h, kind, maxButtons.coerceIn(1, 10)
+        )
+        val mp = mapping()
+        for (c in picked) {
+            val o = JSONObject()
+            val label = UiReadPolicy.displayLabel(c).take(UiReadPolicy.MAX_TEXT_CHARS)
+            if (c.text.isNotBlank()) o.put("text", c.text.take(UiReadPolicy.MAX_TEXT_CHARS))
+            if (c.desc.isNotBlank() && c.desc != c.text) o.put("desc", c.desc.take(UiReadPolicy.MAX_TEXT_CHARS))
+            if (label.isNotBlank()) o.put("label", label.take(80))
+            o.put("kind", UiReadPolicy.actionKind(c))
+            o.put("clickable", true)
+            if (!c.enabled) o.put("enabled", false)
+            val cx = (c.left + c.width / 2f).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+            val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+            val nx = pxToNormX(cx, mp)
+            val ny = pxToNormY(cy, mp)
+            o.put("center", JSONArray().put(nx).put(ny))
+            o.put("centerNorm", JSONArray().put(nx).put(ny))
+            o.put("w", CoordinateSpace.normLenX(c.width.toFloat(), mp))
+            o.put("h", CoordinateSpace.normLenY(c.height.toFloat(), mp))
+            o.put(
+                "rect",
+                JSONArray()
+                    .put(pxToNormX(c.left.toFloat(), mp))
+                    .put(pxToNormY(c.top.toFloat(), mp))
+                    .put(pxToNormX(c.right.toFloat(), mp))
+                    .put(pxToNormY(c.bottom.toFloat(), mp))
+            )
+            o.put("bounds", JSONArray().put(c.left).put(c.top).put(c.right).put(c.bottom))
+            arr.put(o)
+        }
+        return arr
+    }
+
     /** get_screen_elements 도구 응답. */
-    fun dumpUiElements(maxElements: Int = 24): JSONObject {
+    fun dumpUiElements(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): JSONObject {
         val roots = collectWindowRoots()
         if (roots.isEmpty()) {
             return errorJson("활성 화면을 읽을 수 없어요. 접근성 서비스가 켜져 있는지 확인해 주세요.", retryable = true)
@@ -1660,7 +2065,7 @@ class SkyAccessibilityService : AccessibilityService() {
             w to h
         }
         val response = okJson(
-            "화면의 주요 조작 가능 UI 요소 ${elements.length()}개를 찾았어요. 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. w·h는 그 요소 바운딩 박스의 0~1000 정규화 너비·높이이고, rect [left, top, right, bottom]도 0~1000 정규화 좌표입니다. highlight_screen으로 표시할 때는 center [x, y]와 w·h를 그대로 width·height에 넣으면 요소에 딱 맞게 그려집니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
+            "화면의 주요 UI 요소 ${elements.length()}개를 찾았어요(입력창 → 전송 버튼 → 버튼 → 화면 글자 순). 각 요소의 center [x, y]는 0~1000 정규화 좌표라 tap(x, y)에 그대로 넣으면 정확히 그 요소를 누릅니다. w·h는 그 요소 바운딩 박스의 0~1000 정규화 너비·높이이고, rect [left, top, right, bottom]도 0~1000 정규화 좌표입니다. type=\"input\"·editable=true 인 요소의 text는 아직 보내지 않은 입력창 초안이고, 일반 type=\"text\" 요소는 화면에 표시된 글자(이미 보낸 메시지·검색 결과 등)입니다. action=\"send\" 또는 \"submit\" 표시가 붙은 요소는 전송·검색 버튼입니다. focused=true 는 지금 포커스된 입력창, selected·checked 는 선택/체크 상태입니다. highlight_screen으로 표시할 때는 center [x, y]와 w·h를 그대로 width·height에 넣으면 요소에 딱 맞게 그려집니다. 글자가 있는 요소는 tap_text(text)도 사용할 수 있어요."
         )
         response.put("package", activePkg)
         response.put("screenWidth", w)
@@ -1671,135 +2076,9 @@ class SkyAccessibilityService : AccessibilityService() {
         response.put("coordinateSystem", "normalized_0_1000")
         response.put("count", elements.length())
         response.put("ui_elements", elements)
+        val actions = actionButtonsArray()
+        if (actions.length() > 0) response.put("action_buttons", actions)
         return response
-    }
-
-    private fun collectElements(
-        node: AccessibilityNodeInfo?,
-        out: JSONArray,
-        counter: IntArray,
-        maxElements: Int,
-        depth: Int,
-        screenW: Int,
-        screenH: Int,
-        mp: CoordinateSpace.Mapping,
-        centers: MutableList<Pair<Int, Int>>,
-        mode: Int
-    ) {
-        if (node == null || depth > 40 || out.length() >= maxElements || counter[0] >= MAX_ELEMENT_SCAN_NODES) return
-        counter[0]++
-
-        val visible = try {
-            node.isVisibleToUser
-        } catch (_: Throwable) {
-            true
-        }
-        if (visible) {
-            val text = try {
-                node.text?.toString()?.trim().orEmpty()
-            } catch (_: Throwable) {
-                ""
-            }
-            val desc = try {
-                node.contentDescription?.toString()?.trim().orEmpty()
-            } catch (_: Throwable) {
-                ""
-            }
-            val editable = try {
-                node.isEditable
-            } catch (_: Throwable) {
-                false
-            }
-            val clickableSelf = try {
-                node.isClickable && node.isEnabled
-            } catch (_: Throwable) {
-                false
-            }
-            val hasLabel = text.isNotEmpty() || desc.isNotEmpty()
-            val clickableAncestor = if (clickableSelf) true else {
-                try {
-                    findClickableSelfOrAncestor(node, 3) != null
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-            val interesting = when (mode) {
-                0 -> (editable || clickableSelf) && (hasLabel || editable)
-                else -> editable || clickableSelf || (clickableAncestor && hasLabel) || hasLabel
-            }
-            if (interesting && (hasLabel || editable)) {
-                val rect = Rect()
-                try {
-                    node.getBoundsInScreen(rect)
-                } catch (_: Throwable) {
-                }
-                val onScreen = rect.width() > 0 && rect.height() > 0 &&
-                    rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH
-                if (onScreen) {
-                    val cx = rect.exactCenterX().coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
-                    val cy = rect.exactCenterY().coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
-                    val px = cx.roundToInt()
-                    val py = cy.roundToInt()
-                    var dup = false
-                    for (c in centers) {
-                        if (kotlin.math.abs(c.first - px) <= 3 && kotlin.math.abs(c.second - py) <= 3) {
-                            dup = true
-                            break
-                        }
-                    }
-                    if (!dup) {
-                        centers.add(px to py)
-                        val nx = pxToNormX(cx, mp)
-                        val ny = pxToNormY(cy, mp)
-                        val o = JSONObject()
-                        o.put("i", out.length())
-                        if (text.isNotEmpty()) o.put("text", text.take(80))
-                        if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(80))
-                        o.put(
-                            "type",
-                            when {
-                                editable -> "input"
-                                clickableSelf || clickableAncestor -> "button"
-                                else -> "text"
-                            }
-                        )
-                        o.put("clickable", clickableSelf || clickableAncestor)
-                        if (editable) o.put("editable", true)
-                        o.put("center", JSONArray().put(nx).put(ny))
-                        o.put("centerNorm", JSONArray().put(nx).put(ny))
-                        // v1.0.10: 0~1000 정규화 바운딩 박스 크기(w·h)와 rect [l, t, r, b].
-                        // 모델이 highlight_screen의 width·height에 그대로 넣어 대상 크기에 딱 맞게 표시할 수 있다.
-                        // (x축은 화면 가로, y축은 화면 세로 기준으로 각각 정규화한다.)
-                        val lNorm = pxToNormX(rect.left.toFloat(), mp)
-                        val tNorm = pxToNormY(rect.top.toFloat(), mp)
-                        val rNorm = pxToNormX(rect.right.toFloat(), mp)
-                        val bNorm = pxToNormY(rect.bottom.toFloat(), mp)
-                        val wNorm = CoordinateSpace.normLenX(rect.width().toFloat(), mp)
-                        val hNorm = CoordinateSpace.normLenY(rect.height().toFloat(), mp)
-                        o.put("w", wNorm)
-                        o.put("h", hNorm)
-                        o.put("rect", JSONArray().put(lNorm).put(tNorm).put(rNorm).put(bNorm))
-                        o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
-                        out.put(o)
-                    }
-                }
-            }
-        }
-
-        val count = try {
-            node.childCount
-        } catch (_: Throwable) {
-            0
-        }
-        for (i in 0 until count) {
-            if (out.length() >= maxElements || counter[0] >= MAX_ELEMENT_SCAN_NODES) break
-            val child = try {
-                node.getChild(i)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            collectElements(child, out, counter, maxElements, depth + 1, screenW, screenH, mp, centers, mode)
-        }
     }
 
     // ---------------------------------------------------------------- get_ui_tree
@@ -1808,7 +2087,7 @@ class SkyAccessibilityService : AccessibilityService() {
         val roots = collectWindowRoots()
         if (roots.isEmpty()) return errorJson("활성 화면을 읽을 수 없어요", retryable = true)
         val (w, h) = screenSize()
-        val limit = maxNodes.coerceIn(5, 200)
+        val limit = maxNodes.coerceIn(5, 240)
         val nodes = JSONArray()
         val counter = intArrayOf(0)
         val mp = mapping()
@@ -1831,7 +2110,7 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             ""
         }
-        val response = okJson("UI 트리를 읽었어요. centerNorm [x, y]은 현재 화면 전체 기준 0~1000 정규화 좌표로 tap(x, y)에 그대로 넣을 수 있어요.")
+        val response = okJson("UI 트리를 읽었어요. centerNorm [x, y]은 현재 화면 전체 기준 0~1000 정규화 좌표로 tap(x, y)에 그대로 넣을 수 있어요. editable=true 인 노드의 text는 입력창에 남은 초안이고, 일반 text 노드는 화면에 표시된 글자입니다.")
         response.put("package", activePkg)
         response.put("screenWidth", w)
         response.put("screenHeight", h)
@@ -1867,26 +2146,85 @@ class SkyAccessibilityService : AccessibilityService() {
             true
         }
         if (!onlyVisible || visible) {
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val viewId = node.viewIdResourceName?.substringAfterLast('/') ?: ""
-            val className = node.className?.toString()?.substringAfterLast('.') ?: ""
+            val password = try {
+                node.isPassword
+            } catch (_: Throwable) {
+                false
+            }
+            val text = if (password) "" else node.text?.toString()?.trim().orEmpty()
+            val desc = if (password) "" else node.contentDescription?.toString()?.trim().orEmpty()
+            val hint = if (password) "" else hintTextOf(node)
+            val viewId = try {
+                node.viewIdResourceName?.substringAfterLast('/') ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
+            val className = try {
+                node.className?.toString()?.substringAfterLast('.') ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
 
-            val interesting = text.isNotEmpty() || desc.isNotEmpty() ||
-                node.isClickable || node.isEditable || node.isScrollable
+            val isClickable = try {
+                node.isClickable
+            } catch (_: Throwable) {
+                false
+            }
+            val isEditable = try {
+                node.isEditable
+            } catch (_: Throwable) {
+                false
+            }
+            val isScrollable = try {
+                node.isScrollable
+            } catch (_: Throwable) {
+                false
+            }
+            val isFocused = try {
+                node.isFocused
+            } catch (_: Throwable) {
+                false
+            }
+            val interesting = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() ||
+                isClickable || isEditable || isScrollable || isFocused
             if (interesting) {
                 val rect = Rect()
-                node.getBoundsInScreen(rect)
+                try {
+                    node.getBoundsInScreen(rect)
+                } catch (_: Throwable) {
+                }
                 if (rect.width() > 0 && rect.height() > 0) {
                     val o = JSONObject()
                     o.put("index", counter[0])
-                    if (text.isNotEmpty()) o.put("text", text.take(120))
-                    if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(120))
+                    if (text.isNotEmpty()) o.put("text", text.take(UiReadPolicy.MAX_TEXT_CHARS))
+                    if (desc.isNotEmpty() && desc != text) o.put("desc", desc.take(UiReadPolicy.MAX_TEXT_CHARS))
+                    if (hint.isNotEmpty() && hint != text && hint != desc) o.put("hint", hint.take(UiReadPolicy.MAX_TEXT_CHARS))
                     if (viewId.isNotEmpty()) o.put("id", viewId)
                     if (className.isNotEmpty()) o.put("class", className)
-                    o.put("clickable", node.isClickable)
-                    if (node.isEditable) o.put("editable", true)
-                    if (node.isScrollable) o.put("scrollable", true)
+                    o.put("clickable", isClickable)
+                    if (isEditable) o.put("editable", true)
+                    if (isFocused) o.put("focused", true)
+                    val selected = try {
+                        node.isSelected
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val checked = try {
+                        node.isChecked
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    val enabled = try {
+                        node.isEnabled
+                    } catch (_: Throwable) {
+                        true
+                    }
+                    if (selected) o.put("selected", true)
+                    if (checked) o.put("checked", true)
+                    if (!enabled) o.put("enabled", false)
+                    if (isScrollable) o.put("scrollable", true)
+                    val state = stateDescriptionOf(node)
+                    if (state.isNotEmpty()) o.put("state", state.take(60))
                     o.put("visible", visible)
                     o.put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
                     o.put("center", JSONArray().put(rect.centerX()).put(rect.centerY()))
@@ -2002,9 +2340,17 @@ class SkyAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SkyAccessibility"
-        private const val MAX_SCAN_NODES = 600
+        // v1.2.6(code 44): 인스타 DM·카톡처럼 노드가 많은 화면에서도 전송 버튼·최근 글이 잘리지 않게 스캔 한도를 늘렸다.
+        private const val MAX_SCAN_NODES = 1200
         private const val MAX_MATCHES = 60
-        private const val MAX_ELEMENT_SCAN_NODES = 900
+        private const val MAX_ELEMENT_SCAN_NODES = 2400
+        private const val MAX_ELEMENT_CANDIDATES = 240
+
+        /** v1.2.6(code 44): ACTION_SET_TEXT 직후 입력창 글자가 반영될 때까지 잠깐 기다린다. */
+        private const val INPUT_COMMIT_WAIT_MS = 140L
+
+        /** v1.2.6(code 44): 전송/제출 버튼을 누른 뒤 입력창이 비었는지 다시 읽기 전 대기. */
+        private const val SUBMIT_VERIFY_WAIT_MS = 260L
 
         // 탭 스트로크는 짧게(기본 50ms) 유지해 합성 제스처가 화면 입력을 점유하는 시간을 최소화한다.
         const val DEFAULT_TAP_MS = 50L
@@ -2025,14 +2371,35 @@ class SkyAccessibilityService : AccessibilityService() {
         var instance: SkyAccessibilityService? = null
             private set
 
+        /**
+         * v1.2.6(code 44): 성공 응답에도 ok/executed_now/completed_action/not_done_yet 를 명시한다.
+         * (도구 자체가 실행됐다는 표시이고, 목표 달성은 최신 화면에서 확인해야 한다)
+         */
         fun okJson(message: String): JSONObject = JSONObject()
             .put("status", "ok")
+            .put("ok", true)
+            .put("executed_now", true)
+            .put("completed_action", true)
+            .put("not_done_yet", false)
             .put("retryable", false)
             .put("message", message)
 
-        fun errorJson(message: String, retryable: Boolean = false): JSONObject = JSONObject()
-            .put("status", "error")
-            .put("retryable", retryable)
-            .put("message", message)
+        /**
+         * v1.2.6(code 44): 실패·미발견·모호함 결과. "아직 실행/완료되지 않음 — 완료라고 말하지 말 것"을
+         * 명시적 필드와 next_step_hint 로 모델에 전달한다.
+         */
+        fun errorJson(message: String, retryable: Boolean = false): JSONObject {
+            val f = com.skyagent.app.tools.ToolResultPolicy.failure(retryable)
+            return JSONObject()
+                .put("status", "error")
+                .put("ok", f.ok)
+                .put("executed_now", f.executedNow)
+                .put("completed_action", f.completedAction)
+                .put("not_done_yet", f.notDoneYet)
+                .put("retryable", retryable)
+                .put("message", message)
+                .put("hint", f.hint)
+                .put("next_step_hint", f.nextStepHint)
+        }
     }
 }

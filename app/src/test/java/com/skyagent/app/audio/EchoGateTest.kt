@@ -112,7 +112,7 @@ class EchoGateTest {
     }
 
     @Test
-    fun echoPeakDecaysSlowlyDuringQuietFramesAndResetClearsIt() {
+    fun echoPeakDecaysDuringQuietFramesAndResetClearsIt() {
         val gate = EchoGate()
         gate.beginWindow(speakingNow = true)
         repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 1000.0) }
@@ -120,10 +120,90 @@ class EchoGateTest {
         repeat(50) { gate.onFrame(frame(it), 50.0) }
         val decayed = gate.echoPeakRms
         assertTrue("peak should decay", decayed < learned)
-        assertTrue("decay must be slow (1s ≈ 0.6x)", decayed > learned * 0.55 && decayed < learned * 0.70)
+        // v1.2.6(code 44): 프레임당 0.985 — 1초에 약 0.47배.
+        assertTrue("decay must be moderate (1s ≈ 0.47x)", decayed > learned * 0.40 && decayed < learned * 0.55)
         assertTrue(gate.openThresholdRms() >= EchoGate.BASE_OPEN_RMS)
         gate.reset()
         assertEquals(0.0, gate.echoPeakRms, 0.0)
         assertFalse(gate.isInWindow)
+    }
+
+    @Test
+    fun idleFramesOutsideWindowDecayEchoPeakFast() {
+        val gate = EchoGate()
+        gate.beginWindow(speakingNow = true)
+        repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 2000.0) }
+        gate.endWindow()
+        val learned = gate.echoPeakRms
+        assertTrue(learned > 1500.0)
+        // 250ms(=12프레임) 만에 0.216배로 식어 조용한 사용자 발화(450 이상)가 다시 통과할 수 있다.
+        repeat(12) { gate.onIdleFrame() }
+        assertTrue(gate.echoPeakRms < learned * 0.30)
+        // 더 오래 지나면 바닥값 아래로 내려가 0 으로 정리된다.
+        repeat(80) { gate.onIdleFrame() }
+        assertEquals(0.0, gate.echoPeakRms, 0.0)
+        // 윈도우 안에서는 onIdleFrame 이 피크를 건드리지 않는다.
+        gate.beginWindow(speakingNow = true)
+        repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 1000.0) }
+        val inWindow = gate.echoPeakRms
+        gate.onIdleFrame()
+        assertEquals(inWindow, gate.echoPeakRms, 0.0)
+    }
+
+    @Test
+    fun speakerModeIsSlightlyMoreConservativeThanHeadset() {
+        val gate = EchoGate()
+        gate.beginWindow(speakingNow = true)
+        repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 1000.0) }
+        gate.setSpeakerMode(false)
+        val headset = gate.openThresholdRms()
+        gate.setSpeakerMode(true)
+        val speaker = gate.openThresholdRms()
+        assertEquals(1000.0 * EchoGate.OPEN_FACTOR_HEADSET, headset, 0.01)
+        assertEquals(1000.0 * EchoGate.OPEN_FACTOR_SPEAKER, speaker, 0.01)
+        assertTrue(speaker > headset)
+        assertTrue(EchoGate.OPEN_FACTOR_SPEAKER in 1.25..1.35)
+        assertTrue(EchoGate.OPEN_FACTOR_HEADSET in 1.15..1.25)
+    }
+
+    @Test
+    fun echoPeakCapPreventsEndlessThresholdRise() {
+        val gate = EchoGate()
+        gate.beginWindow(speakingNow = true)
+        repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 20000.0) }
+        assertEquals(EchoGate.MAX_ECHO_PEAK, gate.echoPeakRms, 0.001)
+        gate.setSpeakerMode(true)
+        assertEquals(EchoGate.MAX_ECHO_PEAK * EchoGate.OPEN_FACTOR_SPEAKER, gate.openThresholdRms(), 0.01)
+    }
+
+    @Test
+    fun openingFlushesSoftOnsetAboveBaseOpenRms() {
+        val gate = EchoGate()
+        gate.beginWindow(speakingNow = true)
+        // 유예 동안 에코 피크 1000 학습 → 열림 임계 1150, 프리롤 배출 기준 690
+        repeat(EchoGate.GRACE_FRAMES) { gate.onFrame(frame(it), 1000.0) }
+        // 첫 음절 급상승 구간: 600 은 기존 기준(450)보다 커서 버려졌지만 이제 첫 음절로 배출된다.
+        repeat(3) { i -> assertTrue(gate.onFrame(frame(20 + i), 600.0).isEmpty()) }
+        val out = ArrayList<ByteArray>()
+        repeat(3) { i -> out.addAll(gate.onFrame(frame(30 + i), 2000.0)) }
+        assertTrue(gate.isOpen)
+        assertTrue("soft onset frames should be flushed with the opened gate", out.any { it[0] == 20.toByte() })
+        assertTrue(out.any { it[0] == 21.toByte() })
+        assertTrue(out.any { it[0] == 22.toByte() })
+        // 유예 동안의 큰 에코 프레임(1000)은 배출되지 않는다.
+        assertFalse(out.any { it[0] == 0.toByte() })
+    }
+
+    @Test
+    fun hardMuteDefaultsOffAndSpeakerUsesAdaptiveGate() {
+        val gate = EchoGate()
+        gate.setSpeakerMode(true)
+        gate.beginWindow(speakingNow = false)
+        // hardMute 를 켜지 않았으므로 큰 사용자 발화 3프레임이면 스피커에서도 게이트가 열린다.
+        assertTrue(gate.onFrame(frame(1), 1000.0).isEmpty())
+        assertTrue(gate.onFrame(frame(2), 1000.0).isEmpty())
+        val out = gate.onFrame(frame(3), 1000.0)
+        assertTrue(gate.isOpen)
+        assertEquals(3, out.size)
     }
 }

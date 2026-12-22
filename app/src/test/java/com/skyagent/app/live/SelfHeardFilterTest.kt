@@ -68,4 +68,29 @@ class SelfHeardFilterTest {
         f.reset()
         assertFalse(f.isSelfHeard("검색해 드릴게요", 1_100))
     }
+
+    @Test
+    fun userCommandWithSameWordsAsModelSpeechIsNotDropped() {
+        // AI 가 방금 "인스타그램에 디엠 보내는 방법" 을 말했어도 사용자가 "…보내줘" 라고 명령하면 사용자 말이다.
+        val f = SelfHeardFilter()
+        f.recordModelAudio(1_000)
+        f.recordModelText("인스타그램에 디엠 보내는 방법을 알려줄게요", 1_000)
+        assertFalse(f.isSelfHeard("인스타그램에 디엠 보내줘", 1_200))
+        assertFalse(f.isSelfHeard("다음", 1_200))
+        assertFalse(f.isSelfHeard("눌러줘", 1_200))
+        assertFalse(f.isSelfHeard("검색해줘", 1_200))
+    }
+
+    @Test
+    fun audioTailIsStrictButLaterOnlyLongEchoIsDropped() {
+        val f = SelfHeardFilter()
+        f.recordModelAudio(1_000)
+        f.recordModelText("유튜브를 열고 검색해 드릴게요", 1_000)
+        // 오디오가 막 끝난 직후(AUDIO_TAIL_MS 안)에는 짧은 조각도 엄격하게 버린다.
+        assertTrue(f.isSelfHeard("유튜브를 열고", 1_500))
+        // 오디오가 끝나고 AUDIO_TAIL_MS 가 지난 뒤에는 긴 문장이 통째로 그대로 겹칠 때만 버린다.
+        val later = 1_000 + SelfHeardFilter.AUDIO_TAIL_MS + 1
+        assertFalse(f.isSelfHeard("유튜브를 열고", later))
+        assertTrue(f.isSelfHeard("유튜브를 열고 검색해 드릴게요", later))
+    }
 }

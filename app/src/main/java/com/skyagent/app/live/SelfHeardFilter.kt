@@ -8,23 +8,29 @@ package com.skyagent.app.live
  * 서버가 자기 발화를 사용자 발화로 전사해 보낸 경우에 자막에 "나 · <AI 말>" 이 한 번 더
  * 나타나거나 작업 기록이 오염되는 것을 막는 2차 방어다. (서버가 이미 받은 오디오를 되돌릴 수는 없다.)
  *
- *  - 최근 [windowMs] 안에 AI 음성/출력 자막이 있었고,
- *  - 들어온 입력 조각이 최근 AI 출력 텍스트에 그대로 포함되거나 문자 2-gram 이 [similarityThreshold]
- *    이상 겹치면 자기 발화로 본다.
+ * v1.2.6(code 44) — "제미나이가 말할 때 말하면 거의 못 알아먹는다" 대응(오탐 감소):
+ *  - 사용자가 AI 에게 하는 명령("…보내줘", "…열어줘", "…눌러줘", "다음", "맞아")은 에코가 아니라
+ *    사용자 발화이므로 [COMMAND_ENDINGS] 로 끝나면 절대 버리지 않는다. (AI 가 방금 같은 단어를 말했어도)
+ *  - 모델 오디오가 실제로 재생 중이거나 끝난 직후 [AUDIO_TAIL_MS] 안에는 엄격하게(부분 포함·2-gram 겹침)
+ *    검사하지만, 오디오가 한참 전에 끝나고 출력 자막만 남은 구간에는 [POST_AUDIO_MIN_LENGTH] 자 이상의
+ *    긴 문장이 통째로 그대로 겹칠 때만 자기 발화로 본다.
  *  - "응·어·아니·그만·멈춰·스탑·stop·wait" 같은 짧은 반응/제어어는 항상 통과시킨다.
  */
 class SelfHeardFilter(
     private val windowMs: Long = DEFAULT_WINDOW_MS,
     private val maxModelChars: Int = MAX_MODEL_CHARS,
-    private val similarityThreshold: Double = SIMILARITY_THRESHOLD
+    private val similarityThreshold: Double = SIMILARITY_THRESHOLD,
+    private val audioTailMs: Long = AUDIO_TAIL_MS
 ) {
 
     private val recentModelText = StringBuilder()
     private var lastModelActivityMs: Long = 0L
+    private var lastModelAudioMs: Long = 0L
 
     /** AI 오디오 청크가 재생 대기열에 들어간 시각. */
     @Synchronized
     fun recordModelAudio(nowMs: Long) {
+        lastModelAudioMs = maxOf(lastModelAudioMs, nowMs)
         lastModelActivityMs = maxOf(lastModelActivityMs, nowMs)
     }
 
@@ -49,15 +55,28 @@ class SelfHeardFilter(
         if (lastModelActivityMs <= 0L || nowMs - lastModelActivityMs > windowMs) return false
         val model = recentModelText.toString()
         if (model.isEmpty()) return false
-        if (model.contains(norm)) return true
-        if (norm.length >= 4) {
-            val grams = norm.length - 1
-            var matched = 0
-            for (i in 0 until grams) {
-                if (model.contains(norm.substring(i, i + 2))) matched++
+        // 사용자가 AI 에게 시키는 말은 에코가 아니다 — 같은 단어를 AI 가 방금 말했어도 버리지 않는다.
+        if (hasCommandEnding(norm)) return false
+
+        val audioJustPlayed = lastModelAudioMs > 0L && nowMs - lastModelAudioMs in 0L..audioTailMs
+        // 오디오 시각 정보가 없으면(테스트·구버전 호출) 기존처럼 엄격하게 검사한다.
+        val strict = audioJustPlayed || lastModelAudioMs <= 0L
+
+        if (strict) {
+            if (model.contains(norm)) return true
+            if (norm.length >= BIGRAM_MIN_LENGTH) {
+                val grams = norm.length - 1
+                var matched = 0
+                for (i in 0 until grams) {
+                    if (model.contains(norm.substring(i, i + 2))) matched++
+                }
+                if (grams > 0 && matched.toDouble() / grams >= similarityThreshold) return true
             }
-            if (grams > 0 && matched.toDouble() / grams >= similarityThreshold) return true
+            return false
         }
+
+        // 모델 오디오가 끝나고 한참 지난 뒤(출력 자막만 남은 구간): 긴 문장이 통째로 그대로 겹칠 때만 버린다.
+        if (norm.length >= POST_AUDIO_MIN_LENGTH && model.contains(norm)) return true
         return false
     }
 
@@ -65,6 +84,7 @@ class SelfHeardFilter(
     fun reset() {
         recentModelText.setLength(0)
         lastModelActivityMs = 0L
+        lastModelAudioMs = 0L
     }
 
     companion object {
@@ -73,13 +93,32 @@ class SelfHeardFilter(
         const val MAX_MODEL_CHARS = 600
         const val SIMILARITY_THRESHOLD = 0.70
         const val MIN_MATCH_LENGTH = 4
+        const val BIGRAM_MIN_LENGTH = 4
+
+        /** 모델 오디오가 끝난 직후 이 시간 안에는 엄격하게 자기 발화를 검사한다. */
+        const val AUDIO_TAIL_MS = 800L
+
+        /** 오디오가 끝난 뒤(자막만 남은 구간)에는 이 길이 이상의 문장이 통째로 겹칠 때만 버린다. */
+        const val POST_AUDIO_MIN_LENGTH = 8
+
+        /** 사용자가 AI 에게 명령하는 말의 끝맺음 — 에코로 버리지 않는다. */
+        val COMMAND_ENDINGS: List<String> = listOf(
+            "해줘", "해줘요", "해주세요", "해줄래", "주세요", "줘요", "줘",
+            "열어", "열어줘", "보내", "보내줘", "눌러", "눌러줘", "켜줘", "꺼줘",
+            "틀어", "틀어줘", "찾아", "찾아줘", "검색해", "검색해줘", "보여줘",
+            "알려줘", "읽어줘", "말해줘", "답장해", "답장해줘", "전송해", "전송해줘",
+            "다시", "다음", "이전", "그만", "멈춰", "취소", "맞아", "한번더", "한번만"
+        )
 
         /** 짧은 반응·제어어(정규화: 한글/영문/숫자만) — 자기 발화로 오인해 버리지 않는다. */
         val SHORT_ALLOWED: Set<String> = setOf(
             "응", "어", "아", "네", "예", "아니", "아니야", "맞아", "맞아요",
             "그만", "그만해", "멈춰", "스탑", "잠깐", "취소", "됐어", "됐어요",
+            "다시", "다음", "이전", "보내", "열어", "눌러",
             "stop", "wait", "no", "yes", "ok", "okay", "cancel", "hold"
         )
+
+        fun hasCommandEnding(norm: String): Boolean = COMMAND_ENDINGS.any { norm.endsWith(it) }
 
         fun normalize(text: String): String {
             val sb = StringBuilder(text.length)

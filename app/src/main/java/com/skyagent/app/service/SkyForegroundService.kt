@@ -553,8 +553,8 @@ class SkyForegroundService : Service() {
             // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
             //         보통 크기 목소리에서도 즉시 서버로 전달한다.
             aecActive = { audioStreamer?.aecEnabled == true },
-            // v1.2.7: 스피커·수화부 출력일 때만 AI 재생 중 업링크를 강제로 막고,
-            //         유선/블루투스(A2DP 포함) 이어폰·헤드셋에서는 적응형 바지인을 허용한다.
+            // v1.2.6(code 44): 스피커·수화부여도 강제 차단하지 않고 적응형 게이트의 스피커 모드(열림 배수 1.25)로
+            //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.15 로 더 민감하게 받는다.
             isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
             // v1.2.6: 업링크가 끊기는 순간 서버 VAD 버퍼를 flush(audioStreamEnd)한다.
             onUplinkPaused = { liveClient?.sendAudioStreamEnd() }
