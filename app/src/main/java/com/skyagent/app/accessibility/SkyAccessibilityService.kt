@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.skyagent.app.AgentState
 import com.skyagent.app.capture.CoordinateSpace
+import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
@@ -48,6 +49,9 @@ import kotlin.math.roundToInt
  *    (사용자가 그 사이 화면을 터치하면 시스템이 합성 제스처를 onCancelled로 취소하고 사용자 터치는 그대로 처리된다.)
  *  - v1.0.5: 모든 오버레이 창이 FLAG_NOT_TOUCHABLE + alpha 0.75f라 제스처 전/후에도 오버레이가 터치를 가로채지 않는다.
  *    탭 스트로크도 기본 50ms로 짧게 유지해 제스처 시간을 최소화한다.
+ *  - v1.2.4: swipe·scroll 좌표는 항상 시스템 제스처 안전 영역(GestureSafeArea) 안으로 제한한다.
+ *    (하단 홈/최근앱 제스처 바, 좌우 뒤로가기 가장자리, 상단 상태바·컷아웃 영역을 건드리지 않는다.)
+ *    tap 좌표와 draw_path·draw_shape 자유 그리기 좌표는 이 보정을 적용하지 않는다.
  */
 class SkyAccessibilityService : AccessibilityService() {
 
@@ -237,22 +241,64 @@ class SkyAccessibilityService : AccessibilityService() {
         return r
     }
 
-    /** 0~1000 정규화 좌표로 스와이프한다. (임의 각도·대각선 포함 — 그림은 draw_path 권장) */
-    suspend fun swipeNormalized(
-        x1: Float,
-        y1: Float,
-        x2: Float,
-        y2: Float,
-        durationMs: Long = 300L
-    ): JSONObject {
-        val (w, h) = screenSize()
-        val m = mapping()
-        val wasClamped = x1 < 0f || x1 > 1000f || y1 < 0f || y1 > 1000f ||
-            x2 < 0f || x2 > 1000f || y2 < 0f || y2 > 1000f
-        val nx1 = x1.coerceIn(0f, 1000f)
-        val ny1 = y1.coerceIn(0f, 1000f)
-        val nx2 = x2.coerceIn(0f, 1000f)
-        val ny2 = y2.coerceIn(0f, 1000f)
+    /** v1.2.4: 스와이프·스크롤이 머물러야 하는 시스템 제스처 안전 영역. (탭·그리기에는 적용하지 않는다) */
+    private fun gestureSafeArea(w: Int, h: Int): GestureSafeArea.Area {
+        val insets = GestureSafeArea.readSystemInsets(this)
+        val density = try {
+            resources.displayMetrics.density
+        } catch (_: Throwable) {
+            1f
+        }
+        return GestureSafeArea.compute(w, h, density, insets, imeTopPx(h))
+    }
+
+    /**
+     * v1.2.4: 소프트 키보드(IME) 창의 화면상 위쪽 y(px). 키보드가 없으면 -1.
+     * 키보드가 떠 있으면 화면 아래 35~45%를 키보드가 덮으므로, 그 위에서만 스와이프·스크롤해
+     * 키 입력·글라이드 타이핑이 일어나지 않게 한다. (flagRetrieveInteractiveWindows 로 IME 창이 보인다)
+     */
+    private fun imeTopPx(screenH: Int): Int {
+        val wins = try {
+            windows
+        } catch (_: Throwable) {
+            null
+        } ?: return -1
+        var top = -1
+        for (win in wins) {
+            try {
+                if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                val rect = Rect()
+                win.getBoundsInScreen(rect)
+                if (rect.width() <= 0) continue
+                // 제안·도움말 같은 작은 창이 아니라 실제 키보드(화면 높이의 15% 이상)
+                if (rect.height() < (screenH * 0.15f).toInt()) continue
+                if (rect.top in 1 until screenH && (top < 0 || rect.top < top)) top = rect.top
+            } catch (_: Throwable) {
+            }
+        }
+        return top
+    }
+
+    private data class SwipeRun(
+        val sx: Int,
+        val sy: Int,
+        val ex: Int,
+        val ey: Int,
+        val duration: Long,
+        val outcome: GestureOutcome
+    )
+
+    /** 안전 영역이 적용된 정규화 좌표로 실제 스와이프 제스처를 실행한다. (swipe·scroll 공용) */
+    private suspend fun runSwipeGesture(
+        nx1: Float,
+        ny1: Float,
+        nx2: Float,
+        ny2: Float,
+        durationMs: Long,
+        w: Int,
+        h: Int,
+        m: CoordinateSpace.Mapping
+    ): SwipeRun {
         val sxf = normToPxX(nx1, m)
         val syf = normToPxY(ny1, m)
         val exf = normToPxX(nx2, m)
@@ -273,28 +319,154 @@ class SkyAccessibilityService : AccessibilityService() {
             sxf, syf, exf, eyf, duration
         )
         val outcome = dispatchPath(path, duration)
-        if (!outcome.ok) {
-            return errorJson(
-                "스와이프 실패: ${outcome.reason}. 요청 정규화 좌표 (${nx1.roundToInt()}, ${ny1.roundToInt()})→(${nx2.roundToInt()}, ${ny2.roundToInt()}) " +
-                    "→ 화면 픽셀 ($sx, $sy)→($ex, $ey, ${w}×${h}). 화면 상태를 확인한 뒤 다시 시도해 주세요.",
+        return SwipeRun(sx, sy, ex, ey, duration, outcome)
+    }
+
+    /**
+     * v1.2.4: 0~1000 정규화 좌표로 스와이프한다. (임의 각도·대각선 포함 — 그림은 draw_path 권장)
+     *  - 시작·끝 좌표를 시스템 제스처 안전 영역(하단 홈/최근앱 제스처 바, 좌우 뒤로가기 가장자리,
+     *    상단 상태바·컷아웃) 안으로 자동 clamp한다. → 화면 맨 아래(y=950 등)에서 위로 미는 스와이프가
+     *    OS 홈 제스처로 가로채여 앱이 닫히던 문제를 막는다.
+     *  - allowEdge=true면 이 보정을 건너뛴다(알림창 끌어내리기·엣지 드로어처럼 의도적으로 화면 가장자리에서
+     *    시작하는 스와이프 전용).
+     */
+    suspend fun swipeNormalized(
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        durationMs: Long = 300L,
+        allowEdge: Boolean = false
+    ): JSONObject {
+        val (w, h) = screenSize()
+        val m = mapping()
+        val area = gestureSafeArea(w, h)
+        val wasClamped = x1 < 0f || x1 > 1000f || y1 < 0f || y1 > 1000f ||
+            x2 < 0f || x2 > 1000f || y2 < 0f || y2 > 1000f
+        val rx1 = x1.coerceIn(0f, 1000f)
+        val ry1 = y1.coerceIn(0f, 1000f)
+        val rx2 = x2.coerceIn(0f, 1000f)
+        val ry2 = y2.coerceIn(0f, 1000f)
+        val pts = if (allowEdge) {
+            GestureSafeArea.SwipePoints(rx1, ry1, rx2, ry2, adjusted = false)
+        } else {
+            GestureSafeArea.clampSwipe(rx1, ry1, rx2, ry2, area)
+        }
+        val nx1 = pts.x1
+        val ny1 = pts.y1
+        val nx2 = pts.x2
+        val ny2 = pts.y2
+        val run = runSwipeGesture(nx1, ny1, nx2, ny2, durationMs, w, h, m)
+        val safeNote = if (pts.adjusted) {
+            " 시스템 제스처(홈·뒤로가기)를 피하도록 요청 좌표 (${rx1.roundToInt()}, ${ry1.roundToInt()})→(${rx2.roundToInt()}, ${ry2.roundToInt()})를 " +
+                "안전 영역 (x ${area.leftNorm.roundToInt()}~${area.rightNorm.roundToInt()}, y ${area.topNorm.roundToInt()}~${area.bottomNorm.roundToInt()}) 안으로 보정했어요."
+        } else ""
+        if (!run.outcome.ok) {
+            val e = errorJson(
+                "스와이프 실패: ${run.outcome.reason}. 요청 정규화 좌표 (${nx1.roundToInt()}, ${ny1.roundToInt()})→(${nx2.roundToInt()}, ${ny2.roundToInt()}) " +
+                    "→ 화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey}, ${w}×${h}). 화면 상태를 확인한 뒤 다시 시도해 주세요.",
                 retryable = true
             )
-                .put("reason", outcome.reason)
-                .put("startX", sx).put("startY", sy)
-                .put("endX", ex).put("endY", ey)
+                .put("reason", run.outcome.reason)
+                .put("startX", run.sx).put("startY", run.sy)
+                .put("endX", run.ex).put("endY", run.ey)
                 .put("screenWidth", w).put("screenHeight", h)
                 .put("captureRegion", mappingJson(m))
+            putSwipeSafety(e, pts, area, wasClamped, allowEdge)
+            return e
         }
-        val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 보정했어요)" else ""
-        val r = okJson("화면 픽셀 ($sx, $sy)→($ex, $ey)를 ${duration}ms 스와이프했어요$clampedNote.")
-        r.put("startX", sx).put("startY", sy)
-        r.put("endX", ex).put("endY", ey)
+        val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
+        val r = okJson("화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey})를 ${run.duration}ms 스와이프했어요$clampedNote.$safeNote")
+        r.put("startX", run.sx).put("startY", run.sy)
+        r.put("endX", run.ex).put("endY", run.ey)
         r.put("normalizedStartX", nx1.roundToInt()).put("normalizedStartY", ny1.roundToInt())
         r.put("normalizedEndX", nx2.roundToInt()).put("normalizedEndY", ny2.roundToInt())
         r.put("screenWidth", w).put("screenHeight", h)
         r.put("captureRegion", mappingJson(m))
-        r.put("durationMs", duration)
+        r.put("durationMs", run.duration)
         r.put("clamped", wasClamped)
+        putSwipeSafety(r, pts, area, wasClamped, allowEdge)
+        return r
+    }
+
+    private fun putSwipeSafety(
+        out: JSONObject,
+        pts: GestureSafeArea.SwipePoints,
+        area: GestureSafeArea.Area,
+        wasClamped: Boolean,
+        allowEdge: Boolean
+    ) {
+        out.put("safeAdjusted", pts.adjusted)
+        out.put("allowEdge", allowEdge)
+        out.put("safeArea", GestureSafeArea.areaJson(area))
+        out.put("wasRangeClamped", wasClamped)
+    }
+
+    /**
+     * v1.2.4: scroll — 시스템 제스처를 건드리지 않는 표준 밴드에서 화면을 한 번 스크롤한다.
+     *  - down: 아래쪽 내용을 보기 위해 손가락을 아래→위로 (y 760 → 240)
+     *  - up  : 위쪽 내용을 보기 위해 손가락을 위→아래로 (y 240 → 760)
+     *  - left: 손가락을 오른쪽→왼쪽으로 (x 860 → 140) / right: 왼쪽→오른쪽으로 (x 140 → 860)
+     *  - 모든 좌표는 안전 영역(하단 15%·120dp, 상단 10%·48dp, 좌우 8%·40dp, 인셋+8dp) 안의 밴드로 계산되고
+     *    소프트 키보드가 열려 있으면 키보드 상단 16dp 위까지로 자동으로 줄어든다.
+     *    모델이 좌표를 고르지 않아도 홈/뒤로가기 시스템 제스처를 절대 건드리지 않는다.
+     */
+    suspend fun scrollNormalized(direction: String, durationMs: Long = 300L): JSONObject {
+        val dir = GestureSafeArea.canonicalDirection(direction)
+            ?: return errorJson(
+                "scroll에는 direction(\"down\"|\"up\"|\"left\"|\"right\")이 필요해요. 예: 아래로 스크롤은 direction=\"down\"",
+                retryable = true
+            ).put("direction", direction)
+        val (w, h) = screenSize()
+        val m = mapping()
+        val area = gestureSafeArea(w, h)
+        val pts = GestureSafeArea.scrollPoints(dir, area)
+            ?: return errorJson("scroll direction을 해석하지 못했어요: $direction", retryable = true)
+        val run = runSwipeGesture(pts.x1, pts.y1, pts.x2, pts.y2, durationMs, w, h, m)
+        if (!run.outcome.ok) {
+            val e = errorJson(
+                "스크롤 실패: ${run.outcome.reason}. 정규화 (${pts.x1.roundToInt()}, ${pts.y1.roundToInt()})→(${pts.x2.roundToInt()}, ${pts.y2.roundToInt()}) " +
+                    "→ 화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey}, ${w}×${h}). 화면 상태를 확인한 뒤 다시 시도해 주세요.",
+                retryable = true
+            )
+                .put("reason", run.outcome.reason)
+                .put("direction", dir)
+                .put("startX", run.sx).put("startY", run.sy)
+                .put("endX", run.ex).put("endY", run.ey)
+                .put("screenWidth", w).put("screenHeight", h)
+                .put("captureRegion", mappingJson(m))
+                .put("safeArea", GestureSafeArea.areaJson(area))
+            return e
+        }
+        val label = when (dir) {
+            "down" -> "아래로"
+            "up" -> "위로"
+            "left" -> "왼쪽으로"
+            else -> "오른쪽으로"
+        }
+        val band = GestureSafeArea.scrollBand(area)
+        val r = okJson(
+            "화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey})를 ${run.duration}ms 스와이프해 $label 스크롤했어요. " +
+                "정규화 좌표 (${pts.x1.roundToInt()}, ${pts.y1.roundToInt()})→(${pts.x2.roundToInt()}, ${pts.y2.roundToInt()}) " +
+                "(안전 밴드 x ${band[0].roundToInt()}~${band[2].roundToInt()}, y ${band[1].roundToInt()}~${band[3].roundToInt()})."
+        )
+        r.put("direction", dir)
+        r.put("startX", run.sx).put("startY", run.sy)
+        r.put("endX", run.ex).put("endY", run.ey)
+        r.put("normalizedStartX", pts.x1.roundToInt()).put("normalizedStartY", pts.y1.roundToInt())
+        r.put("normalizedEndX", pts.x2.roundToInt()).put("normalizedEndY", pts.y2.roundToInt())
+        r.put("screenWidth", w).put("screenHeight", h)
+        r.put("captureRegion", mappingJson(m))
+        r.put("durationMs", run.duration)
+        r.put("safeArea", GestureSafeArea.areaJson(area))
+        r.put(
+            "scrollBand",
+            JSONObject()
+                .put("left", band[0].roundToInt())
+                .put("top", band[1].roundToInt())
+                .put("right", band[2].roundToInt())
+                .put("bottom", band[3].roundToInt())
+        )
         return r
     }
 

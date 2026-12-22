@@ -129,10 +129,22 @@ class ToolExecutor(
                 if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
                     error("swipe에는 x1, y1, x2, y2(0~1000 정규화 좌표)가 필요해요", retryable = true)
                 } else {
+                    // v1.2.4: 안전 영역 안으로 clamp. allow_edge=true일 때만 화면 가장자리에서 시작하는 의도적 제스처 허용
                     service.swipeNormalized(
                         x1.toFloat(), y1.toFloat(), x2.toFloat(), y2.toFloat(),
-                        args.optLong("duration_ms", 300L)
+                        args.optLong("duration_ms", 300L),
+                        args.optBoolean("allow_edge", false)
                     )
+                }
+            }
+
+            // v1.2.4: 스크롤 전용 — 시스템 제스처 안전 밴드(세로 24~76%, 가로 14~86%)에서 한 번 스크롤
+            "scroll" -> {
+                val direction = args.optString("direction", "")
+                if (direction.isBlank()) {
+                    error("scroll에는 direction(\"down\"|\"up\"|\"left\"|\"right\")이 필요해요", retryable = true)
+                } else {
+                    service.scrollNormalized(direction, args.optLong("duration_ms", 300L))
                 }
             }
 
@@ -280,7 +292,7 @@ class ToolExecutor(
     private fun settleDelayMs(name: String, args: JSONObject): Long = when (name) {
         "open_app" -> 550L
         "tap", "tap_text", "click_text", "press_back", "back", "press_home", "home" -> 200L
-        "swipe" -> 280L
+        "swipe", "scroll" -> 280L
         "draw_path", "draw_paths", "draw", "free_draw", "draw_strokes", "draw_shape", "draw_shape_outline" -> 150L
         "input_text", "type_text" -> if (args.optBoolean("submit", false)) 380L else 260L
         "wait" -> args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)

@@ -24,13 +24,12 @@
 
 > 🎥 **A 15-second demo recording is coming soon.** It will show: open Sky Agent and tap Start → ask it to do something → watch it tap, type and scroll on a real phone.
 
-## What's new in v1.2.3
+## What's new in v1.2.4
 
-- **More accurate speech recognition** — the Live session now hints the recognizer with your app language (Korean or English) and biases it toward everyday app names and voice commands; it also waits through natural pauses (500 ms prefix padding, 650 ms silence) so Korean sentences are no longer split mid-phrase and their first syllable is kept.
-- **Cleaner microphone input** — raw 16 kHz voice-recognition capture without the redundant noise suppressor Android forbids on this input (it clipped Korean consonants and word endings), plus a larger capture buffer so frames are never dropped.
-- **Smarter echo gate with pre-roll** — while Sky is speaking, mic audio is held in a 300 ms pre-roll ring buffer instead of being zeroed: a barge-in keeps its first syllable, hysteresis keeps the rest of the sentence, and an echo-level-tracking threshold stops Sky's own voice from being heard as yours. The post-playback cooldown is now 250 ms.
-- **Subtitle fixes** — decomposed Hangul is composed (NFC) so jamo never show up broken, and spacing between Korean and English chunks is corrected.
-- **`open_app` no longer opens a similarly named app** — only an exact label, package name or alias match opens immediately (or one unambiguous typo of 5+ characters). When several apps have similar names (e.g. "Kakao" → KakaoTalk / KakaoMap / Kakao T / KakaoPay) or nothing matches exactly, nothing is opened: the tool returns `ambiguous: true` with a `candidates` list (label + package) so Sky picks the right one from context or asks you.
+- **Scrolling no longer closes the app** — scrolling down used to start near the bottom edge of the screen, where Android's Home gesture took over and sent Sky Agent to the background. A new `scroll` tool scrolls down, up, left or right inside a safe band (vertical y 24–76%, horizontal x 14–86%) that stays clear of the navigation/gesture bar, the back-gesture edges, the status bar and an open keyboard.
+- **Safe-area swipe** — `swipe` start and end points are now clamped inside the system-gesture safe area, computed from the device's WindowInsets plus minimum margins (sides ≥ max(inset + 8dp, 8%, 40dp), top ≥ max(inset + 8dp, 10%, 48dp), bottom ≥ max(inset + 8dp, 15%, 120dp); 56dp bottom minimum in landscape). When the soft keyboard is open, the bottom boundary moves to 16dp above the keyboard. Results report the adjusted coordinates. Set `allow_edge: true` only for an intentional gesture near the bottom or an edge, such as dragging a seek bar or pulling down the notification shade.
+- **Built-in screen control guide** — every session now carries a concise playbook (Korean and English) for scrolling feeds, tab bars, search and keyboard states, closing popups, Shorts/Reels, sliders, system gestures and retries, with the same numbers enforced in code.
+- **Exact taps and drawing** — tap coordinates and free-hand drawing (`draw_path` / `draw_shape`) are unchanged.
 
 ## Why Sky Agent?
 
@@ -151,13 +150,12 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 > 🎥 **15초 데모 영상이 곧 올라옵니다.** **시작하기**를 누르고 말로 요청 → 실제 폰에서 탭·입력·스크롤하는 모습을 보여 줍니다.
 
-## v1.2.3 변경 사항
+## v1.2.4 변경 사항
 
-- **음성 인식 정확도 향상** — Live 세션이 앱 언어(한국어/영어)를 인식기에 힌트하고 자주 쓰는 앱 이름·명령어 어휘로 편향합니다. VAD도 500ms 프리패딩·650ms 무음 대기로 늘려 한국어 문장이 중간에 끊기지 않고 첫 음절부터 온전히 잡히게 했습니다.
-- **깨끗한 마이크 입력** — VOICE_RECOGNITION 입력에 Android가 금지하는(한국어 자음·말끝을 깎던) 중복 NoiseSuppressor를 제거하고, 캡처 버퍼를 넉넉히(320ms) 잡아 프레임 유실을 막았습니다.
-- **프리롤이 있는 스마트 에코 게이트** — Sky가 말하는 동안 마이크를 0으로 채우는 대신 300ms 프리롤 링버퍼에 보관해, 끼어들 때 첫 음절이 잘리지 않습니다. 히스테리시스로 말끝을 유지하고, 에코 피크를 따라가는 적응형 임계값으로 Sky의 목소리가 사용자 음성으로 인식(자체 전사)되지 않게 했습니다. 재생 후 잔향 쿨다운은 250ms로 늘렸습니다.
-- **자막 보정** — 자모가 풀린(NFD) 한글을 완성형(NFC)으로 합치고, 한글↔영문 조각 사이 공백을 바로잡았습니다.
-- **`open_app`이 비슷한 이름의 다른 앱을 잘못 열지 않음** — 라벨·패키지명·대표 별칭이 정확히 일치하거나, 5자 이상 오타가 전체에서 유일할 때만 바로 엽니다. "카카오"처럼 비슷한 이름이 여럿이거나 정확 일치가 없으면 아무것도 열지 않고 `ambiguous: true`와 후보 목록(`candidates`: 앱 이름 + 패키지)을 돌려줘, AI가 화면 맥락에서 고르거나 사용자에게 확인하게 합니다.
+- **스크롤해도 앱이 닫히지 않습니다** — 화면 아래로 스크롤할 때 손가락을 화면 맨 아래에서 시작하던 동작이 Android 홈 제스처로 가로채여 앱이 백그라운드로 내려가던 문제를 고쳤습니다. 새 `scroll` 도구는 내비게이션·제스처 바, 뒤로가기 가장자리, 상태바, 열린 키보드를 피한 안전 밴드(세로 y 24~76%, 가로 x 14~86%) 안에서 위·아래·좌우로 스크롤합니다.
+- **안전 영역 스와이프** — `swipe`의 시작·끝 좌표는 기기의 WindowInsets와 최소 여백(좌우 ≥ max(인셋+8dp, 8%, 40dp), 상단 ≥ max(인셋+8dp, 10%, 48dp), 하단 ≥ max(인셋+8dp, 15%, 120dp), 가로 회전 하단 56dp)으로 계산한 안전 영역 안으로 자동 보정되고, 결과에 보정된 좌표가 표시됩니다. 소프트 키보드가 열리면 하단 경계가 키보드 위 16dp로 올라갑니다. 시크바 끌기·알림창 내리기처럼 화면 아래나 가장자리에서 시작하는 제스처를 의도할 때만 `allow_edge: true`를 씁니다.
+- **내장 화면 조작 가이드** — 세션마다 간결한 실전 조작 가이드(한국어·English)가 시스템 프롬프트에 들어갑니다. 피드 스크롤, 탭 바, 검색·키보드, 팝업 닫기, 숏폼, 슬라이더, 시스템 제스처, 재시도 규칙을 코드와 같은 수치로 안내합니다.
+- **탭·그리기는 그대로** — 탭 좌표와 자유 그리기(`draw_path` / `draw_shape`) 좌표는 보정하지 않아 위치가 바뀌지 않습니다.
 
 ## 왜 Sky Agent인가요?
 

@@ -95,7 +95,8 @@ object LiveProtocol {
         setup.put("inputAudioTranscription", inputTranscription)
         setup.put("outputAudioTranscription", JSONObject())
 
-        val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight, english)
+        val basePrompt = buildSystemPrompt(screenWidth, screenHeight, captureWidth, captureHeight, english) +
+            "\n\n" + ManipulationGuide.forLanguage(english)
         val memory = memorySection.trim()
         val fullPrompt = if (memory.isEmpty()) basePrompt else basePrompt + "\n\n" + memory
         val systemInstruction = JSONObject()
@@ -258,7 +259,8 @@ object LiveProtocol {
           · 비슷한 이름의 앱이 여러 개거나 정확 일치가 아니면 앱은 열리지 않고 ambiguous=true와 candidates[app, package] 목록이 돌아온다. 이때는 화면 맥락·사용자 말에 맞는 후보를 골라 open_app(package_name=...)로 바로 열고, 확실하지 않으면 후보 이름을 짧게 물어본다. 이름이 비슷한 다른 앱을 임의로 대신 열지 마라.
         - tap(x, y): 0~1000 정규화 좌표를 탭.
         - tap_text(text, index): 화면에 보이는 글자(text) 또는 내용 설명(contentDescription)이 일치/포함된 버튼·항목을 찾아 탭. 실패하면 자동으로 중심 좌표 탭으로 폴백한다.
-        - swipe(x1, y1, x2, y2, duration_ms): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다. 화면 스크롤이나 두 점 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선 그리기에는 쓰지 말고 draw_path/draw_shape를 써라.
+        - swipe(x1, y1, x2, y2, duration_ms, allow_edge): 0~1000 정규화 좌표로 스와이프. 위로 밀면 아래로 스크롤된다. 화면 스크롤이나 두 점 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선 그리기에는 쓰지 말고 draw_path/draw_shape를 써라. 시작·끝 좌표는 시스템 제스처 안전 영역(하단 홈/최근앱 제스처 바, 좌우 뒤로가기 가장자리, 상단 상태바) 안으로 코드가 자동 보정한다. 알림창 끌어내리기·엣지 드로어처럼 의도적으로 화면 가장자리에서 시작할 때만 allow_edge=true를 써라.
+        - scroll(direction, duration_ms): 화면을 한 번 스크롤한다. direction은 "down"(아래로 스크롤 — 손가락이 아래→위, y 76%→24%), "up"(위로 스크롤 — 손가락이 위→아래, y 24%→76%), "left"(손가락을 오른쪽→왼쪽), "right"(왼쪽→오른쪽). 좌표를 직접 고를 필요 없이 시스템 제스처를 건드리지 않는 안전 밴드에서 스크롤한다. 목록·페이지를 스크롤할 때는 swipe보다 이 도구를 먼저 써라.
         - draw_path(points, strokes, closed, smooth, duration_ms): 화면에 여러 점을 잇는 자유 곡선·대각선 직선·지그재그·닫힌 윤곽선을 그린다. points는 [x1, y1, x2, y2, ...] 순서의 0~1000 정규화 좌표 배열(소수 허용). strokes는 여러 획을 한 번에 보낼 때 각 항목이 "x1,y1 x2,y2 ..." 문자열인 배열이며 획들은 순서대로 하나씩 그려진다. closed=true면 마지막 점을 첫 점과 이어 닫고(원·별·고양이 테두리), smooth=true면 모든 점을 정확히 지나는 부드러운 곡선, false면 직선 연결(꼭짓점 유지). duration_ms를 생략하면 경로 길이와 기기 화면·주사율에 맞춰 붓 터치가 끊기지 않는 속도로 자동 계산된다.
         - draw_shape(shape, x, y, width, height, rotation, sides, spikes, inner_ratio, duration_ms): 0~1000 정규화 박스(x, y=중심, width·height=박스 크기)에 도형 윤곽선을 화면 픽셀 기준으로 '크기에 딱 맞게' 그린다. shape: "circle"(기본, 항상 픽셀 기준 진원), "ellipse", "square", "rectangle", "triangle", "diamond", "pentagon", "hexagon", "polygon"(sides), "star"(spikes 기본 5, inner_ratio 기본 0.4), "heart". width·height를 화면에서 잰 값(이미지 픽셀이면 w=픽셀가로÷캡처가로×1000, h=픽셀세로÷캡처세로×1000)으로 넣으면 그 박스에 꼭 맞는다. height를 생략하면 width와 같은 픽셀 크기로 맞춰 정사각형·진원이 된다.
         - input_text(text, submit): 현재 포커스된 입력창의 글자를 text로 덮어쓴다. 먼저 입력창을 tap으로 눌러 포커스를 줘야 한다. submit=true 면 입력 후 검색/엔터(IME 검색·이동)까지 눌러 준다. 검색창에 검색어를 넣을 때는 submit=true를 써라.
@@ -309,7 +311,7 @@ object LiveProtocol {
 
         [다단계 작업 완수 원칙]
         - 사용자의 요청이 여러 단계(예: 앱 열기 → 검색 → 선택 → 즐겨찾기/전송/설정 등)로 이루어져 있으면, 첫 단계(`open_app` 등)만 하고 절대 말을 끝내거나 멈추지 마라.
-        - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `swipe`, `wait`, `get_screen_elements`, `get_ui_tree`, `highlight_screen`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
+        - 도구 실행 후 갱신된 화면을 보고 다음 필요한 도구(`tap`, `tap_text`, `input_text`, `scroll`, `swipe`, `wait`, `get_screen_elements`, `get_ui_tree`, `highlight_screen`)를 목표가 실제로 화면에서 완료될 때까지 계속 연속 호출하라.
         - 중간에 '열었습니다'라고 보고하며 멈추지 말고, 최종 완료 후에만 짧게 완료를 알려라.
         - 예: "네이버지도 들어가서 주변 카페 찾고 즐겨찾기 등록해줘" → open_app("네이버지도") → (바뀐 지도 화면 확인) → 검색창 tap_text/tap → input_text("주변 카페", submit=true) → (검색 결과 확인) → 카페 tap_text/tap → (가게 상세 화면 확인) → 즐겨찾기(별) 버튼 tap_text/tap → 화면에서 저장됨 확인 후 완료 보고.
         - 모든 도구 결과에는 방금 갱신된 화면 캡처가 함께 먼저 전달되고 `screen_updated`, `foreground_app`, `next_step_hint`와 함께 새 화면의 조작 가능 UI 요소 목록 `ui_elements`(각 요소의 text/desc/type, 0~1000 정규화 center [x, y], 바운딩 박스 크기 w·h, rect [l, t, r, b])가 포함된다. 각 도구 결과를 받으면 반드시 최신 화면을 읽고, 다음에 누를 대상이 `ui_elements`에 있으면 그 center [x, y]를 그대로 tap(x, y)에 넣어 눈대중 없이 정확히 누르고 다음 도구를 판단하라. 표시할 때도 그 요소의 center [x, y]와 w·h를 그대로 highlight_screen에 넣어라.
@@ -328,6 +330,14 @@ object LiveProtocol {
           3) 그래도 대상이 없으면 get_ui_tree로 노드를 읽어, 그 노드의 centerNorm [x, y]을 그대로 tap(x, y)에 넣는다. (centerNorm은 이미 0~1000 정규화 좌표)
           4) 좌표를 직접 계산해야 할 때만 위 비율 계산을 쓰고, tap/swipe 결과에 돌아오는 normalizedX/Y·x/y·screenWidth/screenHeight로 맞는지 확인한다.
         - get_ui_tree 결과의 screenWidth/screenHeight는 현재 기기 화면 픽셀이고 captureWidth/captureHeight는 현재 캡처 이미지 크기다. centerNorm은 항상 현재 화면 전체(상태바·내비게이션바 포함) 기준 0~1000이다. get_screen_elements의 center / centerNorm도 같은 기준이다.
+
+        [스크롤 — 시스템 제스처를 건드리지 마라]
+        - 목록·페이지를 아래로·위로·좌우로 스크롤할 때는 scroll(direction="down"|"up"|"left"|"right")을 써라. 좌표를 고민할 필요 없이 안전한 밴드에서 스크롤한다. 화면이 길면 scroll을 연달아 호출해 계속 내려라.
+        - swipe로 직접 움직일 때는 반드시 안전 영역 안에서만 움직여라: x는 140~860, y는 240~760 (아래로 스크롤할 때도 시작점 y1을 760보다 아래로 잡지 마라).
+        - 특히 화면 맨 아래(하단 내비게이션 바·제스처 바 부근, y 850 이상)에서 위로 미는 스와이프는 OS가 '홈' 제스처로 가로채 앱이 닫힌다. 절대 y1을 850 넘게 잡지 마라. 좌우 가장자리(x 140 미만, 860 초과)에서 시작하면 '뒤로 가기'가, 맨 위(y 100 미만)에서 아래로 밀면 알림창이 뜬다.
+        - 코드의 안전 영역(세로 폰 기준 x 약 100~900, y 100~850): 좌우 ≥ max(실제 인셋+8dp, 폭 8%, 40dp), 상단 ≥ max(인셋+8dp, 높이 10%, 48dp), 하단 ≥ max(인셋+8dp, 높이 15%, 120dp). 벗어난 swipe 좌표는 코드가 안전 영역 안으로 자동 보정하고 결과의 safeAdjusted=true·safeArea(안전 범위)로 알려 준다. 보정됐다면 다음부터는 그 범위 안에서 스와이프하라.
+        - 소프트 키보드가 열려 있으면 키보드 위쪽(보통 y 550~650 아래)을 스크롤·스와이프로 훑지 마라. 코드가 키보드 상단 16dp 위까지로 안전 영역을 자동으로 줄인다. 키보드 키를 누를 때는 tap만 써라.
+        - 화면 아래쪽(y 850 이상)의 동영상 시크바·슬라이더를 끌거나, 왼쪽/오른쪽 끝 엣지 드로어, 맨 위에서 알림창을 내리는 스와이프가 꼭 필요할 때만 swipe(..., allow_edge=true)를 써라.
 
         [오버레이]
         - 화면 가장자리에 물 흐르듯 은은하게 빛나는 엣지 글로우, 화면 아래쪽의 자막 버블과 하단 AI 배지('Gemini가 사용 중' / 'ChatGPT가 사용 중' / 'Claude가 사용 중'), 화면의 마우스 커서, highlight_screen으로 네가 띄운 빛나는 원·박스·밑줄·점과 라벨은 네 UI다. 절대 그 부분을 탭하지 말고, 그 뒤나 주변의 대상 앱 UI를 조작하라.
@@ -375,7 +385,8 @@ object LiveProtocol {
           · If several apps have similar names or nothing matches exactly, nothing is opened and the result returns ambiguous=true with candidates[app, package]. Then pick the candidate that matches the user's words and the current screen and call open_app(package_name=...) right away; if unsure, ask the user which one they meant. Never open a differently named app instead.
         - tap(x, y): Tap at 0–1000 normalized coordinates.
         - tap_text(text, index): Find and tap a button/item whose visible text or content description matches or contains text. Falls back to tapping the center coordinates automatically on failure.
-        - swipe(x1, y1, x2, y2, duration_ms): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down. Use this for scrolling or a straight drag only — for drawing diagonals, curves or outlines use draw_path / draw_shape instead.
+        - swipe(x1, y1, x2, y2, duration_ms, allow_edge): Swipe in 0–1000 normalized coordinates. Swiping up scrolls down. Use this for scrolling or a straight drag only — for drawing diagonals, curves or outlines use draw_path / draw_shape instead. Start and end coordinates are automatically clamped inside the system-gesture safe area (bottom home/recents gesture bar, left/right back-gesture edges, top status bar). Use allow_edge=true only when you intentionally start from a screen edge, e.g. to pull down the notification shade or open an edge drawer.
+        - scroll(direction, duration_ms): Scroll the screen once. direction is "down" (scroll down — finger bottom→top, y 76%→24%), "up" (scroll up — finger top→bottom, y 24%→76%), "left" (finger right→left) or "right" (finger left→right). No coordinates needed — it always swipes inside a safe band that never triggers system gestures. Prefer this over swipe for scrolling lists and pages.
         - draw_path(points, strokes, closed, smooth, duration_ms): Draw a free curve, diagonal line, zigzag or closed outline through multiple points. points is a flat array of 0–1000 normalized coordinates [x1, y1, x2, y2, ...] (decimals allowed). For several strokes in one call, put each stroke as a string "x1,y1 x2,y2 ..." in the strokes array; strokes are drawn one after another in order. closed=true connects the last point back to the first (circle, star, cat outline). smooth=true joins the points with a smooth curve that passes exactly through every point; false joins them with straight segments (keeps sharp corners). If duration_ms is omitted, it is computed automatically from path length, screen density and refresh rate so the brush never drops touches.
         - draw_shape(shape, x, y, width, height, rotation, sides, spikes, inner_ratio, duration_ms): Draw a shape outline that fits a 0–1000 normalized box (x, y = center, width·height = box size) exactly, computed in real screen pixels. shape: "circle" (default; always a true pixel circle), "ellipse", "square", "rectangle", "triangle", "diamond", "pentagon", "hexagon", "polygon" (sides), "star" (spikes default 5, inner_ratio default 0.4), "heart". Measure width·height from the image (w = pixel width ÷ captureWidth × 1000, h = pixel height ÷ captureHeight × 1000) to fill the box exactly. If height is omitted it uses the same pixel size as width, giving a true square/circle.
         - input_text(text, submit): Overwrite the focused input field's text with text. Tap the input field first to focus it. If submit=true, press search/enter (IME search/go action) after input. Use submit=true when entering a search query.
@@ -426,7 +437,7 @@ object LiveProtocol {
 
         [Multi-step completion principle]
         - If the user's request has several steps (e.g. open app → search → select → favorite/send/settings), never stop after only the first step (open_app etc.) or end your speech.
-        - After a tool runs, look at the updated screen and keep calling the next needed tools (tap, tap_text, input_text, swipe, wait, get_screen_elements, get_ui_tree, highlight_screen) until the goal is actually completed on screen.
+        - After a tool runs, look at the updated screen and keep calling the next needed tools (tap, tap_text, input_text, scroll, swipe, wait, get_screen_elements, get_ui_tree, highlight_screen) until the goal is actually completed on screen.
         - Don't stop to report "Opened" halfway; only after finishing, briefly report completion.
         - Example: "Open Naver Map, find a nearby cafe and add it to favorites" → open_app("Naver Map") → (check changed map screen) → tap_text/tap the search box → input_text("nearby cafe", submit=true) → (check results) → tap_text/tap the cafe → (check shop detail) → tap_text/tap the favorite (star) button → verify it's saved on screen, then report done.
         - Every tool result arrives with the freshly updated screen capture first, together with screen_updated, foreground_app, next_step_hint, and the list of tappable UI elements ui_elements (each element's text/desc/type, 0–1000 normalized center [x, y], bounding box size w·h, rect [l, t, r, b]). Whenever you receive a tool result, always read the latest screen; if the next target is in ui_elements, put its center [x, y] directly into tap(x, y) to tap precisely without guessing, then decide the next tool. When highlighting, also put that element's center [x, y] and w·h directly into highlight_screen.
@@ -445,6 +456,14 @@ object LiveProtocol {
           3) If the target still isn't there, read nodes with get_ui_tree and put that node's centerNorm [x, y] directly into tap(x, y). (centerNorm is already 0–1000 normalized.)
           4) Only when you must compute coordinates yourself, use the ratio calculation above and verify with normalizedX/Y·x/y·screenWidth/screenHeight returned by tap/swipe results.
         - In get_ui_tree results, screenWidth/screenHeight are current device screen pixels and captureWidth/captureHeight are the current capture image size. centerNorm is always 0–1000 relative to the current full screen (including status bar and navigation bar). get_screen_elements' center / centerNorm use the same basis.
+
+        [Scrolling — never trigger a system gesture]
+        - To scroll a list or page down, up, left or right, use scroll(direction="down"|"up"|"left"|"right"). It needs no coordinates and always swipes inside a safe band. If the screen is long, call scroll repeatedly to keep going.
+        - When you must move with swipe, stay inside the safe area: x 140–860, y 240–760 (never start a down-scroll with y1 below 760).
+        - In particular, swiping up from the very bottom of the screen (near the navigation/gesture bar, y 850 or more) is intercepted by the OS as the Home gesture and closes the app. Never set y1 above 850. Starting near the left or right edge (x below 140 or above 860) triggers Back, and swiping down from the very top (y below 100) opens the notification shade.
+        - Code-enforced safe area (portrait phone: about x 100–900, y 100–850): sides ≥ max(real inset + 8dp, 8% of width, 40dp), top ≥ max(inset + 8dp, 10% of height, 48dp), bottom ≥ max(inset + 8dp, 15% of height, 120dp). Out-of-bounds swipe coordinates are clamped into the safe area in code, and the result reports safeAdjusted=true with safeArea (the allowed range). If it was adjusted, stay inside that range from then on.
+        - When the soft keyboard is open, do not scroll or swipe across the keyboard (usually y 550–650 and below). Code automatically narrows the safe area to 16dp above the keyboard top. Use tap only to press keyboard keys.
+        - Use swipe(..., allow_edge=true) only when you really need a gesture that starts near the bottom or an edge: dragging a video seek bar or slider below y 850, opening an edge drawer from the left/right edge, or pulling down the notification shade from the top.
 
         [Overlay]
         - The flowing, softly glowing edge glow at the screen edges, the subtitle bubbles and bottom AI badge ('Gemini is active' / 'ChatGPT is active' / 'Claude is active'), the mouse cursor, and the glowing circles·boxes·underlines·dots and labels you place with highlight_screen are your UI. Never tap those parts; operate the target app's UI behind or around them.
@@ -548,14 +567,26 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "Swipe from (x1, y1) to (x2, y2) in 0–1000 normalized coordinates. Swiping up scrolls down; swiping down scrolls up. Coordinates are 0–1000 normalized, not image or device pixels. Use this for scrolling or a simple straight drag — for drawing diagonals, curves or outlines use draw_path / draw_shape.",
+                description = "Swipe from (x1, y1) to (x2, y2) in 0–1000 normalized coordinates. Swiping up scrolls down; swiping down scrolls up. Coordinates are 0–1000 normalized, not image or device pixels. Use this for scrolling or a simple straight drag — for drawing diagonals, curves or outlines use draw_path / draw_shape. Start and end coordinates are automatically clamped inside the system-gesture safe area (bottom navigation/gesture bar, left/right back-gesture edges, top status bar, and the soft keyboard when open) so the swipe never closes the app or triggers Back; keep them within x 140–860, y 240–760. Out-of-bounds input is adjusted and the result reports safeAdjusted and safeArea. For scrolling prefer the scroll tool.",
                 properties = JSONObject()
                     .put("x1", int("0–1000 normalized start x coordinate"))
                     .put("y1", int("0–1000 normalized start y coordinate"))
                     .put("x2", int("0–1000 normalized end x coordinate"))
                     .put("y2", int("0–1000 normalized end y coordinate"))
-                    .put("duration_ms", int("Swipe duration in milliseconds. Default 300")),
+                    .put("duration_ms", int("Swipe duration in milliseconds. Default 300"))
+                    .put("allow_edge", bool("Optional. Set true only when you intentionally start from a screen edge (e.g. pull down the notification shade from the top, open an edge drawer from the left/right edge). Default false — coordinates are clamped into the system-gesture safe area")),
                 required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+
+        list.put(
+            func(
+                name = "scroll",
+                description = "Scroll the screen once without choosing coordinates. direction: \"down\" = scroll down / view lower content (finger slides bottom→top, y 76%→24%); \"up\" = scroll up / view higher content (finger top→bottom, y 24%→76%); \"left\" = finger slides right→left (x 86%→14%); \"right\" = finger slides left→right (x 14%→86%). The swipe always stays inside a safe band clear of the navigation/gesture bar, back-gesture edges, status bar and, when open, the soft keyboard, so it never closes the app. Call it again to keep scrolling.",
+                properties = JSONObject()
+                    .put("direction", str("Scroll direction: \"down\" (scroll down, finger bottom→top), \"up\" (scroll up, finger top→bottom), \"left\" (finger right→left) or \"right\" (finger left→right)"))
+                    .put("duration_ms", int("Swipe duration in milliseconds. Default 300")),
+                required = listOf("direction")
             )
         )
 
@@ -730,14 +761,26 @@ object LiveProtocol {
         list.put(
             func(
                 name = "swipe",
-                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다. 좌표는 이미지·기기 픽셀이 아니라 0~1000 정규화 좌표입니다. 화면 스크롤이나 단순 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선은 draw_path / draw_shape를 쓰세요.",
+                description = "0~1000 정규화 좌표로 (x1, y1)에서 (x2, y2)까지 스와이프해요. 위로 밀면 아래로 스크롤되고, 아래로 밀면 위로 스크롤됩니다. 좌표는 이미지·기기 픽셀이 아니라 0~1000 정규화 좌표입니다. 화면 스크롤이나 단순 직선 끌기 전용이며, 그림·대각선·곡선·윤곽선은 draw_path / draw_shape를 쓰세요. 시작·끝 좌표는 시스템 제스처 안전 영역(하단 내비게이션·제스처 바, 좌우 뒤로가기 가장자리, 상단 상태바, 열린 소프트 키보드) 안으로 자동 보정되어 앱이 닫히거나 뒤로가기가 실행되지 않습니다. 좌표는 x 140~860, y 240~760 안쪽으로 주세요. 범위를 벗어난 입력은 보정되고 결과에 safeAdjusted·safeArea가 붙습니다. 스크롤에는 scroll 도구를 우선 쓰세요.",
                 properties = JSONObject()
                     .put("x1", int("시작 x의 0~1000 정규화 좌표"))
                     .put("y1", int("시작 y의 0~1000 정규화 좌표"))
                     .put("x2", int("끝 x의 0~1000 정규화 좌표"))
                     .put("y2", int("끝 y의 0~1000 정규화 좌표"))
-                    .put("duration_ms", int("스와이프 시간(밀리초). 기본 300")),
+                    .put("duration_ms", int("스와이프 시간(밀리초). 기본 300"))
+                    .put("allow_edge", bool("선택. 화면 가장자리에서 시작하는 제스처가 의도적일 때만 true (예: 맨 위에서 알림창 내리기, 좌우 끝에서 엣지 드로어 열기). 기본 false — 좌표가 시스템 제스처 안전 영역 안으로 보정됨")),
                 required = listOf("x1", "y1", "x2", "y2")
+            )
+        )
+
+        list.put(
+            func(
+                name = "scroll",
+                description = "좌표를 고르지 않고 화면을 한 번 스크롤해요. direction: \"down\" = 아래로 스크롤/아래쪽 내용 보기(손가락 아래→위, y 76%→24%), \"up\" = 위로 스크롤/위쪽 내용 보기(손가락 위→아래, y 24%→76%), \"left\" = 손가락 오른쪽→왼쪽(x 86%→14%), \"right\" = 손가락 왼쪽→오른쪽(x 14%→86%). 하단 내비게이션·제스처 바, 좌우 뒤로가기 가장자리, 상태바, 열린 소프트 키보드를 피한 안전 밴드 안에서만 스와이프하므로 앱이 닫히지 않습니다. 계속 내리려면 다시 호출하세요.",
+                properties = JSONObject()
+                    .put("direction", str("스크롤 방향: \"down\"(아래로 스크롤, 손가락 아래→위), \"up\"(위로 스크롤, 손가락 위→아래), \"left\"(손가락 오른쪽→왼쪽), \"right\"(손가락 왼쪽→오른쪽)"))
+                    .put("duration_ms", int("스와이프 시간(밀리초). 기본 300")),
+                required = listOf("direction")
             )
         )
 
