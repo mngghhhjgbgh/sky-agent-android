@@ -24,12 +24,10 @@
 
 > 🎥 **A 15-second demo recording is coming soon.** It will show: open Sky Agent and tap Start → ask it to do something → watch it tap, type and scroll on a real phone.
 
-## What's new in v1.2.4
+## What's new in v1.2.5
 
-- **Scrolling no longer closes the app** — scrolling down used to start near the bottom edge of the screen, where Android's Home gesture took over and sent Sky Agent to the background. A new `scroll` tool scrolls down, up, left or right inside a safe band (vertical y 24–76%, horizontal x 14–86%) that stays clear of the navigation/gesture bar, the back-gesture edges, the status bar and an open keyboard.
-- **Safe-area swipe** — `swipe` start and end points are now clamped inside the system-gesture safe area, computed from the device's WindowInsets plus minimum margins (sides ≥ max(inset + 8dp, 8%, 40dp), top ≥ max(inset + 8dp, 10%, 48dp), bottom ≥ max(inset + 8dp, 15%, 120dp); 56dp bottom minimum in landscape). When the soft keyboard is open, the bottom boundary moves to 16dp above the keyboard. Results report the adjusted coordinates. Set `allow_edge: true` only for an intentional gesture near the bottom or an edge, such as dragging a seek bar or pulling down the notification shade.
-- **Built-in screen control guide** — every session now carries a concise playbook (Korean and English) for scrolling feeds, tab bars, search and keyboard states, closing popups, Shorts/Reels, sliders, system gestures and retries, with the same numbers enforced in code.
-- **Exact taps and drawing** — tap coordinates and free-hand drawing (`draw_path` / `draw_shape`) are unchanged.
+- **Subtitles that fit large screens** — on tablets, foldables and landscape phones the live subtitle bubble used to stretch almost edge to edge. It now keeps its phone-proportion width on portrait phones (screen width minus 16dp on each side) and is capped at **480dp** on wider screens, centered above the chat bar. Rotating the device or folding/unfolding recalculates the width right away.
+- **Unchanged behavior** — subtitles still follow 10dp above the chat bar and keyboard, the You / Sky caption lines, line-break and clipping protection, and the expanded chat bar (capped at 420dp) all stay the same.
 
 ## Why Sky Agent?
 
@@ -49,7 +47,7 @@
 - **Drawing** — ask Sky to sketch diagonals, curves, outlines or shapes (star, heart, circle, …) and it draws them on screen at the position and size you asked for.
 - **Highlights** — ask where something is and Sky glows the element on your screen.
 - **Overlay chat** — tap the floating **Gemini pill** at the bottom to type a message instead of speaking.
-- **Live subtitles** — captions show what you and Sky said, and stay above the chat bar and keyboard.
+- **Live subtitles** — captions show what you and Sky said, stay above the chat bar and keyboard, and stay within 480dp wide on tablets, foldables and landscape screens.
 - **Persistent memory** — saved on-device across sessions. Manage it in **Settings → Saved memories**.
 - **Seamless sessions** — if the live session rotates or the connection drops, Sky Agent reconnects and carries the conversation on where it left off.
 - **Auto-reconnect** — reconnects by itself when the connection drops.
@@ -150,12 +148,10 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 
 > 🎥 **15초 데모 영상이 곧 올라옵니다.** **시작하기**를 누르고 말로 요청 → 실제 폰에서 탭·입력·스크롤하는 모습을 보여 줍니다.
 
-## v1.2.4 변경 사항
+## v1.2.5 변경 사항
 
-- **스크롤해도 앱이 닫히지 않습니다** — 화면 아래로 스크롤할 때 손가락을 화면 맨 아래에서 시작하던 동작이 Android 홈 제스처로 가로채여 앱이 백그라운드로 내려가던 문제를 고쳤습니다. 새 `scroll` 도구는 내비게이션·제스처 바, 뒤로가기 가장자리, 상태바, 열린 키보드를 피한 안전 밴드(세로 y 24~76%, 가로 x 14~86%) 안에서 위·아래·좌우로 스크롤합니다.
-- **안전 영역 스와이프** — `swipe`의 시작·끝 좌표는 기기의 WindowInsets와 최소 여백(좌우 ≥ max(인셋+8dp, 8%, 40dp), 상단 ≥ max(인셋+8dp, 10%, 48dp), 하단 ≥ max(인셋+8dp, 15%, 120dp), 가로 회전 하단 56dp)으로 계산한 안전 영역 안으로 자동 보정되고, 결과에 보정된 좌표가 표시됩니다. 소프트 키보드가 열리면 하단 경계가 키보드 위 16dp로 올라갑니다. 시크바 끌기·알림창 내리기처럼 화면 아래나 가장자리에서 시작하는 제스처를 의도할 때만 `allow_edge: true`를 씁니다.
-- **내장 화면 조작 가이드** — 세션마다 간결한 실전 조작 가이드(한국어·English)가 시스템 프롬프트에 들어갑니다. 피드 스크롤, 탭 바, 검색·키보드, 팝업 닫기, 숏폼, 슬라이더, 시스템 제스처, 재시도 규칙을 코드와 같은 수치로 안내합니다.
-- **탭·그리기는 그대로** — 탭 좌표와 자유 그리기(`draw_path` / `draw_shape`) 좌표는 보정하지 않아 위치가 바뀌지 않습니다.
+- **큰 화면에 맞는 자막창** — 태블릿·폴더블·가로 회전 화면에서 실시간 자막 버블이 화면 양옆까지 거의 꽉 차게 늘어나던 문제를 고쳤습니다. 세로 폰에서는 기존 비율(화면 폭 - 좌우 16dp) 그대로이고, 넓은 화면에서는 최대 **480dp**로 제한해 입력창 위 중앙에 놓입니다. 기기를 돌리거나 폴더블을 펼치고 접으면 폭이 바로 다시 계산됩니다.
+- **그대로인 동작** — 키보드 위로 따라 올라가는 자막 위치(입력창 바로 위 10dp), 나·Sky 자막 줄, 줄바꿈·글자 잘림 방지, 펼친 입력창(최대 420dp)은 달라지지 않습니다.
 
 ## 왜 Sky Agent인가요?
 
@@ -175,7 +171,7 @@ Released under the [MIT License](LICENSE). © 2026 mngghhhjgbgh.
 - **그리기** — 대각선·곡선·윤곽선이나 별·하트·원 같은 도형을 화면에 원하는 위치와 크기로 그려 줍니다.
 - **하이라이트** — 묻는 위치를 누르지 않고 화면에 빛나게 표시합니다.
 - **오버레이 채팅** — 하단 **Gemini 배지**를 누르면 말하는 대신 글로 메시지를 보낼 수 있습니다.
-- **실시간 자막** — 나와 Sky가 한 말을 자막으로 보여 주며, 입력창과 키보드 위에 유지됩니다.
+- **실시간 자막** — 나와 Sky가 한 말을 자막으로 보여 주며, 입력창과 키보드 위에 유지되고 태블릿·폴더블·가로 화면에서는 폭이 480dp로 제한됩니다.
 - **영구 메모리** — 폰 안에 저장해 앱을 껐다 켜도 이어집니다. **⚙ 설정 → 저장된 기억 보기**에서 관리합니다.
 - **끊김 없는 세션** — 세션이 바뀌거나 연결이 잠시 끊겨도 대화 맥락을 그대로 이어받아 다시 연결합니다.
 - **자동 재연결** — 연결이 끊기면 스스로 다시 연결합니다.
