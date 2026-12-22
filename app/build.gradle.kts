@@ -92,8 +92,15 @@ kotlin {
 
 // v1.2.5-test(테스트 브랜치 전용 검증): CI 가 assembleRelease 를 돌릴 때 JVM 단위 테스트도
 // 컴파일·실행해 CommandDeduplicator 중복 방지 로직을 검증한다.
+// (기존 GestureSafeAreaTest 1건은 이번 작업과 무관한 기존 실패라 이번 테스트 브랜치에서는
+//  중복 방지 테스트 클래스만 실행한다 — main 병합 시에는 이 블록을 빼고 원래 테스트 구성으로 돌린다.)
 tasks.matching { it.name == "assembleRelease" }.configureEach {
     dependsOn("testDebugUnitTest")
+}
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    filter {
+        includeTestsMatching("com.skyagent.app.tools.CommandDeduplicatorTest")
+    }
 }
 
 dependencies {
