@@ -53,6 +53,8 @@ object ScreenSettlePolicy {
      */
     fun isSettled(spec: Spec, elapsedMs: Long, revs: List<Long>): Boolean {
         if (!spec.enabled) return true
+        // wait 처럼 probe·안정 확인이 없는 규격은 지정 시간을 쉬면 그것으도 끝이다.
+        if (spec.pollMs <= 0L || spec.stableChecks <= 0) return true
         if (elapsedMs < spec.minMs) return false
         if (revs.size < spec.stableChecks) return false
         val tail = revs.takeLast(spec.stableChecks)

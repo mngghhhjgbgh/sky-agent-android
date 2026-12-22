@@ -87,7 +87,8 @@ class VideoFramePacerTest {
     fun newSessionForcesSameScreenResend() {
         val p = VideoFramePacer()
         p.onSent(1_000L, 11L)
-        assertFalse(p.decide(VideoFramePacer.Kind.PERIODIC, 9_000L, 11L, changed = false).send)
+        // 키프레임 주기(8초) 전이라 같은 화면은 다시 보내지 않는다.
+        assertFalse(p.decide(VideoFramePacer.Kind.PERIODIC, 5_000L, 11L, changed = false).send)
         p.onNewSession()
         assertFalse(p.hasSentFrame())
         val d = p.decide(VideoFramePacer.Kind.FORCE, 9_000L, 11L, changed = false)
