@@ -39,6 +39,7 @@ import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
+import com.skyagent.app.tools.TextSubmitGate
 import com.skyagent.app.tools.ToolExecutor
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
@@ -76,6 +77,9 @@ class SkyForegroundService : Service() {
     private var screenCapturer: ScreenCapturer? = null
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
+
+    /** v1.2.5: 채팅·알림 RemoteInput 으로 같은 글을 짧은 시간 안에 두 번 보내는 것(연타·이중 이벤트·중복 브로드캐스트)을 막는다. */
+    private val chatSubmitGate = TextSubmitGate()
 
     private var apiKey: String = ""
     private var modelId: String = ""
@@ -1480,6 +1484,13 @@ class SkyForegroundService : Service() {
     fun sendUserText(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty() || !running) return false
+        // v1.2.5: 같은 텍스트가 1.5초 안에 다시 들어오면(전송 버튼 연타, IME Enter 이중 이벤트,
+        // 알림 RemoteInput 중복 전달) 이미 보낸 명령으로 보고 조용히 무시한다 — 한 번의 명령이 두 턴으로 실행되지 않게.
+        val now = SystemClock.elapsedRealtime()
+        if (chatSubmitGate.isDuplicate(t, now)) {
+            Log.i(TAG, "duplicate chat message ignored within ${TextSubmitGate.DEFAULT_WINDOW_MS}ms: ${t.take(40)}")
+            return true
+        }
         // v1.1.4: Gemini 모드 텍스트 명령도 새 작업 요청으로 기록한다.
         noteMemoryUserFull(t)
         try {
@@ -1491,6 +1502,8 @@ class SkyForegroundService : Service() {
         }
         return try {
             val ok = liveClient?.sendTextMessage(t) ?: false
+            // v1.2.5: 실제로 전송에 성공했을 때만 중복 창을 기록한다(연결 대기 중 실패 후 재시도는 허용).
+            if (ok) chatSubmitGate.record(t, now)
             if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok
         } catch (t2: Throwable) {

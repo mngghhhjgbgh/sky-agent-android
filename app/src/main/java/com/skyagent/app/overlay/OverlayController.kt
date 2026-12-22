@@ -213,6 +213,10 @@ class OverlayController(
     private var chatPanelDrawable: GradientDrawable? = null
     /** 펼침/접힘 목표 상태와 애니메이션 상태 */
     private var chatExpanded: Boolean = false
+
+    /** v1.2.5: 같은 채팅 글을 짧은 시간 안에 두 번 보내는 것(전송 버튼 연타·IME_ACTION_SEND + Enter 이중 이벤트)을 막는 디바운스 상태. */
+    private var lastChatSentText: String = ""
+    private var lastChatSentAt: Long = 0L
     private var badgeAnimator: ValueAnimator? = null
     /** 접힌 배지의 마지막 실측 크기(px) — 이 크기에서 펼쳐진다 */
     private var collapsedW: Int = 0
@@ -1665,12 +1669,21 @@ class OverlayController(
         val input = chatInput ?: return
         val text = input.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        // v1.2.5: 같은 글을 짧은 시간 안에 다시 보내려는 중복 이벤트는 버린다.
+        if (text == lastChatSentText && now - lastChatSentAt in 0 until CHAT_SEND_DEBOUNCE_MS) {
+            input.setText("")
+            return
+        }
+        lastChatSentText = text
+        lastChatSentAt = now
+        // v1.2.5: 입력창을 콜백보다 먼저 비워 연타·엔터 중복 이벤트에서 같은 글이 두 번 전송되지 않게 한다.
+        input.setText("")
         try {
             onChatMessage(text)
         } catch (t: Throwable) {
             Log.w(TAG, "chat send failed", t)
         }
-        input.setText("")
         collapseChatLocked()
     }
 
@@ -2818,6 +2831,8 @@ class OverlayController(
 
         /** v1.1.9: 키보드 상단과 입력 바 사이 여유(dp), IME 폴백 판정 임계값(dp). */
         private const val CHAT_IME_GAP_DP = 12
+        /** v1.2.5: 오버레이 채팅 전송 디바운스 창(ms). */
+        private const val CHAT_SEND_DEBOUNCE_MS = 700L
         private const val IME_FALLBACK_THRESHOLD_DP = 72
 
         /** v1.1.9: IME 인셋/레이아웃 변경 뒤 실제 창 위치를 확인하는 지연(ms)과 최대 보정 횟수. */

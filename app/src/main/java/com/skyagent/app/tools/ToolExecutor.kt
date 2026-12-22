@@ -1,10 +1,12 @@
 package com.skyagent.app.tools
 
+import android.os.SystemClock
 import android.util.Log
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.SkyForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,6 +16,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -43,7 +46,48 @@ class ToolExecutor(
     private val jobs = ConcurrentHashMap<String, Job>()
     private val actionMutex = Mutex()
 
+    /** v1.2.5: 같은 call.id 재수신·같은 도구+인자 단시간 재호출(모델 중복 호출)을 걸러 한 명령이 한 번만 실행되게 한다. */
+    private val deduplicator = CommandDeduplicator()
+
+    /** 단조 시계(테스트·진단용으로 바꿀 수 있게 열어 둔다). */
+    private val clock: () -> Long = { SystemClock.elapsedRealtime() }
+
     fun handleToolCall(id: String, name: String, args: JSONObject) {
+        // v1.2.5: 중복 판정은 큐에 넣기 전에 동기적으로 한다 — 같은 WebSocket 프레임/연속 프레임으로
+        // 들어온 중복은 거의 같은 시각에 도착하므로, 실행이 Mutex 를 기다리는 동안에도 중복을 정확히 잡는다.
+        val now = clock()
+        val canonicalArgs = CommandDeduplicator.canonicalizeArgs(jsonObjectToMap(args))
+        when (val decision = deduplicator.begin(id, name, canonicalArgs, now)) {
+            CommandDeduplicator.Decision.Execute -> launchToolCall(id, name, args)
+
+            CommandDeduplicator.Decision.SkipInFlight -> {
+                // 원래 요청이 끝나면 같은 id 로 응답하므로 이번 중복은 버린다.
+                Log.i(TAG, "duplicate toolCall ignored (in-flight): id=$id name=$name")
+            }
+
+            is CommandDeduplicator.Decision.Replay -> {
+                // 재연결(sessionResumption) 후 같은 call.id 가 다시 내려온 경우 — 다시 실행하지 않고 기존 응답을 재사용한다.
+                Log.i(TAG, "duplicate toolCall ignored (completed) — replaying cached response: id=$id name=$name")
+                val cached = try {
+                    JSONObject(decision.response)
+                } catch (_: Throwable) {
+                    ok("이미 처리한 작업이에요")
+                }
+                onToolResult(id, name, cached)
+            }
+
+            is CommandDeduplicator.Decision.SkipSameCommand -> {
+                // 다른 call.id 로 같은 동작을 짧은 시간 안에 다시 호출 — 실행하지 않고 합성 응답으로 모델을 진행시킨다.
+                Log.i(
+                    TAG,
+                    "duplicate $name suppressed (same args within ${decision.windowMs}ms, elapsed=${decision.elapsedMs}ms): id=$id"
+                )
+                onToolResult(id, name, duplicateSuppressed(name, decision.windowMs))
+            }
+        }
+    }
+
+    private fun launchToolCall(id: String, name: String, args: JSONObject) {
         val job = scope.launch {
             onToolStarted(name)
             val response = try {
@@ -52,21 +96,58 @@ class ToolExecutor(
                     // 화면 반영 대기 → 최신 프레임 전송 → toolResponse 순서를 보장한다.
                     postProcess(name, args, result)
                 }
+            } catch (ce: CancellationException) {
+                // toolCallCancellation — 응답하지 않고 취소 상태만 정리한다.
+                deduplicator.cancel(listOf(id))
+                throw ce
             } catch (t: Throwable) {
                 Log.w(TAG, "tool $name failed", t)
                 error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
             }
+            // v1.2.5: 응답을 보내기 전에 완료 캐시에 저장해, 곧바로 같은 id 가 다시 와도 재실행 없이 같은 응답을 재사용한다.
+            //  실패(status=error)면 같은 명령 시간 창은 풀어 모델이 바로 재시도할 수 있게 한다.
+            deduplicator.complete(id, response.toString(), clock(), response.optString("status", "") == "ok")
             onToolFinished(name, response.optString("status", "?") + " · " + response.optString("message", ""))
             onToolResult(id, name, response)
         }
-        jobs[id] = job
-        job.invokeOnCompletion { jobs.remove(id) }
+        if (id.isNotBlank()) {
+            jobs[id] = job
+            job.invokeOnCompletion { jobs.remove(id, job) }
+        }
     }
 
     fun cancel(ids: List<String>) {
+        deduplicator.cancel(ids)
         for (id in ids) {
             jobs.remove(id)?.cancel()
         }
+    }
+
+    /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. */
+    private fun duplicateSuppressed(name: String, windowMs: Long): JSONObject = JSONObject()
+        .put("status", "ok")
+        .put("duplicate_suppressed", true)
+        .put("window_ms", windowMs)
+        .put("retryable", false)
+        .put("message", "방금 같은 $name 동작을 이미 실행했어요. 중복 실행을 막기 위해 이번 호출은 건너뛰었어요. 최신 화면을 확인하고 필요하면 다음 단계를 진행하세요.")
+        .put(
+            "next_step_hint",
+            "This duplicate tool call was not executed because the same action already ran. Check the freshly updated screen and continue with the next needed step."
+        )
+
+    /** JSONObject 를 순수 Kotlin Map/List 값으로 바꿔 인자 정규화 키를 만든다. */
+    private fun jsonObjectToMap(json: JSONObject): Map<String, Any?> {
+        val out = HashMap<String, Any?>(json.length())
+        for (key in json.keys()) out[key] = jsonValueToPlain(json.opt(key))
+        return out
+    }
+
+    private fun jsonValueToPlain(v: Any?): Any? = when (v) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> jsonObjectToMap(v)
+        is JSONArray -> (0 until v.length()).map { jsonValueToPlain(v.opt(it)) }
+        is Number, is Boolean, is String -> v
+        else -> v.toString()
     }
 
     fun shutdown() {
@@ -321,6 +402,8 @@ class ToolExecutor(
         if (waitMs > 0L) {
             try {
                 delay(waitMs)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
             }
         }
