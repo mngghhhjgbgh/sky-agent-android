@@ -464,8 +464,10 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
         val forcedNote = if (resolution?.reason == "force") " (빈 곳 강제 탭 force=true)" else ""
+        // v1.2.8-test (code 55): message 는 모델이 읽는 내부용 요약 — 좌표를 사용자에게 말하지 않도록 명시한다.
         val r = okJson(
-            "화면 픽셀 ($x, $y)를 ${duration}ms 탭했어요. 정규화 좌표 (${finalNx}, ${finalNy})$clampedNote$forcedNote."
+            "탭했어요 (${duration}ms). 내부용 좌표: 화면 픽셀 ($x, $y) · 정규화 (${finalNx}, ${finalNy})$clampedNote$forcedNote. " +
+                "이 좌표는 사용자에게 말하지 말고 결과만 짧게 말하세요."
         )
         r.put("x", x)
         r.put("y", y)
@@ -1040,7 +1042,11 @@ class SkyAccessibilityService : AccessibilityService() {
             return e
         }
         val clampedNote = if (wasClamped) " (입력 좌표가 0~1000 범위를 벗어나 0~1000으로 보정했어요)" else ""
-        val r = okJson("화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey})를 ${run.duration}ms 스와이프했어요$clampedNote.$safeNote")
+        // v1.2.8-test (code 55): 내부용 좌표는 사용자에게 말하지 않도록 message 에 명시한다.
+        val r = okJson(
+            "스와이프했어요 (${run.duration}ms). 내부용 좌표: 화면 픽셀 (${run.sx}, ${run.sy})→(${run.ex}, ${run.ey})$clampedNote.$safeNote " +
+                "이 좌표는 사용자에게 말하지 말고 결과만 짧게 말하세요."
+        )
         r.put("startX", run.sx).put("startY", run.sy)
         r.put("endX", run.ex).put("endY", run.ey)
         r.put("normalizedStartX", nx1.roundToInt()).put("normalizedStartY", ny1.roundToInt())

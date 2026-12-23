@@ -37,6 +37,7 @@ object ManipulationGuide {
         · 사용자가 말한 대상과 동작만 한다. 질문·관찰에는 조작하지 않고 화면 정보로 답하거나 highlight_screen만 쓴다. 명시한 탐색·열기·이동은 "해도 될까요?"라고 되묻지 말고 즉시 실행한다.
         · 목표가 최신 ui_elements에 없으면 get_ui_tree/get_screen_elements로 한 번 확인한다. 라벨이 영문·무라벨 아이콘이어도 스크린샷·icon_hint·res_id·row_context·시각 위치로 판단해 tap_id 또는 tap(x,y)로 누른다(예: Direct·Messages·Inbox·Chat·종이비행기). 상단바·하단바가 숨었거나 화면 밖이면 같은 화면 1회 확인과 정상 경로 스크롤·뒤로 1회까지 허용. 추측성 좋아요·리포스트·공유·삭제·결제·주변 버튼·앱 전환은 금지. 정말 없으면 "못 찾았어요"라고 보고한다.
         · 좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 버튼은 사용자가 그 동작을 명시했을 때만 누른다.
+        · 사용자에게는 결과만 짧고 자연스럽게 말한다("디엠창 들어갔어요.", "보냈어요.", "열었어요."). 좌표(x, y)·픽셀/정규화 위치·tap_id·res_id·zone·row_context·icon_hint·도구/함수 이름·JSON 필드명은 절대 말하지 말고 클릭마다 중계하지 마라. 오류·차단도 쉬운 말로 설명한다.
         [시나리오]
         | 요청 | 조작 (0~1000) | 판별·중지 |
         |---|---|---|
@@ -63,6 +64,7 @@ object ManipulationGuide {
         · Do only the target and action the user named. For questions/observation, do not act — answer from the screen or use highlight_screen only. Requested navigation/open actions run immediately — never ask "Shall I?" before executing.
         · If the target is not in the latest ui_elements, check get_ui_tree/get_screen_elements once. English-labeled or unlabeled icons: judge from screenshot, icon_hint, res_id, row_context and visual position, then tap with tap_id or tap(x,y) (e.g. Direct, Messages, Inbox, Chat, paper plane). Hidden bar or off-screen target: one re-check plus one normal scroll/back is allowed. Never guess like/repost/share/delete/pay, nearby buttons or switch apps. If truly missing, say so and stop.
         · Like, repost, share, follow, delete, save, pay, send, report, block buttons only when the user explicitly asked for that action.
+        · Tell the user only the short natural outcome ("Opened your DMs.", "Sent it.", "Done."). Never say coordinates (x, y), pixels, tap_id, res_id, zone, row_context, icon_hint, tool names or JSON fields aloud, and do not narrate every tap. Explain errors in plain words.
         [Scenarios]
         | Request | Action (0-1000) | Check / stop |
         |---|---|---|

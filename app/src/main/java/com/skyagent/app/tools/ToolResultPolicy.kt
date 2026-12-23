@@ -12,6 +12,16 @@ package com.skyagent.app.tools
 object ToolResultPolicy {
 
     const val STATUS_OK = "ok"
+
+    /**
+     * v1.2.8-test (code 55): 사용자 피드백 "AI가 어디 좌표에 있는 어떤 걸 클릭했다고 말한다" 대응.
+     * 결과에 담긴 좌표(x, y)·tap_id·res_id·zone·row_context·tapped_target·도구/JSON 필드명은 모델의
+     * 내부 판단용일 뿐이며, 사용자에게는 결과만 짧고 자연스럽게 말해야 한다. 모든 다음 단계 힌트 끝에 붙인다.
+     */
+    const val NO_INTERNAL_TERMS_SPEECH_RULE =
+        " These fields (coordinates, tap_id, res_id, zone, row_context, tapped_target, tool/JSON names) " +
+            "are for your own judgment only — never say them aloud to the user; " +
+            "state only the short natural outcome (e.g. \"Opened your DMs.\", \"Sent it.\")."
     const val STATUS_ERROR = "error"
     const val STATUS_SKIPPED = "skipped"
 
@@ -38,7 +48,8 @@ object ToolResultPolicy {
         nextStepHint = "This action was NOT completed (status=error, ok=false, executed_now=false, not_done_yet=true). " +
             "Do NOT tell the user it is done. Check the latest screen/ui_elements, then either try a different tool call " +
             "or tell the user plainly that it is not done yet." +
-            if (retryable) " A retry with a corrected approach is allowed after checking the fresh screen." else ""
+            (if (retryable) " A retry with a corrected approach is allowed after checking the fresh screen." else "") +
+            NO_INTERNAL_TERMS_SPEECH_RULE
     )
 
     data class SuccessFields(
@@ -97,7 +108,8 @@ object ToolResultPolicy {
             "saying anything is done. If the result is not visible on screen, do NOT claim success — try a different action " +
             "or tell the user it has not taken effect yet."
         val nextStepHint = "Duplicate call skipped — nothing ran just now. Verify the actual result on the latest screen/ui_elements. " +
-            "If the goal is not visibly achieved, do not report completion; try another approach (different tap/tap_text/coordinate) or tell the user."
+            "If the goal is not visibly achieved, do not report completion; try another approach (different tap/tap_text/coordinate) or tell the user." +
+            NO_INTERNAL_TERMS_SPEECH_RULE
         return SuppressedResult(
             status = STATUS_SKIPPED,
             ok = false,
@@ -127,7 +139,8 @@ object ToolResultPolicy {
         replayed = true,
         nextStepHint = "This is a replayed cached tool result from an earlier identical call (executed_now=false, replayed=true). " +
             "It did NOT run just now. Check the latest screen/ui_elements for the real current state before assuming it is done " +
-            "or telling the user."
+            "or telling the user." +
+            NO_INTERNAL_TERMS_SPEECH_RULE
     )
 
     /**
@@ -142,7 +155,8 @@ object ToolResultPolicy {
             "side-effect buttons (like/repost/share/follow/delete/save/pay/send) or swipe/search randomly. If the requested " +
             "target is not in the latest ui_elements, re-check once, judge an English/unlabeled navigation icon from the " +
             "screenshot + icon_hint/res_id/row_context and tap its center, or make one normal scroll/back for the requested " +
-            "screen; if still missing, tell the user you cannot find it."
+            "screen; if still missing, tell the user you cannot find it." +
+            NO_INTERNAL_TERMS_SPEECH_RULE
 
     /**
      * screen_changed=false 일 때의 안내. 이전 문구("다시 시도하지 말고 다른 방법을 시도하세요")는
@@ -157,7 +171,8 @@ object ToolResultPolicy {
             "action_buttons/ui_elements) or call wait(duration_ms) and check again before claiming anything. " +
             "Do NOT tap unrelated buttons or swipe. If the requested target is not there, you may re-check once or make one " +
             "normal navigation tap/scroll/back for the requested screen (never an unrelated side-effect button); " +
-            "if still missing, tell the user plainly."
+            "if still missing, tell the user plainly." +
+            NO_INTERNAL_TERMS_SPEECH_RULE
 
     /** 탭·스와이프처럼 화면 반영 여부를 스스로 증명하지 못하는 도구 결과에 붙이는 표시. */
     fun requiresScreenVerification(toolName: String): Boolean = when (CommandDeduplicator.canonicalToolName(toolName)) {

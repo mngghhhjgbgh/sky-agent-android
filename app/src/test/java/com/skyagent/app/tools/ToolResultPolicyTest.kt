@@ -80,6 +80,28 @@ class ToolResultPolicyTest {
     }
 
     @Test
+    fun everyNextStepHintForbidsSpeakingInternalTerms() {
+        // v1.2.8-test (code 55): 좌표·tap_id·res_id 같은 내부 식별자는 판단용일 뿐 사용자에게 낭독하지 않는다.
+        val rule = ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+        assertTrue(rule.contains("never say them aloud"))
+        assertTrue(rule.contains("coordinates"))
+        assertTrue(rule.contains("tap_id"))
+        assertTrue(rule.contains("tapped_target"))
+        assertTrue(rule.contains("Opened your DMs."))
+        val hints = listOf(
+            ToolResultPolicy.failure(retryable = true).nextStepHint,
+            ToolResultPolicy.failure(retryable = false).nextStepHint,
+            ToolResultPolicy.suppressed(CommandDeduplicator.REASON_SAME_TURN, 1000L, 100L).nextStepHint,
+            ToolResultPolicy.replay().nextStepHint,
+            ToolResultPolicy.nextStepHint(),
+            ToolResultPolicy.unchangedScreenHint()
+        )
+        for (h in hints) {
+            assertTrue("hint must end with the speech rule: $h", h.endsWith(rule))
+        }
+    }
+
+    @Test
     fun onlyTapFamilyRequiresScreenVerification() {
         assertTrue(ToolResultPolicy.requiresScreenVerification("tap"))
         assertTrue(ToolResultPolicy.requiresScreenVerification("tap_text"))

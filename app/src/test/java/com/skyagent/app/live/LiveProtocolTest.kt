@@ -1,0 +1,123 @@
+package com.skyagent.app.live
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.2.8-test (code 55): 시스템 프롬프트·조작 가이드 정적 계약 테스트.
+ *
+ * 사용자 피드백: "Ai가 어디좌표에있는 어떤걸 클릭했다고맣하능데 그렇게안하게 고쳐"
+ *  - 좌표(x, y)·픽셀/정규화 좌표·번호표(tap_id)·res_id·zone·row_context·icon_hint·도구/함수 이름·
+ *    JSON 필드명을 사용자에게 말하지 말고, "디엠창 들어갔어요."처럼 결과만 짧고 자연스럽게 말한다.
+ *  - 영문 프롬프트·가이드에는 한글이 0자, 글자 예산(KO ≤ 6500, EN ≤ 9000)을 지킨다.
+ *  - code 51~54의 Action-First·범위 경계·완료 보고 검증 지침이 그대로 남아 있는지도 확인한다.
+ */
+class LiveProtocolTest {
+
+    private val ko = LiveProtocol.koreanPromptForTest()
+    private val en = LiveProtocol.englishPromptForTest()
+    private val koGuide = ManipulationGuide.KOREAN
+    private val enGuide = ManipulationGuide.ENGLISH
+
+    private val hangul = Regex("[\\uac00-\\ud7a3\\u1100-\\u11ff\\u3130-\\u318f]")
+
+    @Test
+    fun koreanPromptForbidsSpeakingCoordinatesAndInternalTerms() {
+        assertTrue(ko.contains("[말하기 — 내부 정보 낭독 금지]"))
+        assertTrue(ko.contains("결과만 아주 짧고 자연스럽게 말한다"))
+        assertTrue(ko.contains("\"디엠창 들어갔어요.\""))
+        assertTrue(ko.contains("\"보냈어요.\""))
+        assertTrue(ko.contains("\"열었어요.\""))
+        assertTrue(ko.contains("클릭마다 중계하지 마라"))
+        assertTrue(ko.contains("좌표(x, y)"))
+        assertTrue(ko.contains("픽셀/정규화 좌표"))
+        assertTrue(ko.contains("tap_id"))
+        assertTrue(ko.contains("res_id"))
+        assertTrue(ko.contains("zone"))
+        assertTrue(ko.contains("row_context"))
+        assertTrue(ko.contains("icon_hint"))
+        assertTrue(ko.contains("함수 이름"))
+        assertTrue(ko.contains("JSON 필드명"))
+        assertTrue(ko.contains("내부 판단용일 뿐 절대 말하지 마라"))
+        assertTrue(ko.contains("오류·차단도 쉬운 말로 설명하라"))
+    }
+
+    @Test
+    fun englishPromptForbidsSpeakingCoordinatesAndInternalTerms() {
+        assertTrue(en.contains("[Speaking — no internal terms aloud]"))
+        assertTrue(en.contains("Say only the short natural outcome"))
+        assertTrue(en.contains("\"Opened your DMs.\""))
+        assertTrue(en.contains("\"Sent it.\""))
+        assertTrue(en.contains("No tap-by-tap narration"))
+        assertTrue(en.contains("Never say coordinates (x, y)"))
+        assertTrue(en.contains("tap_id"))
+        assertTrue(en.contains("res_id"))
+        assertTrue(en.contains("zone"))
+        assertTrue(en.contains("row_context"))
+        assertTrue(en.contains("icon_hint"))
+        assertTrue(en.contains("tool names"))
+        assertTrue(en.contains("JSON fields"))
+        assertTrue(en.contains("Explain failures in plain words"))
+    }
+
+    @Test
+    fun guidesForbidSpeakingCoordinatesAndInternalTerms() {
+        assertTrue(koGuide.contains("결과만 짧고 자연스럽게 말한다"))
+        assertTrue(koGuide.contains("\"디엠창 들어갔어요.\""))
+        assertTrue(koGuide.contains("절대 말하지 말고"))
+        assertTrue(koGuide.contains("tap_id"))
+        assertTrue(koGuide.contains("res_id"))
+        assertTrue(koGuide.contains("zone"))
+        assertTrue(koGuide.contains("row_context"))
+        assertTrue(koGuide.contains("JSON 필드명"))
+        assertTrue(koGuide.contains("클릭마다 중계하지 마라"))
+        assertTrue(enGuide.contains("Tell the user only the short natural outcome"))
+        assertTrue(enGuide.contains("Never say coordinates (x, y)"))
+        assertTrue(enGuide.contains("tap_id"))
+        assertTrue(enGuide.contains("tool names or JSON fields"))
+        assertTrue(enGuide.contains("do not narrate every tap"))
+    }
+
+    @Test
+    fun englishPromptAndGuideContainNoHangul() {
+        assertEquals(0, hangul.findAll(en).count())
+        assertEquals(0, hangul.findAll(enGuide).count())
+        assertTrue(hangul.findAll(ko).count() > 100)
+        assertTrue(hangul.findAll(koGuide).count() > 100)
+    }
+
+    @Test
+    fun promptBudgetsAreRespected() {
+        assertTrue("KO prompt ${ko.length} > 6500", ko.length <= 6500)
+        assertTrue("EN prompt ${en.length} > 9000", en.length <= 9000)
+    }
+
+    @Test
+    fun earlierActionFirstAndScopeGuidanceIsKept() {
+        // code 54 Action-First
+        assertTrue(ko.contains("되묻지 말고 즉시 실행"))
+        assertTrue(ko.contains("누를까요?/들어가도 될까요?/해도 될까요?"))
+        assertTrue(ko.contains("종이비행기"))
+        assertTrue(ko.contains("Direct·Messages·Inbox·Chat"))
+        assertTrue(ko.contains("정상 경로 스크롤·뒤로 1회까지 허용"))
+        assertTrue(en.contains("never ask \"Shall I...? / May I...?\""))
+        assertTrue(en.contains("paper plane"))
+        assertTrue(en.contains("Direct, Messages, Inbox, Chat"))
+        assertTrue(en.contains("one normal scroll/back for the requested view is allowed"))
+        // code 51~54 범위 경계·부작용 버튼·완료 보고 검증
+        assertTrue(ko.contains("좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 같은 부작용 버튼은 사용자가 그 동작을 명시했을 때만 누른다"))
+        assertTrue(en.contains("Side-effect buttons (like, repost, share, follow, delete, save, pay, send, report, block) only when the user explicitly asked"))
+        assertTrue(ko.contains("허위 완료 보고 금지"))
+        assertTrue(ko.contains("sent_verified=true"))
+        assertTrue(en.contains("Verify before claiming done"))
+        assertTrue(en.contains("sent_verified=true"))
+        // 낭독 금지 규칙이 완료 보고 섹션보다 먼저 온다
+        assertTrue(ko.indexOf("[말하기 — 내부 정보 낭독 금지]") < ko.indexOf("[완료 보고 — 증거 없이 말하지 마라]"))
+        assertTrue(en.indexOf("[Speaking — no internal terms aloud]") < en.indexOf("[Completion report — never claim without proof]"))
+        // 예전의 즉시 중단 지침이 되살아나지 않았다
+        assertFalse(ko.contains("추측으로 스와이프·스크롤·주변 버튼·뒤로·홈·앱 전환을 하지 마라"))
+        assertFalse(en.contains("do NOT guess by swiping, scrolling, tapping nearby buttons, Back/Home"))
+    }
+}
