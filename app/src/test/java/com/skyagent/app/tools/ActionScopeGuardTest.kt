@@ -471,5 +471,34 @@ class ActionScopeGuardTest {
         assertEquals(0, t.actionsUsed())
         assertEquals(0, t.noProgressStreakValue())
     }
+
+    @Test
+    fun zoneAndRowContextNeverChangeSideEffectClassification() {
+        // v1.2.7-test (code 52): 같은 모양 버튼의 행 맥락·영역은 대상을 구분하는 설명일 뿐
+        // 부작용 분류는 버튼 자신의 라벨·res_id·icon_hint 만 본다.
+        val messageWithDeleteCaption = ActionScopeGuard.Target(
+            label = "메시지", resId = "tab_inbox", iconHint = "dm", zone = "top_bar", rowContext = "삭제"
+        )
+        assertEquals(null, ActionScopeGuard.classifyTarget(messageWithDeleteCaption))
+        val sendInBody = ActionScopeGuard.Target(
+            label = "보내기", resId = "row_send", iconHint = "send", zone = "body", rowContext = "엄마"
+        )
+        assertEquals(ActionScopeGuard.SideEffect.SEND, ActionScopeGuard.classifyTarget(sendInBody))
+        val sendInTopBar = ActionScopeGuard.Target(
+            label = "보내기", resId = "row_send", iconHint = "send", zone = "top_bar", rowContext = ""
+        )
+        assertEquals(ActionScopeGuard.SideEffect.SEND, ActionScopeGuard.classifyTarget(sendInTopBar))
+        // 탭 요청이지만 삭제를 말하지 않았으면 행 맥락에 "삭제"가 있어도 통과, 버튼 자신이 "삭제"일 때만 차단한다.
+        val p = ActionScopeGuard.analyze("인스타에서 메시지 눌러")
+        assertNull(ActionScopeGuard.evaluateTargetTap(p, messageWithDeleteCaption))
+        val blocked = ActionScopeGuard.evaluateTargetTap(p, messageWithDeleteCaption.copy(label = "삭제", resId = "row_delete"))
+        assertEquals(ActionScopeGuard.REASON_SIDE_EFFECT, blocked?.reasonCode)
+        assertEquals(ActionScopeGuard.SideEffect.DELETE.id, blocked?.category)
+        // 관찰 전용 요청은 대상과 무관하게 탭 자체가 차단된다.
+        assertEquals(
+            ActionScopeGuard.REASON_OBSERVE_ONLY,
+            ActionScopeGuard.evaluateTargetTap(ActionScopeGuard.analyze("이거 뭐야?"), messageWithDeleteCaption)?.reasonCode
+        )
+    }
 }
 

@@ -79,6 +79,9 @@ class CommandDeduplicator(
      * toolCall 이 도착한 순간(큐에 넣기 전) 동기적으로 호출한다.
      * 반환된 Decision 이 [Decision.Execute] 일 때만 실제로 실행하고, 끝나면 반드시 [complete] 를 호출한다.
      * @param stateToken 호출 시점의 화면 상태 구분값(예: 프레임 revision). 모르면 -1.
+     * @param instanceKey 같은 도구·같은 인자라도 **다른 인스턴스(다른 행 같은 버튼)** 면 실행을 허용하기 위한 키.
+     *                    예: tap_text 의 라벨이 정확히 1개일 때 그 요소의 zone|row_context|위치, tap_id 의 번호표 요소 키.
+     *                    빈 문자열이면 예전처럼 도구+인자 만으로 차단한다.
      */
     @Synchronized
     fun begin(
@@ -86,7 +89,8 @@ class CommandDeduplicator(
         name: String,
         canonicalArgs: String,
         nowMs: Long,
-        stateToken: Long = -1L
+        stateToken: Long = -1L,
+        instanceKey: String = ""
     ): Decision {
         pruneLocked(nowMs)
 
@@ -120,7 +124,8 @@ class CommandDeduplicator(
         val stateful = tool in statefulTools
         val tracked = cooldown > 0L || turnScoped || stateful
         // v1.2.6 (code 47): 명령 키에 화면 상태 토큰을 포함한다 — 화면이 바뀌면 다른 명령이 된다.
-        val commandKey = if (tracked) CommandDeduplicator.commandKey(tool, canonicalArgs, stateToken) else null
+        // v1.2.7-test (code 52): 인스턴스 키(다른 행의 같은 버튼)를 키에 포함해 다른 버튼의 연속 탭을 허용한다.
+        val commandKey = if (tracked) CommandDeduplicator.commandKey(tool, canonicalArgs, stateToken, instanceKey) else null
 
         if (commandKey != null) {
             // 1) 같은 명령이 아직 실행 중이면(긴 draw_path·swipe 등) 창이 지났어도 끝날 때까지 막는다.
@@ -391,9 +396,14 @@ class CommandDeduplicator(
             return TOOL_ALIASES[n] ?: n
         }
 
-        /** ToolExecutor 가 complete() 에 넘길 명령 키를 미리 계산할 때 쓴다. (화면 상태 토큰 포함) */
-        fun commandKey(name: String, canonicalArgs: String, stateToken: Long = -1L): String =
-            canonicalToolName(name) + "|" + canonicalArgs + "|" + stateKey(stateToken)
+        /** ToolExecutor 가 complete() 에 넘길 명령 키를 미리 계산할 때 쓴다. (화면 상태 토큰·인스턴스 키 포함) */
+        fun commandKey(
+            name: String,
+            canonicalArgs: String,
+            stateToken: Long = -1L,
+            instanceKey: String = ""
+        ): String = canonicalToolName(name) + "|" + canonicalArgs + "|" + stateKey(stateToken) +
+            if (instanceKey.isNotBlank()) "|inst=" + instanceKey.trim() else ""
 
         /** 화면 상태 토큰을 키 조각으로 바꾼다(모르면 "*" — 예전과 같은 단일 키). */
         fun stateKey(stateToken: Long): String = if (stateToken >= 0L) stateToken.toString() else "*"

@@ -33,11 +33,24 @@ import kotlin.concurrent.thread
 class AudioStreamer(
     private val onAudioChunk: (ByteArray) -> Unit,
     /** v1.2.6(code 44): 마이크가 오류에서 복구돼 다시 열렸을 때 알림(진단·로그용). */
-    private val onMicRestart: (String) -> Unit = {}
+    private val onMicRestart: (String) -> Unit = {},
+    /**
+     * v1.2.7-test (code 52): 블루투스 헤드셋 마이크 라우팅 중인지(BluetoothMicRouter.isRouted).
+     * true 면 VOICE_COMMUNICATION 을 1순위로 연다. 폰 마이크일 때는 VOICE_RECOGNITION 이 1순위다.
+     */
+    private val bluetoothMicActive: () -> Boolean = { false }
 ) {
 
     @Volatile
     var muted: Boolean = false
+
+    /** v1.2.7-test (code 52): 현재 블루투스 헤드셋 마이크 모드인지. */
+    @Volatile
+    private var bluetoothMic: Boolean = false
+
+    /** v1.2.7-test (code 52): 라우팅이 바뀌어 AudioRecord 를 새 소스 순서로 다시 열어야 함. */
+    @Volatile
+    private var reopenRequested: Boolean = false
 
     /** v1.1.4: 하드웨어 AcousticEchoCanceler가 이 입력 세션에서 실제로 켜져 있는지. */
     @Volatile
@@ -52,11 +65,29 @@ class AudioStreamer(
     private var worker: Thread? = null
     private var aec: AcousticEchoCanceler? = null
 
+    /**
+     * v1.2.7-test (code 52): 블루투스 이어폰 연결/해제로 마이크 라우팅이 바뀔 때 서비스가 호출한다.
+     * 모드가 실제로 바뀌면 읽기 루프가 AudioRecord 를 새 소스 순서로 다시 연다(세션 중에도 자동 전환).
+     */
+    fun setBluetoothMicMode(enabled: Boolean, reopenIfChanged: Boolean = true) {
+        val changed = bluetoothMic != enabled
+        bluetoothMic = enabled
+        if (changed && reopenIfChanged && running) reopenRequested = true
+    }
+
+    fun isBluetoothMicMode(): Boolean = bluetoothMic
+
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
         if (running) return true
         // 음소거는 세션마다 새로 시작한다 — 이전 세션의 플래그가 남아 마이크가 묵묵부답이 되지 않게 한다.
         muted = false
+        bluetoothMic = try {
+            bluetoothMicActive()
+        } catch (_: Throwable) {
+            false
+        }
+        reopenRequested = false
         val rec = createRecord() ?: return false
         enableAudioEffects(rec)
         record = rec
@@ -92,12 +123,18 @@ class AudioStreamer(
         // v1.2.3: 최소 320ms 버퍼 — 프레임 단위(20ms)로 읽으므로 지연은 그대로이고 오버런만 줄어든다.
         val bufferSize = maxOf(minBuf * 2, FRAME_BYTES * 16)
 
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.UNPROCESSED,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.DEFAULT
-        )
+        // v1.2.7-test (code 52): 마이크 입력 소스 순서는 AudioSourcePolicy 가 정한다.
+        //   블루투스 헤드셋 마이크 → VOICE_COMMUNICATION 1순위
+        //   폰 마이크 → VOICE_RECOGNITION 1순위 (삼성 기기에서 UNPROCESSED 가 소리를 작게 잡던 문제 완화)
+        val sources = AudioSourcePolicy.order(bluetoothMic).map { src ->
+            when (src) {
+                AudioSourcePolicy.Source.VOICE_COMMUNICATION -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                AudioSourcePolicy.Source.VOICE_RECOGNITION -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+                AudioSourcePolicy.Source.MIC -> MediaRecorder.AudioSource.MIC
+                AudioSourcePolicy.Source.UNPROCESSED -> MediaRecorder.AudioSource.UNPROCESSED
+                AudioSourcePolicy.Source.DEFAULT -> MediaRecorder.AudioSource.DEFAULT
+            }
+        }.toIntArray()
         for (source in sources) {
             try {
                 val r = AudioRecord(
@@ -229,6 +266,23 @@ class AudioStreamer(
         var consecutiveFailures = 0
         var zeroReads = 0
         while (running) {
+            // v1.2.7-test (code 52): 블루투스 이어폰 연결/해제로 마이크 모드가 바뀌면 새 소스 순서로 다시 연다.
+            if (reopenRequested) {
+                reopenRequested = false
+                val reopened = reopenRecord()
+                if (reopened != null) {
+                    rec = reopened
+                    filled = 0
+                    zeroReads = 0
+                    consecutiveFailures = 0
+                    Log.i(TAG, "AudioRecord reopened after route change (bluetoothMic=$bluetoothMic)")
+                    try {
+                        onMicRestart(if (bluetoothMic) "bt_route" else "phone_route")
+                    } catch (_: Throwable) {
+                    }
+                    continue
+                }
+            }
             val n = try {
                 rec.read(frame, filled, FRAME_BYTES - filled)
             } catch (t: Throwable) {

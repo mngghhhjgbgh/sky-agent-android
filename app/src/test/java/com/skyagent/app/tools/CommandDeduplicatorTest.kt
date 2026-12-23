@@ -507,4 +507,34 @@ class CommandDeduplicatorTest {
         assertTrue(again is CommandDeduplicator.Decision.SkipSameCommand)
         assertEquals(CommandDeduplicator.REASON_SAME_TURN, (again as CommandDeduplicator.Decision.SkipSameCommand).reason)
     }
+
+    @Test
+    fun differentRowSameButtonInstanceIsAllowedWhileSameInstanceStaysBlocked() {
+        // v1.2.7-test (code 52): 같은 라벨 버튼(예: "삭제")이라도 다른 행 인스턴스면 연달아 눌러도 돼야 한다.
+        val d = CommandDeduplicator()
+        val args = canon(mapOf("text" to "삭제"))
+        val rowA = "text=삭제#body|첫 댓글|800,250"
+        val rowB = "text=삭제#body|둘째 댓글|800,550"
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("r-1", "tap_text", args, 1_000, 42L, rowA))
+        d.complete("r-1", "{\"status\":\"ok\"}", 1_200)
+        // 다른 행 인스턴스 → 같은 턴·같은 화면 상태여도 허용.
+        assertEquals(CommandDeduplicator.Decision.Execute, d.begin("r-2", "tap_text", args, 1_400, 42L, rowB))
+        d.complete("r-2", "{\"status\":\"ok\"}", 1_600)
+        // 같은 행 인스턴스 반복 → 같은 턴 같은 화면에서 차단.
+        val again = d.begin("r-3", "tap_text", args, 1_800, 42L, rowB)
+        assertTrue(again is CommandDeduplicator.Decision.SkipSameCommand)
+        assertEquals(CommandDeduplicator.REASON_SAME_TURN, (again as CommandDeduplicator.Decision.SkipSameCommand).reason)
+        // 인스턴스 키가 비어 있으면 예전처럼 도구+인자 만으로 막힌다.
+        val d2 = CommandDeduplicator()
+        assertEquals(CommandDeduplicator.Decision.Execute, d2.begin("n-1", "tap_text", args, 2_000, 7L, ""))
+        d2.complete("n-1", "{\"status\":\"ok\"}", 2_100)
+        assertTrue(d2.begin("n-2", "tap_text", args, 2_200, 7L, "") is CommandDeduplicator.Decision.SkipSameCommand)
+        // commandKey 는 인스턴스 키가 있을 때만 |inst= 를 붙인다.
+        assertEquals(
+            CommandDeduplicator.commandKey("tap_text", args, 5L, ""),
+            CommandDeduplicator.commandKey("tap_text", args, 5L)
+        )
+        assertTrue(CommandDeduplicator.commandKey("tap_text", args, 5L, rowA).endsWith("|inst=$rowA"))
+        assertTrue(CommandDeduplicator.commandKey("tap_text", args, 5L, rowA) != CommandDeduplicator.commandKey("tap_text", args, 5L, rowB))
+    }
 }

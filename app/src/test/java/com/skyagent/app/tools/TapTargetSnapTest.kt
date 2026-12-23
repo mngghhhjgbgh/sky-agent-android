@@ -260,4 +260,44 @@ class TapTargetSnapTest {
             TapTargetSnap.diagLine(300, 300, 300, 300, "", "", snapped = false, found = false)
         )
     }
+
+    @Test
+    fun duplicateButtonsInDifferentRowsAreNotConfusedByLiveMoveCheck() {
+        // v1.2.7-test (code 52): 피드에 "팔로우" 버튼이 세 행 있고, 스크롤로 한 행 밀려 스냅샷 위치에 다른 행의 팔로우가 들어왔다.
+        fun live(y: Int, ctx: String) = TapTargetSnap.Live(
+            label = "팔로우", resId = "row_follow", centerX = 900, centerY = y,
+            left = 820, top = y - 20, right = 980, bottom = y + 20, clickable = true, enabled = true,
+            zone = "body", rowContext = ctx
+        )
+        val pool = listOf(live(300, "lee"), live(500, "park"), live(700, "kim"))
+        // 스냅샷 행(park, y=500)이 그대로 있으면 통과 + 행 맥락 일치 보고.
+        val ok = TapTargetSnap.checkLiveMove(
+            "팔로우", "row_follow", 900, 500, pool, prevRowContext = "park", prevZone = "body"
+        )
+        assertTrue(ok.found)
+        assertFalse(ok.moved)
+        assertEquals("res_id+label+row", ok.matchBy)
+        assertEquals(500, ok.liveY)
+        // park 행이 사라지고 다른 행들만 남았는데 스냅샷 위치에 같은 모양 버튼이 여전히 "park" 라고 적혀 있으면
+        // 근접성만으로는 같은 버튼으로 착각하지만, row_context 가 다르면 다른 행으로 거부한다.
+        val shifted = listOf(live(500, "kim"), live(300, "lee"))
+        val v = TapTargetSnap.checkLiveMove(
+            "팔로우", "row_follow", 900, 500, shifted, prevRowContext = "park", prevZone = "body"
+        )
+        assertTrue(v.found)
+        assertTrue(v.moved)
+        assertEquals("row_context_mismatch", v.matchBy)
+        // 행 맥락을 모르면 예전처럼 res_id+label 근접으로 판정한다.
+        val legacy = TapTargetSnap.checkLiveMove("팔로우", "row_follow", 900, 500, shifted)
+        assertTrue(legacy.found)
+        assertFalse(legacy.moved)
+        assertEquals("res_id+label", legacy.matchBy)
+        // 같은 행 맥락인데 영역(zone)이 다르면 다른 요소로 본다.
+        val otherZone = listOf(live(500, "park").copy(zone = "bottom_bar"))
+        val vZone = TapTargetSnap.checkLiveMove(
+            "팔로우", "row_follow", 900, 500, otherZone, prevRowContext = "park", prevZone = "body"
+        )
+        assertTrue(vZone.moved)
+        assertEquals("row_context_mismatch", vZone.matchBy)
+    }
 }

@@ -29,6 +29,7 @@ import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.audio.AudioPlayer
 import com.skyagent.app.audio.AudioStreamer
+import com.skyagent.app.audio.BluetoothMicRouter
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.CoordinateSpace
@@ -89,6 +90,8 @@ class SkyForegroundService : Service() {
     private var audioStreamer: AudioStreamer? = null
     private var audioPlayer: AudioPlayer? = null
     private var audioRouter: FullDuplexAudioRouter? = null
+    /** v1.2.7-test (code 52): 블루투스 이어폰 마이크 자동 라우팅(SCO/BLE) — 세션 시작·기기 연결/해제 시 자동. */
+    private var btMicRouter: BluetoothMicRouter? = null
     private var screenCapturer: ScreenCapturer? = null
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
@@ -679,8 +682,23 @@ class SkyForegroundService : Service() {
         audioRouter = router
         router.start()
 
+        // v1.2.7-test (code 52): 블루투스 이어폰이 연결돼 있으면 설정 토글 없이 자동으로
+        //  헤드셋 마이크(SCO/BLE)로 라우팅하고, 해제되면 폰 마이크로 원복한다.
+        val btRouter = BluetoothMicRouter(applicationContext)
+        btRouter.onRouteChanged = { label, routed ->
+            try {
+                audioStreamer?.setBluetoothMicMode(routed)
+                refreshDiagnostics()
+                AgentState.addToolLog("🎧 $label")
+            } catch (_: Throwable) {
+            }
+        }
+        btMicRouter = btRouter
+        btRouter.start()
+
         val streamer = AudioStreamer(
-            onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) }
+            onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) },
+            bluetoothMicActive = { btMicRouter?.isRouted == true }
         )
         audioStreamer = streamer
         if (!streamer.start()) {
@@ -688,6 +706,7 @@ class SkyForegroundService : Service() {
             stopAgent()
             return
         }
+        streamer.setBluetoothMicMode(btRouter.isRouted, reopenIfChanged = false)
 
         // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
         if (activeProjection != null) {
@@ -1027,6 +1046,8 @@ class SkyForegroundService : Service() {
             if (lastInputDiag.isNotBlank()) {
                 sb.append("\n").append(L.t("마지막 입력: ", "Last input: ")).append(lastInputDiag)
             }
+            // v1.2.7-test (code 52): 블루투스 이어폰 마이크 자동 라우팅 상태("BT mic: ...").
+            sb.append("\n").append(btMicRouter?.statusLabel ?: "BT mic: -").append(" · ").append(L.t("모드 ", "mode ")).append(bluetoothMicModeLabel())
             AgentState.setDiagnostics(sb.toString())
         } catch (_: Throwable) {
         }
@@ -1103,6 +1124,14 @@ class SkyForegroundService : Service() {
             true
         }
     }
+
+    /** v1.2.7-test (code 52): 진단 카드에 보여 줄 마이크 입력 모드. */
+    private fun bluetoothMicModeLabel(): String =
+        if (audioStreamer?.isBluetoothMicMode() == true) {
+            L.t("블루투스 헤드셋 마이크", "Bluetooth headset mic")
+        } else {
+            L.t("폰 마이크", "phone mic")
+        }
 
     // ---------------------------------------------------------------- v1.2.6 도구 응답 재연결 큐
 
@@ -2450,6 +2479,15 @@ class SkyForegroundService : Service() {
             CoordinateSpace.clear()
         } catch (_: Throwable) {
         }
+
+        try {
+            // v1.2.7-test (code 52): 세션 종료 시 블루투스 통신 장치·SCO·모드를 반드시 원상 복구한다.
+            //  콜백을 먼저 떼어 종료 중 진단/재오픈 콜백이 다시 돌지 않게 한다.
+            btMicRouter?.onRouteChanged = null
+            btMicRouter?.stop()
+        } catch (_: Throwable) {
+        }
+        btMicRouter = null
 
         try {
             audioRouter?.stop()

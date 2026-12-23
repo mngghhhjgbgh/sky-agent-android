@@ -76,7 +76,10 @@ object TapTargetSnap {
         val bottom: Int = 0,
         val clickable: Boolean = false,
         val editable: Boolean = false,
-        val enabled: Boolean = true
+        val enabled: Boolean = true,
+        /** v1.2.7-test (code 52): 같은 모양 버튼 구분용 영역·행 맥락. */
+        val zone: String = "",
+        val rowContext: String = ""
     ) {
         val width: Int get() = right - left
         val height: Int get() = bottom - top
@@ -116,7 +119,10 @@ object TapTargetSnap {
         val right: Int = 0,
         val bottom: Int = 0,
         val clickable: Boolean = false,
-        val enabled: Boolean = true
+        val enabled: Boolean = true,
+        /** v1.2.7-test (code 52): 같은 모양 버튼 구분용 영역·행 맥락. */
+        val zone: String = "",
+        val rowContext: String = ""
     ) {
         val hasRect: Boolean get() = right > left && bottom > top
     }
@@ -230,6 +236,9 @@ object TapTargetSnap {
      *  - 찾지 못하면 found=false·moved=true(사라짐 → 누르지 않는다).
      *  - 박스를 알면: 스냅샷 중심이 라이브 박스(+[RECT_SLOP_NORM]) 안에 있고
      *    dx ≤ min(maxMoveNorm, 박스폭×0.35), dy ≤ min([MAX_MOVE_Y_NORM], 박스높이×0.35) 여야 통과.
+     *  - v1.2.7-test (code 52): 같은 res_id·라벨 버튼이 여러 행에 있으면(피드·댓글·목록·채팅)
+     *    [prevRowContext]·[prevZone]이 같은 후보를 먼저 고른다. 같은 모양의 **다른 행** 버튼만 근처에 남아 있으면
+     *    같은 버튼으로 착각하지 않고 moved=true · matchBy="row_context_mismatch" 로 거부한다.
      */
     fun checkLiveMove(
         prevLabel: String,
@@ -238,16 +247,13 @@ object TapTargetSnap {
         prevY: Int,
         live: List<Live>,
         maxMoveNorm: Int = MAX_MOVE_NORM,
-        prevClassName: String = ""
+        prevClassName: String = "",
+        prevRowContext: String = "",
+        prevZone: String = ""
     ): MoveVerdict {
         val pool = live.filter { it.enabled && it.clickable }
-        fun nearest(predicate: (Live) -> Boolean, radius: Int): Live? =
-            pool.asSequence()
-                .filter(predicate)
-                .map { it to hypot((it.centerX - prevX).toFloat(), (it.centerY - prevY).toFloat()) }
-                .filter { it.second <= radius.toFloat() }
-                .minByOrNull { it.second }
-                ?.first
+        fun dist(l: Live): Float = hypot((l.centerX - prevX).toFloat(), (l.centerY - prevY).toFloat())
+        fun nearestFrom(list: List<Live>): Live? = list.minByOrNull { dist(it) }
         val rid = prevResId.trim()
         val lbl = prevLabel.trim().take(LABEL_MATCH_CHARS)
         val cls = prevClassName.trim()
@@ -255,41 +261,66 @@ object TapTargetSnap {
         val sameLabel: (Live) -> Boolean = {
             it.label.trim().take(LABEL_MATCH_CHARS).equals(lbl, ignoreCase = true)
         }
-        var matchBy = "none"
-        var m: Live? = null
-        when {
-            rid.isNotEmpty() && lbl.isNotEmpty() -> {
-                m = nearest({ sameRes(it) && sameLabel(it) }, MATCH_RADIUS_NORM)
-                if (m != null) {
-                    matchBy = "res_id+label"
-                } else {
-                    // 같은 res_id 가 근처에 있지만 라벨이 다르다 → 리스트에서 다른 행이 자리를 차지한 것.
-                    val other = nearest(sameRes, MATCH_RADIUS_NORM)
-                    if (other != null) {
-                        return MoveVerdict(false, true, other.centerX, other.centerY, 0, 0, "res_id_label_mismatch")
-                    }
-                }
-            }
-            rid.isNotEmpty() -> {
-                m = nearest(sameRes, BLANK_MATCH_RADIUS_NORM)
-                if (m != null) matchBy = "res_id"
-            }
-            lbl.isNotEmpty() -> {
-                m = nearest(sameLabel, MATCH_RADIUS_NORM)
-                if (m != null) matchBy = "label"
-            }
-            else -> {
-                // 라벨·res_id 가 둘 다 없는 무라벨 요소: className 이 같을 때만 근접 허용.
-                if (cls.isNotEmpty()) {
-                    m = nearest({ it.className.trim().equals(cls, ignoreCase = true) }, BLANK_MATCH_RADIUS_NORM)
-                    if (m != null) matchBy = "class+proximity"
-                } else {
-                    m = nearest({ true }, BLANK_MATCH_RADIUS_NORM)
-                    if (m != null) matchBy = "proximity"
-                }
-            }
+        val baseMatchBy = when {
+            rid.isNotEmpty() && lbl.isNotEmpty() -> "res_id+label"
+            rid.isNotEmpty() -> "res_id"
+            lbl.isNotEmpty() -> "label"
+            cls.isNotEmpty() -> "class+proximity"
+            else -> "proximity"
         }
-        val hit = m ?: return MoveVerdict(false, true, -1, -1, 0, 0, "none")
+        val radius = if (rid.isNotEmpty() && lbl.isEmpty()) BLANK_MATCH_RADIUS_NORM else MATCH_RADIUS_NORM
+        val hits: List<Live> = when {
+            rid.isNotEmpty() && lbl.isNotEmpty() -> pool.filter { sameRes(it) && sameLabel(it) }
+            rid.isNotEmpty() -> pool.filter { sameRes(it) }
+            lbl.isNotEmpty() -> pool.filter { sameLabel(it) }
+            cls.isNotEmpty() -> pool.filter { it.className.trim().equals(cls, ignoreCase = true) }
+            else -> pool.toList()
+        }
+        val nearHits = hits.filter { dist(it) <= radius.toFloat() }
+        val ctx = prevRowContext.trim()
+        var matchBy = baseMatchBy
+        var m: Live? = null
+        var rowMismatch: Live? = null
+        if (ctx.isNotEmpty() && (rid.isNotEmpty() || lbl.isNotEmpty())) {
+            // 1) 행 맥락이 정확히 같은 후보 → 2) 행 맥락을 모르는 후보 → 3) 다른 행의 같은 버튼만 있으면 거부.
+            val exact = nearHits.filter {
+                UiDuplicateDisambiguator.norm(it.rowContext) == UiDuplicateDisambiguator.norm(ctx) &&
+                    UiDuplicateDisambiguator.zoneCompatible(prevZone, it.zone)
+            }
+            val compat = nearHits.filter {
+                UiDuplicateDisambiguator.rowContextCompatible(ctx, it.rowContext) &&
+                    UiDuplicateDisambiguator.zoneCompatible(prevZone, it.zone)
+            }
+            when {
+                exact.isNotEmpty() -> {
+                    m = nearestFrom(exact)
+                    matchBy = baseMatchBy + "+row"
+                }
+                compat.isNotEmpty() -> {
+                    m = nearestFrom(compat)
+                }
+                nearHits.isNotEmpty() -> {
+                    rowMismatch = nearestFrom(nearHits)
+                }
+            }
+        } else {
+            m = nearestFrom(nearHits)
+        }
+        if (m == null) {
+            if (rowMismatch != null) {
+                // 같은 모양의 다른 행 버튼이 근처에 있다 — 착각하지 않고 거부한다.
+                return MoveVerdict(true, true, rowMismatch!!.centerX, rowMismatch!!.centerY, 0, 0, "row_context_mismatch")
+            }
+            if (rid.isNotEmpty() && lbl.isNotEmpty()) {
+                // 같은 res_id 가 근처에 있지만 라벨이 다르다 → 리스트에서 다른 행이 자리를 차지한 것.
+                val other = nearestFrom(pool.filter { sameRes(it) && dist(it) <= MATCH_RADIUS_NORM.toFloat() })
+                if (other != null) {
+                    return MoveVerdict(false, true, other.centerX, other.centerY, 0, 0, "res_id_label_mismatch")
+                }
+            }
+            return MoveVerdict(false, true, -1, -1, 0, 0, "none")
+        }
+        val hit = m!!
         val dx = hit.centerX - prevX
         val dy = hit.centerY - prevY
         val moved = if (hit.hasRect) {

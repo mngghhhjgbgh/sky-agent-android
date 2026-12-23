@@ -204,4 +204,37 @@ class SomElementMapTest {
         map.clear()
         assertNull(map.resolve(1, 1_200L))
     }
+
+    @Test
+    fun preservesDuplicateDisambiguationMetadataOnSomItem() {
+        // v1.2.7-test (code 52): zone·row_context·같은 키 순번이 tap_id 번호표에 보존된다.
+        val map = SomElementMap()
+        val ids = map.update(
+            listOf(
+                SomElementMap.Input(
+                    elementIndex = 0, centerX = 900, centerY = 300, rectLeft = 820, rectTop = 280,
+                    rectRight = 980, rectBottom = 320, label = "팔로우", type = "button", clickable = true,
+                    resId = "row_follow", zone = "body", rowContext = "lee", sameKeyIndex = 1,
+                    sameKeyCount = 2, ordinal = "#1 of 2"
+                ),
+                SomElementMap.Input(
+                    elementIndex = 1, centerX = 900, centerY = 600, rectLeft = 820, rectTop = 580,
+                    rectRight = 980, rectBottom = 620, label = "팔로우", type = "button", clickable = true,
+                    resId = "row_follow", zone = "body", rowContext = "park", sameKeyIndex = 2,
+                    sameKeyCount = 2, ordinal = "#2 of 2"
+                )
+            ),
+            1_000L
+        )
+        val first = map.resolve(ids[0]!!, 1_000L)!!
+        val second = map.resolve(ids[1]!!, 1_000L)!!
+        assertEquals("body", first.zone)
+        assertEquals("lee", first.rowContext)
+        assertEquals("#1 of 2", first.ordinal)
+        assertEquals(1, first.sameKeyIndex)
+        assertEquals(2, first.sameKeyCount)
+        assertEquals("park", second.rowContext)
+        assertEquals("#2 of 2", second.ordinal)
+        assertEquals(2, second.sameKeyCount)
+    }
 }

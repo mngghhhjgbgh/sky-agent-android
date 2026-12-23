@@ -126,4 +126,34 @@ class TapSnapshotGuardTest {
         val c = el("공유", "", "ImageButton", 700, 1500, 780, 1580)
         assertFalse(TapSnapshotGuard.sameElement(a, c))
     }
+
+    @Test
+    fun sameResIdAndLabelAtSameSpotButDifferentRowIsStale() {
+        // v1.2.7-test (code 52): 리스트가 한 행 밀려 같은 지점에 다른 행의 똑같은 버튼이 왔다 → 같은 요소가 아니다.
+        val snapRow = TapSnapshotGuard.El(
+            label = "삭제", resId = "row_delete", className = "Button", left = 800, top = 500, right = 960, bottom = 560,
+            clickable = true, editable = false, tapId = 5, zone = "body", rowContext = "첫 댓글"
+        )
+        val liveSameRow = snapRow.copy(tapId = 3)
+        assertTrue(TapSnapshotGuard.compare(880, 530, listOf(snapRow), listOf(liveSameRow)).ok)
+        val liveOtherRow = snapRow.copy(tapId = 6, rowContext = "둘째 댓글")
+        val r = TapSnapshotGuard.compare(880, 530, listOf(snapRow), listOf(liveOtherRow))
+        assertFalse(r.ok)
+        assertEquals(TapSnapshotGuard.Verdict.STALE_TARGET_CHANGED, r.verdict)
+        assertEquals("stale_target_changed", r.reason)
+        // 한쪽 row_context 를 모르면(빈 값) 예전처럼 res_id 로 같은 요소로 본다.
+        assertTrue(TapSnapshotGuard.compare(880, 530, listOf(snapRow), listOf(liveOtherRow.copy(rowContext = ""))).ok)
+    }
+
+    @Test
+    fun sameButtonInDifferentZoneIsStale() {
+        val snap = TapSnapshotGuard.El(
+            label = "더보기", resId = "action_more", className = "ImageButton", left = 900, top = 70, right = 980, bottom = 130,
+            clickable = true, editable = false, tapId = 2, zone = "top_bar", rowContext = ""
+        )
+        val liveBody = snap.copy(zone = "body")
+        val r = TapSnapshotGuard.compare(940, 100, listOf(snap), listOf(liveBody))
+        assertFalse(r.ok)
+        assertEquals(TapSnapshotGuard.Verdict.STALE_TARGET_CHANGED, r.verdict)
+    }
 }

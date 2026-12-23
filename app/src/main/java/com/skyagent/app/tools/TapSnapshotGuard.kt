@@ -44,7 +44,10 @@ object TapSnapshotGuard {
         val bottom: Int = 0,
         val clickable: Boolean = false,
         val editable: Boolean = false,
-        val tapId: Int = 0
+        val tapId: Int = 0,
+        /** v1.2.7-test (code 52): 같은 res_id+라벨 버튼이 여러 행에 있을 때 행·영역 구분. */
+        val zone: String = "",
+        val rowContext: String = ""
     ) {
         val hasRect: Boolean get() = right > left && bottom > top
         val area: Long get() = if (hasRect) (right - left).toLong() * (bottom - top).toLong() else 0L
@@ -96,6 +99,10 @@ object TapSnapshotGuard {
 
     /** 두 요소가 같은 요소인가. */
     fun sameElement(a: El, b: El): Boolean {
+        // v1.2.7-test (code 52): 같은 지점이라도 행 맥락이 다르면 리스트가 한 행 밀린 것이다 → 다른 요소.
+        //  (row_context 를 한쪽만 모르면 빈 값 = 모름이므로 예전처럼 res_id/라벨로 판정한다)
+        if (!UiDuplicateDisambiguator.rowContextCompatible(a.rowContext, b.rowContext)) return false
+        if (!UiDuplicateDisambiguator.zoneCompatible(a.zone, b.zone)) return false
         val ra = a.resId.trim()
         val rb = b.resId.trim()
         if (ra.isNotEmpty() && rb.isNotEmpty()) {

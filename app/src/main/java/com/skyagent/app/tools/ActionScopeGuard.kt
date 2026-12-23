@@ -77,7 +77,14 @@ object ActionScopeGuard {
         val label: String = "",
         val desc: String = "",
         val resId: String = "",
-        val iconHint: String = ""
+        val iconHint: String = "",
+        /**
+         * v1.2.7-test (code 52): 버튼이 속한 영역·행 맥락. 대상을 구분해 설명·진단에만 쓰고
+         * **부작용 분류(classifyTarget)에는 절대 쓰지 않는다** — 행 맥락 글자(예: 캡션의 "삭제")가
+         * 버튼의 부작용으로 오분류되지 않게 하기 위해서다.
+         */
+        val zone: String = "",
+        val rowContext: String = ""
     )
 
     /** 도구 인자 중 범위 판정에 필요한 값. */
@@ -295,7 +302,10 @@ object ActionScopeGuard {
         )
     )
 
-    /** 타깃 요소가 어떤 부작용 카테고리인지 판정한다(없으면 null). */
+    /**
+     * 타깃 요소가 어떤 부작용 카테고리인지 판정한다(없으면 null).
+     * v1.2.7-test (code 52): 대상 버튼 **자신의** 라벨·설명·res_id·icon_hint 만 본다(zone·row_context 미사용).
+     */
     fun classifyTarget(target: Target): SideEffect? {
         val labels = listOf(target.label, target.desc).map { normalize(it) }.filter { it.isNotEmpty() }
         val tokens = UiReadPolicy.idTokens(target.resId)

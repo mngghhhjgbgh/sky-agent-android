@@ -239,6 +239,11 @@ fun MainScreen() {
         micGranted = recordAudioGranted(context)
         notifGranted = notificationPermissionGranted(context)
     }
+    // v1.2.7-test (code 52): Android 12+ 블루투스 이어폰 마이크 자동 라우팅용 권한.
+    //  거부해도 세션 시작을 막지 않고 폰 마이크로 진행한다(진단 카드에 BT mic: permission denied 표시).
+    val btConnectLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* 결과는 BluetoothMicRouter 가 세션 시작 시 다시 확인한다 */ }
 
     val projectionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -342,6 +347,14 @@ fun MainScreen() {
                 settings.apiKey = apiKey
                 settings.modelId = modelId
                 message = ""
+                // v1.2.7-test (code 52): 블루투스 이어폰 연결 시 자동으로 헤드셋 마이크를 쓰기 위한 권한을
+                //  세션 시작 시 한 번 요청한다. 거부해도 세션은 그대로 시작하고 폰 마이크로 동작한다.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !bluetoothConnectGranted(context)) {
+                    try {
+                        btConnectLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                    } catch (_: Throwable) {
+                    }
+                }
                 requestProjectionConsent()
             }
         }
@@ -2027,16 +2040,22 @@ private fun notificationPermissionGranted(context: Context): Boolean =
             Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
 
-/** 첫 실행/권한 버튼에서 바로 요청할 런타임 권한 배열(마이크 + API 33+ 알림). */
-private fun runtimePermissionArray(): Array<String> =
-    if (Build.VERSION.SDK_INT >= 33) {
-        arrayOf(
-            Manifest.permission.RECORD_AUDIO,
-            Manifest.permission.POST_NOTIFICATIONS
-        )
-    } else {
-        arrayOf(Manifest.permission.RECORD_AUDIO)
-    }
+/** v1.2.7-test (code 52): Android 12+(API 31+) 블루투스 권한. 그 미만에서는 항상 허용으로 본다. */
+private fun bluetoothConnectGranted(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.BLUETOOTH_CONNECT
+        ) == PackageManager.PERMISSION_GRANTED
+
+/** 첫 실행/권한 버튼에서 바로 요청할 런타임 권한 배열(마이크 + API 33+ 알림 + API 31+ 블루투스). */
+private fun runtimePermissionArray(): Array<String> {
+    val out = ArrayList<String>(3)
+    out.add(Manifest.permission.RECORD_AUDIO)
+    if (Build.VERSION.SDK_INT >= 33) out.add(Manifest.permission.POST_NOTIFICATIONS)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) out.add(Manifest.permission.BLUETOOTH_CONNECT)
+    return out.toTypedArray()
+}
 
 private fun openOverlaySettings(context: Context) {
     try {

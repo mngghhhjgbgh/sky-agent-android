@@ -121,6 +121,24 @@ class FullDuplexAudioRouterTest {
     }
 
     @Test
+    fun scoAndBleHeadsetOutputsKeepAdaptiveBargeInWithoutHardMute() {
+        // v1.2.7-test (code 52): SCO/BLE 헤드셋 마이크로 자동 라우팅된 세션에서도 출력은 외부 장치로 분류돼
+        // (speaker=false) hardMute 없이 적응형 에코 게이트 + 바지인이 유지된다.
+        val h = Harness(speaker = false)
+        h.router.start()
+        h.speaking = true
+        h.now = 40_000L
+        repeat(EchoGate.GRACE_FRAMES) { h.router.onAudioChunkFromMic(pcm(600)) }
+        assertTrue(h.sent.all { isSilence(it) })
+        val before = h.sent.size
+        h.router.onAudioChunkFromMic(pcm(2000))
+        h.router.onAudioChunkFromMic(pcm(2000))
+        h.router.onAudioChunkFromMic(pcm(2000))
+        assertTrue("adaptive gate should open with headset output", h.gate.isOpen)
+        assertEquals(3, h.sent.drop(before).count { !isSilence(it) })
+    }
+
+    @Test
     fun builtinSpeakerUsesAdaptiveGateAndAllowsBargeIn() {
         // v1.2.6(code 44): 스피커에서도 hardMute 로 막지 않고 적응형 게이트로 끼어들기를 허용한다.
         val h = Harness(speaker = true)

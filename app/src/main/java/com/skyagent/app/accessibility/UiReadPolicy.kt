@@ -186,8 +186,24 @@ object UiReadPolicy {
         /** v1.2.7-test (code 48): 직접 자식 수(빈 레이아웃 컨테이너 판정용). */
         val childCount: Int = 0,
         /** v1.2.7-test (code 48): 직접 자식 중 클릭/입력/체크 가능한 자식이 있는가. */
-        val childClickable: Boolean = false
+        val childClickable: Boolean = false,
+        /** v1.2.7-test (code 52): 이 후보가 속한 창 index(다중 창 구분용). */
+        val windowIndex: Int = -1,
+        /** v1.2.7-test (code 52): 동일 모양 버튼 구분 — 영역(top_bar/bottom_bar/left_rail/right_rail/body/sheet_or_dialog). */
+        val zone: String = "",
+        /** v1.2.7-test (code 52): 가장 가까운 행·카드 조상의 짧은 대표 글자(작성자·제목·항목명, 최대 60자). */
+        val rowContext: String = "",
+        /** v1.2.7-test (code 52): 같은 모양 키(res_id+라벨+icon_hint) 그룹이 2개 이상일 때 읽기 순서 순번(1..N). */
+        val sameKeyIndex: Int = 0,
+        /** v1.2.7-test (code 52): 같은 모양 키 그룹 크기(단독이면 1). */
+        val sameKeyCount: Int = 1,
+        /** v1.2.7-test (code 52): 같은 모양 키 그룹 이름(2개 이상일 때만). */
+        val duplicateGroup: String = "",
+        /** v1.2.7-test (code 52): "#2 of 5" 형태의 사람이 읽는 순번(2개 이상일 때만). */
+        val ordinal: String = ""
     ) {
+        /** v1.2.7-test (code 52): 화면에 같은 모양 키 요소가 2개 이상인가. */
+        val duplicate: Boolean get() = sameKeyCount >= 2
         val width: Int get() = right - left
         val height: Int get() = bottom - top
         val centerX: Int get() = (left + right) / 2

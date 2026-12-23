@@ -38,7 +38,13 @@ class SomElementMap(
         val enabled: Boolean = true,
         val resId: String = "",
         /** v1.2.7-test (code 50): 무라벨 요소의 라이브 매칭(class+proximity)에 쓴다. */
-        val className: String = ""
+        val className: String = "",
+        /** v1.2.7-test (code 52): 동일 모양 버튼 구분 — 영역·행 맥락·같은 키 그룹 순번. */
+        val zone: String = "",
+        val rowContext: String = "",
+        val sameKeyIndex: Int = 0,
+        val sameKeyCount: Int = 1,
+        val ordinal: String = ""
     )
 
     /** 번호표 하나(id = 1..N). */
@@ -55,7 +61,13 @@ class SomElementMap(
         val type: String = "",
         val action: String = "",
         val resId: String = "",
-        val className: String = ""
+        val className: String = "",
+        /** v1.2.7-test (code 52): 동일 모양 버튼 구분 — 영역·행 맥락·같은 키 그룹 순번. */
+        val zone: String = "",
+        val rowContext: String = "",
+        val sameKeyIndex: Int = 0,
+        val sameKeyCount: Int = 1,
+        val ordinal: String = ""
     )
 
     private var items: List<SomItem> = emptyList()
@@ -143,7 +155,12 @@ class SomElementMap(
                     type = inp.type,
                     action = inp.action,
                     resId = inp.resId,
-                    className = inp.className
+                    className = inp.className,
+                    zone = inp.zone,
+                    rowContext = inp.rowContext,
+                    sameKeyIndex = inp.sameKeyIndex,
+                    sameKeyCount = inp.sameKeyCount,
+                    ordinal = inp.ordinal
                 )
             )
         }

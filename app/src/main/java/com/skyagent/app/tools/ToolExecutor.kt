@@ -108,7 +108,9 @@ class ToolExecutor(
         val now = clock()
         val canonicalArgs = CommandDeduplicator.canonicalizeArgs(jsonObjectToMap(args))
         val stateToken = safeFrameRevision()
-        when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken)) {
+        // v1.2.7-test (code 52): 같은 라벨·모양의 다른 행 버튼을 같은 명령으로 오차단하지 않게 인스턴스 키를 붙인다.
+        val instanceKey = dedupeInstanceKey(name, args)
+        when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken, instanceKey)) {
             CommandDeduplicator.Decision.Execute -> {
                 // v1.2.7-test (code 51): 의도-범위 가드·턴 행동 예산·무진전 스톨 — 실행 전에 검사한다.
                 val intentArgs = ActionScopeGuard.ToolIntentArgs(
@@ -134,7 +136,7 @@ class ToolExecutor(
                     return
                 }
                 Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
-                launchToolCall(id, name, args, canonicalArgs, stateToken)
+                launchToolCall(id, name, args, canonicalArgs, stateToken, instanceKey)
             }
 
             CommandDeduplicator.Decision.SkipInFlight -> {
@@ -180,8 +182,44 @@ class ToolExecutor(
         -1L
     }
 
-    private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String, stateToken: Long) {
-        val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs, stateToken)
+    /**
+     * v1.2.7-test (code 52): 중복 판정 키에 붙일 대상 인스턴스 키.
+     *  - tap_text: 마지막 ui_elements 스냅샷에서 그 라벨과 정확히 1개만 매칭되면 그 요소의 zone|row_context|위치.
+     *              같은 라벨이 여러 개면 "" — tapText 모호 오류가 먼저 안내하고, 성공하기 전엔 중복 기록이 지워진다.
+     *  - tap_id: 번호표 요소의 라벨·res_id·row_context·zone·중심 — 같은 id 라도 다른 행이면 키가 달라진다.
+     *  - tap(x,y)·그 외: 인자에 위치가 이미 있으므로 "".
+     */
+    private fun dedupeInstanceKey(name: String, args: JSONObject): String {
+        return try {
+            val tool = CommandDeduplicator.canonicalToolName(name)
+            val svc = SkyAccessibilityService.instance ?: return ""
+            when (tool) {
+                "tap_text" -> {
+                    val text = args.optString("text", "").trim()
+                    when {
+                        text.isEmpty() -> ""
+                        args.has("index") -> "idx=" + args.optInt("index", 0)
+                        else -> "text=" + text + "#" + svc.snapshotInstanceKeyForText(text)
+                    }
+                }
+                "tap_id" -> {
+                    val raw = args.opt("id") ?: args.opt("tap_id")
+                    val id = when (raw) {
+                        is Number -> raw.toInt()
+                        is String -> raw.trim().toIntOrNull() ?: -1
+                        else -> -1
+                    }
+                    if (id <= 0) "" else "id=" + id + "#" + svc.somInstanceKey(id)
+                }
+                else -> ""
+            }
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String, stateToken: Long, instanceKey: String = "") {
+        val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs, stateToken, instanceKey)
         val job = scope.launch {
             onToolStarted(name)
             val revBefore = safeFrameRevision()
@@ -452,7 +490,12 @@ class ToolExecutor(
             "tap_text", "click_text" -> {
                 val text = args.optString("text", "")
                 if (text.isBlank()) error("tap_text에는 text가 필요해요", retryable = false)
-                else service.tapText(text, args.optInt("index", 0), scopeProfile = scopeGuard.currentProfile())
+                else service.tapText(
+                    text,
+                    // v1.2.7-test (code 52): index 를 지정하지 않으면 -1 — 동일 라벨 버튼이 여럿일 때 ambiguity 검사를 거친다.
+                    if (args.has("index")) args.optInt("index", 0) else -1,
+                    scopeProfile = scopeGuard.currentProfile()
+                )
             }
 
             // v1.2.8 (code 46): Set-of-Mark 번호표(tap_id)로 최신 ui_elements 의 요소를 즉시 누른다.

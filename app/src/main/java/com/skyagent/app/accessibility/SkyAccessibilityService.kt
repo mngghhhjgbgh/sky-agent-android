@@ -28,6 +28,7 @@ import com.skyagent.app.tools.TapDiagnosticLog
 import com.skyagent.app.tools.TapSnapshotGuard
 import com.skyagent.app.tools.TapTargetSnap
 import com.skyagent.app.tools.ToolStatus
+import com.skyagent.app.tools.UiDuplicateDisambiguator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -84,23 +85,29 @@ class SkyAccessibilityService : AccessibilityService() {
         label: String,
         desc: String,
         resId: String,
-        iconHint: String = ""
+        iconHint: String = "",
+        zone: String = "",
+        rowContext: String = ""
     ): JSONObject? {
         if (profile == null || profile.empty) return null
         val hint = iconHint.ifBlank { UiReadPolicy.iconHint(resId) }
         val block = try {
             ActionScopeGuard.evaluateTargetTap(
                 profile,
-                ActionScopeGuard.Target(label = label, desc = desc, resId = resId, iconHint = hint)
+                ActionScopeGuard.Target(
+                    label = label, desc = desc, resId = resId, iconHint = hint,
+                    // v1.2.7-test (code 52): zone·row_context 는 대상 설명에만 쓰고 부작용 분류에는 쓰지 않는다.
+                    zone = zone, rowContext = rowContext
+                )
             )
         } catch (_: Throwable) {
             null
         } ?: return null
         Log.i(
             TAP_TAG,
-            "scope blocked: ${block.reasonCode} target='${label.take(40)}' res=$resId hint=$hint category=${block.category}"
+            "scope blocked: ${block.reasonCode} target='${label.take(40)}' res=$resId hint=$hint category=${block.category} zone=$zone"
         )
-        return errorJson(block.message, retryable = false)
+        val out = errorJson(block.message, retryable = false)
             .put("reason", block.reasonCode.lowercase())
             .put("reason_code", block.reasonCode)
             .put("scope_blocked", true)
@@ -114,6 +121,9 @@ class SkyAccessibilityService : AccessibilityService() {
             .put("completed_action", false)
             .put("not_done_yet", true)
             .put("next_step_hint", block.nextStepHint)
+        if (zone.isNotBlank()) out.put("blocked_zone", zone)
+        if (rowContext.isNotBlank()) out.put("blocked_row_context", rowContext.take(60))
+        return out
     }
 
     /** v1.2.7-test (code 50): tap(x,y) 스냅샷 대조 가드용 — 마지막 uiElementsArray 가 모델에게 준 요소 목록. */
@@ -607,7 +617,7 @@ class SkyAccessibilityService : AccessibilityService() {
             try {
                 val nx = pxToNormX(xf, mp)
                 val ny = pxToNormY(yf, mp)
-                val liveEls = snapshotElsFromSorted(visibleSortedForSnapshot(cands, scan.imeTop, w, h, snap.limit), mp)
+                val liveEls = snapshotElsFromSorted(visibleSortedForSnapshot(cands, scan, scan.imeTop, w, h, snap.limit), mp)
                 val samePkg = snap.pkg.isBlank() || scan.rootPackage.isBlank() || snap.pkg == scan.rootPackage
                 val imeDelta = when {
                     snap.imeTop <= 0 && scan.imeTop <= 0 -> 0
@@ -627,6 +637,7 @@ class SkyAccessibilityService : AccessibilityService() {
     /** v1.2.7-test (code 50): uiElementsArray 와 같은 파이프라인으로 "지금 ui_elements 가 될 후보"를 만든다. */
     private fun visibleSortedForSnapshot(
         cands: List<NodeCandidate>,
+        scan: WindowScan,
         imeTop: Int,
         w: Int,
         h: Int,
@@ -637,7 +648,156 @@ class SkyAccessibilityService : AccessibilityService() {
         } else {
             cands.map { it.ui }
         }
-        return UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
+        val sorted = UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
+        // v1.2.7-test (code 52): 스냅샷과 같은 파이프라인으로 zone·row_context·동일 키 순번을 채운다.
+        val nodes = HashMap<Int, AccessibilityNodeInfo>(cands.size)
+        for (nc in cands) nodes[nc.ui.index] = nc.node
+        return annotateCandidates(sorted, nodes, scan, w, h)
+    }
+
+    /**
+     * v1.2.7-test (code 52): 동일 모양 버튼 구분 메타 — 후보마다
+     *  1) zone(영역) — 상단바·하단바·좌우 레일·본문·대화상자/시트
+     *  2) row_context — 가장 가까운 행·카드 조상의 짧은 대표 글자(서비스가 60자 이하 유용한 글자만 수집)
+     *  3) same_key_index/count · duplicate_group · ordinal — 같은 모양 키(res_id+라벨+icon_hint) 그룹 순번
+     * 을 계산해 후보에 채운다. 후보 index(수집 당시 순번)로 원본 노드를 찾는다.
+     */
+    private fun annotateCandidates(
+        sorted: List<UiReadPolicy.UiCandidate>,
+        nodes: Map<Int, AccessibilityNodeInfo>,
+        scan: WindowScan,
+        screenW: Int,
+        screenH: Int
+    ): List<UiReadPolicy.UiCandidate> {
+        if (sorted.isEmpty()) return sorted
+        val mp = try {
+            mapping()
+        } catch (_: Throwable) {
+            return sorted
+        }
+        try {
+            val items = ArrayList<UiDuplicateDisambiguator.Item>(sorted.size)
+            for (c in sorted) {
+                val nl = pxToNormX(c.left.toFloat(), mp)
+                val nt = pxToNormY(c.top.toFloat(), mp)
+                val nr = pxToNormX(c.right.toFloat(), mp)
+                val nb = pxToNormY(c.bottom.toFloat(), mp)
+                val modal = isModalWindow(scan, c.windowIndex, screenW, screenH)
+                val zone = UiDuplicateDisambiguator.zoneOf(nl, nt, nr, nb, modal)
+                val ctx = try {
+                    rowContextFor(nodes[c.index], c.text, c.desc, screenW, screenH)
+                } catch (_: Throwable) {
+                    ""
+                }
+                items.add(
+                    UiDuplicateDisambiguator.Item(
+                        resId = c.viewId,
+                        label = UiReadPolicy.displayLabel(c),
+                        iconHint = UiReadPolicy.iconHint(c),
+                        centerX = pxToNormX(c.centerX.toFloat(), mp),
+                        centerY = pxToNormY(c.centerY.toFloat(), mp),
+                        zone = zone,
+                        rowContext = ctx
+                    )
+                )
+            }
+            val metas = UiDuplicateDisambiguator.annotate(items)
+            return sorted.mapIndexed { i, c ->
+                val m = metas[i]
+                c.copy(
+                    zone = m.zone,
+                    rowContext = m.rowContext,
+                    sameKeyIndex = m.sameKeyIndex,
+                    sameKeyCount = m.sameKeyCount,
+                    duplicateGroup = m.duplicateGroup,
+                    ordinal = m.ordinal
+                )
+            }
+        } catch (_: Throwable) {
+            return sorted
+        }
+    }
+
+    /** v1.2.7-test (code 52): 이 후보가 속한 창이 대화상자·바텀시트·SYSTEM 창인가. */
+    private fun isModalWindow(scan: WindowScan, windowIndex: Int, screenW: Int, screenH: Int): Boolean {
+        if (windowIndex < 0) return false
+        val win = scan.ordered.firstOrNull { it.index == windowIndex } ?: return false
+        if (win.kind == WindowOcclusion.Kind.SYSTEM) return true
+        if (win.kind != WindowOcclusion.Kind.APP) return false
+        // 화면을 꽉 채우지 않는 APP 창은 대화상자·바텀시트로 본다(분할 화면은 예외적으로 시트로 분류될 수 있음).
+        return win.areaFraction(screenW, screenH) < 0.85f
+    }
+
+    /**
+     * v1.2.7-test (code 52): 가장 가까운 의미 있는 행·카드 조상의 짧은 대표 글자(작성자·제목·
+     * 항목명 등)를 찾는다. 후보 노드에서 부모로 올라가며 **형제 서브트리**의 글자만 모으고,
+     * 비밀번호·60자 초과·시간/상태어 같은 잡음은 UiReadPolicy.isUsefulNeighborLabel 로 걸러낸다.
+     * 스크롤 컨테이너나 화면 지적 80% 이상을 덮는 조상은 넘지 않는다.
+     */
+    private fun rowContextFor(
+        node: AccessibilityNodeInfo?,
+        selfText: String,
+        selfDesc: String,
+        screenW: Int,
+        screenH: Int
+    ): String {
+        if (node == null || screenW <= 0 || screenH <= 0) return ""
+        val total = screenW.toLong() * screenH.toLong()
+        var child: AccessibilityNodeInfo = node
+        var depth = 0
+        var visited = 0
+        try {
+            while (depth < ROW_CONTEXT_MAX_DEPTH && visited < ROW_CONTEXT_MAX_NODES) {
+                val parent = child.parent ?: break
+                depth++
+                val cls = try {
+                    parent.className?.toString()?.substringAfterLast('.').orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                if (cls in UiReadPolicy.SCROLL_CONTAINER_CLASSES) break
+                val pr = Rect()
+                try {
+                    parent.getBoundsInScreen(pr)
+                } catch (_: Throwable) {
+                    pr.setEmpty()
+                }
+                val pArea = pr.width().toLong() * pr.height().toLong()
+                if (pArea <= 0L) {
+                    child = parent
+                    continue
+                }
+                if (pArea >= total * 80L / 100L) break
+                val count = try {
+                    parent.childCount.coerceAtMost(ROW_CONTEXT_MAX_SIBLINGS)
+                } catch (_: Throwable) {
+                    0
+                }
+                var best = ""
+                for (i in 0 until count) {
+                    if (visited >= ROW_CONTEXT_MAX_NODES) break
+                    val sib = try {
+                        parent.getChild(i)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    if (sib == child) continue
+                    val found = ArrayList<String>(4)
+                    collectShortTexts(sib, found, 0, ROW_CONTEXT_MAX_TEXT_DEPTH, selfText, selfDesc)
+                    visited += 4
+                    for (raw in found) {
+                        val s = raw.trim()
+                        if (s.isEmpty() || s.length > UiDuplicateDisambiguator.ROW_CONTEXT_MAX_CHARS) continue
+                        if (!UiReadPolicy.isUsefulNeighborLabel(s)) continue
+                        if (best.isEmpty() || s.length < best.length) best = s
+                    }
+                }
+                if (best.isNotEmpty()) return best.take(UiDuplicateDisambiguator.ROW_CONTEXT_MAX_CHARS)
+                child = parent
+            }
+        } catch (_: Throwable) {
+        }
+        return ""
     }
 
     /** v1.2.7-test (code 50): 후보 목록 → tap 스냅샷 요소(정규화 rect) — 무라벨 클릭 요소도 포함한다. */
@@ -681,7 +841,9 @@ class SkyAccessibilityService : AccessibilityService() {
                     left = l, top = t, right = r, bottom = b,
                     clickable = c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable || c.editable,
                     editable = c.editable,
-                    tapId = tid
+                    tapId = tid,
+                    zone = c.zone,
+                    rowContext = c.rowContext
                 )
             )
         }
@@ -1631,12 +1793,106 @@ class SkyAccessibilityService : AccessibilityService() {
         val windowIndex: Int = -1
     )
 
+    /** v1.2.7-test (code 52): tap_text 일치 하나의 res_id(클릭 가능한 노드 우선). */
+    private fun matchResId(m: NodeMatch): String = try {
+        (findClickableSelfOrAncestor(m.node) ?: m.node).viewIdResourceName?.substringAfterLast('/') ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.7-test (code 52): tap_text 일치 하나의 영역(zone). */
+    private fun matchZone(m: NodeMatch, scan: WindowScan, w: Int, h: Int, mp: CoordinateSpace.Mapping): String = try {
+        UiDuplicateDisambiguator.zoneOf(
+            pxToNormX(m.rect.left.toFloat(), mp), pxToNormY(m.rect.top.toFloat(), mp),
+            pxToNormX(m.rect.right.toFloat(), mp), pxToNormY(m.rect.bottom.toFloat(), mp),
+            isModalWindow(scan, m.windowIndex, w, h)
+        )
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.7-test (code 52): tap_text 일치 하나의 행 맥락(row_context). */
+    private fun matchRowContext(m: NodeMatch, w: Int, h: Int): String = try {
+        val t = if (m.node.isPassword) "" else m.node.text?.toString()?.trim().orEmpty()
+        val d = if (m.node.isPassword) "" else m.node.contentDescription?.toString()?.trim().orEmpty()
+        rowContextFor(m.node, t, d, w, h)
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.7-test (code 52): tap_text 후보 하나 -> 모델 안내용 JSON(tap_id·zone·row_context·center·ordinal). */
+    private fun textMatchCandidateJson(
+        d: UiDuplicateDisambiguator.TextMatch,
+        meta: UiDuplicateDisambiguator.Meta?,
+        mp: CoordinateSpace.Mapping,
+        score: Int? = null
+    ): JSONObject {
+        val o = JSONObject()
+        o.put("matched_index", d.index)
+        if (d.label.isNotBlank()) o.put("label", d.label.take(80))
+        if (d.resId.isNotBlank()) o.put("res_id", d.resId.take(60))
+        o.put("score", score ?: d.score)
+        o.put("clickable", d.clickable)
+        o.put("center", JSONArray().put(d.centerX).put(d.centerY))
+        o.put("bounds", JSONArray().put(d.left).put(d.top).put(d.right).put(d.bottom))
+        val zone = meta?.zone.orEmpty()
+        if (zone.isNotBlank()) o.put("zone", zone)
+        val ctx = meta?.rowContext.orEmpty()
+        if (ctx.isNotBlank()) o.put("row_context", ctx.take(60))
+        if (meta != null && meta.duplicate) {
+            o.put("same_key_index", meta.sameKeyIndex)
+            o.put("same_key_count", meta.sameKeyCount)
+            if (meta.duplicateGroup.isNotBlank()) o.put("duplicate_group", meta.duplicateGroup)
+            if (meta.ordinal.isNotBlank()) o.put("ordinal", meta.ordinal)
+        }
+        val tapId = findTapIdForNorm(d.centerX, d.centerY, d.resId, d.label, ctx)
+        if (tapId > 0) o.put("tap_id", tapId)
+        return o
+    }
+
+    /** v1.2.7-test (code 52): 0~1000 정규화 중심·res_id·라벨·행 맥락으로 현재 somMap 의 tap_id 를 찾는다. */
+    private fun findTapIdForNorm(cx: Int, cy: Int, resId: String, label: String, rowContext: String = ""): Int {
+        return try {
+            val rid = resId.trim()
+            val lbl = label.trim().take(40)
+            val ctx = rowContext.trim()
+            val items = somMap.activeItems(SystemClock.uptimeMillis())
+            var best = 0
+            var bestScore = Long.MAX_VALUE
+            for (s in items) {
+                val dist = kotlin.math.abs(s.centerX - cx) + kotlin.math.abs(s.centerY - cy)
+                if (dist > TAP_ID_MATCH_NORM) continue
+                val ridMatch = rid.isNotEmpty() && s.resId.trim().equals(rid, ignoreCase = true)
+                val lblMatch = lbl.isNotEmpty() && s.label.trim().take(40).equals(lbl, ignoreCase = true)
+                if (rid.isNotEmpty() && lbl.isNotEmpty()) {
+                    if (!(ridMatch && lblMatch)) continue
+                } else if (rid.isNotEmpty()) {
+                    if (!ridMatch) continue
+                } else if (lbl.isNotEmpty()) {
+                    if (!lblMatch) continue
+                }
+                // 같은 모양이 여러 개면 행 맥락이 맞는 쪽을 고른다.
+                val ctxMismatch = ctx.isNotEmpty() && s.rowContext.isNotBlank() &&
+                    !UiDuplicateDisambiguator.rowContextCompatible(ctx, s.rowContext)
+                var score = dist.toLong()
+                if (ctxMismatch) score += 1000L
+                if (score < bestScore) {
+                    bestScore = score
+                    best = s.id
+                }
+            }
+            best
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     /**
      * text 뿐 아니라 contentDescription까지 검색해 일치/포함 노드를 찾고,
      * 1) visibleToUser인 노드 또는 클릭 가능한 부모까지 타고 올라가 ACTION_CLICK 시도
      * 2) 실패하거나 클릭 가능한 부모가 없으면 boundsInScreen 중심 좌표에 dispatchGesture(60ms) 폴백
      */
-    suspend fun tapText(query: String, index: Int, scopeProfile: ActionScopeGuard.Profile? = null): JSONObject {
+    suspend fun tapText(query: String, index: Int = -1, scopeProfile: ActionScopeGuard.Profile? = null): JSONObject {
         val q = query.trim()
         if (q.isEmpty()) return errorJson("tap_text에는 text가 필요해요", retryable = false)
 
@@ -1677,22 +1933,108 @@ class SkyAccessibilityService : AccessibilityService() {
                 .thenBy { it.rect.top }
                 .thenBy { it.rect.left }
         )
+        // v1.2.7-test (code 52): 같은 라벨·모양의 서로 다른 버튼이 여러 개면 첫 번째를 찍지 않는다.
+        val textMatches = sorted.mapIndexed { i, m ->
+            UiDuplicateDisambiguator.TextMatch(
+                index = i,
+                label = m.label.take(80),
+                resId = matchResId(m),
+                score = m.score,
+                clickable = m.clickableAncestor,
+                left = pxToNormX(m.rect.left.toFloat(), mp),
+                top = pxToNormY(m.rect.top.toFloat(), mp),
+                right = pxToNormX(m.rect.right.toFloat(), mp),
+                bottom = pxToNormY(m.rect.bottom.toFloat(), mp),
+                centerX = pxToNormX(m.rect.exactCenterX(), mp),
+                centerY = pxToNormY(m.rect.exactCenterY(), mp),
+                windowIndex = m.windowIndex
+            )
+        }
+        val ambiguity = UiDuplicateDisambiguator.ambiguity(textMatches)
+        val distinct = ambiguity.distinct
+        val distinctItems = distinct.map { d ->
+            val m = sorted.getOrNull(d.index)
+            UiDuplicateDisambiguator.Item(
+                resId = d.resId,
+                label = d.label,
+                iconHint = UiReadPolicy.iconHint(d.resId),
+                centerX = d.centerX,
+                centerY = d.centerY,
+                zone = if (m != null) matchZone(m, scan, w, h, mp)
+                else UiDuplicateDisambiguator.zoneOf(d.left, d.top, d.right, d.bottom),
+                rowContext = if (m != null) matchRowContext(m, w, h) else ""
+            )
+        }
+        val distinctMetas = UiDuplicateDisambiguator.annotate(distinctItems)
+        if (index < 0 && ambiguity.ambiguous) {
+            val candsOut = JSONArray()
+            for (i in 0 until minOf(distinct.size, 5)) {
+                candsOut.put(
+                    textMatchCandidateJson(
+                        distinct[i], distinctMetas[i], mp,
+                        sorted.getOrNull(distinct[i].index)?.score
+                    )
+                )
+            }
+            Log.i(
+                TAP_TAG,
+                "tap_text ambiguous: q=$q distinct=${ambiguity.distinctCount} top=${ambiguity.topScore} second=${ambiguity.secondScore}"
+            )
+            return errorJson(
+                "'$q'와(과) 일치하는 서로 다른 버튼이 ${ambiguity.distinctCount}개라 어느 것인지 확정하지 않았어요(ambiguous_target) — 누르지 않았어요. " +
+                    "candidates의 row_context·zone·ordinal·tap_id를 보고 맞는 것을 tap_id 또는 center로 누르세요.",
+                retryable = true
+            )
+                .put("reason", "ambiguous_target")
+                .put("ambiguous", true)
+                .put("query", q)
+                .put("matched", sorted.size)
+                .put("distinct_matches", ambiguity.distinctCount)
+                .put("executed_now", false)
+                .put("candidates", candsOut)
+                .put(
+                    "next_step_hint",
+                    "Multiple different buttons match '$q' (ambiguous_target); nothing was tapped. " +
+                        "Pick the right candidate by row_context, zone and ordinal, or the exact row, and call tap_id or tap(center). Never tap the first match."
+                )
+        }
         val idx = index.coerceAtLeast(0)
         val target = sorted.getOrNull(idx) ?: sorted.first()
         val effectiveIdx = if (sorted.getOrNull(idx) != null) idx else 0
+        // 이 대상의 구분 메타(zone·row_context·같은 키 순번).
+        val targetMeta: UiDuplicateDisambiguator.Meta? = run {
+            val di = distinct.indexOfFirst { it.index == effectiveIdx }
+            if (di >= 0) {
+                distinctMetas.getOrNull(di)
+            } else {
+                val tm = textMatches.getOrNull(effectiveIdx)
+                if (tm != null) {
+                    UiDuplicateDisambiguator.annotate(
+                        listOf(
+                            UiDuplicateDisambiguator.Item(
+                                resId = tm.resId, label = tm.label, iconHint = UiReadPolicy.iconHint(tm.resId),
+                                centerX = tm.centerX, centerY = tm.centerY,
+                                zone = matchZone(target, scan, w, h, mp), rowContext = matchRowContext(target, w, h)
+                            )
+                        )
+                    ).firstOrNull()
+                } else {
+                    null
+                }
+            }
+        }
         // v1.2.7-test (code 51): 의도-범위 가드 — 검색된 요소가 요청하지 않은 부작용 버튼이면 누르지 않는다.
         val scopeClickable = findClickableSelfOrAncestor(target.node)
-        val scopeResId = try {
-            (scopeClickable ?: target.node).viewIdResourceName?.substringAfterLast('/') ?: ""
-        } catch (_: Throwable) {
-            ""
-        }
+        val scopeResId = matchResId(target)
         val scopeDesc = try {
             target.node.contentDescription?.toString()?.trim().orEmpty()
         } catch (_: Throwable) {
             ""
         }
-        scopeBlockJson(scopeProfile, target.label, scopeDesc, scopeResId)?.let { return it }
+        scopeBlockJson(
+            scopeProfile, target.label, scopeDesc, scopeResId, UiReadPolicy.iconHint(scopeResId),
+            zone = targetMeta?.zone.orEmpty(), rowContext = targetMeta?.rowContext.orEmpty()
+        )?.let { return it }
         val rect = target.rect
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
@@ -1801,6 +2143,16 @@ class SkyAccessibilityService : AccessibilityService() {
         target.node.contentDescription?.toString()?.let { if (it.isNotBlank()) response.put("nodeDesc", it.take(120)) }
         if (actionReason.isNotEmpty()) response.put("actionClickNote", actionReason)
         if (gestureReason.isNotEmpty()) response.put("gestureNote", gestureReason)
+        // v1.2.7-test (code 52): 같은 모양 버튼 구분 정보(영역·행 맥락·같은 키 순번)를 응답에 남긴다.
+        if (targetMeta != null) {
+            if (targetMeta.zone.isNotBlank()) response.put("zone", targetMeta.zone)
+            if (targetMeta.rowContext.isNotBlank()) response.put("row_context", targetMeta.rowContext.take(60))
+            if (targetMeta.duplicate) {
+                response.put("same_key_index", targetMeta.sameKeyIndex)
+                response.put("same_key_count", targetMeta.sameKeyCount)
+                if (targetMeta.ordinal.isNotBlank()) response.put("ordinal", targetMeta.ordinal)
+            }
+        }
 
         // 모델이 다른 후보를 고르거나 좌표를 보정할 수 있게 상위 후보 몇 개를 돌려준다.
         val candidates = JSONArray()
@@ -1813,24 +2165,45 @@ class SkyAccessibilityService : AccessibilityService() {
             o.put("score", m.score)
             o.put("clickable", m.clickableAncestor)
             o.put("bounds", JSONArray().put(m.rect.left).put(m.rect.top).put(m.rect.right).put(m.rect.bottom))
-            o.put(
-                "centerNorm",
-                JSONArray().put(pxToNormX(m.rect.exactCenterX(), mp)).put(pxToNormY(m.rect.exactCenterY(), mp))
-            )
+            val cnx = pxToNormX(m.rect.exactCenterX(), mp)
+            val cny = pxToNormY(m.rect.exactCenterY(), mp)
+            o.put("centerNorm", JSONArray().put(cnx).put(cny))
+            val di = distinct.indexOfFirst { it.index == i }
+            if (di >= 0) {
+                val dm = distinctMetas[di]
+                if (dm.zone.isNotBlank()) o.put("zone", dm.zone)
+                if (dm.rowContext.isNotBlank()) o.put("row_context", dm.rowContext.take(60))
+                if (dm.duplicate) {
+                    o.put("same_key_index", dm.sameKeyIndex)
+                    o.put("same_key_count", dm.sameKeyCount)
+                    if (dm.ordinal.isNotBlank()) o.put("ordinal", dm.ordinal)
+                }
+                val tid = findTapIdForNorm(cnx, cny, matchResId(m), m.label, dm.rowContext)
+                if (tid > 0) o.put("tap_id", tid)
+            }
             candidates.put(o)
         }
         response.put("candidates", candidates)
         // v1.2.7-test (code 49): 탭 응답 통일 — tap_text 도 실제 누른 요소를 tapped_target 으로 알려 준다.
-        response.put(
-            "tapped_target",
-            JSONObject()
-                .put("found", true)
-                .put("snapped", false)
-                .put("reason", "tap_text")
-                .put("label", q.take(60))
-                .put("center", JSONArray().put(pxToNormX(centerX, mp)).put(pxToNormY(centerY, mp)))
-                .put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+        val tappedTarget = JSONObject()
+            .put("found", true)
+            .put("snapped", false)
+            .put("reason", "tap_text")
+            .put("label", q.take(60))
+            .put("center", JSONArray().put(pxToNormX(centerX, mp)).put(pxToNormY(centerY, mp)))
+            .put("bounds", JSONArray().put(rect.left).put(rect.top).put(rect.right).put(rect.bottom))
+        val tappedResId = matchResId(target)
+        if (tappedResId.isNotBlank()) tappedTarget.put("res_id", tappedResId.take(60))
+        if (targetMeta != null) {
+            if (targetMeta.zone.isNotBlank()) tappedTarget.put("zone", targetMeta.zone)
+            if (targetMeta.rowContext.isNotBlank()) tappedTarget.put("row_context", targetMeta.rowContext.take(60))
+            if (targetMeta.ordinal.isNotBlank()) tappedTarget.put("ordinal", targetMeta.ordinal)
+        }
+        val tappedTapId = findTapIdForNorm(
+            pxToNormX(centerX, mp), pxToNormY(centerY, mp), tappedResId, target.label, targetMeta?.rowContext.orEmpty()
         )
+        if (tappedTapId > 0) tappedTarget.put("tap_id", tappedTapId)
+        response.put("tapped_target", tappedTarget)
         response.put("snapped", false)
         Log.i(
             TAP_TAG,
@@ -2966,7 +3339,8 @@ class SkyAccessibilityService : AccessibilityService() {
                                 longClickable = longClickable,
                                 neighborLabel = neighborLabel,
                                 childCount = childCount,
-                                childClickable = childClickable
+                                childClickable = childClickable,
+                                windowIndex = windowIndex
                             )
                         )
                     )
@@ -3113,6 +3487,15 @@ class SkyAccessibilityService : AccessibilityService() {
         if (!c.enabled) o.put("enabled", false)
         if (c.scrollable) o.put("scrollable", true)
         if (kind.isNotEmpty()) o.put("action", kind)
+        // v1.2.7-test (code 52): 동일 모양 버튼 구분 — 영역·행 맥락·같은 모양 키 그룹 내 순번.
+        if (c.zone.isNotEmpty()) o.put("zone", c.zone)
+        if (c.rowContext.isNotEmpty()) o.put("row_context", c.rowContext.take(UiDuplicateDisambiguator.ROW_CONTEXT_MAX_CHARS))
+        if (c.sameKeyCount >= 2) {
+            o.put("same_key_index", c.sameKeyIndex)
+            o.put("same_key_count", c.sameKeyCount)
+            if (c.duplicateGroup.isNotEmpty()) o.put("duplicate_group", c.duplicateGroup.take(24))
+            if (c.ordinal.isNotEmpty()) o.put("ordinal", c.ordinal)
+        }
         val cx = (c.left + c.width / 2f).coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
         val cy = (c.top + c.height / 2f).coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
         val nx = pxToNormX(cx, mp)
@@ -3163,12 +3546,16 @@ class SkyAccessibilityService : AccessibilityService() {
             candidates.map { it.ui }
         }
         val sorted = UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
+        // v1.2.7-test (code 52): 동일 모양 버튼 구분 메타(zone · row_context · 같은 키 순번)를 채운다.
+        val nodeByIndex = HashMap<Int, AccessibilityNodeInfo>(candidates.size)
+        for (nc in candidates) nodeByIndex[nc.ui.index] = nc.node
+        val annotated = annotateCandidates(sorted, nodeByIndex, scan, w, h)
         val mp = mapping()
         // v1.2.8 (code 46): Set-of-Mark 번호표 — 클릭·입력 가능 핵심 요소에 1..N 번호를 새로 매긴다(tap_id).
         val now = SystemClock.uptimeMillis()
-        val inputs = ArrayList<SomElementMap.Input>(sorted.size)
-        for (i in sorted.indices) {
-            val c = sorted[i]
+        val inputs = ArrayList<SomElementMap.Input>(annotated.size)
+        for (i in annotated.indices) {
+            val c = annotated[i]
             val cx = (c.left + c.width / 2f).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
             val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
             val kind = when {
@@ -3192,7 +3579,12 @@ class SkyAccessibilityService : AccessibilityService() {
                     editable = c.editable,
                     enabled = c.enabled,
                     resId = c.viewId.take(60),
-                    className = c.className
+                    className = c.className,
+                    zone = c.zone,
+                    rowContext = c.rowContext.take(UiDuplicateDisambiguator.ROW_CONTEXT_MAX_CHARS),
+                    sameKeyIndex = c.sameKeyIndex,
+                    sameKeyCount = c.sameKeyCount,
+                    ordinal = c.ordinal
                 )
             )
         }
@@ -3211,13 +3603,13 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         // v1.2.7-test (code 50): tap(x,y) 스냅샷 대조 가드용 — 방금 모델에게 준 요소 목록(tap_id 포함)을 보관한다.
         try {
-            val snapEls = snapshotElsFromSorted(sorted, mp).mapIndexed { i, el -> el.copy(tapId = assigned[i] ?: 0) }
+            val snapEls = snapshotElsFromSorted(annotated, mp).mapIndexed { i, el -> el.copy(tapId = assigned[i] ?: 0) }
             lastTapSnapshot = TapSnapshot(snapEls, scan.rootPackage, imeTopForScan, limit)
         } catch (_: Throwable) {
             lastTapSnapshot = null
         }
-        for (i in sorted.indices) {
-            elements.put(elementJson(i, sorted[i], mp, w, h, assigned[i] ?: 0))
+        for (i in annotated.indices) {
+            elements.put(elementJson(i, annotated[i], mp, w, h, assigned[i] ?: 0))
         }
         return elements
     }
@@ -3327,7 +3719,8 @@ class SkyAccessibilityService : AccessibilityService() {
                 retryable = true
             ).put("tap_id", id)
         // v1.2.7-test (code 51): 의도-범위 가드 — 번호표 대상이 요청하지 않은 부작용 버튼이면 누르지 않는다.
-        scopeBlockJson(scopeProfile, item.label, "", item.resId)?.let { return it }
+        scopeBlockJson(scopeProfile, item.label, "", item.resId, zone = item.zone, rowContext = item.rowContext)
+            ?.let { return it }
         val currentKey = try {
             somStateKey()
         } catch (_: Throwable) {
@@ -3377,6 +3770,14 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("mark_method", "tap_id")
         if (item.label.isNotBlank()) r.put("label", item.label)
         if (item.resId.isNotBlank()) r.put("res_id", item.resId)
+        // v1.2.7-test (code 52): 같은 모양 버튼 구분 정보를 응답과 tapped_target 에도 남긴다.
+        if (item.zone.isNotBlank()) r.put("zone", item.zone)
+        if (item.rowContext.isNotBlank()) r.put("row_context", item.rowContext.take(60))
+        if (item.sameKeyCount >= 2) {
+            r.put("same_key_index", item.sameKeyIndex)
+            r.put("same_key_count", item.sameKeyCount)
+            if (item.ordinal.isNotBlank()) r.put("ordinal", item.ordinal)
+        }
         // tapped_target 은 tap_id 스냅샷 기준으로 덮어쓴다(라이브 중심 포함).
         val tt = JSONObject()
             .put("found", true)
@@ -3386,6 +3787,9 @@ class SkyAccessibilityService : AccessibilityService() {
             .put("center", JSONArray().put(tapX).put(tapY))
         if (item.label.isNotBlank()) tt.put("label", item.label.take(60))
         if (item.resId.isNotBlank()) tt.put("res_id", item.resId.take(60))
+        if (item.zone.isNotBlank()) tt.put("zone", item.zone)
+        if (item.rowContext.isNotBlank()) tt.put("row_context", item.rowContext.take(60))
+        if (item.ordinal.isNotBlank()) tt.put("ordinal", item.ordinal)
         r.put("tapped_target", tt)
         Log.i(
             TAP_TAG,
@@ -3404,25 +3808,60 @@ class SkyAccessibilityService : AccessibilityService() {
         if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
-        val cands = tapSnapCandidates(scan, w, h)
-        val live = cands.map { c ->
-            TapTargetSnap.Live(
-                label = c.label,
-                resId = c.resId,
-                className = c.className,
-                centerX = pxToNormX(c.centerX, mp),
-                centerY = pxToNormY(c.centerY, mp),
-                left = pxToNormX(c.left.toFloat(), mp),
-                top = pxToNormY(c.top.toFloat(), mp),
-                right = pxToNormX(c.right.toFloat(), mp),
-                bottom = pxToNormY(c.bottom.toFloat(), mp),
-                clickable = c.clickable || c.editable,
-                enabled = c.enabled
+        val cands = collectCandidates(scan, w, h)
+        val rid = item.resId.trim()
+        val lbl = item.label.trim().take(TapTargetSnap.LABEL_MATCH_CHARS)
+        val live = ArrayList<TapTargetSnap.Live>(cands.size)
+        for (nc in cands) {
+            val ui = nc.ui
+            if (!ui.visible || ui.password || !ui.enabled) continue
+            if (ui.width <= 0 || ui.height <= 0) continue
+            val label = UiReadPolicy.displayLabel(ui).take(TapTargetSnap.LABEL_MATCH_CHARS)
+            val resId = ui.viewId.take(60)
+            // v1.2.7-test (code 52): 같은 모양(res_id·라벨) 후보에만 행 맥락을 계산해 비용을 줄인다.
+            val sameKey = (rid.isNotEmpty() && resId.equals(rid, ignoreCase = true)) ||
+                (lbl.isNotEmpty() && label.equals(lbl, ignoreCase = true))
+            val zone = try {
+                UiDuplicateDisambiguator.zoneOf(
+                    pxToNormX(ui.left.toFloat(), mp), pxToNormY(ui.top.toFloat(), mp),
+                    pxToNormX(ui.right.toFloat(), mp), pxToNormY(ui.bottom.toFloat(), mp),
+                    isModalWindow(scan, ui.windowIndex, w, h)
+                )
+            } catch (_: Throwable) {
+                ""
+            }
+            val ctx = if (sameKey) {
+                try {
+                    rowContextFor(nc.node, ui.text, ui.desc, w, h)
+                } catch (_: Throwable) {
+                    ""
+                }
+            } else {
+                ""
+            }
+            live.add(
+                TapTargetSnap.Live(
+                    label = label,
+                    resId = resId,
+                    className = ui.className,
+                    centerX = pxToNormX(ui.centerX.toFloat(), mp),
+                    centerY = pxToNormY(ui.centerY.toFloat(), mp),
+                    left = pxToNormX(ui.left.toFloat(), mp),
+                    top = pxToNormY(ui.top.toFloat(), mp),
+                    right = pxToNormX(ui.right.toFloat(), mp),
+                    bottom = pxToNormY(ui.bottom.toFloat(), mp),
+                    clickable = ui.clickableSelf || ui.clickableAncestor || ui.checkable || ui.longClickable || ui.editable,
+                    enabled = ui.enabled,
+                    zone = zone,
+                    rowContext = ctx
+                )
             )
         }
         return TapTargetSnap.checkLiveMove(
             item.label, item.resId, item.centerX, item.centerY, live,
-            prevClassName = item.className
+            prevClassName = item.className,
+            prevRowContext = item.rowContext,
+            prevZone = item.zone
         )
     }
 
@@ -3452,6 +3891,45 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.7-test (code 48): 번호표 스냅샷 리비전(som_rev) — 매 uiElementsArray 마다 올라간다. */
     fun somRevision(): Long = somMap.revision()
+
+    /**
+     * v1.2.7-test (code 52): CommandDeduplicator 인스턴스 키 — 마지막 ui_elements 스냅샷에서
+     * query 라벨에 맞는 요소가 **정확히 1개**면 그 위치·행 맥락 키를 돌려준다.
+     * 같은 라벨이 여러 개면 어느 인스턴스인지 미리 알 수 없으므로 “”(중복 차단 유지 + tapText 모호 오류가 먼저 안내).
+     */
+    fun snapshotInstanceKeyForText(query: String): String {
+        return try {
+            val snap = lastTapSnapshot ?: return ""
+            val q = query.trim().lowercase()
+            if (q.isEmpty()) return ""
+            val qv = UiReadPolicy.queryVariants(query).ifEmpty { listOf(q) }
+            val hits = snap.elements.filter { el ->
+                val l = UiDuplicateDisambiguator.norm(el.label)
+                l.isNotEmpty() && qv.any { v -> l == v || (v.length >= 2 && (l.startsWith(v) || l.contains(v))) }
+            }
+            if (hits.size != 1) return ""
+            val e = hits[0]
+            listOf(e.zone, e.rowContext.trim().take(24), "${e.left},${e.top}").joinToString("|")
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /** v1.2.7-test (code 52): tap_id 번호표의 인스턴스 키 — 같은 id 라도 다른 행·다른 요소면 키가 달라진다. */
+    fun somInstanceKey(id: Int): String {
+        return try {
+            val it = somMap.resolve(id, SystemClock.uptimeMillis()) ?: return ""
+            listOf(
+                it.label.trim().take(24),
+                it.resId.trim().take(40),
+                it.rowContext.trim().take(24),
+                it.zone,
+                "${it.centerX},${it.centerY}"
+            ).joinToString("|")
+        } catch (_: Throwable) {
+            ""
+        }
+    }
 
     /**
      * v1.2.7-test (code 48): 화면 상태 키 — 패키지 + IME 상단 + 포커스된 노드 바운드 + 활성 앱 화면 지문.
@@ -3916,6 +4394,12 @@ class SkyAccessibilityService : AccessibilityService() {
 
         /** v1.2.7-test (code 50): 후보 ↔ tap_id/스냅샷 요소 매칭 허용 중심 거리(0~1000 정규화 합). */
         private const val TAP_ID_MATCH_NORM = 8
+
+        /** v1.2.7-test (code 52): row_context 수집 한도 — 조상 깊이·형제 수·방문 노드·글자 깊이. */
+        private const val ROW_CONTEXT_MAX_DEPTH = 6
+        private const val ROW_CONTEXT_MAX_SIBLINGS = 10
+        private const val ROW_CONTEXT_MAX_NODES = 48
+        private const val ROW_CONTEXT_MAX_TEXT_DEPTH = 2
 
         /** v1.2.6 (code 47): tap 으로 전송 버튼을 누른 뒤 입력창 소거·화면 변화를 확인하는 최대 대기(ms). */
         private const val SEND_TAP_VERIFY_WAIT_MS = 500L
