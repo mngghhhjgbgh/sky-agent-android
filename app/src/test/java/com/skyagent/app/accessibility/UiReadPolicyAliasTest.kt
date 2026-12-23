@@ -70,7 +70,8 @@ class UiReadPolicyAliasTest {
         assertFalse(like.contains("repost"))
         assertFalse(like.contains("share"))
         val save = UiReadPolicy.queryVariants("저장")
-        assertTrue(save.contains("bookmark"))
+        assertTrue(save.contains("save"))
+        assertTrue(save.contains("북마크"))
         assertFalse(save.contains("delete"))
     }
 }
