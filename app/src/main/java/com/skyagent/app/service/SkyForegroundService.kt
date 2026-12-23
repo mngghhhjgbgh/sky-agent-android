@@ -37,8 +37,11 @@ import com.skyagent.app.capture.ScreenCapturer
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.capture.SomOverlayRenderer
 import com.skyagent.app.i18n.L
+import com.skyagent.app.live.AdaptiveNetworkPolicy
+import com.skyagent.app.live.DualTransportLiveClient
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveProtocol
+import com.skyagent.app.live.LiveSessionClient
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.SendClaimGuard
 import com.skyagent.app.live.UserTurnTracker
@@ -86,7 +89,7 @@ class SkyForegroundService : Service() {
     private lateinit var overlay: OverlayController
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var liveClient: GeminiLiveClient? = null
+    private var liveClient: LiveSessionClient? = null
     private var audioStreamer: AudioStreamer? = null
     private var audioPlayer: AudioPlayer? = null
     private var audioRouter: FullDuplexAudioRouter? = null
@@ -123,6 +126,16 @@ class SkyForegroundService : Service() {
 
     /** v1.2.7 (code 45): 화면 프레임 1 FPS 페이싱·키프레임·재연결 강제 전송 정책. */
     private val videoPacer = VideoFramePacer()
+
+    /** v1.2.8-test (code 53): WebSocket 경로 적응형 네트워크 모드(평소 1280/80/HIGH, 적체 시에만 일시 저하). */
+    private val adaptiveNetwork = AdaptiveNetworkPolicy()
+
+    private var appliedMaxLongSide: Int = AdaptiveNetworkPolicy.BASELINE.maxLongSide
+    private var appliedJpegQuality: Int = AdaptiveNetworkPolicy.BASELINE.jpegQuality
+    private var appliedVideoIntervalMs: Long = AdaptiveNetworkPolicy.BASELINE.videoIntervalMs
+
+    @Volatile
+    private var lastTransportNotice: String = ""
 
     /** v1.2.7 (code 45): 마지막으로 캡처된 화면 JPEG — 재연결 직후 전송· 진단용. */
     @Volatile
@@ -661,52 +674,13 @@ class SkyForegroundService : Service() {
         }
 
         // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
-        //    v1.0.7: 바지인 모드 — 모델 발화 중에도 마이크 프레임을 지연 없이 그대로 전송한다.
-        //    v1.1.1: AI 발화 중·종료 후 소프트웨어 에코 게이트로 스피커 에코가 전송되지 않게 한다.
-        //    v1.1.4: AEC가 켜져 있으면 게이트를 적용하지 않아 보통 크기 목소리로도 즉시 끼어들 수 있다(바지인 복원).
-        val router = FullDuplexAudioRouter(
-            sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
-            isAiSpeaking = { audioPlayer?.isActive() ?: false },
-            // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
-            //         보통 크기 목소리에서도 즉시 서버로 전달한다.
-            aecActive = { audioStreamer?.aecEnabled == true },
-            // v1.2.6(code 44): 스피커·수화부여도 강제 차단하지 않고 적응형 게이트의 스피커 모드(열림 배수 1.20)로
-            //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
-            // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
-            //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
-            isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
-            // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서 200ms 이상 사용자 발화 뒤 380ms 무음이면
-            //         audioStreamEnd 를 발화당 정확히 1회 보내 서버 VAD 가 발화 끝을 더 빨리 확정하게 한다.
-            onAudioStreamEnd = { liveClient?.sendAudioStreamEnd() }
-        )
-        audioRouter = router
-        router.start()
-
-        // v1.2.7-test (code 52): 블루투스 이어폰이 연결돼 있으면 설정 토글 없이 자동으로
-        //  헤드셋 마이크(SCO/BLE)로 라우팅하고, 해제되면 폰 마이크로 원복한다.
-        val btRouter = BluetoothMicRouter(applicationContext)
-        btRouter.onRouteChanged = { label, routed ->
-            try {
-                audioStreamer?.setBluetoothMicMode(routed)
-                refreshDiagnostics()
-                AgentState.addToolLog("🎧 $label")
-            } catch (_: Throwable) {
-            }
-        }
-        btMicRouter = btRouter
-        btRouter.start()
-
-        val streamer = AudioStreamer(
-            onAudioChunk = { chunk -> router.onAudioChunkFromMic(chunk) },
-            bluetoothMicActive = { btMicRouter?.isRouted == true }
-        )
-        audioStreamer = streamer
-        if (!streamer.start()) {
+        //    v1.2.8-test (code 53): WebRTC 경로에서는 WebRTC ADM 이 마이크를 맡으므로 이 경로를 잠시 멈추고,
+        //    WebSocket 경로(직행·폴백)에서는 [ensureAudioInput] 이 켠다.
+        if (!ensureAudioInput()) {
             updateStatus(L.t("마이크를 열지 못했어요", "Couldn't open the microphone"), COLOR_RED)
             stopAgent()
             return
         }
-        streamer.setBluetoothMicMode(btRouter.isRouted, reopenIfChanged = false)
 
         // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
         if (activeProjection != null) {
@@ -760,6 +734,137 @@ class SkyForegroundService : Service() {
 
         updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
         connectLive()
+    }
+
+    /**
+     * v1.2.8-test (code 53): 서비스의 자체 마이크 입력 경로(AudioStreamer + FullDuplexAudioRouter + BluetoothMicRouter)를
+     * 준비한다. 이미 있으면 그대로 두고 true. WebRTC 협상 중에는 멈췄다가 WebSocket 폴백 시 다시 켜는 데도 쓴다.
+     */
+    private fun ensureAudioInput(): Boolean {
+        if (audioRouter == null) {
+            val router = FullDuplexAudioRouter(
+                sendAudio = { chunk -> liveClient?.sendAudio(chunk) },
+                isAiSpeaking = { audioPlayer?.isActive() ?: false },
+                // v1.1.4: 하드웨어 AEC가 켜져 있으면 에코 게이트를 적용하지 않아 사용자 바지인을
+                //         보통 크기 목소리에서도 즉시 서버로 전달한다.
+                aecActive = { audioStreamer?.aecEnabled == true },
+                // v1.2.6(code 44): 스피커·수화부여도 강제 차단하지 않고 적응형 게이트의 스피커 모드(열림 배수 1.20)로
+                //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
+                // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
+                //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
+                isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
+                // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서 200ms 이상 사용자 발화 뒤 380ms 무음이면
+                //         audioStreamEnd 를 발화당 정확히 1회 보내 서버 VAD 가 발화 끝을 더 빨리 확정하게 한다.
+                onAudioStreamEnd = { liveClient?.sendAudioStreamEnd() }
+            )
+            audioRouter = router
+            router.start()
+        }
+        if (btMicRouter == null) {
+            // v1.2.7-test (code 52): 블루투스 이어폰이 연결돼 있으면 설정 토글 없이 자동으로
+            //  헤드셋 마이크(SCO/BLE)로 라우팅하고, 해제되면 폰 마이크로 원복한다.
+            val btRouter = BluetoothMicRouter(applicationContext)
+            btRouter.onRouteChanged = { label, routed ->
+                try {
+                    audioStreamer?.setBluetoothMicMode(routed)
+                    refreshDiagnostics()
+                    AgentState.addToolLog("🎧 $label")
+                } catch (_: Throwable) {
+                }
+            }
+            btMicRouter = btRouter
+            btRouter.start()
+        }
+        if (audioStreamer == null) {
+            val streamer = AudioStreamer(
+                onAudioChunk = { chunk -> audioRouter?.onAudioChunkFromMic(chunk) },
+                bluetoothMicActive = { btMicRouter?.isRouted == true }
+            )
+            audioStreamer = streamer
+            if (!streamer.start()) {
+                audioStreamer = null
+                return false
+            }
+            streamer.setBluetoothMicMode(btMicRouter?.isRouted == true, reopenIfChanged = false)
+        }
+        return true
+    }
+
+    /**
+     * v1.2.8-test (code 53): WebRTC 협상/사용 중에는 WebRTC ADM 이 마이크를 열므로 서비스의 자체 AudioRecord 경로를
+     * 잠시 멈춰 마이크 중복 점유를 막는다. WebSocket 폴백·복귀 시 [ensureAudioInput] 이 다시 켠다.
+     */
+    private fun pauseAudioInputForWebRtc() {
+        try {
+            btMicRouter?.onRouteChanged = null
+            btMicRouter?.stop()
+        } catch (_: Throwable) {
+        }
+        btMicRouter = null
+        try {
+            audioRouter?.stop()
+        } catch (_: Throwable) {
+        }
+        audioRouter = null
+        try {
+            audioStreamer?.stop()
+        } catch (_: Throwable) {
+        }
+        audioStreamer = null
+    }
+
+    /** v1.2.8-test (code 53): DualTransport 가 전송 방식(WebRTC ↔ WebSocket 폴백)을 바꿀 때 호출된다. */
+    private fun onLiveTransportChanged(isWebRtc: Boolean, label: String) {
+        try {
+            if (isWebRtc) pauseAudioInputForWebRtc() else ensureAudioInput()
+        } catch (t: Throwable) {
+            Log.w(TAG, "transport audio switch failed", t)
+        }
+        if (label != lastTransportNotice) {
+            lastTransportNotice = label
+            try {
+                AgentState.addToolLog("🔀 " + L.t("전송: ", "Transport: ") + label)
+            } catch (_: Throwable) {
+            }
+        }
+        refreshDiagnostics()
+    }
+
+    /** v1.2.8-test (code 53): 송신 적체를 샘플링해 적응형 네트워크 모드를 갱신한다(프레임 전달 때마다). */
+    private fun sampleAdaptiveNetwork() {
+        val backlog = try {
+            liveClient?.sampleBacklogBytes() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        val waitMs = try {
+            liveClient?.lastVideoWaitMs() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        adaptiveNetwork.onSample(backlog, waitMs)
+        applyAdaptiveNetworkParams(force = false)
+    }
+
+    /** 적응형 파라미터가 바뀌면 캡처 인코딩·페이서 간격에 반영한다(기준값 1280px/JPEG80/1100ms 로 복귀 포함). */
+    private fun applyAdaptiveNetworkParams(force: Boolean) {
+        val params = adaptiveNetwork.params()
+        if (!force &&
+            params.maxLongSide == appliedMaxLongSide &&
+            params.jpegQuality == appliedJpegQuality &&
+            params.videoIntervalMs == appliedVideoIntervalMs
+        ) return
+        appliedMaxLongSide = params.maxLongSide
+        appliedJpegQuality = params.jpegQuality
+        appliedVideoIntervalMs = params.videoIntervalMs
+        try {
+            screenCapturer?.setEncoding(params.maxLongSide, params.jpegQuality)
+        } catch (_: Throwable) {
+        }
+        try {
+            videoPacer.setMinIntervalMs(params.videoIntervalMs)
+        } catch (_: Throwable) {
+        }
     }
 
     /**
@@ -954,6 +1059,8 @@ class SkyForegroundService : Service() {
             refreshDiagnostics()
             return false
         }
+        // v1.2.8-test (code 53): 송신 적체·비디오 대기 시간을 보고 적응형 네트워크 모드를 갱신한다.
+        sampleAdaptiveNetwork()
         val kind = when {
             force -> VideoFramePacer.Kind.FORCE
             fresh -> VideoFramePacer.Kind.FRESH
@@ -1036,6 +1143,9 @@ class SkyForegroundService : Service() {
                 .append(L.t(" · 페이서 전송 ", " · pacer sent ")).append(videoPacer.totalSentCount()).append(L.t("장", ""))
                 .append(L.t(" · 보관 프레임 ", " · cached ")).append((lastFrameJpeg?.size ?: 0) / 1024)
                 .append("KB(").append(lastFrameCw).append("×").append(lastFrameCh).append(")")
+            // v1.2.8-test (code 53): 전송 방식(WebRTC / WebSocket 폴백) + 적응형 네트워크 상태 1줄.
+            sb.append("\n").append("Transport: ").append(liveClient?.transportLabel ?: "WebSocket")
+                .append(" · ").append(adaptiveNetwork.networkLabel())
             sb.append("\n").append(L.t("마지막 도구: ", "Last tool: ")).append(lastToolDiag)
             if (lastPerfDiag.isNotBlank()) {
                 sb.append("\n").append(L.t("최근 실행: ", "Last timing: ")).append(lastPerfDiag)
@@ -1533,6 +1643,9 @@ class SkyForegroundService : Service() {
         speakingNotified = false
         selfHeardFilter.reset()
         userTurnTracker.onModelTurnComplete()
+        // v1.2.8-test (code 53): 새 세션은 기준 화질(1280px/JPEG80/1100ms)에서 시작한다.
+        adaptiveNetwork.reset()
+        applyAdaptiveNetworkParams(force = true)
         // v1.2.7 (code 45): 새 소켓/세션 재개 — 이전 세션에 보낸 프레임 기억을 버리고 같은 화면이라도
         // 첫 프레임을 다시 보낸다(재연결 직후 모델이 화면을 말고 남게 되는 문제 차단).
         videoPacer.onNewSession()
@@ -1558,7 +1671,7 @@ class SkyForegroundService : Service() {
         liveGotResponse = false
         liveConnectStartedAt = SystemClock.elapsedRealtime()
 
-        val holder = arrayOfNulls<GeminiLiveClient>(1)
+        val holder = arrayOfNulls<LiveSessionClient>(1)
         val listener = object : GeminiLiveClient.Listener {
             private fun isCurrent(): Boolean = holder[0] === liveClient
 
@@ -1857,7 +1970,10 @@ class SkyForegroundService : Service() {
             }
         }
 
-        val client = GeminiLiveClient(listener)
+        // v1.2.8-test (code 53): 모델별 이중 전송(WebRTC 우선 → WebSocket 자동 폴백 / gemini-4-live 는 WS 직행).
+        val client = DualTransportLiveClient(listener, applicationContext, modelId) { isWebRtc, label ->
+            onLiveTransportChanged(isWebRtc, label)
+        }
         holder[0] = client
         liveClient = client
         client.connect(apiKey, setup)
@@ -2430,6 +2546,11 @@ class SkyForegroundService : Service() {
         val newMuted = !AgentState.muted.value
         AgentState.muted.value = newMuted
         audioStreamer?.muted = newMuted
+        // v1.2.8-test (code 53): WebRTC 경로는 마이크 트랙을 직접 끄고 켠다.
+        try {
+            liveClient?.setMicrophoneEnabled(!newMuted)
+        } catch (_: Throwable) {
+        }
         overlay.setMuted(newMuted)
         if (newMuted) {
             liveClient?.sendAudioStreamEnd()
@@ -2459,6 +2580,16 @@ class SkyForegroundService : Service() {
         synchronized(pendingToolLock) { pendingToolResponses.clear() }
         pendingToolScreenshot = null
         videoPacer.onNewSession()
+        videoPacer.resetMinIntervalMs()
+        adaptiveNetwork.reset()
+        appliedMaxLongSide = AdaptiveNetworkPolicy.BASELINE.maxLongSide
+        appliedJpegQuality = AdaptiveNetworkPolicy.BASELINE.jpegQuality
+        appliedVideoIntervalMs = AdaptiveNetworkPolicy.BASELINE.videoIntervalMs
+        try {
+            screenCapturer?.setEncoding(appliedMaxLongSide, appliedJpegQuality)
+        } catch (_: Throwable) {
+        }
+        lastTransportNotice = ""
         selfHeardFilter.reset()
         userTurnTracker.reset()
         AgentState.setDiagnostics("")

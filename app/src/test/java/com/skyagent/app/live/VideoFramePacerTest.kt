@@ -122,4 +122,20 @@ class VideoFramePacerTest {
         assertEquals(8_000L, VideoFramePacer.KEYFRAME_INTERVAL_MS)
         assertTrue(VideoFramePacer.MIN_INTERVAL_MS >= 1_000L)
     }
+
+    @Test
+    fun adaptiveIntervalCanBeRaisedThenRestoredToBaseline() {
+        val p = VideoFramePacer()
+        p.onSent(1_000L, 11L)
+        p.setMinIntervalMs(1_650L)
+        assertEquals(1_650L, p.minIntervalMs)
+        // 1100ms 뒤에는 기준 간격이면 나갔겠지만 저하 모드(1650ms)에서는 아직 제한
+        assertEquals("rate_limited", p.decide(VideoFramePacer.Kind.PERIODIC, 2_100L, 22L, changed = true).reason)
+        assertTrue(p.decide(VideoFramePacer.Kind.PERIODIC, 2_650L, 22L, changed = true).send)
+        // 망 회복 → 기준 1100ms 로 즉시 복귀
+        p.resetMinIntervalMs()
+        assertEquals(VideoFramePacer.MIN_INTERVAL_MS, p.minIntervalMs)
+        p.setMinIntervalMs(50L)
+        assertEquals("clamped to baseline minimum", VideoFramePacer.MIN_INTERVAL_MS, p.minIntervalMs)
+    }
 }

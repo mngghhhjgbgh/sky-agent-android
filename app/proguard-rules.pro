@@ -103,3 +103,25 @@
 # defensive rules only if Gson is added later (ignored when absent).
 # ---------------------------------------------------------------------------
 -dontwarn com.google.gson.**
+
+
+# ---------------------------------------------------------------------------
+# v1.2.8-test (code 53): Android WebRTC (io.getstream:stream-webrtc-android).
+# The AAR ships consumer rules that keep org.webrtc.**; keep them explicitly
+# here too so R8 never strips JNI-called classes/callbacks.
+# ---------------------------------------------------------------------------
+-keep class org.webrtc.** { *; }
+-keep interface org.webrtc.** { *; }
+-dontwarn org.webrtc.**
+-keep class com.skyagent.app.live.LiveInteractionsWebRtcClient { *; }
+-keep class com.skyagent.app.live.LiveInteractionsWebRtcClient$* { *; }
+-keep class com.skyagent.app.live.ScreenJpegVideoCapturer { *; }
+-keep class com.skyagent.app.live.LiveInteractionsWebSocketClient { *; }
+-keep class com.skyagent.app.live.DualTransportLiveClient { *; }
+-keep class com.skyagent.app.live.LiveInteractionsProtocol { *; }
+-keep class com.skyagent.app.live.LiveInteractionsEventDispatcher { *; }
+-keep class com.skyagent.app.live.LiveTransportPolicy { *; }
+-keep class com.skyagent.app.live.AdaptiveNetworkPolicy { *; }
+-keep class com.skyagent.app.live.AdaptiveNetworkPolicy$* { *; }
+-keep class com.skyagent.app.live.PrioritySendQueue { *; }
+-keep class com.skyagent.app.live.PrioritySendQueue$* { *; }

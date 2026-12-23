@@ -44,8 +44,23 @@ class ScreenCapturer(
     //  - code 44 까지는 짧은 변 1080px(1080×2400)·JPEG 90 → 프레임당 600KB~1MB가 700ms마다 나가
     //    모바일 업링크와 같은 WebSocket 위의 오디오 PCM 전송을 막아 서버 VAD/음성 인식을 떤렸다.
     //  - 공식 Live API 화면 공유 권장(긴 변 1280px · JPEG 0.8)과 768px 표준(1 FPS)에 맞춘다.
-    private val captureMaxLongSide: Int = maxLongSide.coerceIn(240, 2160)
-    private val captureJpegQuality: Int = jpegQuality.coerceIn(20, 95)
+    @Volatile
+    private var captureMaxLongSide: Int = maxLongSide.coerceIn(240, 2160)
+
+    @Volatile
+    private var captureJpegQuality: Int = jpegQuality.coerceIn(20, 95)
+
+    /**
+     * v1.2.8-test (code 53): 적응형 네트워크 모드가 일시적으로 JPEG 품질/크기를 낮추거나
+     * 망 회복 시 기준값(1280px / JPEG 80)으로 되돌릴 때 호출한다. 다음 캡처부터 적용된다.
+     */
+    fun setEncoding(maxLongSide: Int, jpegQuality: Int) {
+        captureMaxLongSide = maxLongSide.coerceIn(240, 2160)
+        captureJpegQuality = jpegQuality.coerceIn(20, 95)
+    }
+
+    /** 현재 캡처 인코딩 설정 (maxLongSide to jpegQuality). */
+    fun currentEncoding(): Pair<Int, Int> = captureMaxLongSide to captureJpegQuality
 
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null

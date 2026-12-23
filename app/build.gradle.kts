@@ -12,8 +12,8 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 52
-        versionName = "1.2.7-test"
+        versionCode = 53
+        versionName = "1.2.8-test-webrtc"
     }
 
     // v1.0.1(재빌드): 고정 디버그 서명 키스토어.
@@ -107,9 +107,14 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // v1.2.8-test (code 53): Live Interactions WebRTC — Google WebRTC prebuilt for Android (Maven Central).
+    //   org.webrtc.PeerConnection / DataChannel / 비디오 트랙(H.264·VP8 하드웨어 인코더 자동 협상) + 네이티브 .so 포함.
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
     // v1.1.7: 온디바이스 로컬 모델(LiteRT-LM) 기능과 의존성을 임시 삭제했다.
     //         (로컬 모델 오류로 인한 임시 삭제 — 순수 Gemini Live API 구성만 남긴다)
 
     // v1.2.3: 단위 테스트 (AppLaunchMatcherTest)
     testImplementation("junit:junit:4.13.2")
+    // v1.2.8-test (code 53): JVM 단위 테스트에서 Live Interactions 프로토콜(org.json)을 실제 구현으로 검증한다.
+    testImplementation("org.json:json:20240303")
 }

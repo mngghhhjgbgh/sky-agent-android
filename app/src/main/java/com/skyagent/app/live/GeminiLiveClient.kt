@@ -16,7 +16,7 @@ import java.util.concurrent.TimeUnit
  * Gemini Live API BidiGenerateContent WebSocket 클라이언트.
  * OkHttp WebSocket 기반이며 setup / realtimeInput / toolResponse 메시지를 직접 구성한다.
  */
-class GeminiLiveClient(private val listener: Listener) {
+class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
 
     interface Listener {
         fun onOpen()
@@ -57,7 +57,22 @@ class GeminiLiveClient(private val listener: Listener) {
 
     private val sendLock = Any()
 
-    fun connect(apiKey: String, setupMessage: JSONObject) {
+    /**
+     * v1.2.8-test (code 53): 오디오 우선·최신 비디오 1장 슬롯 우선순위 송신 큐.
+     * 큰 JPEG base64 메시지 뒤에 오디오 PCM 이 줄을 서지 않게 한다.
+     */
+    @Volatile
+    private var sendQueue: PrioritySendQueue? = null
+
+    private var writerThread: Thread? = null
+
+    @Volatile
+    private var lastVideoWait: Long = 0L
+
+    override val transportLabel: String
+        get() = LiveTransportPolicy.transportLabel(LiveTransportPolicy.TRANSPORT_WS_BIDI)
+
+    override fun connect(apiKey: String, setupMessage: JSONObject) {
         // v1.2.6: 새 세대를 열어 이전 소켓의 모든 콜백을 무효화하고, 남아 있던 소켓은 즉시 닫는다.
         val myGen = guard.open()
         closed = false
@@ -71,6 +86,9 @@ class GeminiLiveClient(private val listener: Listener) {
             } catch (_: Throwable) {
             }
         }
+        sendQueue?.close()
+        sendQueue = null
+        lastVideoWait = 0L
         try {
             val request = Request.Builder()
                 .url(LiveProtocol.endpoint(apiKey))
@@ -108,6 +126,7 @@ class GeminiLiveClient(private val listener: Listener) {
                 Log.i(TAG, "WebSocket closing code=$code reason=$reason")
                 closed = true
                 ready = false
+                closeWriter()
                 // v1.1.4: 서버가 보낸 close code·reason(예: 1011 Internal Error)을 그대로 리스너에 전달한다.
                 notifyClosedOnce(code, reason)
                 try {
@@ -121,6 +140,7 @@ class GeminiLiveClient(private val listener: Listener) {
                 Log.i(TAG, "WebSocket closed code=$code reason=$reason")
                 closed = true
                 ready = false
+                closeWriter()
                 notifyClosedOnce(code, reason)
             }
 
@@ -129,6 +149,7 @@ class GeminiLiveClient(private val listener: Listener) {
                 Log.w(TAG, "WebSocket failure: ${t.message}", t)
                 closed = true
                 ready = false
+                closeWriter()
                 try {
                     // v1.1.11: WebSocket 업그레이드가 HTTP 오류(예: 429 Too Many Requests — 할당량 초과)로 실패하면
                     // 응답 코드를 예외 메시지에 남겨 서비스가 할당량 초과를 정확히 판별하고 다음 모델로 전환할 수 있게 한다.
@@ -154,6 +175,9 @@ class GeminiLiveClient(private val listener: Listener) {
                 }
             } else {
                 socket = ws
+                val q = PrioritySendQueue()
+                sendQueue = q
+                startWriter(myGen, q)
             }
         } catch (t: Throwable) {
             // 잘못된 API 키(URL 문자 포함) 등으로 Request 생성이 실패해도 앱이 죽지 않게 한다.
@@ -169,12 +193,13 @@ class GeminiLiveClient(private val listener: Listener) {
         }
     }
 
-    fun isReady(): Boolean = ready && !closed
+    override fun isReady(): Boolean = ready && !closed
 
-    fun disconnect() {
+    override fun disconnect() {
         guard.invalidate()
         closed = true
         ready = false
+        closeWriter()
         val ws = socket
         socket = null
         try {
@@ -183,8 +208,8 @@ class GeminiLiveClient(private val listener: Listener) {
         }
     }
 
-    /** 16kHz 16-bit mono PCM 한 조각을 전송한다. */
-    fun sendAudio(pcm16k: ByteArray) {
+    /** 16kHz 16-bit mono PCM 한 조각을 우선순위 큐(오디오 우선)에 넣는다. */
+    override fun sendAudio(pcm16k: ByteArray) {
         if (!isReady() || pcm16k.isEmpty()) return
         val b64 = Base64.encodeToString(pcm16k, Base64.NO_WRAP)
         val msg = JSONObject().put(
@@ -196,11 +221,12 @@ class GeminiLiveClient(private val listener: Listener) {
                     .put("mimeType", LiveProtocol.INPUT_AUDIO_MIME)
             )
         )
-        sendRaw(msg.toString())
+        val q = sendQueue
+        if (q == null) sendRaw(msg.toString()) else q.offerAudio(msg.toString())
     }
 
-    /** 화면 JPEG 프레임을 전송한다. 전송 큐에 넣지 못하면 false. */
-    fun sendVideoFrame(jpeg: ByteArray): Boolean {
+    /** 화면 JPEG 프레임을 우선순위 큐의 최신 1장 슬롯에 넣는다. 수락되면 true. */
+    override fun sendVideoFrame(jpeg: ByteArray): Boolean {
         if (!isReady() || jpeg.isEmpty()) return false
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val msg = JSONObject().put(
@@ -212,11 +238,24 @@ class GeminiLiveClient(private val listener: Listener) {
                     .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
             )
         )
-        return sendRaw(msg.toString())
+        val q = sendQueue ?: return sendRaw(msg.toString())
+        return q.offerVideo(msg.toString())
     }
 
+    /** v1.2.8-test (code 53): 송신 적체(OkHttp 버퍼 + 우선순위 큐 대기량). */
+    override fun sampleBacklogBytes(): Long {
+        val wsBacklog = try {
+            socket?.queueSize() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        return wsBacklog + (sendQueue?.pendingBytes() ?: 0L)
+    }
+
+    override fun lastVideoWaitMs(): Long = lastVideoWait
+
     /** 마이크를 끌 때 서버에 오디오 스트림 종료를 알린다(자동 VAD 활성 상태에서만 유효). */
-    fun sendAudioStreamEnd() {
+    override fun sendAudioStreamEnd() {
         if (!isReady()) return
         val msg = JSONObject().put(
             "realtimeInput",
@@ -226,7 +265,7 @@ class GeminiLiveClient(private val listener: Listener) {
     }
 
     /** 텍스트 입력(실시간 입력 스트림). */
-    fun sendText(text: String) {
+    override fun sendText(text: String) {
         if (!isReady()) return
         val msg = JSONObject().put(
             "realtimeInput",
@@ -240,7 +279,7 @@ class GeminiLiveClient(private val listener: Listener) {
      * Gemini Live API 의 clientContent 로 user turn 을 넣고 turnComplete=true 로 응답을 요청한다.
      *  {"clientContent":{"turns":[{"role":"user","parts":[{"text":"..."}]}],"turnComplete":true}}
      */
-    fun sendTextMessage(text: String): Boolean {
+    override fun sendTextMessage(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty()) return false
         if (!isReady()) return false
@@ -252,7 +291,7 @@ class GeminiLiveClient(private val listener: Listener) {
      * `clientContent`(user turn)로 주입한다. turnComplete=true 면 모델의 다음 응답을 요청한다.
      *  {"clientContent":{"turns":[{"role":"user","parts":[{"text":"..."}]}],"turnComplete":true}}
      */
-    fun sendClientContent(text: String, turnComplete: Boolean = true): Boolean {
+    override fun sendClientContent(text: String, turnComplete: Boolean): Boolean {
         val t = text.trim()
         if (t.isEmpty()) return false
         if (!isReady()) return false
@@ -279,11 +318,11 @@ class GeminiLiveClient(private val listener: Listener) {
      *  - FunctionResponse.parts[](FunctionResponsePart.inlineData = FunctionResponseBlob{mimeType, data})는
      *    generativelanguage v1beta 스키마에 있는 멀티모달 함수 응답 경로다.
      */
-    fun sendToolResponse(
+    override fun sendToolResponse(
         id: String,
         name: String,
         response: JSONObject,
-        screenshotJpeg: ByteArray? = null
+        screenshotJpeg: ByteArray?
     ): Boolean {
         if (!isReady()) {
             Log.w(TAG, "sendToolResponse skipped (not ready): $name")
@@ -324,6 +363,40 @@ class GeminiLiveClient(private val listener: Listener) {
             "toolResponse sent=$ok id=$id name=$name screenshot=${screenshotJpeg?.size ?: 0}B"
         )
         return ok
+    }
+
+    /** 우선순위 큐를 소비하는 단일 송신 스레드 — 오디오를 먼저, 비디오는 최신 1장만 보낸다. */
+    private fun startWriter(gen: Long, q: PrioritySendQueue) {
+        val t = Thread {
+            try {
+                while (true) {
+                    val e = q.take() ?: break
+                    if (closed || !guard.isCurrent(gen)) break
+                    sendRaw(e.payload)
+                    if (e.kind == PrioritySendQueue.Kind.VIDEO) {
+                        lastVideoWait = try {
+                            q.onVideoSent(e)
+                        } catch (_: Throwable) {
+                            0L
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        t.isDaemon = true
+        t.name = "SkyLiveSender"
+        t.start()
+        writerThread = t
+    }
+
+    private fun closeWriter() {
+        try {
+            sendQueue?.close()
+        } catch (_: Throwable) {
+        }
+        sendQueue = null
+        writerThread = null
     }
 
     private fun sendRaw(payload: String): Boolean {

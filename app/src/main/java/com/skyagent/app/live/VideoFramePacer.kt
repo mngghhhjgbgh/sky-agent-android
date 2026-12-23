@@ -19,9 +19,21 @@ package com.skyagent.app.live
  * Android 의존성이 없어 JVM 단위 테스트(VideoFramePacerTest)에서 그대로 검증된다.
  */
 class VideoFramePacer(
-    private val minIntervalMs: Long = MIN_INTERVAL_MS,
+    minIntervalMs: Long = MIN_INTERVAL_MS,
     private val keyframeIntervalMs: Long = KEYFRAME_INTERVAL_MS
 ) {
+
+    /** v1.2.8-test (code 53): 적응형 네트워크 모드가 전송 간격을 잠시 늘릴 수 있다(기준 1100ms). */
+    var minIntervalMs: Long = minIntervalMs
+        private set
+
+    fun setMinIntervalMs(ms: Long) {
+        minIntervalMs = ms.coerceIn(MIN_INTERVAL_MS, MAX_MIN_INTERVAL_MS)
+    }
+
+    fun resetMinIntervalMs() {
+        minIntervalMs = MIN_INTERVAL_MS
+    }
 
     enum class Kind { PERIODIC, FRESH, FORCE }
 
@@ -90,5 +102,8 @@ class VideoFramePacer(
 
         /** 화면이 그대로여도 최신 화면을 컨텍스트 꼬리에 유지하기 위해 다시 보내는 주기. */
         const val KEYFRAME_INTERVAL_MS = 8_000L
+
+        /** 적응형 네트워크 모드에서 허용하는 최대 최소 간격(상한). */
+        const val MAX_MIN_INTERVAL_MS = 3_000L
     }
 }

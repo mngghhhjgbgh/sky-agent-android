@@ -4,7 +4,8 @@ import com.skyagent.app.i18n.L
 
 /**
  * v1.1.11: 모델 선택 UI 와 할당량 초과 시 자동 모델 전환이 함께 쓰는 프리셋 모델 목록.
- * 번역/전사 전용(translate/transcribe)과 BidiGenerateContent 미지원(gemini-live-duplex-1)은 제외.
+ * 번역/전사 전용(translate/transcribe)은 제외. v1.2.8-test(code 53)부터 gemini-live-duplex-1 은
+ * Live Interactions WebRTC(+WebSocket 폴백)로 지원하므로 포함한다.
  */
 data class PresetModel(
     val id: String,
@@ -20,6 +21,7 @@ object ModelPresets {
     val ALL: List<PresetModel> = listOf(
         PresetModel("gemini-4-live", "권장 · 기본", "Recommended · Default"),
         PresetModel("gemini-live-1", "최신", "Latest"),
+        PresetModel("gemini-live-duplex-1", "풀듀플렉스 · WebRTC", "Full-duplex · WebRTC"),
         PresetModel("gemini-3.8-live", "초저지연", "Ultra-low latency"),
         PresetModel("gemini-3.8-live-extended-thinking", "깊은 추론", "Deep reasoning"),
         PresetModel("gemini-3.1-flash-live-preview", "구형 프리뷰", "Older preview"),
