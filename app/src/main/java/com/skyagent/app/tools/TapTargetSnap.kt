@@ -268,7 +268,8 @@ object TapTargetSnap {
             cls.isNotEmpty() -> "class+proximity"
             else -> "proximity"
         }
-        val radius = if (rid.isNotEmpty() && lbl.isEmpty()) BLANK_MATCH_RADIUS_NORM else MATCH_RADIUS_NORM
+        // 라벨이 없으면(res_id 만 있거나 무라벨) 14 norm 근접만 허용, 라벨이 있으면 120 norm 까지 찾는다.
+        val radius = if (lbl.isEmpty()) BLANK_MATCH_RADIUS_NORM else MATCH_RADIUS_NORM
         val hits: List<Live> = when {
             rid.isNotEmpty() && lbl.isNotEmpty() -> pool.filter { sameRes(it) && sameLabel(it) }
             rid.isNotEmpty() -> pool.filter { sameRes(it) }
