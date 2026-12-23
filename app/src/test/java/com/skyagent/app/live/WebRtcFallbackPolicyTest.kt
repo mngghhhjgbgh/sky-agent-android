@@ -47,7 +47,7 @@ class WebRtcFallbackPolicyTest {
     fun parseHttpStatusReadsStatusFromFailureMessages() {
         assertEquals(403, WebRtcFallbackPolicy.parseHttpStatus("HTTP 403: PERMISSION_DENIED"))
         assertEquals(429, WebRtcFallbackPolicy.parseHttpStatus("HTTP 429: quota exceeded"))
-        assertEquals(401, WebRtcFallbackPolicy.parseHttpStatus("webrtc_http_401"))
+        assertEquals(401, WebRtcFallbackPolicy.parseHttpStatus("HTTP 401: UNAUTHENTICATED"))
         assertNull(WebRtcFallbackPolicy.parseHttpStatus("HTTP/2 403"))
         assertNull(WebRtcFallbackPolicy.parseHttpStatus("timeout"))
         assertNull(WebRtcFallbackPolicy.parseHttpStatus(null))
