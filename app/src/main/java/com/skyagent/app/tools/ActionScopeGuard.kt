@@ -1,0 +1,728 @@
+package com.skyagent.app.tools
+
+import com.skyagent.app.accessibility.UiReadPolicy
+
+/**
+ * v1.2.7-test (code 51): 의도-범위 가드(Intent/Scope Guard) + 턴 행동 예산·무진전 스톨 추적 — 순수 Kotlin.
+ *
+ * 왜 필요한가(실기기 제보):
+ *  - "계속 쓸데없는 클릭이나 시키지 않은 행동을 한다", "인스타에서 디엠을 누르라는데 디엠을 안 누르고 옆으로
+ *    스와이프하거나 갑자기 리포스트를 하거나"
+ *  - code 48~50 은 "잘못된 좌표(오클릭)"을 막았지만, 모델이 목표를 못 찾았을 때 스스로 **다른 행동**을 고르는
+ *    문제는 막지 못했다. 이 파일은 특정 앱 이름을 하드코딩하지 않고, **모든 앱 공통**으로
+ *      (1) 사용자 발화의 요청 종류(의도)를 분류해 범위 밖 도구를 차단하고,
+ *      (2) 상태를 바꾸는 부작용 버튼(좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·검색·신고/차단·전화)은
+ *          사용자가 그 동작을 명시했을 때만 누르게 하고,
+ *      (3) 한 사용자 턴의 행동 예산([MAX_ACTIONS_PER_TURN])과 무진전 스톨([MAX_NO_PROGRESS_STREAK])로
+ *          "진전 없이 마구 찍어 보는" 폭주를 멈춘다.
+ *
+ * 오탐 최소화 원칙:
+ *  - 전사가 비었거나 짧은 맞장구("어/응")이면 기존 프로파일을 유지하고 아무것도 차단하지 않는다.
+ *  - 애매하면 BROAD_EXECUTION(전체 허용 + 부작용 게이트 + 예산/스톨)으로 폴백한다.
+ *  - 차단은 "사용자가 명시하지 않은 부작용 버튼" 또는 "요청 종류와 정반대 도구"처럼 근거가 분명할 때만 한다.
+ *
+ * Android 의존성이 없어 JVM 단위 테스트(ActionScopeGuardTest)에서 그대로 검증한다.
+ */
+object ActionScopeGuard {
+
+    /** 한 사용자 턴에서 실제로 실행할 수 있는 행동 도구 호출 수(execute_actions 각 스텝도 1회로 센다). */
+    const val MAX_ACTIONS_PER_TURN = 12
+
+    /** 화면 변화가 없는 실행이 이만큼 연속되면 턴을 잠그고 보고만 하게 한다. */
+    const val MAX_NO_PROGRESS_STREAK = 2
+
+    /** 범위 위반으로 차단된 호출이 이만큼 연속되면 턴을 잠근다. */
+    const val MAX_BLOCKED_ATTEMPTS = 3
+
+    /** 취소된 call.id 기억 상한. */
+    const val MAX_CANCELLED_IDS = 200
+
+    /** 부작용 분류에 쓰는 라벨 최대 길이(긴 본문에 우연히 들어간 단어는 무시). */
+    const val MAX_SIDE_EFFECT_LABEL_CHARS = 24
+
+    const val REASON_OBSERVE_ONLY = "OBSERVE_ONLY_TURN"
+    const val REASON_OUT_OF_SCOPE = "OUT_OF_SCOPE_ACTION"
+    const val REASON_SIDE_EFFECT = "SIDE_EFFECT_NOT_REQUESTED"
+    const val REASON_SUBMIT = "SUBMIT_NOT_REQUESTED"
+    const val REASON_BUDGET = "TURN_BUDGET_EXCEEDED"
+    const val REASON_STALL = "NO_PROGRESS_STALL"
+    const val REASON_LOCKED = "TURN_LOCKED"
+    const val REASON_BLOCKED_STREAK = "REPEATED_BLOCKED_ACTIONS"
+    const val REASON_STALE_CANCELLED = "STALE_TURN_CANCELLED"
+
+    const val NEXT_STOP_REPORT = "STOP_AND_REPORT_TO_USER"
+    const val NEXT_FIND_TARGET = "FIND_REQUESTED_TARGET_OR_REPORT"
+    const val NEXT_USE_SUBMIT_FALSE = "USE_INPUT_TEXT_SUBMIT_FALSE_OR_ASK_USER"
+    const val NEXT_ANSWER_ONLY = "ANSWER_FROM_SCREEN_WITHOUT_ACTION"
+
+    enum class Intent { OBSERVE_ONLY, TAP_TARGET, NAVIGATE_SCROLL, INPUT_TEXT, SYSTEM_NAV, DRAW, BROAD_EXECUTION }
+
+    /** 상태를 바꾸거나 바깥 효과가 생기는 동작 — 사용자가 명시하지 않으면 누르지 않는다. */
+    enum class SideEffect(val id: String) {
+        DELETE("delete"),
+        BLOCK_REPORT("block_report"),
+        PURCHASE("purchase"),
+        CALL("call"),
+        REPOST("repost"),
+        SHARE("share"),
+        LIKE("like"),
+        FOLLOW("follow"),
+        SAVE("save"),
+        SEARCH("search"),
+        SEND("send")
+    }
+
+    /** 탭 대상 요소의 의미 정보(라벨·설명·res_id·icon_hint). */
+    data class Target(
+        val label: String = "",
+        val desc: String = "",
+        val resId: String = "",
+        val iconHint: String = ""
+    )
+
+    /** 도구 인자 중 범위 판정에 필요한 값. */
+    data class ToolIntentArgs(
+        val appName: String = "",
+        val packageName: String = "",
+        val submit: Boolean = false
+    )
+
+    /** 사용자 발화 하나의 의도 분석 결과. */
+    data class Profile(
+        val raw: String = "",
+        val normalized: String = "",
+        val intent: Intent = Intent.BROAD_EXECUTION,
+        val empty: Boolean = true,
+        val observeOnly: Boolean = false,
+        val allowsTap: Boolean = true,
+        val allowsScroll: Boolean = true,
+        val allowsSwipe: Boolean = true,
+        val allowsOpenApp: Boolean = true,
+        val allowsBack: Boolean = true,
+        val allowsHome: Boolean = true,
+        val allowsInput: Boolean = true,
+        val allowsDraw: Boolean = true,
+        val allowedSideEffects: Set<SideEffect> = emptySet()
+    )
+
+    /** 차단 결과. */
+    data class Block(
+        val reasonCode: String,
+        val message: String,
+        val nextAction: String,
+        val stopTurn: Boolean,
+        val nextStepHint: String,
+        val blockedTarget: String = "",
+        val category: String = ""
+    )
+
+    // ------------------------------------------------------------------ 문자열 정규화
+
+    /** 소문자·공백 축소 정규화. */
+    fun normalize(raw: String): String = raw.trim().lowercase().replace(Regex("\\s+"), " ")
+
+    private fun compact(raw: String): String = normalize(raw).replace(" ", "")
+
+    private fun hasAny(text: String, cues: List<String>): Boolean {
+        if (text.isEmpty()) return false
+        val c = compact(text)
+        for (cue in cues) {
+            val cc = compact(cue)
+            if (cc.isNotEmpty() && c.contains(cc)) return true
+        }
+        return false
+    }
+
+    // ------------------------------------------------------------------ 의도 큐(한/영 공통)
+
+    private val OBSERVE_CUES = listOf(
+        "뭐야", "뭐지", "뭐임", "뭔데", "무슨", "뭐라고", "어디", "어떻게", "어떤", "왜",
+        "설명", "알려", "보여줘", "보여 줘", "읽어", "뭔지", "궁금",
+        "what is", "what's", "where is", "where's", "how do", "how to", "why", "explain",
+        "show me", "tell me", "read the", "read this", "read it", "read aloud"
+    )
+
+    private val TAP_CUES = listOf(
+        "눌러", "누르", "클릭", "탭", "선택", "터치", "틀어", "재생", "tap", "click", "press", "select"
+    )
+
+    private val OPEN_CUES = listOf(
+        "열어", "열기", "열어줘", "열어봐", "열어라", "오픈", "실행", "런치", "launch", "open", "start", "들어가"
+    )
+
+    private val SCROLL_CUES = listOf(
+        "스크롤", "스와이프", "밀어", "내려", "내려줘", "올려서", "올려가", "위로", "아래로", "좌로", "우로",
+        "옆으로", "넘겨", "당겨", "scroll", "swipe", "slide", "fling"
+    )
+
+    private val INPUT_CUES = listOf(
+        "입력", "적어", "써줘", "써 줘", "쳐줘", "타이핑", "검색", "찾아", "type", "write", "search", "find"
+    )
+
+    private val BACK_CUES = listOf(
+        "뒤로", "back", "나가", "돌아가", "이전", "취소", "그만", "멈춰", "cancel"
+    )
+
+    private val HOME_CUES = listOf("홈", "home", "바탕화면")
+
+    private val CLOSE_CUES = listOf("닫아", "닫기", "닫어", "close", "나와")
+
+    private val DRAW_CUES = listOf("그려", "그리기", "draw", "스케치")
+
+    /** 실행 동사(관찰 전용 판정에서 "실행 요청"으로 보는 문구). */
+    private val ACTION_CUES = listOf(
+        "눌러", "누르", "클릭", "탭", "선택", "터치", "틀어", "재생", "tap", "click", "press", "select",
+        "열어", "열기", "오픈", "실행", "launch", "open", "start", "들어가",
+        "스크롤", "스와이프", "밀어", "내려", "올려", "넘겨", "당겨", "scroll", "swipe", "slide",
+        "입력", "적어", "써줘", "쳐줘", "type", "write", "검색", "찾아", "search", "find",
+        "보내", "전송", "발송", "send", "submit", "게시", "등록", "제출", "답장", "댓글",
+        "지워", "삭제", "제거", "delete", "remove", "저장", "save", "켜", "꺼",
+        "뒤로", "홈", "home", "back", "닫아", "close", "취소", "cancel", "그려", "draw",
+        "좋아요", "리포스트", "공유", "팔로우", "구독", "결제", "구매", "주문", "전화", "신고", "차단"
+    )
+
+    /** 짧은 긍정/맞장구 — 이전 턴의 프로파일과 잠금 상태를 그대로 유지한다. */
+    val PURE_ACKS: Set<String> = setOf(
+        "어", "응", "아", "네", "예", "그래", "그래그래", "맞아", "맞아요", "좋아", "오케이", "오케이요",
+        "ok", "okay", "yes", "yeah", "yep", "uh", "um", "음", "흠", "응응", "어어"
+    )
+
+    fun isPureAck(text: String): Boolean {
+        val n = normalize(text).trimEnd('.', '!', '?', '~')
+        if (n.isEmpty()) return true
+        return n in PURE_ACKS
+    }
+
+    // ------------------------------------------------------------------ 부작용 카테고리 정의
+
+    private data class SideEffectSpec(
+        val effect: SideEffect,
+        val labelKeys: List<String> = emptyList(),
+        val idTokens: List<String> = emptyList(),
+        val iconHints: List<String> = emptyList(),
+        val userCues: List<String>
+    )
+
+    /**
+     * 분류 우선순위(앞이 먼저). 사용자 허용 키워드([userCues])는 카테고리별로 따로 둔다 —
+     * "좋아요 눌러"가 리포스트·공유까지 허용하면 안 된다.
+     */
+    private val SIDE_EFFECT_SPECS: List<SideEffectSpec> = listOf(
+        SideEffectSpec(
+            SideEffect.DELETE,
+            labelKeys = listOf("삭제", "지우기", "지워", "제거", "없애", "delete", "remove", "erase", "trash", "discard"),
+            idTokens = listOf("delete", "remove", "trash", "erase", "discard"),
+            iconHints = listOf("delete"),
+            userCues = listOf("삭제", "지워", "지우", "제거", "없애", "delete", "remove", "erase", "trash", "discard")
+        ),
+        SideEffectSpec(
+            SideEffect.BLOCK_REPORT,
+            labelKeys = listOf("차단", "신고", "숨기기", "관심없음", "관심 없음", "block", "report", "mute"),
+            idTokens = listOf("block", "report", "mute"),
+            iconHints = listOf("block", "report"),
+            userCues = listOf("차단", "신고", "숨기", "관심없음", "관심 없음", "block", "report", "mute")
+        ),
+        SideEffectSpec(
+            SideEffect.PURCHASE,
+            labelKeys = listOf("구매", "결제", "주문", "구입", "buy", "purchase", "pay", "order", "checkout"),
+            idTokens = listOf("checkout", "purchase", "buy"),
+            iconHints = emptyList(),
+            userCues = listOf("구매", "결제", "주문", "구입", "사줘", "사 줘", "사자", "buy", "purchase", "pay", "order", "checkout")
+        ),
+        SideEffectSpec(
+            SideEffect.CALL,
+            labelKeys = listOf("전화", "통화", "call", "dial"),
+            idTokens = listOf("dial"),
+            iconHints = listOf("call"),
+            userCues = listOf("전화", "통화", "call", "dial", "영상통화")
+        ),
+        SideEffectSpec(
+            SideEffect.REPOST,
+            labelKeys = listOf("리포스트", "재게시", "repost", "retweet", "reblog"),
+            idTokens = listOf("repost", "reblog", "retweet"),
+            iconHints = listOf("repost"),
+            userCues = listOf("리포스트", "재게시", "repost", "retweet", "reblog", "인용")
+        ),
+        SideEffectSpec(
+            SideEffect.SHARE,
+            labelKeys = listOf("공유", "공유하기", "퍼가", "share", "forward"),
+            idTokens = listOf("share", "forward"),
+            iconHints = listOf("share"),
+            userCues = listOf("공유", "퍼가", "share", "forward")
+        ),
+        SideEffectSpec(
+            SideEffect.LIKE,
+            labelKeys = listOf("좋아요", "하트", "추천", "like", "heart", "favorite", "favourite"),
+            idTokens = listOf("like", "heart", "favorite", "favourite"),
+            iconHints = listOf("like"),
+            userCues = listOf("좋아요", "하트", "추천", "like", "heart", "favorite", "favourite")
+        ),
+        SideEffectSpec(
+            SideEffect.FOLLOW,
+            labelKeys = listOf("팔로우", "친구추가", "친구 추가", "구독", "follow", "subscribe"),
+            idTokens = listOf("follow", "subscribe"),
+            iconHints = listOf("follow"),
+            userCues = listOf("팔로우", "친구추가", "친구 추가", "구독", "follow", "subscribe")
+        ),
+        SideEffectSpec(
+            SideEffect.SAVE,
+            labelKeys = listOf("저장", "북마크", "보관", "save", "bookmark"),
+            idTokens = listOf("save", "bookmark"),
+            iconHints = listOf("save"),
+            userCues = listOf("저장", "북마크", "보관", "save", "bookmark")
+        ),
+        SideEffectSpec(
+            SideEffect.SEARCH,
+            labelKeys = listOf("검색", "찾기", "search"),
+            idTokens = listOf("search"),
+            iconHints = listOf("search"),
+            userCues = listOf("검색", "찾아", "찾기", "search", "find")
+        ),
+        SideEffectSpec(
+            SideEffect.SEND,
+            labelKeys = listOf(
+                "보내기", "전송", "전송하기", "발송", "보냄", "게시", "게시하기", "등록", "올리기", "제출",
+                "답글", "댓글 달", "댓글달", "댓글 쓰", "댓글쓰", "답장",
+                "send", "submit", "reply", "post"
+            ),
+            idTokens = listOf("send", "submit"),
+            iconHints = listOf("send"),
+            userCues = listOf(
+                "보내", "전송", "발송", "send", "submit", "게시", "올려", "등록", "제출", "답장",
+                "댓글 달", "댓글달", "댓글 쓰", "댓글쓰", "답글 달", "답글달", "문자해", "카톡해",
+                "메시지해", "디엠해", "메일", "답해"
+            )
+        )
+    )
+
+    /** 타깃 요소가 어떤 부작용 카테고리인지 판정한다(없으면 null). */
+    fun classifyTarget(target: Target): SideEffect? {
+        val labels = listOf(target.label, target.desc).map { normalize(it) }.filter { it.isNotEmpty() }
+        val tokens = UiReadPolicy.idTokens(target.resId)
+        val hint = normalize(target.iconHint)
+        for (spec in SIDE_EFFECT_SPECS) {
+            if (hint.isNotEmpty() && spec.iconHints.any { it == hint }) return spec.effect
+            if (tokens.any { tok -> spec.idTokens.any { k -> tok == k } }) return spec.effect
+            for (label in labels) {
+                if (label.length > MAX_SIDE_EFFECT_LABEL_CHARS) continue
+                for (k in spec.labelKeys) {
+                    val kk = normalize(k)
+                    if (kk.isEmpty()) continue
+                    if (label == kk || label.startsWith(kk) || label.endsWith(kk) ||
+                        (label.contains(kk) && label.length <= kk.length + 12)
+                    ) {
+                        return spec.effect
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun allowedSideEffectsOf(text: String): Set<SideEffect> {
+        val out = LinkedHashSet<SideEffect>()
+        for (spec in SIDE_EFFECT_SPECS) {
+            if (hasAny(text, spec.userCues)) out.add(spec.effect)
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------ 의도 분석
+
+    fun analyze(utterance: String): Profile {
+        val raw = utterance.trim()
+        val norm = normalize(raw)
+        val sideEffects = allowedSideEffectsOf(norm)
+        if (norm.isEmpty()) {
+            return Profile(raw = raw, normalized = "", intent = Intent.BROAD_EXECUTION, empty = true, allowedSideEffects = emptySet())
+        }
+        val hasObserve = norm.endsWith("?") || hasAny(norm, OBSERVE_CUES)
+        val hasAction = hasAny(norm, ACTION_CUES)
+        if (hasObserve && !hasAction) {
+            return Profile(
+                raw = raw, normalized = norm, intent = Intent.OBSERVE_ONLY, empty = false, observeOnly = true,
+                allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
+                allowsBack = false, allowsHome = false, allowsInput = false, allowsDraw = false,
+                allowedSideEffects = sideEffects
+            )
+        }
+
+        val tapCue = hasAny(norm, TAP_CUES)
+        val openCue = hasAny(norm, OPEN_CUES)
+        val scrollCue = hasAny(norm, SCROLL_CUES)
+        val inputCue = hasAny(norm, INPUT_CUES)
+        val backCue = hasAny(norm, BACK_CUES)
+        val homeCue = hasAny(norm, HOME_CUES)
+        val closeCue = hasAny(norm, CLOSE_CUES)
+        val drawCue = hasAny(norm, DRAW_CUES)
+
+        val kindTapOpen = tapCue || openCue
+        val kindNav = backCue || homeCue || closeCue
+        val kinds = listOf(kindTapOpen, scrollCue, inputCue, kindNav, drawCue).count { it }
+
+        if (kinds == 0) {
+            // 동사가 없거나(예: "설정에서 와이파이") 복합·모호 → 넓게 허용하되 부작용 게이트·예산·스톨은 그대로 적용.
+            return Profile(
+                raw = raw, normalized = norm, intent = Intent.BROAD_EXECUTION, empty = false,
+                allowedSideEffects = sideEffects
+            )
+        }
+        if (kinds >= 2) {
+            return Profile(
+                raw = raw, normalized = norm, intent = Intent.BROAD_EXECUTION, empty = false,
+                allowedSideEffects = sideEffects
+            )
+        }
+        return when {
+            kindTapOpen -> Profile(
+                raw = raw, normalized = norm, intent = Intent.TAP_TARGET, empty = false,
+                allowsTap = true, allowsScroll = false, allowsSwipe = false,
+                allowsOpenApp = openCue, allowsBack = false, allowsHome = false,
+                allowsInput = false, allowsDraw = false,
+                allowedSideEffects = sideEffects
+            )
+            scrollCue -> Profile(
+                raw = raw, normalized = norm, intent = Intent.NAVIGATE_SCROLL, empty = false,
+                allowsTap = false, allowsScroll = true, allowsSwipe = true,
+                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsInput = false, allowsDraw = false,
+                allowedSideEffects = sideEffects
+            )
+            inputCue -> Profile(
+                raw = raw, normalized = norm, intent = Intent.INPUT_TEXT, empty = false,
+                allowsTap = true, allowsScroll = false, allowsSwipe = false,
+                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsInput = true, allowsDraw = false,
+                allowedSideEffects = sideEffects
+            )
+            kindNav -> Profile(
+                raw = raw, normalized = norm, intent = Intent.SYSTEM_NAV, empty = false,
+                allowsTap = closeCue, allowsScroll = false, allowsSwipe = false,
+                allowsOpenApp = false, allowsBack = backCue || closeCue, allowsHome = homeCue,
+                allowsInput = false, allowsDraw = false,
+                allowedSideEffects = sideEffects
+            )
+            else -> Profile(
+                raw = raw, normalized = norm, intent = Intent.DRAW, empty = false,
+                allowsTap = false, allowsScroll = false, allowsSwipe = false,
+                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsInput = false, allowsDraw = true,
+                allowedSideEffects = sideEffects
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ 도구 범위 판정
+
+    val ACTION_TOOLS: Set<String> = linkedSetOf(
+        "tap", "tap_id", "tap_text", "swipe", "scroll", "press_back", "press_home",
+        "open_app", "input_text", "draw_path", "draw_shape", "execute_actions"
+    )
+
+    fun isActionTool(tool: String): Boolean = CommandDeduplicator.canonicalToolName(tool) in ACTION_TOOLS
+
+    /** 열려는 앱 이름/패키지가 사용자 발화에 언급됐는지(예: "인스타에서 디엠 눌러" → open_app("인스타그램") 허용). */
+    fun mentionsApp(normalizedUtterance: String, args: ToolIntentArgs?): Boolean {
+        if (args == null) return false
+        val c = compact(normalizedUtterance)
+        if (c.isEmpty()) return false
+        val candidates = ArrayList<String>()
+        candidates.add(args.appName)
+        val parts = args.packageName.lowercase().split('.', '_', '-', ' ')
+        for (p in parts) {
+            if (p.length >= 3 && p !in setOf("com", "org", "net", "android", "app", "co", "kr", "mobile")) {
+                candidates.add(p)
+            }
+        }
+        for (raw in candidates) {
+            val n = compact(raw)
+            if (n.length < 2) continue
+            if (c.contains(n)) return true
+            val stem = n.take(3)
+            if (stem.length >= 2 && c.contains(stem)) return true
+        }
+        return false
+    }
+
+    /** "인스타에서…"처럼 앱 맥락이 있는 발화인가(패키지명만으로 open_app 할 때의 보조 허용). */
+    fun hasAppContext(normalizedUtterance: String): Boolean {
+        val c = compact(normalizedUtterance)
+        val n = normalize(normalizedUtterance)
+        return c.contains("에서") || c.contains("어플") || c.contains("앱") || c.contains("app") || n.contains(" in ")
+    }
+
+    /**
+     * 도구 호출이 이번 사용자 요청의 범위를 벗어나는지 판정한다(도구 이름만으로 판정 가능한 것).
+     * null 이면 통과.
+     */
+    fun violationForTool(profile: Profile, tool: String, args: ToolIntentArgs?): Block? {
+        if (profile.empty) return null
+        val name = CommandDeduplicator.canonicalToolName(tool)
+        if (profile.observeOnly && name in ACTION_TOOLS) {
+            return Block(
+                reasonCode = REASON_OBSERVE_ONLY,
+                message = "질문·관찰 요청이라 조작하지 않았어요. 최신 화면·ui_elements를 읽어 답하거나 highlight_screen만 쓰세요.",
+                nextAction = NEXT_ANSWER_ONLY,
+                stopTurn = true,
+                nextStepHint = "This was a question/observation request. Do NOT tap, swipe, scroll, or open apps. Answer from the visible screen/ui_elements only (highlight_screen is allowed)."
+            )
+        }
+        return when (name) {
+            "tap", "tap_id", "tap_text" -> if (!profile.allowsTap) outOfScope("탭", NEXT_FIND_TARGET) else null
+            "swipe" -> if (!profile.allowsSwipe) outOfScope("스와이프", NEXT_FIND_TARGET) else null
+            "scroll" -> if (!profile.allowsScroll) outOfScope("스크롤", NEXT_FIND_TARGET) else null
+            "input_text" -> {
+                if (!profile.allowsInput) outOfScope("입력", NEXT_FIND_TARGET)
+                else if (args?.submit == true &&
+                    SideEffect.SEND !in profile.allowedSideEffects &&
+                    SideEffect.SEARCH !in profile.allowedSideEffects
+                ) {
+                    Block(
+                        reasonCode = REASON_SUBMIT,
+                        message = "전송/검색을 요청하지 않았어요 — 입력만 되게 submit=false로 호출하세요.",
+                        nextAction = NEXT_USE_SUBMIT_FALSE,
+                        stopTurn = false,
+                        nextStepHint = "The user did not ask to send or submit. Call input_text with submit=false (type only) and do not tap any Send/Search button unless the user asked."
+                    )
+                } else null
+            }
+            "open_app" -> if (!profile.allowsOpenApp && !mentionsApp(profile.normalized, args) &&
+                !hasAppContext(profile.normalized)
+            ) {
+                outOfScope("앱 열기", NEXT_FIND_TARGET)
+            } else null
+            "press_back" -> if (!profile.allowsBack) outOfScope("뒤로 가기", NEXT_FIND_TARGET) else null
+            "press_home" -> if (!profile.allowsHome) outOfScope("홈 이동", NEXT_FIND_TARGET) else null
+            "draw_path", "draw_shape" -> if (!profile.allowsDraw) outOfScope("그리기", NEXT_FIND_TARGET) else null
+            else -> null
+        }
+    }
+
+    private fun outOfScope(what: String, nextAction: String): Block = Block(
+        reasonCode = REASON_OUT_OF_SCOPE,
+        message = "사용자가 요청한 동작 종류가 아니라서 ${what}을(를) 실행하지 않았어요. 요청한 대상만 찾고, 없으면 멈추고 보고하세요.",
+        nextAction = nextAction,
+        stopTurn = false,
+        nextStepHint = "This action is outside what the user asked for. Do not improvise swipes, taps, Back/Home, or app switches. Look at the latest ui_elements for the requested target; if it is not there, stop and tell the user you could not find it."
+    )
+
+    /**
+     * 탭 대상 하나에 대한 최종 검사(발화 문자열 버전) — 테스트·편의용.
+     * 서비스는 이미 계산된 [Profile] 을 넘기는 오버로드를 쓴다(이어가기 턴의 상속된 허용 집합 유지).
+     */
+    fun evaluateTargetTap(utterance: String, target: Target): Block? = evaluateTargetTap(analyze(utterance), target)
+
+    /**
+     * 탭 대상 하나에 대한 최종 검사(부작용 카테고리 + 관찰 전용 + 탭 범위).
+     * 서비스에서 탭 제스처/ACTION_CLICK 직전에 호출한다. null 이면 통과.
+     */
+    fun evaluateTargetTap(profile: Profile, target: Target): Block? {
+        if (profile.empty) return null
+        if (profile.observeOnly) {
+            return Block(
+                reasonCode = REASON_OBSERVE_ONLY,
+                message = "질문·관찰 요청이라 누르지 않았어요. 화면 정보로 답하거나 highlight_screen만 쓰세요.",
+                nextAction = NEXT_ANSWER_ONLY,
+                stopTurn = true,
+                nextStepHint = "This was a question/observation request. Do NOT tap. Answer from the visible screen/ui_elements (highlight_screen is allowed).",
+                blockedTarget = target.label
+            )
+        }
+        if (!profile.allowsTap) {
+            return outOfScope("탭", NEXT_FIND_TARGET).copy(blockedTarget = target.label)
+        }
+        val cat = classifyTarget(target) ?: return null
+        if (cat in profile.allowedSideEffects) return null
+        val name = target.label.ifBlank { target.resId.ifBlank { target.iconHint } }.take(60)
+        return Block(
+            reasonCode = REASON_SIDE_EFFECT,
+            message = "사용자가 '$name' 동작을 요청하지 않아 눌리지 않았어요(${cat.id}). 다른 버튼이나 스와이프로 우회하지 말고, 요청한 대상을 찾지 못했으면 멈추고 보고하세요.",
+            nextAction = NEXT_STOP_REPORT,
+            stopTurn = true,
+            nextStepHint = "This tap did NOT run: the target is a state-changing action (${cat.id}) the user never asked for. Do not retry it, do not tap other buttons, do not swipe. Stop and report to the user that you could not find the requested target.",
+            blockedTarget = name,
+            category = cat.id
+        )
+    }
+
+    // ------------------------------------------------------------------ 차단 응답 문구
+
+    fun budgetBlock(): Block = Block(
+        reasonCode = REASON_BUDGET,
+        message = "이번 요청에서 이미 ${MAX_ACTIONS_PER_TURN}번 동작해서 더 이상 조작하지 않아요. 지금까지의 결과를 사용자에게 정직하게 말하세요.",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = true,
+        nextStepHint = "Turn action budget ($MAX_ACTIONS_PER_TURN actions) is exhausted for this user request. STOP calling action tools. Tell the user honestly what is done so far and what is not; ask them how to continue."
+    )
+
+    fun stallBlock(): Block = Block(
+        reasonCode = REASON_STALL,
+        message = "최근 ${MAX_NO_PROGRESS_STREAK}번 연속으로 화면이 바뀌지 않아 조작을 멈췄어요. 다른 버튼을 찍지 말고 사용자에게 실제 상태를 말하세요.",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = true,
+        nextStepHint = "No screen progress after $MAX_NO_PROGRESS_STREAK consecutive actions. STOP acting. Do not tap other buttons or swipe. Tell the user honestly that the screen did not respond and what they can try."
+    )
+
+    fun lockedBlock(): Block = Block(
+        reasonCode = REASON_LOCKED,
+        message = "이번 요청의 조작은 이미 멈췄어요(잠금). 화면 정보만 읽고 사용자에게 상태를 보고하세요.",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = true,
+        nextStepHint = "This turn's action tools are locked after a stop/budget/stall/scope block. Do NOT call action tools again in this turn. Reply to the user with the actual state and ask how to proceed."
+    )
+
+    fun repeatedBlockedBlock(messageSuffix: String): Block = Block(
+        reasonCode = REASON_BLOCKED_STREAK,
+        message = "범위 밖 동작이 반복돼 이번 요청의 조작을 멈췄어요. $messageSuffix",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = true,
+        nextStepHint = "Blocked actions repeated $MAX_BLOCKED_ATTEMPTS times in this turn, so action tools are locked. STOP and report to the user honestly."
+    )
+}
+
+/**
+ * v1.2.7-test (code 51): 한 사용자 턴의 상태(발화·의도·행동 수·무진전 연속·차단 연속·잠금)를 추적하는
+ * 순수 Kotlin 트래커. ToolExecutor 가 toolCall 진입과 결과 처리에서 호출한다.
+ */
+class ActionScopeTracker(
+    private val maxActionsPerTurn: Int = ActionScopeGuard.MAX_ACTIONS_PER_TURN,
+    private val maxNoProgressStreak: Int = ActionScopeGuard.MAX_NO_PROGRESS_STREAK,
+    private val maxBlockedAttempts: Int = ActionScopeGuard.MAX_BLOCKED_ATTEMPTS
+) {
+
+    private var utterance: String = ""
+    private var profile: ActionScopeGuard.Profile = ActionScopeGuard.analyze("")
+    private var actionsUsed: Int = 0
+    private var noProgressStreak: Int = 0
+    private var blockedStreak: Int = 0
+    private var locked: Boolean = false
+    private var inheritedSideEffects: Boolean = false
+    /** 새 턴의 첫 조각이 "어/응" 같은 맞장구였는지 — 다음 조각에서 진짜 요청이 이어지면 새 턴으로 초기화한다. */
+    private var ackInherited: Boolean = false
+
+    /** 새 사용자 턴. 짧은 맞장구는 이전 프로파일·잠금을 그대로 유지한다. */
+    @Synchronized
+    fun onNewTurn(text: String, repeatAllowed: Boolean = false) {
+        val t = text.trim()
+        if (ActionScopeGuard.isPureAck(t)) {
+            ackInherited = true
+            return
+        }
+        ackInherited = false
+        utterance = t
+        actionsUsed = 0
+        noProgressStreak = 0
+        blockedStreak = 0
+        locked = false
+        val prevEffects = profile.allowedSideEffects
+        val p = ActionScopeGuard.analyze(t)
+        val keepPrev = repeatAllowed && p.allowedSideEffects.isEmpty() && prevEffects.isNotEmpty()
+        profile = if (keepPrev) p.copy(allowedSideEffects = prevEffects) else p
+        inheritedSideEffects = keepPrev
+    }
+
+    /** 같은 턴의 자막이 누적될 때마다 전체 발화로 프로파일을 갱신한다(카운터·잠금은 유지). */
+    @Synchronized
+    fun onUtterance(text: String) {
+        val t = text.trim()
+        if (t.isEmpty() || ActionScopeGuard.isPureAck(t)) return
+        utterance = t
+        if (ackInherited) {
+            // 첫 조각이 "어"였고 뒤이어 실제 요청이 이어졌다 — 이전 턴 잠금이 새 요청을 막지 않게 초기화.
+            ackInherited = false
+            actionsUsed = 0
+            noProgressStreak = 0
+            blockedStreak = 0
+            locked = false
+            inheritedSideEffects = false
+        }
+        val p = ActionScopeGuard.analyze(t)
+        val prev = profile.allowedSideEffects
+        profile = if (inheritedSideEffects && p.allowedSideEffects.isEmpty()) p.copy(allowedSideEffects = prev) else p
+    }
+
+    @Synchronized fun currentUtterance(): String = utterance
+    @Synchronized fun currentProfile(): ActionScopeGuard.Profile = profile
+    @Synchronized fun isLocked(): Boolean = locked
+    @Synchronized fun actionsUsed(): Int = actionsUsed
+    @Synchronized fun noProgressStreakValue(): Int = noProgressStreak
+    @Synchronized fun blockedStreakValue(): Int = blockedStreak
+
+    @Synchronized
+    fun reset() {
+        utterance = ""
+        profile = ActionScopeGuard.analyze("")
+        actionsUsed = 0
+        noProgressStreak = 0
+        blockedStreak = 0
+        locked = false
+        inheritedSideEffects = false
+        ackInherited = false
+    }
+
+    /**
+     * 도구 호출 직전 검사. 액션 도구면 예산을 1 소비한다(execute_actions 자체는 스텝에서 소비).
+     * 읽기 전용 도구는 항상 null(통과).
+     */
+    @Synchronized
+    fun checkTool(tool: String, args: ActionScopeGuard.ToolIntentArgs? = null): ActionScopeGuard.Block? {
+        val name = CommandDeduplicator.canonicalToolName(tool)
+        if (!ActionScopeGuard.isActionTool(name)) return null
+        if (locked) return ActionScopeGuard.lockedBlock()
+        if (actionsUsed >= maxActionsPerTurn) {
+            locked = true
+            return ActionScopeGuard.budgetBlock()
+        }
+        if (noProgressStreak >= maxNoProgressStreak) {
+            locked = true
+            return ActionScopeGuard.stallBlock()
+        }
+        val violation = ActionScopeGuard.violationForTool(profile, name, args)
+        if (violation != null) return registerBlocked(violation)
+        if (name != "execute_actions") actionsUsed++
+        return null
+    }
+
+    /** 서비스(대상 검사)나 배치 스텝에서 돌려받은 차단을 기록한다. */
+    @Synchronized
+    fun noteBlocked(reasonCode: String, stopTurn: Boolean) {
+        blockedStreak++
+        if (stopTurn) {
+            locked = true
+        } else if (blockedStreak >= maxBlockedAttempts) {
+            locked = true
+        }
+    }
+
+    /** 실행된 행동의 결과를 기록한다. 화면이 바뀌지 않은 연속이 한도에 닿으면 턴을 잠근다. */
+    @Synchronized
+    fun noteExecuted(succeeded: Boolean, screenChanged: Boolean) {
+        if (!succeeded) return
+        blockedStreak = 0
+        if (screenChanged) {
+            noProgressStreak = 0
+        } else {
+            noProgressStreak++
+            if (noProgressStreak >= maxNoProgressStreak) locked = true
+        }
+    }
+
+    /** 읽기 전용 도구(wait·get_*) 결과에서 늦게라도 화면이 바뀌었으면 무진전 연속을 끊는다. */
+    @Synchronized
+    fun noteReadOnlyResult(screenChanged: Boolean) {
+        if (screenChanged) noProgressStreak = 0
+    }
+
+    private fun registerBlocked(b: ActionScopeGuard.Block): ActionScopeGuard.Block {
+        blockedStreak++
+        if (b.stopTurn) {
+            locked = true
+            return b
+        }
+        if (blockedStreak >= maxBlockedAttempts) {
+            locked = true
+            return ActionScopeGuard.repeatedBlockedBlock(b.message)
+        }
+        return b
+    }
+}

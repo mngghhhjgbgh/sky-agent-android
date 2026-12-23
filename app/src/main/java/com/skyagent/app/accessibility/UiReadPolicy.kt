@@ -81,6 +81,11 @@ object UiReadPolicy {
     /**
      * v1.2.6 (code 47): 흔한 아이콘 버튼의 res_id 키워드 → icon_hint 매핑.
      * 앞쪽 규칙이 우선한다(예: "menu_more" 는 more, "close" 는 close).
+     *
+     * v1.2.7-test (code 51): 일반 한/영 UI 별칭 확장(앱 하드코딩 아님) —
+     *  - "dm": dm/direct/inbox/message/messenger/chat (메시지함·DM 탭 아이콘)
+     *  - "repost" 를 share 에서 분리(리포스트와 공유는 다른 부작용 동작)
+     *  - save·delete·follow·comment·block·report 추가
      */
     private val ICON_HINT_RULES: List<Pair<String, List<String>>> = listOf(
         "send" to listOf("send", "submit", "paperplane", "paper_plane"),
@@ -88,8 +93,15 @@ object UiReadPolicy {
         "more" to listOf("more", "overflow", "ellipsis"),
         "close" to listOf("close", "cancel", "dismiss", "exit"),
         "back" to listOf("back", "navigate_up", "arrow"),
+        "dm" to listOf("dm", "direct", "inbox", "message", "messenger", "chat"),
+        "repost" to listOf("repost", "reblog", "retweet"),
         "like" to listOf("like", "favorite", "heart", "love"),
-        "share" to listOf("share", "forward", "repost"),
+        "share" to listOf("share", "forward"),
+        "comment" to listOf("comment", "reply", "replies"),
+        "save" to listOf("save", "bookmark", "bookmarks", "collection"),
+        "delete" to listOf("delete", "remove", "trash", "erase", "discard"),
+        "follow" to listOf("follow", "following", "subscribe", "friend_add"),
+        "block" to listOf("block", "report", "mute"),
         "menu" to listOf("menu", "drawer", "hamburger"),
         "settings" to listOf("settings", "preference", "gear"),
         "camera" to listOf("camera", "photo", "image", "picture"),
@@ -101,6 +113,45 @@ object UiReadPolicy {
         "call" to listOf("call", "phone", "dial"),
         "video" to listOf("video", "reel", "play")
     )
+
+    /**
+     * v1.2.7-test (code 51): tap_text 한/영 별칭 그룹 — 일반 UI 라벨의 동의어(특정 앱 하드코딩 아님).
+     * 예: "디엠" 으로 "DM"·"Direct"·"메시지"·"inbox" res_id 를 찾을 수 있다.
+     */
+    val ALIAS_GROUPS: List<List<String>> = listOf(
+        listOf("dm", "디엠", "다이렉트", "다이렉트메시지", "direct", "쪽지", "메시지", "메시지함", "inbox", "message", "messages", "messenger", "chat", "chats"),
+        listOf("search", "검색", "찾기", "돋보기"),
+        listOf("settings", "설정", "환경설정", "톱니"),
+        listOf("back", "뒤로", "뒤로가기", "이전"),
+        listOf("close", "닫기", "닫아", "나가기"),
+        listOf("more", "더보기", "메뉴"),
+        listOf("like", "좋아요", "하트", "추천"),
+        listOf("share", "공유", "공유하기", "퍼가기"),
+        listOf("repost", "리포스트", "재게시"),
+        listOf("comment", "댓글", "댓글쓰기", "답글"),
+        listOf("send", "보내기", "전송", "보내"),
+        listOf("save", "저장", "북마크", "보관"),
+        listOf("profile", "프로필", "내정보"),
+        listOf("home", "홈", "바탕화면"),
+        listOf("call", "전화", "통화"),
+        listOf("follow", "팔로우", "친구추가", "구독")
+    )
+
+    /**
+     * v1.2.7-test (code 51): tap_text 검색어의 별칭 변형 목록. 원래 검색어(정규화)가 맨 앞에 온다.
+     * 정확히 같은 별칭이거나(1글자 포함) 2글자 이상 접두 관계면 그룹 전체를 함께 찾는다.
+     */
+    fun queryVariants(query: String): List<String> {
+        val q = normalize(query)
+        if (q.isEmpty()) return emptyList()
+        val out = LinkedHashSet<String>()
+        out.add(q)
+        for (g in ALIAS_GROUPS) {
+            val hit = g.any { it == q } || (q.length >= 2 && g.any { it.startsWith(q) || q.startsWith(it) })
+            if (hit) out.addAll(g)
+        }
+        return out.toList()
+    }
 
     data class UiCandidate(
         val index: Int = 0,

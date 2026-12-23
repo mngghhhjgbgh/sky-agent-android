@@ -62,6 +62,12 @@ class ToolExecutor(
     /** v1.2.6 (code 47): 긴 세션에서 남은 일을 기억하는 로컬 체크리스트 — 모든 toolResponse 상단에 task_progress 로 주입. */
     private val checklist = TaskChecklist()
 
+    /** v1.2.7-test (code 51): 의도-범위 가드·턴 행동 예산·무진전 스톨 트래커. */
+    private val scopeGuard = ActionScopeTracker()
+
+    /** v1.2.7-test (code 51): interrupted/toolCallCancellation 으로 취소된 call.id — 같은 id가 다시 와도 실행하지 않는다. */
+    private val cancelledIds = LinkedHashSet<String>()
+
     /** v1.2.6: 실제로 OS 동작을 실행한 call.id 와, interrupted 로 응답이 폐기된 call.id. */
     private val startedIds = ConcurrentHashMap.newKeySet<String>()
     private val executedIds = ConcurrentHashMap.newKeySet<String>()
@@ -76,6 +82,11 @@ class ToolExecutor(
     /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
     fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "") {
         deduplicator.newUserTurn(repeatAllowed)
+        // v1.2.7-test (code 51): 새 사용자 턴의 전체 발화로 의도-범위 가드·예산·스톨을 초기화한다.
+        try {
+            scopeGuard.onNewTurn(userText, repeatAllowed)
+        } catch (_: Throwable) {
+        }
         // v1.2.6 (code 47): 전혀 다른 새 요청이 오면 작업 체크리스트를 깔끔하게 리셋한다.
         val reset = try {
             checklist.onUserUtterance(userText)
@@ -86,6 +97,12 @@ class ToolExecutor(
     }
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {
+        // v1.2.7-test (code 51): interrupted / toolCallCancellation 으로 취소된 call.id 가 다시 와도 실행하지 않는다.
+        val cleanId = id.trim()
+        if (cleanId.isNotEmpty() && wasCancelled(cleanId)) {
+            Log.i(TAG, "toolCall ignored (cancelled id replay): id=$id name=$name")
+            return
+        }
         // v1.2.5: 중복 판정은 큐에 넣기 전에 동기적으로 한다 — 같은 WebSocket 프레임/연속 프레임으로
         // 들어온 중복은 거의 같은 시각에 도착하므로, 실행이 Mutex 를 기다리는 동안에도 중복을 정확히 잡는다.
         val now = clock()
@@ -93,6 +110,29 @@ class ToolExecutor(
         val stateToken = safeFrameRevision()
         when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken)) {
             CommandDeduplicator.Decision.Execute -> {
+                // v1.2.7-test (code 51): 의도-범위 가드·턴 행동 예산·무진전 스톨 — 실행 전에 검사한다.
+                val intentArgs = ActionScopeGuard.ToolIntentArgs(
+                    appName = args.optString("app_name", ""),
+                    packageName = args.optString("package_name", ""),
+                    submit = args.optBoolean("submit", false)
+                )
+                val scopeBlock = try {
+                    scopeGuard.checkTool(CommandDeduplicator.canonicalToolName(name), intentArgs)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (scopeBlock != null) {
+                    Log.i(TAG, "toolCall scope-blocked id=$id name=$name reason=${scopeBlock.reasonCode}")
+                    deduplicator.cancel(listOf(id))
+                    val synth = scopeBlockedResponse(scopeBlock)
+                    deduplicator.rememberSuppressed(id, synth.toString(), now)
+                    onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+                    try {
+                        onToolFinished(name, "blocked · " + scopeBlock.reasonCode)
+                    } catch (_: Throwable) {
+                    }
+                    return
+                }
                 Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
                 launchToolCall(id, name, args, canonicalArgs, stateToken)
             }
@@ -179,6 +219,11 @@ class ToolExecutor(
                 Log.w(TAG, "tool $name failed", t)
                 error("도구 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
             }
+            // v1.2.7-test (code 51): 결과를 의도-범위 트래커에 기록(실행 수·화면 변화·차단).
+            try {
+                noteScopeGuardResult(name, response)
+            } catch (_: Throwable) {
+            }
             // v1.2.5: 응답을 보내기 전에 완료 캐시에 저장해, 곧바로 같은 id 가 다시 와도 재실행 없이 같은 응답을 재사용한다.
             //  실패(status=error)면 같은 명령 기록을 지워 모델이 바로 재시도할 수 있게 한다.
             //  v1.2.6 (code 47): ToolStatus 호환 헬퍼로 판정한다(ok·typed_not_sent 만 실행 성공으로 기록).
@@ -200,7 +245,16 @@ class ToolExecutor(
         }
     }
 
+    /** v1.2.7-test (code 51): 같은 턴 자막이 누적될 때마다 전체 발화로 의도-범위 프로파일을 갱신한다. */
+    fun onUserUtterance(userText: String) {
+        try {
+            scopeGuard.onUtterance(userText)
+        } catch (_: Throwable) {
+        }
+    }
+
     fun cancel(ids: List<String>) {
+        rememberCancelled(ids)
         deduplicator.cancel(ids)
         for (id in ids) {
             staleResponseIds.remove(id)
@@ -215,6 +269,10 @@ class ToolExecutor(
      * 실행을 시작한 도구는 끝나더라도 stale toolResponse 를 보내지 않게 표시한다.
      */
     fun onInterrupted() {
+        try {
+            rememberCancelled(jobs.keys.toList())
+        } catch (_: Throwable) {
+        }
         for ((id, job) in jobs) {
             if (startedIds.contains(id)) {
                 // 이미 OS 동작을 시작했으면 중복 재실행을 막기 위해 명령 기록을 남기고 응답만 폐기한다.
@@ -269,7 +327,78 @@ class ToolExecutor(
         startedIds.clear()
         executedIds.clear()
         staleResponseIds.clear()
+        try {
+            scopeGuard.reset()
+        } catch (_: Throwable) {
+        }
+        synchronized(cancelledIds) { cancelledIds.clear() }
         scope.cancel()
+    }
+
+    private fun rememberCancelled(ids: Collection<String>) {
+        synchronized(cancelledIds) {
+            for (raw in ids) {
+                val id = raw.trim()
+                if (id.isEmpty()) continue
+                cancelledIds.remove(id)
+                cancelledIds.add(id)
+                while (cancelledIds.size > ActionScopeGuard.MAX_CANCELLED_IDS) {
+                    val it = cancelledIds.iterator()
+                    if (!it.hasNext()) break
+                    it.next()
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private fun wasCancelled(id: String): Boolean = synchronized(cancelledIds) { cancelledIds.contains(id) }
+
+    /** v1.2.7-test (code 51): 범위 가드 차단 응답(모델이 우회하지 못하게 stop_turn·reason_code를 담는다). */
+    private fun scopeBlockedResponse(b: ActionScopeGuard.Block): JSONObject {
+        val o = JSONObject()
+            .put("status", ToolStatus.ERROR)
+            .put("ok", false)
+            .put("action_performed", false)
+            .put("executed_now", false)
+            .put("completed_action", false)
+            .put("not_done_yet", true)
+            .put("retryable", false)
+            .put("scope_blocked", true)
+            .put("blocked", true)
+            .put("stop_turn", b.stopTurn)
+            .put("reason_code", b.reasonCode)
+            .put("reason", b.reasonCode.lowercase())
+            .put("next_action", b.nextAction)
+            .put("message", b.message)
+            .put("next_step_hint", b.nextStepHint)
+            .put("hint", "잠시 멈추고 사용자에게 현재 상태를 그대로 말하세요.")
+        if (b.blockedTarget.isNotBlank()) o.put("blocked_target", b.blockedTarget.take(60))
+        if (b.category.isNotBlank()) o.put("category", b.category)
+        return o
+    }
+
+    /** v1.2.7-test (code 51): 도구 결과를 의도-범위 트래커에 기록한다. */
+    private fun noteScopeGuardResult(name: String, response: JSONObject) {
+        val tool = CommandDeduplicator.canonicalToolName(name)
+        if (response.optBoolean("scope_blocked", false)) {
+            // execute_actions 스텝의 차단은 루프 안에서 이미 기록했다(중복 카운트 방지).
+            if (tool != "execute_actions") {
+                scopeGuard.noteBlocked(response.optString("reason_code", ""), response.optBoolean("stop_turn", false))
+            }
+            return
+        }
+        val changed = response.optBoolean("screen_changed", false)
+        if (!ActionScopeGuard.isActionTool(tool)) {
+            scopeGuard.noteReadOnlyResult(changed)
+            return
+        }
+        if (tool == "execute_actions") return
+        val status = response.optString("status", "")
+        val executed = response.optBoolean("executed_now", false) &&
+            !response.optBoolean("duplicate_suppressed", false) &&
+            ToolStatus.isExecSucceeded(status)
+        scopeGuard.noteExecuted(executed, changed)
     }
 
     private suspend fun execute(name: String, args: JSONObject): JSONObject {
@@ -312,14 +441,18 @@ class ToolExecutor(
                 } else {
                     // 0~1000 정규화 좌표 → 서비스에서 실제 화면 픽셀로 변환·clamp 후 탭
                     // v1.2.7-test (code 50): force=true 면 빈 여백+근접 버튼 확인(tap_needs_confirm)을 건너뛰고 그대로 탭한다.
-                    service.tapNormalized(nx.toFloat(), ny.toFloat(), force = args.optBoolean("force", false))
+                    service.tapNormalized(
+                        nx.toFloat(), ny.toFloat(),
+                        force = args.optBoolean("force", false),
+                        scopeProfile = scopeGuard.currentProfile()
+                    )
                 }
             }
 
             "tap_text", "click_text" -> {
                 val text = args.optString("text", "")
                 if (text.isBlank()) error("tap_text에는 text가 필요해요", retryable = false)
-                else service.tapText(text, args.optInt("index", 0))
+                else service.tapText(text, args.optInt("index", 0), scopeProfile = scopeGuard.currentProfile())
             }
 
             // v1.2.8 (code 46): Set-of-Mark 번호표(tap_id)로 최신 ui_elements 의 요소를 즉시 누른다.
@@ -334,7 +467,7 @@ class ToolExecutor(
                 if (tapId <= 0) {
                     error("tap_id에는 최신 ui_elements의 tap_id(1 이상 정수)가 필요해요. 예: tap_id(id=3)", retryable = true)
                 } else {
-                    service.tapById(tapId)
+                    service.tapById(tapId, scopeProfile = scopeGuard.currentProfile())
                 }
             }
 
@@ -964,6 +1097,27 @@ class ToolExecutor(
                 }
             }
             val stepArgs = stepArgsOf(step)
+            // v1.2.7-test (code 51): 배치 스텝도 같은 의도-범위 가드·턴 예산·스톨 검사를 거친다.
+            val stepBlock = try {
+                scopeGuard.checkTool(
+                    stepName,
+                    ActionScopeGuard.ToolIntentArgs(
+                        appName = stepArgs.optString("app_name", ""),
+                        packageName = stepArgs.optString("package_name", ""),
+                        submit = stepArgs.optBoolean("submit", false)
+                    )
+                )
+            } catch (_: Throwable) {
+                null
+            }
+            if (stepBlock != null) {
+                failedStep = i
+                failedAction = stepName
+                failureReason = "scope_blocked:" + stepBlock.reasonCode
+                failureResult = scopeBlockedResponse(stepBlock)
+                checklist.markFailed(i, stepBlock.reasonCode)
+                break
+            }
             val stepStartUptime = SystemClock.uptimeMillis()
             val res = try {
                 execute(stepName, stepArgs)
@@ -972,6 +1126,13 @@ class ToolExecutor(
             } catch (t: Throwable) {
                 Log.w(TAG, "execute_actions step $i ($stepName) failed", t)
                 error("스텝 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
+            }
+            // v1.2.7-test (code 51): 서비스(대상 검사)가 차단한 스텝이면 트래커에도 기록한다.
+            if (res.optBoolean("scope_blocked", false)) {
+                try {
+                    scopeGuard.noteBlocked(res.optString("reason_code", ""), res.optBoolean("stop_turn", false))
+                } catch (_: Throwable) {
+                }
             }
             val verdict = ActionBatchPolicy.evaluateStep(
                 status = res.optString("status", ""),
@@ -1011,11 +1172,17 @@ class ToolExecutor(
                     lastCompletedAction = stepName
                     // 다음 스텝(또는 최종 스크린샷) 전에 화면이 자리 잡을 때까지 기다린다 — 이벤트 기반은 ≈150ms.
                     awaitScreenSettle(stepName, stepArgs, stepStartUptime)
-                    prevFp = try {
+                    val curFp = try {
                         service?.screenFingerprint() ?: -1L
                     } catch (_: Throwable) {
                         -1L
                     }
+                    try {
+                        val stepChanged = ActionBatchPolicy.screenChanged(prevFp, curFp)
+                        scopeGuard.noteExecuted(ToolStatus.isExecSucceeded(res.optString("status", "ok")), stepChanged)
+                    } catch (_: Throwable) {
+                    }
+                    prevFp = curFp
                 }
             }
         }
@@ -1049,6 +1216,16 @@ class ToolExecutor(
         if (lastCompletedAction.isNotBlank()) out.put("last_completed_action", lastCompletedAction)
         if (failedStep >= 0 && failureResult != null) out.put("failed_result", failureResult)
         if (pausedStep >= 0 && pausedResult != null) out.put("paused_result", pausedResult)
+        // v1.2.7-test (code 51): 스텝 또는 스텝앞 가드가 범위 위반으로 막혔으면 최상위 응답에도 표시한다.
+        val fr = failureResult
+        if (fr != null && fr.optBoolean("scope_blocked", false)) {
+            out.put("scope_blocked", true)
+            out.put("blocked", true)
+            out.put("stop_turn", fr.optBoolean("stop_turn", false))
+            out.put("reason_code", fr.optString("reason_code", ""))
+            out.put("next_action", fr.optString("next_action", ""))
+            out.put("next_step_hint", fr.optString("next_step_hint", out.optString("next_step_hint", "")))
+        }
         return out
     }
 

@@ -21,6 +21,7 @@ import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
+import com.skyagent.app.tools.ActionScopeGuard
 import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
 import com.skyagent.app.tools.TapDiagnosticLog
@@ -73,6 +74,47 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 최신 ui_elements 의 Set-of-Mark 번호표(tap_id) 매핑. */
     private val somMap = SomElementMap()
+
+    /**
+     * v1.2.7-test (code 51): 의도-범위 가드 — 대상 요소가 사용자가 요청하지 않은 부작용 버튼이거나
+     * 관찰 전용 요청의 탭이면 제스처·ACTION_CLICK 전에 차단 JSON을 돌려준다. 통과면 null.
+     */
+    private fun scopeBlockJson(
+        profile: ActionScopeGuard.Profile?,
+        label: String,
+        desc: String,
+        resId: String,
+        iconHint: String = ""
+    ): JSONObject? {
+        if (profile == null || profile.empty) return null
+        val hint = iconHint.ifBlank { UiReadPolicy.iconHint(resId) }
+        val block = try {
+            ActionScopeGuard.evaluateTargetTap(
+                profile,
+                ActionScopeGuard.Target(label = label, desc = desc, resId = resId, iconHint = hint)
+            )
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        Log.i(
+            TAP_TAG,
+            "scope blocked: ${block.reasonCode} target='${label.take(40)}' res=$resId hint=$hint category=${block.category}"
+        )
+        return errorJson(block.message, retryable = false)
+            .put("reason", block.reasonCode.lowercase())
+            .put("reason_code", block.reasonCode)
+            .put("scope_blocked", true)
+            .put("blocked", true)
+            .put("stop_turn", block.stopTurn)
+            .put("next_action", block.nextAction)
+            .put("blocked_target", block.blockedTarget.ifBlank { label }.take(60))
+            .put("blocked_res_id", resId.take(60))
+            .put("category", block.category)
+            .put("executed_now", false)
+            .put("completed_action", false)
+            .put("not_done_yet", true)
+            .put("next_step_hint", block.nextStepHint)
+    }
 
     /** v1.2.7-test (code 50): tap(x,y) 스냅샷 대조 가드용 — 마지막 uiElementsArray 가 모델에게 준 요소 목록. */
     private class TapSnapshot(
@@ -278,7 +320,8 @@ class SkyAccessibilityService : AccessibilityService() {
         ny: Float,
         durationMs: Long = DEFAULT_TAP_MS,
         allowSnap: Boolean = true,
-        force: Boolean = false
+        force: Boolean = false,
+        scopeProfile: ActionScopeGuard.Profile? = null
     ): JSONObject {
         val (w, h) = screenSize()
         val m = mapping()
@@ -335,6 +378,15 @@ class SkyAccessibilityService : AccessibilityService() {
                     "The screen changed after the snapshot, so tap did not run (${guard.reason}). " +
                         "Choose the target again from the fresh ui_elements in this response (tap_id or center) and call tap_id/tap."
                 )
+        }
+        // v1.2.7-test (code 51): 의도-범위 가드 — 요청하지 않은 부작용 버튼(리포스트·좋아요·삭제·결제·전송 등)이나
+        //  관찰 전용 요청의 탭은 제스처를 보내기 전에 차단한다. 탭 대상은 요청 좌표 아래 가장 안쪽 클릭 요소.
+        val scopeRes = resolution
+        if (scopeRes != null && scopeRes.reason != "ime" && scopeRes.reason != "nav") {
+            val t = scopeRes.target
+            if (t != null) {
+                scopeBlockJson(scopeProfile, t.label, "", t.resId, t.iconHint)?.let { return it }
+            }
         }
         // 2) 빈 여백 + 가까운 버튼: 조용히 옮겨 누르지 않고 확인을 요청한다.
         if (resolution != null && resolution.blocked) {
@@ -1584,7 +1636,7 @@ class SkyAccessibilityService : AccessibilityService() {
      * 1) visibleToUser인 노드 또는 클릭 가능한 부모까지 타고 올라가 ACTION_CLICK 시도
      * 2) 실패하거나 클릭 가능한 부모가 없으면 boundsInScreen 중심 좌표에 dispatchGesture(60ms) 폴백
      */
-    suspend fun tapText(query: String, index: Int): JSONObject {
+    suspend fun tapText(query: String, index: Int, scopeProfile: ActionScopeGuard.Profile? = null): JSONObject {
         val q = query.trim()
         if (q.isEmpty()) return errorJson("tap_text에는 text가 필요해요", retryable = false)
 
@@ -1628,6 +1680,19 @@ class SkyAccessibilityService : AccessibilityService() {
         val idx = index.coerceAtLeast(0)
         val target = sorted.getOrNull(idx) ?: sorted.first()
         val effectiveIdx = if (sorted.getOrNull(idx) != null) idx else 0
+        // v1.2.7-test (code 51): 의도-범위 가드 — 검색된 요소가 요청하지 않은 부작용 버튼이면 누르지 않는다.
+        val scopeClickable = findClickableSelfOrAncestor(target.node)
+        val scopeResId = try {
+            (scopeClickable ?: target.node).viewIdResourceName?.substringAfterLast('/') ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val scopeDesc = try {
+            target.node.contentDescription?.toString()?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        scopeBlockJson(scopeProfile, target.label, scopeDesc, scopeResId)?.let { return it }
         val rect = target.rect
         val centerX = rect.exactCenterX().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
         val centerY = rect.exactCenterY().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
@@ -1644,7 +1709,7 @@ class SkyAccessibilityService : AccessibilityService() {
         var method = ""
         var actionReason = ""
         var actionCovered = false
-        val clickable = findClickableSelfOrAncestor(target.node)
+        val clickable = scopeClickable
         if (clickable != null) {
             val cr = Rect()
             try {
@@ -2006,16 +2071,37 @@ class SkyAccessibilityService : AccessibilityService() {
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val hint = hintTextOf(node)
-        fun scoreOf(s: String): Int = when {
-            s.isEmpty() -> 0
-            s.equals(query, ignoreCase = true) -> 100
-            s.startsWith(query, ignoreCase = true) -> 80
-            s.contains(query, ignoreCase = true) -> 60
+        // v1.2.7-test (code 51): 일반 한/영 별칭으로 검색어를 확장한다(예: "디엠" → DM·Direct·메시지·inbox).
+        val variants = UiReadPolicy.queryVariants(query).ifEmpty { listOf(query.trim().lowercase()) }
+        fun scoreOf(s: String, q: String): Int = when {
+            s.isEmpty() || q.isEmpty() -> 0
+            s.equals(q, ignoreCase = true) -> 100
+            s.startsWith(q, ignoreCase = true) -> 80
+            s.contains(q, ignoreCase = true) -> 60
             else -> 0
         }
-        // hint(빈 입력창의 placeholder)는 약간 낮은 점수로 매칭한다.
-        val hintScore = scoreOf(hint).let { if (it > 0) it - 5 else 0 }
-        return maxOf(scoreOf(text), scoreOf(desc), hintScore)
+        var best = 0
+        for (v in variants) {
+            // hint(빈 입력창의 placeholder)는 약간 낮은 점수로 매칭한다.
+            val hintScore = scoreOf(hint, v).let { if (it > 0) it - 5 else 0 }
+            best = maxOf(best, scoreOf(text, v), scoreOf(desc, v), hintScore)
+        }
+        // res_id 토큰이 검색어 별칭과 같으면 아이콘 버튼으로 인정한다(예: "디엠" → direct_tab / action_bar_inbox_button).
+        val viewId = try {
+            node.viewIdResourceName?.substringAfterLast('/') ?: ""
+        } catch (_: Throwable) {
+            ""
+        }
+        if (viewId.isNotEmpty()) {
+            val tokens = UiReadPolicy.idTokens(viewId)
+            for (t in tokens) {
+                if (variants.any { v -> v.length >= 2 && (t == v || t == v.replace(" ", "")) }) {
+                    best = maxOf(best, 55)
+                    break
+                }
+            }
+        }
+        return best
     }
 
     private fun collectMatches(
@@ -3234,12 +3320,14 @@ class SkyAccessibilityService : AccessibilityService() {
      * 누르지 않고 stale_som_moved 오류를 돌려준다(스크롤·애니메이션 직후 간헐적 오클릭 차단).
      * 같은 요소가 그 자리에 있으면 더 신선한 라이브 중심을 누른다.
      */
-    suspend fun tapById(id: Int): JSONObject {
+    suspend fun tapById(id: Int, scopeProfile: ActionScopeGuard.Profile? = null): JSONObject {
         val item = somMap.resolve(id, SystemClock.uptimeMillis())
             ?: return errorJson(
                 "번호표 $id 는 지금 화면에 없어요(없는 번호이거나 화면이 바뀌어 만료됐어요). 최신 ui_elements 의 tap_id 또는 center [x, y]로 다시 시도해 주세요.",
                 retryable = true
             ).put("tap_id", id)
+        // v1.2.7-test (code 51): 의도-범위 가드 — 번호표 대상이 요청하지 않은 부작용 버튼이면 누르지 않는다.
+        scopeBlockJson(scopeProfile, item.label, "", item.resId)?.let { return it }
         val currentKey = try {
             somStateKey()
         } catch (_: Throwable) {

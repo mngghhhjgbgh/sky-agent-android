@@ -1669,12 +1669,17 @@ class SkyForegroundService : Service() {
                 Log.i(TAG, "inputTranscription(+${clean.length}): ${clean.take(80)}")
                 // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
                 val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
+                // v1.2.7-test (code 51): 조각(delta)이 아니라 이번 턴의 누적 전체 발화를 넘겨야
+                //  의도-범위 가드·체크리스트가 "인스타에서 디엠 눌러" 전체를 본다.
+                val fullUtterance = userTurnTracker.currentUtterance()
                 if (turnEvent.newTurn || turnEvent.repeatAllowed) {
                     if (turnEvent.newTurn) {
                         // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                         sendClaimGuard.onNewUserTurn()
                     }
-                    toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, clean)
+                    toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, fullUtterance)
+                } else {
+                    toolExecutor?.onUserUtterance(fullUtterance)
                 }
                 // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
                 // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).

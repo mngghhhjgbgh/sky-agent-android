@@ -122,18 +122,20 @@ class ActionBatchPolicyTest {
     }
 
     @Test
-    fun requiresFreshScreenOnlyForCoordinateDependentSteps() {
+    fun requiresFreshScreenForCoordinateOrBlindStepAfterScreenChange() {
+        // v1.2.7-test (code 51): 좌표·번호 의존 스텝 + 화면이 바뀐 새 화면에서 이어 하면 위험한 제스처·이동
         assertTrue(ActionBatchPolicy.requiresFreshScreen("tap"))
         assertTrue(ActionBatchPolicy.requiresFreshScreen("tap_id"))
+        assertTrue(ActionBatchPolicy.requiresFreshScreen("swipe"))
+        assertTrue(ActionBatchPolicy.requiresFreshScreen("scroll"))
+        assertTrue(ActionBatchPolicy.requiresFreshScreen("press_back"))
+        assertTrue(ActionBatchPolicy.requiresFreshScreen("press_home"))
+        assertTrue(ActionBatchPolicy.requiresFreshScreen("open_app"))
+        // 실행 시점에 텍스트·포커스로 다시 찾거나 화면을 바꾸지 않는 스텝은 계속 진행
         assertFalse(ActionBatchPolicy.requiresFreshScreen("tap_text"))
         assertFalse(ActionBatchPolicy.requiresFreshScreen("click_text"))
         assertFalse(ActionBatchPolicy.requiresFreshScreen("input_text"))
-        assertFalse(ActionBatchPolicy.requiresFreshScreen("swipe"))
-        assertFalse(ActionBatchPolicy.requiresFreshScreen("scroll"))
-        assertFalse(ActionBatchPolicy.requiresFreshScreen("press_back"))
-        assertFalse(ActionBatchPolicy.requiresFreshScreen("press_home"))
         assertFalse(ActionBatchPolicy.requiresFreshScreen("wait"))
-        assertFalse(ActionBatchPolicy.requiresFreshScreen("open_app"))
     }
 
     @Test

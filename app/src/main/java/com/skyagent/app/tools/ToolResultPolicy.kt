@@ -130,21 +130,28 @@ object ToolResultPolicy {
             "or telling the user."
     )
 
-    /** 기본 다음 단계 안내. */
+    /**
+     * 기본 다음 단계 안내. (v1.2.7-test code 51) "끝까지 연달아 호출" 대신 범위 경계를 함께 알려
+     * 목표를 못 찾았을 때 주변 버튼·스와이프로 새지 않게 한다.
+     */
     fun nextStepHint(): String =
-        "Check the newly updated screen and ui_elements. Continue calling tools until the user's entire request is " +
-            "actually completed and visible on screen — do not stop or claim success before that."
+        "Check the newly updated screen and ui_elements and continue only the steps the user actually asked for " +
+            "until the request is completed and visible on screen. Never tap unrelated side-effect buttons " +
+            "(like/repost/share/follow/delete/save/pay/send) or swipe/search randomly. If the requested target is " +
+            "not in the latest ui_elements, stop and tell the user you cannot find it."
 
     /**
      * screen_changed=false 일 때의 안내. 이전 문구("다시 시도하지 말고 다른 방법을 시도하세요")는
      * 입력만 된 상태·전송 버튼 미클릭 상태를 '완료'로 오해하게 만들 수 있어 정교하게 다듬었다.
+     * (v1.2.7-test code 51) 무관한 다음 버튼을 추측으로 누르지 않도록 범위 문장을 보강했다.
      */
     fun unchangedScreenHint(): String =
         "screen_changed=false: the screen has not visibly changed after this action — it does NOT mean the task is complete. " +
             "Do NOT say it is done. Do not call the identical tool again right away (it will be skipped as a duplicate). " +
-            "Check the latest ui_elements/screen; if the goal is not shown as done (for example text is still sitting in an input field " +
-            "or the sent message is not in the conversation), do the next needed action (such as tapping the Send/Submit button from " +
-            "action_buttons/ui_elements) or call wait(duration_ms) and check again before claiming anything."
+            "Check the latest ui_elements/screen; if the user asked to send/submit (for example text is still sitting in an input field " +
+            "or the sent message is not in the conversation), do only that next needed action (such as tapping the Send/Submit button from " +
+            "action_buttons/ui_elements) or call wait(duration_ms) and check again before claiming anything. " +
+            "Do NOT tap unrelated buttons or swipe — if the requested target is not there, stop and tell the user."
 
     /** 탭·스와이프처럼 화면 반영 여부를 스스로 증명하지 못하는 도구 결과에 붙이는 표시. */
     fun requiresScreenVerification(toolName: String): Boolean = when (CommandDeduplicator.canonicalToolName(toolName)) {

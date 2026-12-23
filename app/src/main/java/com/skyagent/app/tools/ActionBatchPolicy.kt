@@ -9,10 +9,10 @@ package com.skyagent.app.tools
  *      · `input_text(submit=false)`(typed_not_sent)는 배치 중간에서 멈추지 않고 다음 스텝(전송 버튼 tap 등)으로 이어간다.
  *      · `send_uncertain`(전송 미확인)은 모델에게 일시정지(PAUSE_FOR_MODEL) — 다음 턴에 모델이 화면을 보고 판단한다.
  *      · 그 밖의 실패·ambiguous·미완료는 기존처럼 즉시 중단(fail-fast).
- *  - 화면 지문 비교: 앞 스텝이 화면을 바꿨는데 다음 스텝이 `tap_id`/`tap(x,y)` 처럼 좌표·번호에
- *    의존하면 stale 위험이 있으므로 `paused_screen_changed` 로 안전 일시정지한다([requiresFreshScreen]).
- *    `tap_text`·`input_text`·`swipe`·`scroll`·`press_*`·`open_app`·`wait` 는 실행 시점에 화면을
- *    다시 탐색하므로 계속 진행한다.
+ *  - 화면 지문 비교(v1.2.7-test code 51 확대): 앞 스텝이 화면을 바꿨는데 다음 스텝이 `tap_id`/`tap(x,y)` 처럼
+ *    좌표·번호에 의존하거나, 바뀐 새 화면에서 `swipe`·`scroll`·`press_back`·`press_home`·`open_app` 을 이어 하면
+ *    의도치 않은 행동이 되므로 `paused_screen_changed` 로 안전 일시정지한다([requiresFreshScreen]).
+ *    `tap_text`·`input_text`·`wait` 는 실행 시점에 화면을 다시 탐색하거나 화면을 바꾸지 않으므로 계속 진행한다.
  *
  * Android 의존성이 없어 JVM 단위 테스트(ActionBatchPolicyTest)에서 검증한다.
  */
@@ -41,11 +41,13 @@ object ActionBatchPolicy {
      * v1.2.6 (code 47): 화면이 바뀌면 이전 좌표·번호표가 stale 해질 수 있어 앞 스텝 실행 후
      * 화면 지문이 달라졌을 때 실행을 멈추고 모델에게 되돌려야 하는 동작인가.
      *  - tap(x,y) · tap_id(id): 이전 화면 기준 좌표/번호 → stale 위험 있음
-     *  - tap_text / input_text / swipe / scroll / press_back / press_home / wait / open_app:
-     *    실행 시점에 화면을 다시 탐색하거나 화면과 무관하므로 계속 진행
+     *  - v1.2.7-test (code 51): swipe · scroll · press_back · press_home · open_app 도 추가 — 앞 스텝으로
+     *    화면이 바뀌었는데 엉뚱한 새 화면에서 직선 제스처·뒤로/홈·앱 전환이 이어지면 의도치 않은 행동이 된다.
+     *  - tap_text / input_text / wait: 제외 — 실행 시점에 텍스트·포커스로 다시 찾거나 화면을 바꾸지 않으므로,
+     *    tap 입력창 → input_text → tap_text(Send) 같은 정상 배치가 중간 화면 변화로 끊기지 않는다.
      */
     fun requiresFreshScreen(raw: String): Boolean = when (canonicalAction(raw)) {
-        "tap", "tap_id" -> true
+        "tap", "tap_id", "swipe", "scroll", "press_back", "press_home", "open_app" -> true
         else -> false
     }
 
