@@ -363,22 +363,79 @@ class OverlayController(
         configRegistered = false
     }
 
-    fun show() {
-        postSafe {
-            if (sessionShown) return@postSafe
-            resolveHostLocked()
-            // v1.1.10: 새 세션 시작 시 화면 크기 캐시 초기화
-            cachedScreenW = 0
-            cachedScreenH = 0
-            val trusted = hostType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            if (!trusted && !canDraw()) {
-                Log.w(TAG, "Overlay permission not granted")
-                return@postSafe
+    /**
+     * v1.2.8-test (code 54): 시작 직후 하단 배지 상태(ConnectionBadgeState — overlay/ConnectionBadgeState.kt).
+     *  - CONNECTING: 연결 시도 중(WebRTC→WS 폴백 포함) — "연결 중" / "Connecting"
+     *  - ACTIVE: 연결 완료(setupComplete/interaction.connected) — "제미나이가 사용 중" (모델 표기)
+     *  - FAILED: 최종 연결 실패 — "연결 실패" / "Connection failed" (잠깐 보여 준 뒤 정리)
+     */
+    @Volatile
+    private var connectionBadgeState: ConnectionBadgeState = ConnectionBadgeState.CONNECTING
+
+    /** v1.2.8-test (code 54): 현재 배지 상태에 맞는 문구(순수 정책 ConnectionBadgePolicy 사용). */
+    private fun badgeTextForState(state: ConnectionBadgeState): String = ConnectionBadgePolicy.label(
+        state = state,
+        korean = L.isKo,
+        activeLabel = usageBadgeLabel(modelNameProvider())
+    )
+
+    fun show(state: ConnectionBadgeState = ConnectionBadgeState.CONNECTING) {
+        connectionBadgeState = state
+        postSafe { showLockedInternal() }
+    }
+
+    /**
+     * v1.2.8-test (code 54): mainHandler.post 를 거치지 않고 메인 스레드에서 즉시 오버레이 창을 붙인다.
+     * 시작 직후 글로우 테두리·하단 배지를 연결 완료(setupComplete)를 기다리지 않고 바로 띄우기 위한 것.
+     * 메인 스레드가 아니면 mainHandler 로 넘긴다. WindowManager.addView 는 메인 스레드에서만 안전하다.
+     */
+    fun showNow(state: ConnectionBadgeState = ConnectionBadgeState.CONNECTING) {
+        connectionBadgeState = state
+        val action = { showLockedInternal() }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                action()
+            } catch (t: Throwable) {
+                Log.w(TAG, "overlay showNow failed", t)
             }
-            sessionShown = true
-            registerConfigCallback()
-            addAllOverlaysLocked()
+        } else {
+            postSafe(action)
         }
+    }
+
+    private fun showLockedInternal() {
+        if (sessionShown) return
+        resolveHostLocked()
+        // v1.1.10: 새 세션 시작 시 화면 크기 캐시 초기화
+        cachedScreenW = 0
+        cachedScreenH = 0
+        val trusted = hostType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        if (!trusted && !canDraw()) {
+            Log.w(TAG, "Overlay permission not granted")
+            return
+        }
+        sessionShown = true
+        registerConfigCallback()
+        addAllOverlaysLocked()
+    }
+
+    /**
+     * v1.2.8-test (code 54): 하단 배지 문구를 연결 상태에 맞게 바꾼다(연결 중 → 제미나이가 사용 중 / 연결 실패).
+     * 메인 스레드면 즉시 반영한다(상태 전환 지연 방지).
+     */
+    fun updateConnectionState(state: ConnectionBadgeState) {
+        connectionBadgeState = state
+        val action = Runnable {
+            try {
+                if (!sessionShown) return@Runnable
+                badgeLabel?.text = badgeTextForState(state)
+                badgeLabel?.setTextColor(
+                    if (state == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe { action.run() }
     }
 
     /**
@@ -930,7 +987,8 @@ class OverlayController(
                 setOnClickListener { onBadgeTapped() }
             }
             val label = TextView(hostContext).apply {
-                text = usageBadgeLabel(modelNameProvider())
+                // v1.2.8-test (code 54): 시작 직후에는 "연결 중" — 연결 완료 시 updateConnectionState(ACTIVE) 로 바뀐다.
+                text = badgeTextForState(connectionBadgeState)
                 setTextColor(COLOR_TEXT_PRIMARY)
                 textSize = 11.5f
                 maxLines = 1
@@ -1731,12 +1789,14 @@ class OverlayController(
         }
     }
 
-    /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. */
+    /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. (연결 중/실패 표시 중에는 상태 문구를 유지) */
     fun updateAiBadge(modelName: String) {
         postSafe {
             if (!sessionShown) return@postSafe
-            badgeLabel?.text = usageBadgeLabel(modelName)
-            badgeLabel?.setTextColor(COLOR_TEXT_PRIMARY)
+            if (connectionBadgeState == ConnectionBadgeState.ACTIVE) {
+                badgeLabel?.text = usageBadgeLabel(modelName)
+                badgeLabel?.setTextColor(COLOR_TEXT_PRIMARY)
+            }
         }
     }
 
@@ -1746,7 +1806,7 @@ class OverlayController(
             try {
                 if (!sessionShown) return@postSafe
                 badgePill?.contentDescription = L.t("Sky Agent 채팅 입력 열기", "Open Sky Agent chat input")
-                badgeLabel?.text = usageBadgeLabel(modelNameProvider())
+                badgeLabel?.text = badgeTextForState(connectionBadgeState)
                 chatBar?.contentDescription = L.t("Gemini에게 메시지 입력", "Message Gemini")
                 chatInput?.hint = L.t("Gemini에게 말하기…", "Talk to Gemini…")
                 chatSend?.contentDescription = L.t("보내기", "Send")
@@ -2752,6 +2812,7 @@ class OverlayController(
     fun hide() {
         postSafe {
             sessionShown = false
+            connectionBadgeState = ConnectionBadgeState.CONNECTING
             unregisterConfigCallback()
             removeAllOverlaysLocked()
             cursorPlaced = false
@@ -2867,6 +2928,8 @@ class OverlayController(
         private val COLOR_SEND_BG = 0xFFE4E4E7.toInt()
         private val COLOR_SEND_ICON = 0xFF141820.toInt()
         private val COLOR_TEXT_PRIMARY = 0xFFE4E4E7.toInt()
+        /** v1.2.8-test (code 54): 연결 실패 배지 문구 색. */
+        private val COLOR_BADGE_FAILED = 0xFFFCA5A5.toInt()
         private val COLOR_TEXT_SECONDARY = 0xFF9AA3B2.toInt()
         private val COLOR_TEXT_TERTIARY = 0xFF7A8291.toInt()
 

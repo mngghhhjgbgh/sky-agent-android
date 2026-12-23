@@ -117,9 +117,16 @@ object UiReadPolicy {
     /**
      * v1.2.7-test (code 51): tap_text 한/영 별칭 그룹 — 일반 UI 라벨의 동의어(특정 앱 하드코딩 아님).
      * 예: "디엠" 으로 "DM"·"Direct"·"메시지"·"inbox" res_id 를 찾을 수 있다.
+     * v1.2.8-test (code 54): 음성 인식 구어·오타("다엠", "디엠창", "메세지", "대화창", "종이비행기")까지
+     *  일반적인 메시지함/DM 표현으로 확장한다.
      */
     val ALIAS_GROUPS: List<List<String>> = listOf(
-        listOf("dm", "디엠", "다이렉트", "다이렉트메시지", "direct", "쪽지", "메시지", "메시지함", "inbox", "message", "messages", "messenger", "chat", "chats"),
+        listOf(
+            "dm", "디엠", "다엠", "디앰", "다앰", "다이렉트", "다이렉트메시지", "direct", "쪽지",
+            "메시지", "메세지", "메시지함", "메세지함", "대화", "대화창", "대화방", "채팅", "채팅창",
+            "채팅방", "인박스", "종이비행기", "비행기", "inbox", "message", "messages", "messenger",
+            "chat", "chats", "paperplane", "paper_plane"
+        ),
         listOf("search", "검색", "찾기", "돋보기"),
         listOf("settings", "설정", "환경설정", "톱니"),
         listOf("back", "뒤로", "뒤로가기", "이전"),
@@ -137,17 +144,49 @@ object UiReadPolicy {
         listOf("follow", "팔로우", "친구추가", "구독")
     )
 
+    /** v1.2.8-test (code 54): 한국어 검색어 뒤에 붙는 흔한 대상 접미사(창·아이콘 등). */
+    private val QUERY_SUFFIXES: List<String> = listOf(
+        "아이콘", "버튼", "메뉴", "목록", "화면", "창", "방", "함", "탭"
+    )
+
+    /**
+     * v1.2.8-test (code 54): 구어 검색어 정규화 — 공백·기호 제거, 흔한 STT 오타 보정, 대상 접미사 제거.
+     * 예: "다엠창" → "디엠", "메세지" → "메시지", "종이비행기 아이콘" → "종이비행기".
+     */
+    fun normalizeQueryToken(raw: String): String {
+        var s = raw.trim().lowercase().replace(Regex("[\\s_\\-]+"), "")
+        if (s.isEmpty()) return ""
+        s = s.replace("다엠", "디엠")
+            .replace("디앰", "디엠")
+            .replace("다앰", "디엠")
+            .replace("메세지", "메시지")
+            .replace("멧세지", "메시지")
+        for (suffix in QUERY_SUFFIXES) {
+            if (s.length > suffix.length + 1 && s.endsWith(suffix)) {
+                s = s.removeSuffix(suffix)
+                break
+            }
+        }
+        return s
+    }
+
     /**
      * v1.2.7-test (code 51): tap_text 검색어의 별칭 변형 목록. 원래 검색어(정규화)가 맨 앞에 온다.
      * 정확히 같은 별칭이거나(1글자 포함) 2글자 이상 접두 관계면 그룹 전체를 함께 찾는다.
+     * v1.2.8-test (code 54): 원문 q 와 구어 정규화 토큰(normalizeQueryToken) 둘 다로 그룹을 찾는다.
      */
     fun queryVariants(query: String): List<String> {
         val q = normalize(query)
         if (q.isEmpty()) return emptyList()
         val out = LinkedHashSet<String>()
         out.add(q)
+        val qn = normalizeQueryToken(query)
+        if (qn.isNotEmpty()) out.add(qn)
+        val probes = if (qn.isNotEmpty() && qn != q) listOf(q, qn) else listOf(q)
         for (g in ALIAS_GROUPS) {
-            val hit = g.any { it == q } || (q.length >= 2 && g.any { it.startsWith(q) || q.startsWith(it) })
+            val hit = probes.any { p ->
+                g.any { it == p } || (p.length >= 2 && g.any { it.startsWith(p) || p.startsWith(it) })
+            }
             if (hit) out.addAll(g)
         }
         return out.toList()

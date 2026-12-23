@@ -79,13 +79,26 @@ object LiveTransportPolicy {
         }
     }
 
-    /** 진단 카드와 로그에 쓰는 전송 방식 이름. */
-    fun transportLabel(transport: String, fallback: Boolean = false): String = when (transport) {
+    /**
+     * 진단 카드와 로그에 쓰는 전송 방식 이름.
+     * v1.2.8-test (code 54): 영구 실패 캐시로 WebRTC 를 건너뛴 경우 cached 로 표시한다.
+     */
+    fun transportLabel(transport: String, fallback: Boolean = false, cached: Boolean = false): String = when (transport) {
         TRANSPORT_WEBRTC -> "WebRTC (Live Interactions)"
-        TRANSPORT_WS_INTERACTIONS ->
-            if (fallback) "WebSocket (Live Interactions, fallback)" else "WebSocket (Live Interactions)"
-        TRANSPORT_WS_BIDI ->
-            if (fallback) "WebSocket (BidiGenerateContent, fallback)" else "WebSocket (BidiGenerateContent)"
-        else -> if (fallback) "WebSocket (fallback)" else "WebSocket"
+        TRANSPORT_WS_INTERACTIONS -> when {
+            cached -> "WebSocket (Live Interactions, cached fallback)"
+            fallback -> "WebSocket (Live Interactions, fallback)"
+            else -> "WebSocket (Live Interactions)"
+        }
+        TRANSPORT_WS_BIDI -> when {
+            cached -> "WebSocket (BidiGenerateContent, cached fallback)"
+            fallback -> "WebSocket (BidiGenerateContent, fallback)"
+            else -> "WebSocket (BidiGenerateContent)"
+        }
+        else -> when {
+            cached -> "WebSocket (cached fallback)"
+            fallback -> "WebSocket (fallback)"
+            else -> "WebSocket"
+        }
     }
 }

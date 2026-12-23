@@ -43,13 +43,19 @@ import com.skyagent.app.i18n.L
 import com.skyagent.app.live.AdaptiveNetworkPolicy
 import com.skyagent.app.live.DualTransportLiveClient
 import com.skyagent.app.live.GeminiLiveClient
+import com.skyagent.app.live.LiveInteractionsWebRtcClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.LiveSessionClient
+import com.skyagent.app.live.LiveTransportPolicy
+import com.skyagent.app.live.WebRtcFallbackPolicy
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.SendClaimGuard
 import com.skyagent.app.live.UserTurnTracker
 import com.skyagent.app.live.VideoFramePacer
 import com.skyagent.app.memory.AgentMemoryStore
+import com.skyagent.app.overlay.ConnectionBadgeEvent
+import com.skyagent.app.overlay.ConnectionBadgePolicy
+import com.skyagent.app.overlay.ConnectionBadgeState
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
@@ -351,6 +357,18 @@ class SkyForegroundService : Service() {
         maybeRunPendingGoAway()
     }
 
+    /** v1.2.8-test (code 54): 하단 배지 연결 상태(순수 정책 ConnectionBadgePolicy 로 전이). */
+    @Volatile
+    private var connectionBadgeState: ConnectionBadgeState = ConnectionBadgeState.CONNECTING
+
+    /** v1.2.8-test (code 54): 최종 연결 실패 배지("연결 실패")를 2초 보여 준 뒤 세션을 정리하는 러닝. */
+    private val failStopRunnable = Runnable {
+        if (running) {
+            Log.i(TAG, "connection failed badge elapsed — stopping session")
+            stopAgent()
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         overlay = OverlayController(
@@ -547,24 +565,41 @@ class SkyForegroundService : Service() {
         AgentState.muted.value = false
         AgentState.screenCaptureActive.value = false
         AgentState.resetTranscript()
-        overlay.show()
+        // v1.2.8-test (code 54): 핸드셰이크(setupComplete)를 기다리지 않고 글로우 테두리 + 하단 "연결 중" 배지를
+        // 메인 스레드에서 즉시 붙인다. 무거운 구성요소 초기화·소켓 연결은 첫 프레임을 그린 뒤 시작한다.
+        mainHandler.removeCallbacks(failStopRunnable)
+        connectionBadgeState = ConnectionBadgePolicy.transition(connectionBadgeState, ConnectionBadgeEvent.SESSION_START)
+        overlay.showNow(connectionBadgeState)
         overlay.updateTranscript(emptyList())
         overlay.setMuted(false)
-
-        try {
-            startSessionComponents(projCode, projData, hasProjection)
-        } catch (t: Throwable) {
-            Log.e(TAG, "startAgent failed", t)
-            AgentState.recordCrash(L.t("시작 중 오류", "Error while starting"), t)
+        // WebRTC 모델이면 네이티브 라이브러리를 미리 데워 둔다(백그라운드, 실패해도 무시).
+        if (LiveTransportPolicy.supportsWebRtc(modelId)) {
             try {
-                updateStatus(
-                    L.t("시작 중 오류: ${t.message ?: t.javaClass.simpleName}", "Error while starting: ${t.message ?: t.javaClass.simpleName}"),
-                    COLOR_RED
-                )
+                Thread({ LiveInteractionsWebRtcClient.warmUp(applicationContext) }, "SkyWebRtcWarmUp").apply {
+                    isDaemon = true
+                    start()
+                }
             } catch (_: Throwable) {
             }
-            stopAgent()
         }
+
+        mainHandler.postDelayed({
+            if (!running) return@postDelayed
+            try {
+                startSessionComponents(projCode, projData, hasProjection)
+            } catch (t: Throwable) {
+                Log.e(TAG, "startAgent failed", t)
+                AgentState.recordCrash(L.t("시작 중 오류", "Error while starting"), t)
+                try {
+                    updateStatus(
+                        L.t("시작 중 오류: ${t.message ?: t.javaClass.simpleName}", "Error while starting: ${t.message ?: t.javaClass.simpleName}"),
+                        COLOR_RED
+                    )
+                } catch (_: Throwable) {
+                }
+                stopAgent()
+            }
+        }, OVERLAY_FIRST_FRAME_DELAY_MS)
     }
 
     /**
@@ -672,43 +707,12 @@ class SkyForegroundService : Service() {
         rebuildSetupMessage()
         Log.i(TAG, "Screen ${sw}x${sh} capture ${capW}x${capH} dpi=$densityDpi model=$modelId")
 
-        // 3) 오디오 출력(24kHz PCM) — Gemini Live 전용
-        //    v1.0.2: AudioManager의 통화 모드(MODE_IN_COMMUNICATION·setCommunicationDevice·isSpeakerphoneOn 등)를
-        //    전혀 건드리지 않는다(MODE_NORMAL 유지). AudioPlayer는 USAGE_MEDIA/CONTENT_TYPE_SPEECH로 재생해
-        //    시스템이 '전화 통화 중'으로 표시하지 않고 통화 대역폭(협대역) 제한도 없다.
-        val player = AudioPlayer()
-        audioPlayer = player
-        if (!player.start()) {
-            updateStatus(L.t("오디오 출력 초기화 실패", "Failed to initialize audio output"), COLOR_RED)
-            stopAgent()
-            return
-        }
-
-        // 4) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
-        //    v1.2.8-test (code 53): WebRTC 경로에서는 WebRTC ADM 이 마이크를 맡으므로 이 경로를 잠시 멈추고,
-        //    WebSocket 경로(직행·폴백)에서는 [ensureAudioInput] 이 켠다.
-        if (!ensureAudioInput()) {
-            updateStatus(L.t("마이크를 열지 못했어요", "Couldn't open the microphone"), COLOR_RED)
-            stopAgent()
-            return
-        }
-
-        // 5) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
-        if (activeProjection != null) {
-            if (startScreenCapturer(activeProjection, sw, sh, densityDpi) == null) {
-                updateStatus(L.t("화면 캡처를 시작하지 못했어요", "Couldn't start screen capture"), COLOR_RED)
-                stopAgent()
-                return
-            }
-            // v1.2.8-test (code 53): Android 14+ 에서는 HUD 가 찍히지 않는 창 단위 캡처(takeScreenshotOfWindow)를
-            // 우선 시도하고, 실패·미지원(API 26~33)·비전체화면 창이면 MediaProjection 으로 자동 폴백한다.
-            startWindowCapturerIfAvailable()
-        } else {
-            AgentState.screenCaptureActive.value = false
-            AgentState.addToolLog(L.t("화면 캡처 없이 시작 (음성 + 접근성)", "Started without screen capture (voice + accessibility)"))
-        }
-
-        // 6) 도구 실행기 + Live API 연결
+        // 3) Live API 연결을 먼저 시작한다(v1.2.8-test code 54): 소켓/WebRTC 협상은 백그라운드 스레드·OkHttp 가
+        //    처리하므로 오디오·화면 캡처 초기화와 병렬로 진행된다. 연결 상태 배지는 "연결 중" 유지.
+        mainHandler.removeCallbacks(failStopRunnable)
+        applyBadgeEvent(ConnectionBadgeEvent.SESSION_START)
+        updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
+        // 3-1) 도구 실행기 — 연결 전에 준비해 둔다(도착한 toolCall 을 놓치지 않는다).
         toolExecutor = ToolExecutor(
             onToolResult = { id, name, response -> sendOrQueueToolResponse(id, name, response) },
             onToolStarted = { name ->
@@ -746,8 +750,48 @@ class SkyForegroundService : Service() {
             }
         )
 
-        updateStatus(L.t("연결 중…", "Connecting…"), COLOR_YELLOW)
         connectLive()
+
+        // 4) 오디오 출력(24kHz PCM) — Gemini Live 전용
+        //    v1.0.2: AudioManager의 통화 모드(MODE_IN_COMMUNICATION·setCommunicationDevice·isSpeakerphoneOn 등)를
+        //    전혀 건드리지 않는다(MODE_NORMAL 유지). AudioPlayer는 USAGE_MEDIA/CONTENT_TYPE_SPEECH로 재생해
+        //    시스템이 '전화 통화 중'으로 표시하지 않고 통화 대역폭(협대역) 제한도 없다.
+        val player = AudioPlayer()
+        audioPlayer = player
+        if (!player.start()) {
+            updateStatus(L.t("오디오 출력 초기화 실패", "Failed to initialize audio output"), COLOR_RED)
+            stopAgent()
+            return
+        }
+
+        // 5) 마이크 입력 (16kHz PCM) + 실시간 오디오 라우터
+        //    v1.2.8-test (code 53): WebRTC 경로에서는 WebRTC ADM 이 마이크를 맡으므로 이 경로를 잠시 멈추고,
+        //    WebSocket 경로(직행·폴백)에서는 [ensureAudioInput] 이 켠다.
+        if (!ensureAudioInput()) {
+            updateStatus(L.t("마이크를 열지 못했어요", "Couldn't open the microphone"), COLOR_RED)
+            stopAgent()
+            return
+        }
+
+        // 6) 화면 캡처 (1 FPS, 비율 유지 JPEG) — 화면 공유 동의가 있을 때만
+        if (activeProjection != null) {
+            if (startScreenCapturer(activeProjection, sw, sh, densityDpi) == null) {
+                updateStatus(L.t("화면 캡처를 시작하지 못했어요", "Couldn't start screen capture"), COLOR_RED)
+                stopAgent()
+                return
+            }
+            // v1.2.8-test (code 53): Android 14+ 에서는 HUD 가 찍히지 않는 창 단위 캡처(takeScreenshotOfWindow)를
+            // 우선 시도하고, 실패·미지원(API 26~33)·비전체화면 창이면 MediaProjection 으로 자동 폴백한다.
+            startWindowCapturerIfAvailable()
+            // v1.2.8-test (code 54): 캡처 준비보다 먼저 연결을 시작하므로, 이미 setupComplete 가 왔으면 상태를 갱신한다.
+            if (liveSetupCompleted && running) {
+                updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+            }
+        } else {
+            AgentState.screenCaptureActive.value = false
+            AgentState.addToolLog(L.t("화면 캡처 없이 시작 (음성 + 접근성)", "Started without screen capture (voice + accessibility)"))
+        }
+
     }
 
     /**
@@ -1759,6 +1803,8 @@ class SkyForegroundService : Service() {
 
     private fun connectLiveInternal() {
         if (quotaExhaustedAll) return
+        // v1.2.8-test (code 54): 새 연결 시도(재연결 포함) — 배지는 "연결 중" 상태로 돌아간다.
+        markConnecting()
         val old = liveClient
         liveClient = null
         try {
@@ -1811,6 +1857,8 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 liveSetupCompleted = true
                 liveSocketOpened = false
+                // v1.2.8-test (code 54): 연결 완료 — 배지를 "제미나이가 사용 중"으로 전환한다.
+                markConnected()
                 // setup 이 성공했으니 다음 setup 거부 때도 폴백을 다시 쓸 수 있게 플래그를 되돌린다.
                 // (압축이 거부됐으면 contextCompressionEnabled=false 가 유지되므로 다시 시도하지 않는다)
                 compressionFallbackTried = false
@@ -2023,9 +2071,17 @@ class SkyForegroundService : Service() {
                 pendingGoAwayReconnect = false
                 mainHandler.removeCallbacks(goAwayCheckRunnable)
                 modelGenerating = false
+                // v1.2.8-test (code 54): 재연결·모델 전환으로 이어지는 종료는 "연결 중" 유지(터미널이면 아래에서 FAILED).
+                markConnecting()
                 // v1.1.11: 할당량 초과(1008/1011 quota, 429 등)면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaClosed(code, reason)) {
                     handleQuotaExceeded("code=$code reason=${reason.take(160)}")
+                    return
+                }
+                // v1.2.8-test (code 54): 인증/권한 거절(401/403 등)은 재시도해도 같으므로 "연결 실패"를 보여 주고 정리한다.
+                if (isTerminalAuthFailure(RuntimeException(reason))) {
+                    updateStatus(L.t("연결 실패 · 인증 오류", "Connection failed · auth error"), COLOR_RED)
+                    markConnectionFailedAndStop("closed auth: ${reason.take(120)}")
                     return
                 }
                 // v1.2.0: goAway 로 이미 재연결을 예약했으면 곧바로 이어 붙인다.
@@ -2060,6 +2116,8 @@ class SkyForegroundService : Service() {
                 pendingGoAwayReconnect = false
                 mainHandler.removeCallbacks(goAwayCheckRunnable)
                 modelGenerating = false
+                // v1.2.8-test (code 54): 폴백·전환·재연결 중에는 "연결 중" 유지(터미널이면 아래에서 FAILED).
+                markConnecting()
                 // v1.1.11: HTTP 429 / RESOURCE_EXHAUSTED / quota 초과면 다음 프리셋 모델로 자동 전환한다.
                 if (isQuotaFailure(t)) {
                     handleQuotaExceeded(t.message ?: "quota")
@@ -2080,6 +2138,19 @@ class SkyForegroundService : Service() {
                 }
                 if (retryWithoutThinkingIfNeeded()) {
                     scheduleReconnect(250L)
+                    return
+                }
+                // v1.2.8-test (code 54): 401/403·API 키 무효 같은 인증 오류는 재시도해도 같으므로 터미널 실패로 알린다.
+                if (isTerminalAuthFailure(t)) {
+                    try {
+                        AgentState.recordErrorMessage(
+                            L.t("연결 실패", "Connection failed"),
+                            (t.message ?: "auth error").take(200)
+                        )
+                    } catch (_: Throwable) {
+                    }
+                    updateStatus(L.t("연결 실패 · 인증 오류", "Connection failed · auth error"), COLOR_RED)
+                    markConnectionFailedAndStop("auth failure: ${t.message?.take(120)}")
                     return
                 }
                 // v1.1.5: IOException·1006 등 네트워크 일시 단절 — 짧은 백오프로 자동 재연결
@@ -2109,11 +2180,72 @@ class SkyForegroundService : Service() {
         if (!running || quotaExhaustedAll) return
         if (reconnectAttempts >= MAX_RECONNECTS) {
             updateStatus(L.t("연결 실패 · 중지됨", "Connection failed · stopped"), COLOR_RED)
+            // v1.2.8-test (code 54): 재연결 한도까지 실패한 터미널 오류 — 배지에 "연결 실패"를 보여 주고 정리한다.
+            markConnectionFailedAndStop("reconnect attempts exhausted ($MAX_RECONNECTS)")
             return
         }
         reconnectAttempts++
+        // 재시도·폴백 중에는 "연결 실패"가 아니라 "연결 중"을 유지한다.
+        markConnecting()
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 54) 연결 배지 상태
+
+    private fun setConnectionBadge(state: ConnectionBadgeState) {
+        try {
+            overlay.updateConnectionState(state)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** ConnectionBadgePolicy 전이를 적용해 배지 상태를 바꾼다(재시도·폴백 → CONNECTING, 완료 → ACTIVE, 터미널만 FAILED). */
+    private fun applyBadgeEvent(event: ConnectionBadgeEvent) {
+        connectionBadgeState = ConnectionBadgePolicy.transition(connectionBadgeState, event)
+        setConnectionBadge(connectionBadgeState)
+    }
+
+    /** 연결 시도·WebRTC→WS 폴백·자동 재연결 중 — 배지 "연결 중". */
+    private fun markConnecting() {
+        mainHandler.removeCallbacks(failStopRunnable)
+        applyBadgeEvent(ConnectionBadgeEvent.RECONNECTING)
+    }
+
+    /** setupComplete / interaction.connected — 배지 "제미나이가 사용 중". */
+    private fun markConnected() {
+        mainHandler.removeCallbacks(failStopRunnable)
+        applyBadgeEvent(ConnectionBadgeEvent.CONNECTED)
+    }
+
+    /**
+     * v1.2.8-test (code 54): 폴백·재시도까지 모두 실패한 터미널 오류(인증 실패·모든 모델 할당량 소진·재연결 한도).
+     * 배지에 "연결 실패"를 잠깐(2초) 보여 준 뒤 세션을 정리한다.
+     */
+    private fun markConnectionFailedAndStop(detail: String) {
+        if (!running) return
+        Log.w(TAG, "terminal connection failure: $detail")
+        applyBadgeEvent(ConnectionBadgeEvent.TERMINAL_FAILURE)
+        mainHandler.removeCallbacks(failStopRunnable)
+        mainHandler.postDelayed(failStopRunnable, CONNECTION_FAILED_BADGE_MS)
+    }
+
+    /** 401/403·API 키 무효·권한 거절처럼 다시 시도해도 같은 터미널 인증 오류인가. */
+    private fun isTerminalAuthFailure(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 6) {
+            val msg = cur.message.orEmpty()
+            val code = WebRtcFallbackPolicy.parseHttpStatus(msg)
+            if (code == 401 || code == 403) return true
+            val s = msg.lowercase()
+            if (s.contains("api_key_invalid") || s.contains("api key not valid") || s.contains("api key expired") ||
+                s.contains("unauthenticated") || s.contains("permission_denied")
+            ) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 
     // ---------------------------------------------------------------- v1.2.0 setup 폴백(압축·재개 핸들)
@@ -2363,6 +2495,8 @@ class SkyForegroundService : Service() {
             } catch (_: Throwable) {
             }
             updateStatus(msg, COLOR_RED)
+            // v1.2.8-test (code 54): 모든 모델 할당량 소진 — "연결 실패" 배지를 2초 보여 주고 정리한다.
+            markConnectionFailedAndStop("all models quota exceeded")
             return
         }
 
@@ -2786,6 +2920,7 @@ class SkyForegroundService : Service() {
 
         overlay.updateTranscript(emptyList())
         overlay.hide()
+        connectionBadgeState = ConnectionBadgePolicy.transition(connectionBadgeState, ConnectionBadgeEvent.STOPPED)
         AgentState.running.value = false
         AgentState.muted.value = false
         AgentState.screenCaptureActive.value = false
@@ -2996,6 +3131,12 @@ class SkyForegroundService : Service() {
         const val KEY_REPLY_TEXT = "sky_agent_reply_text"
 
         private const val MAX_RECONNECTS = 10
+
+        /** v1.2.8-test (code 54): 오버레이 창을 붙인 뒤 첫 프레임(VSYNC)이 그려질 시간 — 그 뒤에 무거운 초기화 시작. */
+        private const val OVERLAY_FIRST_FRAME_DELAY_MS = 48L
+
+        /** v1.2.8-test (code 54): 최종 연결 실패 배지("연결 실패")를 보여 주는 시간. */
+        private const val CONNECTION_FAILED_BADGE_MS = 2_000L
         /** v1.2.6: 재연결 중 보관하는 toolResponse 최대 개수·유지 시간. */
         private const val MAX_PENDING_TOOL_RESPONSES = 16
         private const val PENDING_TOOL_TTL_MS = 90_000L

@@ -303,15 +303,31 @@ object ActionScopeGuard {
     )
 
     /**
+     * v1.2.8-test (code 54): DM·메시지함 "입구" 라벨. 이런 버튼은 메시지를 보내는(SEND) 버튼이 아니라
+     * 메시지 화면으로 들어가는 탐색 버튼이라 부작용으로 보지 않는다(인스타 상단 DM 아이콘의 접근성 라벨이
+     * "메시지 보내기"·"Send message"·"새 메시지" 인 경우가 있어서).
+     */
+    private val NAV_ENTRY_LABELS: Set<String> = setOf(
+        "메시지 보내기", "메시지보내기", "새 메시지", "새메시지", "메시지함", "대화창", "대화방",
+        "send message", "new message", "direct message", "direct messages", "new chat", "messages"
+    )
+
+    /**
      * 타깃 요소가 어떤 부작용 카테고리인지 판정한다(없으면 null).
      * v1.2.7-test (code 52): 대상 버튼 **자신의** 라벨·설명·res_id·icon_hint 만 본다(zone·row_context 미사용).
+     * v1.2.8-test (code 54): 종이비행기(paperplane) 아이콘은 res_id 에 send/submit 이 있을 때만 전송(SEND)로 본다.
+     *  상단 DM 입구인 종이비행기 아이콘을 부작용 버튼으로 오인해 차단하던 문제를 고친다.
      */
     fun classifyTarget(target: Target): SideEffect? {
         val labels = listOf(target.label, target.desc).map { normalize(it) }.filter { it.isNotEmpty() }
+        if (labels.any { it in NAV_ENTRY_LABELS }) return null
         val tokens = UiReadPolicy.idTokens(target.resId)
         val hint = normalize(target.iconHint)
+        val idKind = UiReadPolicy.idActionKind(target.resId)
         for (spec in SIDE_EFFECT_SPECS) {
-            if (hint.isNotEmpty() && spec.iconHints.any { it == hint }) return spec.effect
+            // icon_hint 가 "send" 여도 res_id 에 send/submit 토큰이 없으면(예: paperplane 별칭만) 전송으로 단정하지 않는다.
+            val hintAllowed = !(spec.effect == SideEffect.SEND && idKind != "send")
+            if (hintAllowed && hint.isNotEmpty() && spec.iconHints.any { it == hint }) return spec.effect
             if (tokens.any { tok -> spec.idTokens.any { k -> tok == k } }) return spec.effect
             for (label in labels) {
                 if (label.length > MAX_SIDE_EFFECT_LABEL_CHARS) continue
@@ -384,10 +400,13 @@ object ActionScopeGuard {
             )
         }
         return when {
+            // v1.2.8-test (code 54): "OO 열어/눌러/들어가" 목표 탐색에서는 같은 화면 재확인과 정상 경로의
+            // 스크롤·뒤로 1회를 허용한다(상단바가 접혔거나 상세 화면에서 DM 아이콘을 찾지 못해 멈추던 문제).
+            // 무진전 2회 스톨 잠금·턴 예산·부작용 게이트·스와이프 금지는 그대로 유지된다.
             kindTapOpen -> Profile(
                 raw = raw, normalized = norm, intent = Intent.TAP_TARGET, empty = false,
-                allowsTap = true, allowsScroll = false, allowsSwipe = false,
-                allowsOpenApp = openCue, allowsBack = false, allowsHome = false,
+                allowsTap = true, allowsScroll = true, allowsSwipe = false,
+                allowsOpenApp = openCue, allowsBack = true, allowsHome = false,
                 allowsInput = false, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
@@ -398,9 +417,10 @@ object ActionScopeGuard {
                 allowsInput = false, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
+            // v1.2.8-test (code 54): "찾아/검색" 으로 화면 밖 대상을 찾을 때도 정상 경로 스크롤 1회를 허용한다.
             inputCue -> Profile(
                 raw = raw, normalized = norm, intent = Intent.INPUT_TEXT, empty = false,
-                allowsTap = true, allowsScroll = false, allowsSwipe = false,
+                allowsTap = true, allowsScroll = true, allowsSwipe = false,
                 allowsOpenApp = false, allowsBack = false, allowsHome = false,
                 allowsInput = true, allowsDraw = false,
                 allowedSideEffects = sideEffects

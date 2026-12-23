@@ -88,5 +88,14 @@ class LiveTransportPolicyTest {
             "WebSocket (Live Interactions, fallback)",
             LiveTransportPolicy.transportLabel(LiveTransportPolicy.TRANSPORT_WS_INTERACTIONS, fallback = true)
         )
+        // v1.2.8-test (code 54): 영구 실패 캐시로 WebRTC 를 건너뛴 경우 "cached fallback" 을 명확히 표시한다.
+        assertEquals(
+            "WebSocket (BidiGenerateContent, cached fallback)",
+            LiveTransportPolicy.transportLabel(LiveTransportPolicy.TRANSPORT_WS_BIDI, fallback = true, cached = true)
+        )
+        assertEquals(
+            "WebSocket (Live Interactions, cached fallback)",
+            LiveTransportPolicy.transportLabel(LiveTransportPolicy.TRANSPORT_WS_INTERACTIONS, fallback = true, cached = true)
+        )
     }
 }

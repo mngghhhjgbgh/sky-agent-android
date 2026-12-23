@@ -201,6 +201,12 @@ class LiveInteractionsWebRtcClient(
         setRemoteAnswer(gen, answerSdp)
     }
 
+    /**
+     * v1.2.8-test (code 54): HTTP 거절 상태를 담은 예외. DualTransport 가 message 의 "HTTP NNN"을 읽어
+     * 즉시 폴백·영구 실패 캐시(400/401/403/404 등)를 결정한다.
+     */
+    class HttpStatusException(val statusCode: Int, message: String) : RuntimeException(message)
+
     /** OkHttp REST 호출 — HTTP 오류 본문을 메시지에 담아 할당량(429) 판별이 되게 한다. */
     private fun postJson(url: String, apiKey: String, body: String): String {
         val request = Request.Builder()
@@ -217,7 +223,7 @@ class LiveInteractionsWebRtcClient(
                 } catch (_: Throwable) {
                     ""
                 }
-                throw RuntimeException("HTTP ${resp.code}: ${detail.ifBlank { text.take(200) }}")
+                throw HttpStatusException(resp.code, "HTTP ${resp.code}: ${detail.ifBlank { text.take(200) }}")
             }
             return text
         }
@@ -258,7 +264,11 @@ class LiveInteractionsWebRtcClient(
         cap.initialize(null, appContext, vSource.capturerObserver)
         cap.startCapture(1280, 720, 1)
 
-        val config = PeerConnection.RTCConfiguration(emptyList())
+        // v1.2.8-test (code 54): 단일 STUN 서버로 공인 후보(srflx)를 빠르게 얻는다(다중 STUN 은 gathering 지연).
+        val iceServers = listOf(
+            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer()
+        )
+        val config = PeerConnection.RTCConfiguration(iceServers)
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         val pc = pcFactory.createPeerConnection(config, pcObserver(gen))
             ?: throw RuntimeException("createPeerConnection returned null")
@@ -281,7 +291,16 @@ class LiveInteractionsWebRtcClient(
                 iceGatheringLatch?.countDown()
             }
         }
-        override fun onIceCandidate(candidate: IceCandidate) {}
+        override fun onIceCandidate(candidate: IceCandidate) {
+            // v1.2.8-test (code 54): Google 미디어 서버는 ICE-Lite 라 첫 srflx(공인) 후보만 있으면 협상을 시작할 수 있다.
+            // IPv6·보조 인터페이스까지 기다리는 COMPLETE 를 3초씩 기다리지 않고 첫 srflx 도착 즉시 offer_sdp 를 보낸다.
+            try {
+                if (candidate.sdp.contains(" typ srflx ")) {
+                    iceGatheringLatch?.countDown()
+                }
+            } catch (_: Throwable) {
+            }
+        }
         override fun onIceCandidatesRemoved(candidates: Array<IceCandidate>) {}
         override fun onAddStream(stream: MediaStream) {}
         override fun onRemoveStream(stream: MediaStream) {}
@@ -367,7 +386,7 @@ class LiveInteractionsWebRtcClient(
                 offerLatch.countDown()
             }
         }, MediaConstraints())
-        if (!offerLatch.await(5, TimeUnit.SECONDS) || offer == null) {
+        if (!offerLatch.await(OFFER_AWAIT_MS, TimeUnit.MILLISECONDS) || offer == null) {
             throw RuntimeException("createOffer failed: ${offerError ?: "timeout"}")
         }
         val localLatch = CountDownLatch(1)
@@ -388,11 +407,12 @@ class LiveInteractionsWebRtcClient(
                 localLatch.countDown()
             }
         }, offer)
-        if (!localLatch.await(5, TimeUnit.SECONDS)) throw RuntimeException("setLocalDescription timeout")
+        if (!localLatch.await(OFFER_AWAIT_MS, TimeUnit.MILLISECONDS)) throw RuntimeException("setLocalDescription timeout")
         if (setError != null) throw RuntimeException("setLocalDescription failed: $setError")
         try {
+            // v1.2.8-test (code 54): 첫 srflx 후보(또는 COMPLETE)까지만 최대 ICE_GATHER_MAX_WAIT_MS(700ms) 기다린다.
             if (pc.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
-                gatherLatch.await(3, TimeUnit.SECONDS)
+                gatherLatch.await(ICE_GATHER_MAX_WAIT_MS, TimeUnit.MILLISECONDS)
             }
         } catch (_: InterruptedException) {
         }
@@ -660,13 +680,33 @@ class LiveInteractionsWebRtcClient(
             }
         }
 
-        /** REST 시그널링 전용 — 짧은 타임아웃. 긴 스트림은 DataChannel/RTP 가 맡는다. */
+        /**
+         * v1.2.8-test (code 54): WebRTC 네이티브 라이브러리 초기화를 세션 시작 전에 미리 데워 둔다.
+         * 연결 시점의 PeerConnectionFactory 초기화 지연(수백 ms)을 줄인다. 실패해도 조용히 넘어간다.
+         */
+        fun warmUp(context: Context) {
+            try {
+                ensureFactoryInitialized(context.applicationContext)
+            } catch (_: Throwable) {
+            }
+        }
+
+        /**
+         * REST 시그널링 전용 — 짧은 타임아웃. 긴 스트림은 DataChannel/RTP 가 맡는다.
+         * v1.2.8-test (code 54): 15s/20s/20s → 4s/5s/4s. 실패를 빨리 감지해 WebSocket 폴백을 앞당긴다.
+         */
         private val httpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .writeTimeout(20, TimeUnit.SECONDS)
+                .connectTimeout(4, TimeUnit.SECONDS)
+                .readTimeout(5, TimeUnit.SECONDS)
+                .writeTimeout(4, TimeUnit.SECONDS)
                 .build()
         }
+
+        /** createOffer·setLocalDescription 대기 상한(전체 협상 타임아웃 3.5s 안에 들어오게). */
+        private const val OFFER_AWAIT_MS = 2_000L
+
+        /** ICE gathering 상한 — 첫 srflx 후보가 오면 그 즉시 끊고, 늦어도 700ms 만 기다린다. */
+        private const val ICE_GATHER_MAX_WAIT_MS = 700L
     }
 }

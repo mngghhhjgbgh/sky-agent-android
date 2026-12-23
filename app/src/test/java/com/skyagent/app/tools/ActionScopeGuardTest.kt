@@ -12,8 +12,10 @@ import org.junit.Test
  *
  * - 범용 규칙(모든 앱 공통): 질문/관찰 전용, 좁은 "탭/열기" 요청에서의 추측 스와이프·입력 차단,
  *   카테고리별 부작용 버튼(좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·검색·신고/차단·전화) 차단.
- * - 대표 재현 사례: "인스타에서 디엠 눌러" → swipe·scroll·input·보내기·리포스트·좋아요·팔로우·삭제·저장 차단,
+ * - 대표 재현 사례: "인스타에서 디엠 눌러" → swipe·input·보내기·리포스트·좋아요·팔로우·삭제·저장 차단,
  *   디엠 버튼 탭은 허용. 특정 앱 하드코딩 없이 같은 규칙이 다른 앱·다른 문장에도 적용된다.
+ * - v1.2.8-test (code 54): 목표 탐색(TAP_TARGET)에서는 스크롤·뒤로 1회를 허용하고, 종이비행기(DM 입구)
+ *   아이콘을 SEND 로 오인하지 않는다.
  */
 class ActionScopeGuardTest {
 
@@ -41,10 +43,11 @@ class ActionScopeGuardTest {
         assertFalse(p.observeOnly)
         assertTrue(p.allowsTap)
         assertTrue(p.allowsOpenApp.not()) // "열어" 라는 말은 없음 — 앱 이름 언급은 mentionsApp 이 처리
-        assertFalse(p.allowsScroll)
+        // code 54: 상단바가 접혔거나 상세 화면일 때 정상 경로 스크롤·뒤로 1회 허용(스톨·예산이 폭주를 막는다).
+        assertTrue(p.allowsScroll)
         assertFalse(p.allowsSwipe)
         assertFalse(p.allowsInput)
-        assertFalse(p.allowsBack)
+        assertTrue(p.allowsBack)
         assertFalse(p.allowsHome)
         assertTrue(p.allowedSideEffects.isEmpty())
     }
@@ -52,12 +55,12 @@ class ActionScopeGuardTest {
     @Test
     fun instagramDmScenarioBlocksSwipesAndSideEffectsButAllowsDmTap() {
         val u = "인스타에서 디엠 눌러"
-        // 추측 스와이프·스크롤·입력·뒤로/홈·앱 전환은 범위 밖.
+        // 추측 스와이프·입력·홈·앱 전환은 범위 밖. (code 54: 정상 경로 스크롤·뒤로 1회는 허용)
         assertEquals(ActionScopeGuard.REASON_OUT_OF_SCOPE,
             ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "swipe", null)?.reasonCode)
-        assertNotNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "scroll", null))
+        assertNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "scroll", null))
         assertNotNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "input_text", null))
-        assertNotNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "press_back", null))
+        assertNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "press_back", null))
         assertNotNull(ActionScopeGuard.violationForTool(ActionScopeGuard.analyze(u), "press_home", null))
         // 앱 이름이 발화에 있으면 open_app 은 허용("인스타" ↔ 인스타그램/instagram).
         assertNull(
@@ -91,6 +94,10 @@ class ActionScopeGuardTest {
         }
         // 일반 설정 버튼은 부작용이 아니라 통과.
         assertNull(ActionScopeGuard.evaluateTargetTap(u, settingsTarget))
+        // code 54: 무라벨 종이비행기(DM 입구)와 "메시지 보내기"·"새 메시지" 라벨의 DM 입구도 통과한다.
+        assertNull(ActionScopeGuard.evaluateTargetTap(u, target(desc = "Direct", resId = "action_bar_paperplane", iconHint = "send")))
+        assertNull(ActionScopeGuard.evaluateTargetTap(u, target(desc = "메시지 보내기", resId = "direct_icon", iconHint = "dm")))
+        assertNull(ActionScopeGuard.evaluateTargetTap(u, target(desc = "새 메시지", resId = "compose_paperplane", iconHint = "send")))
     }
 
     @Test
@@ -278,6 +285,16 @@ class ActionScopeGuardTest {
         assertNull(ActionScopeGuard.classifyTarget(dmTarget))
         assertNull(ActionScopeGuard.classifyTarget(target(label = "", resId = "action_bar_inbox_button", iconHint = "dm")))
         assertNull(ActionScopeGuard.classifyTarget(settingsTarget))
+        // code 54: res_id 에 send/submit 없이 paperplane 별칭만으로 iconHint="send" 가 된 DM 입구는 SEND 가 아니다.
+        assertNull(ActionScopeGuard.classifyTarget(target(label = "", resId = "action_bar_paperplane", iconHint = "send")))
+        assertNull(ActionScopeGuard.classifyTarget(target(label = "", desc = "메시지 보내기", resId = "direct_top_action", iconHint = "dm")))
+        assertNull(ActionScopeGuard.classifyTarget(target(label = "", desc = "Send message", resId = "direct_icon", iconHint = "send")))
+        // 반대로 실제 전송 버튼(res_id 에 send) 과 전송 라벨은 계속 SEND 다.
+        assertEquals(ActionScopeGuard.SideEffect.SEND, ActionScopeGuard.classifyTarget(sendTarget))
+        assertEquals(
+            ActionScopeGuard.SideEffect.SEND,
+            ActionScopeGuard.classifyTarget(target(label = "보내기", resId = "row_send_button", iconHint = "send"))
+        )
         // 긴 본문에 우연히 들어간 단어는 부작용으로 보지 않는다(짧은 버튼 라벨만).
         val longCaption = target(label = "이 게시물을 친구에게 공유하고 좋아요를 눌러 보세요 정말 재미있어요", resId = "post_text")
         assertNull(ActionScopeGuard.classifyTarget(longCaption))
@@ -361,8 +378,8 @@ class ActionScopeGuardTest {
         val t = ActionScopeTracker()
         t.onNewTurn("인스타에서 디엠 눌러")
         val b1 = t.checkTool("swipe")
-        val b2 = t.checkTool("scroll")
-        val b3 = t.checkTool("swipe")
+        val b2 = t.checkTool("input_text")
+        val b3 = t.checkTool("press_home")
         assertEquals(ActionScopeGuard.REASON_OUT_OF_SCOPE, b1?.reasonCode)
         assertFalse(b1!!.stopTurn)
         assertEquals(ActionScopeGuard.REASON_OUT_OF_SCOPE, b2?.reasonCode)

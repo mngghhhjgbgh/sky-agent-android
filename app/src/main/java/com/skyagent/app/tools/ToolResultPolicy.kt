@@ -133,12 +133,16 @@ object ToolResultPolicy {
     /**
      * 기본 다음 단계 안내. (v1.2.7-test code 51) "끝까지 연달아 호출" 대신 범위 경계를 함께 알려
      * 목표를 못 찾았을 때 주변 버튼·스와이프로 새지 않게 한다.
+     * (v1.2.8-test code 54) 못 찾으면 곧바로 멈추라는 표현을 Action-First 로 조정 — 같은 화면 1회 재확인,
+     * 영문·무라벨 아이콘 판단 후 탭, 정상 경로 스크롤/뒤로 1회는 허용한다.
      */
     fun nextStepHint(): String =
         "Check the newly updated screen and ui_elements and continue only the steps the user actually asked for " +
-            "until the request is completed and visible on screen. Never tap unrelated side-effect buttons " +
-            "(like/repost/share/follow/delete/save/pay/send) or swipe/search randomly. If the requested target is " +
-            "not in the latest ui_elements, stop and tell the user you cannot find it."
+            "until the request is completed and visible on screen, without asking permission first. Never tap unrelated " +
+            "side-effect buttons (like/repost/share/follow/delete/save/pay/send) or swipe/search randomly. If the requested " +
+            "target is not in the latest ui_elements, re-check once, judge an English/unlabeled navigation icon from the " +
+            "screenshot + icon_hint/res_id/row_context and tap its center, or make one normal scroll/back for the requested " +
+            "screen; if still missing, tell the user you cannot find it."
 
     /**
      * screen_changed=false 일 때의 안내. 이전 문구("다시 시도하지 말고 다른 방법을 시도하세요")는
@@ -151,7 +155,9 @@ object ToolResultPolicy {
             "Check the latest ui_elements/screen; if the user asked to send/submit (for example text is still sitting in an input field " +
             "or the sent message is not in the conversation), do only that next needed action (such as tapping the Send/Submit button from " +
             "action_buttons/ui_elements) or call wait(duration_ms) and check again before claiming anything. " +
-            "Do NOT tap unrelated buttons or swipe — if the requested target is not there, stop and tell the user."
+            "Do NOT tap unrelated buttons or swipe. If the requested target is not there, you may re-check once or make one " +
+            "normal navigation tap/scroll/back for the requested screen (never an unrelated side-effect button); " +
+            "if still missing, tell the user plainly."
 
     /** 탭·스와이프처럼 화면 반영 여부를 스스로 증명하지 못하는 도구 결과에 붙이는 표시. */
     fun requiresScreenVerification(toolName: String): Boolean = when (CommandDeduplicator.canonicalToolName(toolName)) {

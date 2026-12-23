@@ -34,10 +34,9 @@ object ManipulationGuide {
         · 안전 영역(코드, 스와이프·스크롤만): 좌우 max(인셋+8dp, 8%, 40dp) / 상단 max(인셋+8dp, 10%, 48dp) / 하단 max(인셋+8dp, 15%, 120dp) — 세로 폰 ≈ x 100~900, y 100~850. swipe는 allow_edge=true 외 자동 보정, 직접은 x 140~860, y 240~760. y≥850에서 위로=홈(앱 닫힘), x<140·>860=뒤로, y<100에서 아래로=알림창이므로 금지.
         · scroll 밴드: down 760→240, up 240→760, left 860→140, right 140→860. 소프트 키보드가 열리면(보통 y 550~650 아래) 코드가 하단을 키보드 위 16dp로 줄임. 키보드 키는 tap만. tap·draw_path·draw_shape는 보정 안 함(그리기는 swipe 금지).
         [원칙]
-        · 사용자가 말한 대상과 동작만 한다. 질문·관찰에는 조작하지 않고 화면 정보로 답하거나 highlight_screen만 쓴다.
-        · 목표가 최신 ui_elements에 없으면 추측 탭·새 좌표 짐작·아이콘 열 짐작 탭·임의 스와이프·뒤로·홈·앱 전환 금지. get_ui_tree/get_screen_elements를 한 번 확인하고, 없으면 못 찾았다고 보고하고 멈춘다.
+        · 사용자가 말한 대상과 동작만 한다. 질문·관찰에는 조작하지 않고 화면 정보로 답하거나 highlight_screen만 쓴다. 명시한 탐색·열기·이동은 "해도 될까요?"라고 되묻지 말고 즉시 실행한다.
+        · 목표가 최신 ui_elements에 없으면 get_ui_tree/get_screen_elements로 한 번 확인한다. 라벨이 영문·무라벨 아이콘이어도 스크린샷·icon_hint·res_id·row_context·시각 위치로 판단해 tap_id 또는 tap(x,y)로 누른다(예: Direct·Messages·Inbox·Chat·종이비행기). 상단바·하단바가 숨었거나 화면 밖이면 같은 화면 1회 확인과 정상 경로 스크롤·뒤로 1회까지 허용. 추측성 좋아요·리포스트·공유·삭제·결제·주변 버튼·앱 전환은 금지. 정말 없으면 "못 찾았어요"라고 보고한다.
         · 좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 버튼은 사용자가 그 동작을 명시했을 때만 누른다.
-        · 아이콘 버튼은 ui_elements의 center와 tap_id로만 누른다 — 목록에 없으면 좌표를 짐작해 누르지 말고 보고한다.
         [시나리오]
         | 요청 | 조작 (0~1000) | 판별·중지 |
         |---|---|---|
@@ -45,6 +44,7 @@ object ManipulationGuide {
         | 상단 탭·하단 앱 탭바 | tap_text → ui_elements center. 하단 탭바 ≈ y 860~940 | 안 바뀌면 get_screen_elements → rect 중심으로 한 번만 |
         | 검색 요청 | 검색창 tap → input_text(submit=true) → wait → 결과 tap | 제출 실패 시 키보드 검색키(≈ 900, 940) |
         | DM·문자·댓글 보내기 요청 | 입력창 tap → input_text(글) → action_buttons의 보내기/전송/Send 버튼 tap_text/tap → 대화 목록에 보낸 글이 뜨고 입력창이 비었는지 확인 | 입력창에 초안이 남아 있으면 아직 안 보냄 — 보냈다고 말하지 마라 |
+        | DM·메시지함 열기 요청 | 상단·하단의 DM·메시지 아이콘을 ui_elements → 스크린샷(종이비행기 등)으로 판단해 tap_id 또는 tap(x,y), 없으면 같은 화면 재확인·스크롤 1회 | Direct·Messages·Inbox·Chat 라벨도 같은 기능이다. 추측 좋아요·리포스트 금지 |
         | 키보드 열림 | 목록은 키보드 위(y 150~550)에서 scroll(요청 시), 가려진 버튼은 누르지 마라 | 가려진 버튼 누르지 마라 |
         | 팝업·시트·광고가 목표를 가림 | ui_elements의 닫기/건너뛰기 버튼을 tap_text, 없으면 press_back | 아이콘·바깥 좌표를 짐작해 탭하지 마라. 못 닫으면 보고 |
         | 숏폼·릴스 다음/이전 요청 | scroll(down) 또는 swipe(500,760→500,240, 220ms), 이전은 반대 | 요청 없으면 넘기지 마라. 안 넘어가면 한 번만 |
@@ -60,10 +60,9 @@ object ManipulationGuide {
         · Safe area (code, swipes/scrolls only): sides max(inset+8dp, 8%, 40dp), top max(inset+8dp, 10%, 48dp), bottom max(inset+8dp, 15%, 120dp) — portrait ≈ x 100-900, y 100-850. swipe auto-clamps unless allow_edge=true; manual only x 140-860, y 240-760. Never swipe up from y≥850 (Home closes app), start x<140 or >860 (Back), swipe down from y<100 (shade).
         · scroll: down 760→240, up 240→760, left 860→140, right 140→860. Keyboard open (usually below y 550-650): bottom bound = keyboard top - 16dp; keys by tap only. tap/draw_path/draw_shape unclamped; drawing never uses swipe.
         [Principles]
-        · Do only the target and action the user named. For questions/observation, do not act — answer from the screen or use highlight_screen only.
-        · If the target is not in the latest ui_elements, NEVER guess coordinates, tap by an icon column, swipe randomly, or switch apps. Check get_ui_tree/get_screen_elements once; if still missing, say so and stop.
+        · Do only the target and action the user named. For questions/observation, do not act — answer from the screen or use highlight_screen only. Requested navigation/open actions run immediately — never ask "Shall I?" before executing.
+        · If the target is not in the latest ui_elements, check get_ui_tree/get_screen_elements once. English-labeled or unlabeled icons: judge from screenshot, icon_hint, res_id, row_context and visual position, then tap with tap_id or tap(x,y) (e.g. Direct, Messages, Inbox, Chat, paper plane). Hidden bar or off-screen target: one re-check plus one normal scroll/back is allowed. Never guess like/repost/share/delete/pay, nearby buttons or switch apps. If truly missing, say so and stop.
         · Like, repost, share, follow, delete, save, pay, send, report, block buttons only when the user explicitly asked for that action.
-        · Tap icons only by ui_elements center and tap_id — never by guessed coordinates (if not listed, do not tap; report).
         [Scenarios]
         | Request | Action (0-1000) | Check / stop |
         |---|---|---|
@@ -71,6 +70,7 @@ object ManipulationGuide {
         | Top tabs, bottom tab bar | tap_text → ui_elements center; bottom bar ≈ y 860-940 | unchanged: get_screen_elements → rect center once |
         | Search request | tap field → input_text(submit=true) → wait → tap result | failed: keyboard search key (≈ 900, 940) |
         | Send DM / SMS / comment request | tap field → input_text(text) → tap_text/tap the Send/Submit button from action_buttons → confirm the sent text is in the conversation and the field is empty | draft still in field = NOT sent; never claim sent |
+        | Open DM / messages request | find the DM/message icon in ui_elements or the screenshot (paper plane etc.) and tap with tap_id or tap(x,y); if hidden, re-check once and scroll once | Direct, Messages, Inbox, Chat labels mean the same. Never guess like/repost |
         | Keyboard up | list above it (y 150-550) scroll only if requested; keep covered buttons untouched | never tap through keyboard |
         | Popup/sheet/ad covering the target | tap_text on Close/Skip in ui_elements, else press_back | never guess an X or outside coordinate; if it won't close, report |
         | Shorts/Reels next/prev request | scroll(down) or swipe(500,760→500,240, 220ms); prev reverse | never advance unless requested; if stuck, try once |

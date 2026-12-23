@@ -64,6 +64,27 @@ class UiReadPolicyAliasTest {
     }
 
     @Test
+    fun colloquialAndTypoDmQueriesExpandToDmGroup() {
+        // v1.2.8-test (code 54): 사용자 음성 "다엠창 들어가" 같은 구어·오타도 DM/메시지함 별칭 전체로 확장된다.
+        for (q in listOf("다엠", "다엠창", "디엠창", "메세지", "대화창", "종이비행기", "종이비행기 아이콘")) {
+            val v = UiReadPolicy.queryVariants(q)
+            assertTrue("[$q] keeps original", v.contains(UiReadPolicy.normalize(q)))
+            assertTrue("[$q] → direct", v.contains("direct"))
+            assertTrue("[$q] → inbox", v.contains("inbox"))
+            assertTrue("[$q] → dm", v.contains("dm"))
+            assertTrue("[$q] → chat", v.contains("chat"))
+        }
+        // 정규화 토큰 자체도 검사한다.
+        assertEquals("디엠", UiReadPolicy.normalizeQueryToken("다엠창"))
+        assertEquals("디엠", UiReadPolicy.normalizeQueryToken("디 엠"))
+        assertEquals("메시지", UiReadPolicy.normalizeQueryToken("메세지"))
+        assertEquals("종이비행기", UiReadPolicy.normalizeQueryToken("종이비행기 아이콘"))
+        assertEquals("", UiReadPolicy.normalizeQueryToken("   "))
+        // 2글자 미만 접미사 제거 남용 방지: "방" 하나는 그대로 둔다.
+        assertEquals("방", UiReadPolicy.normalizeQueryToken("방"))
+    }
+
+    @Test
     fun aliasDoesNotCrossUnrelatedGroups() {
         val like = UiReadPolicy.queryVariants("좋아요")
         assertTrue(like.contains("like"))

@@ -81,7 +81,17 @@ class DualTransportLiveClient(
         }
         val preferred = LiveTransportPolicy.preferredTransport(modelId)
         if (preferred == LiveTransportPolicy.TRANSPORT_WEBRTC) {
-            startWebRtc(gen)
+            // v1.2.8-test (code 54): 같은 API 키 + 모델이 이미 영구 거절(HTTP 400/401/403/404 등)이면
+            // WebRTC 협상을 건너뛰고 0ms 만에 곧장 WebSocket 으로 직행한다. 키가 바뀌면 지문이 달라져 자동 미스.
+            if (WebRtcFailureCache.isCached(apiKey, modelId)) {
+                Log.i(
+                    TAG,
+                    "WebRTC skipped by cached failure (http=${WebRtcFailureCache.entry(apiKey, modelId)?.httpCode}) — going straight to WebSocket"
+                )
+                startFallback(gen, "cached_failure", cached = true)
+            } else {
+                startWebRtc(gen)
+            }
         } else {
             startDirectWebSocket(gen)
         }
@@ -129,7 +139,7 @@ class DualTransportLiveClient(
         client.connect(apiKey, setupMessage ?: JSONObject())
     }
 
-    private fun startFallback(gen: Long, reason: String) {
+    private fun startFallback(gen: Long, reason: String, cached: Boolean = false) {
         var fb: LiveSessionClient? = null
         var fbTransport: String = LiveTransportPolicy.TRANSPORT_WS_BIDI
         var old: LiveSessionClient? = null
@@ -143,7 +153,7 @@ class DualTransportLiveClient(
             fbTransport = LiveTransportPolicy.fallbackTransport(modelId)
                 ?: LiveTransportPolicy.TRANSPORT_WS_BIDI
             activeTransport = fbTransport
-            transportLabels = LiveTransportPolicy.transportLabel(fbTransport, fallback = true)
+            transportLabels = LiveTransportPolicy.transportLabel(fbTransport, fallback = true, cached = cached)
             val holder = arrayOfNulls<LiveSessionClient>(1)
             val fwd = forwardingListener(holder, gen, primary = false)
             val client: LiveSessionClient = if (fbTransport == LiveTransportPolicy.TRANSPORT_WS_INTERACTIONS) {
@@ -159,7 +169,7 @@ class DualTransportLiveClient(
             old?.disconnect()
         } catch (_: Throwable) {
         }
-        Log.i(TAG, "WebRTC unavailable ($reason) — fallback to $fbTransport")
+        Log.i(TAG, "WebRTC unavailable ($reason, cached=$cached) — fallback to $fbTransport")
         notifyTransport(false, transportLabels)
         val client = fb
         if (client == null) return
@@ -239,7 +249,12 @@ class DualTransportLiveClient(
         override fun onClosed(code: Int, reason: String) {
             if (!active()) return
             if (primary && !ready && !fallbackStarted) {
-                // WebRTC 협상 도중 닫힘 → WebSocket 으로 조용히 폴백
+                // v1.2.8-test (code 54): 협상 도중 닫힘 사유에 HTTP 4xx 거절이 있으면 영구 실패로 기억한다.
+                val httpStatus = WebRtcFallbackPolicy.parseHttpStatus(reason)
+                if (httpStatus != null && WebRtcFallbackPolicy.isCacheableFailureStatus(httpStatus)) {
+                    WebRtcFailureCache.record(apiKey, modelId, httpStatus)
+                }
+                // WebRTC 협상 도중 닫힘 → WebSocket 으로 곧바로 조용히 폴백
                 startFallback(gen, "webrtc_closed($code): ${reason.take(120)}")
                 return
             }
@@ -249,8 +264,19 @@ class DualTransportLiveClient(
         override fun onFailure(t: Throwable) {
             if (!active()) return
             if (primary && !ready && !fallbackStarted) {
+                // v1.2.8-test (code 54): HTTP 4xx(400/401/403/404/429 등) 거절은 타임아웃을 기다리지 않고
+                // 이 시점에 곧바로(0ms) WebSocket 폴백을 시작한다. 권한/티어/엔드포인트 거절(400/401/403/404 등)은
+                // API 키 + 모델 단위로 기억해 다음 세션부터 WebRTC 를 건너뛴다(429·5xx·타임아웃은 캐시 안 함).
+                val httpStatus = WebRtcFallbackPolicy.parseHttpStatus(t.message)
+                if (httpStatus != null && WebRtcFallbackPolicy.isCacheableFailureStatus(httpStatus)) {
+                    val recorded = WebRtcFailureCache.record(apiKey, modelId, httpStatus)
+                    Log.i(TAG, "WebRTC rejected with HTTP $httpStatus — cached fallback=$recorded")
+                }
                 // WebRTC 협상 실패(HTTP 4xx/5xx, SDP 교환 실패, DataChannel 미개방 등) → WebSocket 폴백
-                startFallback(gen, "webrtc_failure: ${t.message?.take(160)}")
+                startFallback(
+                    gen,
+                    if (httpStatus != null) "webrtc_http_$httpStatus" else "webrtc_failure: ${t.message?.take(160)}"
+                )
                 return
             }
             listener.onFailure(t)
@@ -328,7 +354,11 @@ class DualTransportLiveClient(
     companion object {
         private const val TAG = "SkyDualTransport"
 
-        /** WebRTC 협상(interaction 생성 + SDP 교환 + DataChannel open)에 허용하는 시간. 넘기면 WebSocket 폴백. */
-        const val WEBRTC_NEGOTIATION_TIMEOUT_MS = 9_000L
+        /**
+         * WebRTC 협상(interaction 생성 + SDP 교환 + DataChannel open)에 허용하는 시간. 넘기면 WebSocket 폴백.
+         * v1.2.8-test (code 54): 9초 → 3.5초. HTTP 4xx 거절은 onFailure 즉시 폴백하고, 이 타임아웃은
+         * 응답 없이 멈춘 경우에만 기다린다.
+         */
+        const val WEBRTC_NEGOTIATION_TIMEOUT_MS = 3_500L
     }
 }
