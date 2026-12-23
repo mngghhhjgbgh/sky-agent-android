@@ -146,6 +146,8 @@ class OverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var sessionShown: Boolean = false
+    // v1.2.8-test (code 56): 오버레이 표시가 요청됐지만 아직 호스트가 없어 보류 중 — 접근성 서비스가 연결되면 바로 붙인다.
+    private var pendingShow: Boolean = false
     private var lastStatusActive: Boolean = false
     private var configRegistered: Boolean = false
 
@@ -314,6 +316,20 @@ class OverlayController(
         false
     }
 
+    /** v1.2.8-test (code 56): 접근성 서비스가 연결돼 TYPE_ACCESSIBILITY_OVERLAY 신뢰 창을 쓸 수 있는가. */
+    private fun isAccessibilityOverlayAvailable(): Boolean = try {
+        SkyAccessibilityService.instance != null
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * v1.2.8-test (code 56): 오버레이를 하나라도 그릴 수 있는 상태인가.
+     *  - 접근성 서비스가 연결돼 있으면 SYSTEM_ALERT_WINDOW 없이도 TYPE_ACCESSIBILITY_OVERLAY 로 그린다.
+     *  - 아니면 SYSTEM_ALERT_WINDOW(Settings.canDrawOverlays)가 있어야 TYPE_APPLICATION_OVERLAY 로 그린다.
+     */
+    fun canDrawAny(): Boolean = isAccessibilityOverlayAvailable() || canDraw()
+
     // ---------------------------------------------------------------- 호스트(창 타입) 결정
 
     /**
@@ -411,9 +427,14 @@ class OverlayController(
         cachedScreenH = 0
         val trusted = hostType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
         if (!trusted && !canDraw()) {
-            Log.w(TAG, "Overlay permission not granted")
+            // v1.2.8-test (code 56): '다른 앱 위에 표시' 권한이 없어도 접근성 서비스가 연결되면
+            //  (showNow 직후 연결되는 레이스 포함) TYPE_ACCESSIBILITY_OVERLAY 로 바로 붙일 수 있도록
+            //  요청을 기억해 두고 조용히 기다린다. onHostChanged 가 서비스 연결 시 재시도한다.
+            pendingShow = true
+            Log.w(TAG, "Overlay waiting for accessibility overlay host (no SYSTEM_ALERT_WINDOW)")
             return
         }
+        pendingShow = false
         sessionShown = true
         registerConfigCallback()
         addAllOverlaysLocked()
@@ -444,7 +465,12 @@ class OverlayController(
      */
     fun onHostChanged() {
         postSafe {
-            if (!sessionShown) return@postSafe
+            if (!sessionShown) {
+                // v1.2.8-test (code 56): 접근성 서비스가 세션 시작 뒤에 늦게 연결된 경우,
+                //  '다른 앱 위에 표시' 없이 보류 중이던 오버레이 요청을 지금 접근성 신뢰 창으로 붙인다.
+                if (pendingShow) showLockedInternal()
+                return@postSafe
+            }
             val acc = try {
                 SkyAccessibilityService.instance
             } catch (_: Throwable) {
@@ -455,8 +481,9 @@ class OverlayController(
             else
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             if (acc === hostContext && newType == hostType) return@postSafe
-            if (newType == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY && !canDraw()) {
-                // 오버레이 권한도 없고 접근성 창도 못 쓰는 상태 — 남은 창만 정리한다.
+            if (!canDrawAny()) {
+                // 접근성 서비스도 끊겼고 오버레이 권한도 없다 — 남은 창만 정리한다.
+                //  sessionShown 은 유지해 접근성 서비스가 다시 연결되면 새 호스트로 다시 붙인다.
                 removeAllOverlaysLocked()
                 return@postSafe
             }
@@ -2812,6 +2839,7 @@ class OverlayController(
     fun hide() {
         postSafe {
             sessionShown = false
+            pendingShow = false
             connectionBadgeState = ConnectionBadgeState.CONNECTING
             unregisterConfigCallback()
             removeAllOverlaysLocked()
