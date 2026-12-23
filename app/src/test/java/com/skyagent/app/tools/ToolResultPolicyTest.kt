@@ -114,4 +114,18 @@ class ToolResultPolicyTest {
         assertFalse(ToolResultPolicy.requiresScreenVerification("get_screen_elements"))
         assertFalse(ToolResultPolicy.requiresScreenVerification("wait"))
     }
+
+    @Test
+    fun sideEffectConfirmGuidanceIsNaturalAndNeverBlamesTheUser() {
+        // v1.2.8-test (code 57): 기계적·사용자 탓 문구 대신 한 번만 다정하게 묻는 자연스러운 확인.
+        val ko = ToolResultPolicy.sideEffectConfirmMessage("공유", "share")
+        assertTrue(ko.contains("정말 누를까요? 한 번만 말해 주세요."))
+        assertFalse(ko.contains("명시적으로"))
+        assertTrue(ToolResultPolicy.SIDE_EFFECT_CONFIRM_QUESTION_KO == "정말 누를까요? 한 번만 말해 주세요.")
+        val hint = ToolResultPolicy.sideEffectConfirmHint("공유", "share")
+        assertTrue(hint.contains("Please just say once"))
+        assertTrue(hint.contains("Never say the user"))
+        assertFalse(hint.contains("never asked for"))
+        assertTrue(hint.endsWith(ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE))
+    }
 }

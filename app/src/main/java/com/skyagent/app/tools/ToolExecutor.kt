@@ -81,10 +81,18 @@ class ToolExecutor(
 
     /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
     fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "") {
-        deduplicator.newUserTurn(repeatAllowed)
+        // v1.2.8-test (code 57): "계속해/다시말해봐/하던 거 다시 해/응 해" 같은 이어가기·재개 발화도
+        //  이전 명령의 재실행을 허용한다(이전 턴의 의도·부작용 허용은 scopeGuard 가 통째로 상속).
+        val resume = try {
+            userText.isNotBlank() && !ActionScopeGuard.isPureAck(userText) && ActionScopeGuard.isContinuationRequest(userText)
+        } catch (_: Throwable) {
+            false
+        }
+        val allowRepeat = repeatAllowed || resume
+        deduplicator.newUserTurn(allowRepeat)
         // v1.2.7-test (code 51): 새 사용자 턴의 전체 발화로 의도-범위 가드·예산·스톨을 초기화한다.
         try {
-            scopeGuard.onNewTurn(userText, repeatAllowed)
+            scopeGuard.onNewTurn(userText, allowRepeat)
         } catch (_: Throwable) {
         }
         // v1.2.6 (code 47): 전혀 다른 새 요청이 오면 작업 체크리스트를 깔끔하게 리셋한다.
@@ -93,7 +101,21 @@ class ToolExecutor(
         } catch (_: Throwable) {
             false
         }
-        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$repeatAllowed, checklistReset=$reset)")
+        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$allowRepeat, checklistReset=$reset)")
+    }
+
+    /** v1.2.8-test (code 57): 재연결(새 세션) 때 setup 컨텍스트에 다시 붙일 진행 중 목표(마지막 실제 사용자 요청). */
+    fun currentGoalForContext(): String = try {
+        scopeGuard.currentGoal()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.8-test (code 57): 체크리스트의 현재(또는 다음) 남은 단계 라벨(없으면 빈 문자열). */
+    fun currentStepForContext(): String = try {
+        checklist.currentStepLabel()
+    } catch (_: Throwable) {
+        ""
     }
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {
@@ -410,7 +432,7 @@ class ToolExecutor(
             .put("next_action", b.nextAction)
             .put("message", b.message)
             .put("next_step_hint", b.nextStepHint)
-            .put("hint", "잠시 멈추고 사용자에게 현재 상태를 그대로 말하세요.")
+            .put("hint", "잠시 멈추고 사용자에게 현재 상태를 짧고 다정하게 말하세요. 부작용 버튼이면 \"정말 누를까요? 한 번만 말해 주세요.\"처럼 한 번만 확인하세요.")
         if (b.blockedTarget.isNotBlank()) o.put("blocked_target", b.blockedTarget.take(60))
         if (b.category.isNotBlank()) o.put("category", b.category)
         return o

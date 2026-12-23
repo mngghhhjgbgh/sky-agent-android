@@ -40,6 +40,14 @@ class TaskChecklist(private val maxSteps: Int = 16) {
 
     fun size(): Int = items.size
 
+    /** v1.2.8-test (code 57): 재연결 컨텍스트에 붙일 현재(또는 다음) 남은 단계 라벨. 상태를 바꾸지 않는다. */
+    fun currentStepLabel(): String {
+        val it = items.firstOrNull { it.status == Status.CURRENT || it.status == Status.PAUSED }
+            ?: items.firstOrNull { it.status == Status.PENDING }
+            ?: return ""
+        return it.label.ifBlank { it.action }
+    }
+
     /** 배치 스텝을 새로 등록한다(이전 체크리스트 교체). */
     fun registerBatch(steps: List<StepInput>) {
         items.clear()
@@ -145,6 +153,8 @@ class TaskChecklist(private val maxSteps: Int = 16) {
             val t = text.trim().lowercase().trimEnd('.', '!', '?', '~')
             if (t.isEmpty()) return true
             if (t.length > 24) return false
+            // v1.2.8-test (code 57): "하던 거 다시 해", "다시말해봐", "계속해", "응 해", "그거 해" 등도 이어가기로 본다.
+            if (ActionScopeGuard.isContinuationRequest(text)) return true
             return CONTINUATION_WORDS.any { w ->
                 t == w || t == "$w 해" || t == "${w}해" || t == "$w 해줘" || t == "${w}해줘" || t == "$w please"
             }

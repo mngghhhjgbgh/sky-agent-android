@@ -200,6 +200,56 @@ object ActionScopeGuard {
         return n in PURE_ACKS
     }
 
+    // ------------------------------------------------------------------ 이어가기·재개 발화 (code 57)
+
+    /**
+     * v1.2.8-test (code 57): 짧은 이어가기·재개·확인·재촉 표현의 낱말 조각.
+     * 공백을 지운 발화 전체가 이 조각들로만 나뉘면(새 대상·새 동작 요청이 없으면) 이전 턴의
+     * 의도와 부작용 허용(SHARE·SEND·SEARCH …)을 그대로 상속한다.
+     * 예: "계속해", "하던 거 다시 해", "다시말해봐", "응 해", "그거 해", "keep going", "do it again".
+     */
+    private val CONTINUATION_TOKENS: Set<String> = setOf(
+        "계속", "계속해", "계속해줘", "계속해봐", "이어", "이어서", "이어해", "이어해줘", "이어가", "이어가줘",
+        "하던", "거", "것", "다시", "한번", "한번더", "다시한번", "해", "해줘", "해봐", "해라",
+        "마저", "그거", "그것", "진행", "진행해", "진행해줘", "진행해봐", "빨리", "얼른",
+        "말해", "말해봐", "말해줘", "응", "어", "그래", "네", "예", "맞아", "좋아", "고고", "어서",
+        "continue", "keep", "going", "go", "ahead", "do", "it", "resume", "retry", "again", "on", "proceed", "please"
+    )
+
+    /** 이것만으로는 이어가기라고 보지 않는 채움말(예: 맨 단독 "거"). */
+    private val CONTINUATION_FILLERS: Set<String> = setOf("거", "것", "on", "please")
+
+    private const val MAX_CONTINUATION_CHARS = 30
+
+    /**
+     * v1.2.8-test (code 57): 짧은 이어가기·재개·확인·재촉 발화인가.
+     *  - "계속해", "계속", "이어서", "이어해", "하던 거", "하던거", "다시해", "다시 해", "다시말해봐", "다시 말해봐",
+     *    "마저 해", "그거 해", "그거", "진행해", "응", "어", "그래", "네", "해", "해줘", "빨리",
+     *    "continue", "keep going", "go ahead", "do it", "resume", "retry", "again" 등.
+     *  - 새 대상·새 동작이 들어 있으면("다시 공유해줘", "인스타 열어", "지금 몇 시야?") false.
+     */
+    fun isContinuationRequest(text: String): Boolean {
+        val n = normalize(text).trimEnd('.', '!', '?', '~', ',')
+        if (n.isEmpty()) return true
+        if (n in PURE_ACKS) return true
+        val compact = n.replace(" ", "")
+        if (compact.isEmpty() || compact.length > MAX_CONTINUATION_CHARS) return false
+        val size = compact.length
+        val canEnd = BooleanArray(size + 1)
+        val hasReal = BooleanArray(size + 1)
+        canEnd[size] = true
+        for (i in size - 1 downTo 0) {
+            for (j in i + 1..minOf(size, i + 12)) {
+                val tok = compact.substring(i, j)
+                if (tok in CONTINUATION_TOKENS && canEnd[j]) {
+                    canEnd[i] = true
+                    if (tok !in CONTINUATION_FILLERS || hasReal[j]) hasReal[i] = true
+                }
+            }
+        }
+        return canEnd[0] && hasReal[0]
+    }
+
     // ------------------------------------------------------------------ 부작용 카테고리 정의
 
     private data class SideEffectSpec(
@@ -530,7 +580,7 @@ object ActionScopeGuard {
 
     private fun outOfScope(what: String, nextAction: String): Block = Block(
         reasonCode = REASON_OUT_OF_SCOPE,
-        message = "사용자가 요청한 동작 종류가 아니라서 ${what}을(를) 실행하지 않았어요. 요청한 대상만 찾고, 없으면 멈추고 보고하세요.",
+        message = "이번 요청 범위 밖이라 ${what}을(를) 실행하지 않았어요. 요청한 대상만 찾고, 없으면 멈추고 짧게 알려 주세요.",
         nextAction = nextAction,
         stopTurn = false,
         nextStepHint = "This action is outside what the user asked for. Do not improvise swipes, taps, Back/Home, or app switches. Look at the latest ui_elements for the requested target; if it is not there, stop and tell the user you could not find it."
@@ -566,10 +616,10 @@ object ActionScopeGuard {
         val name = target.label.ifBlank { target.resId.ifBlank { target.iconHint } }.take(60)
         return Block(
             reasonCode = REASON_SIDE_EFFECT,
-            message = "사용자가 '$name' 동작을 요청하지 않아 눌리지 않았어요(${cat.id}). 다른 버튼이나 스와이프로 우회하지 말고, 요청한 대상을 찾지 못했으면 멈추고 보고하세요.",
+            message = ToolResultPolicy.sideEffectConfirmMessage(name, cat.id),
             nextAction = NEXT_STOP_REPORT,
             stopTurn = true,
-            nextStepHint = "This tap did NOT run: the target is a state-changing action (${cat.id}) the user never asked for. Do not retry it, do not tap other buttons, do not swipe. Stop and report to the user that you could not find the requested target.",
+            nextStepHint = ToolResultPolicy.sideEffectConfirmHint(name, cat.id),
             blockedTarget = name,
             category = cat.id
         )
@@ -626,11 +676,18 @@ class ActionScopeTracker(
     private var noProgressStreak: Int = 0
     private var blockedStreak: Int = 0
     private var locked: Boolean = false
-    private var inheritedSideEffects: Boolean = false
+    private var inheritedProfile: Boolean = false
+    /** v1.2.8-test (code 57): 이어가기·맞장구로도 유지되는 마지막 실제 사용자 목표(재연결 컨텍스트용). */
+    private var lastGoal: String = ""
     /** 새 턴의 첫 조각이 "어/응" 같은 맞장구였는지 — 다음 조각에서 진짜 요청이 이어지면 새 턴으로 초기화한다. */
     private var ackInherited: Boolean = false
 
-    /** 새 사용자 턴. 짧은 맞장구는 이전 프로파일·잠금을 그대로 유지한다. */
+    /**
+     * 새 사용자 턴.
+     *  - 짧은 맞장구("어/응/네")는 이전 프로파일·잠금을 그대로 유지한다.
+     *  - "계속해/하던 거 다시 해/다시말해봐/응 해/그거 해" 같은 이어가기·재개 발화는 새 턴 카운터·잠금은 풀되
+     *    이전 턴의 의도(intent·allows*)와 부작용 허용(allowedSideEffects)을 그대로 상속한다(v1.2.8-test code 57).
+     */
     @Synchronized
     fun onNewTurn(text: String, repeatAllowed: Boolean = false) {
         val t = text.trim()
@@ -644,11 +701,18 @@ class ActionScopeTracker(
         noProgressStreak = 0
         blockedStreak = 0
         locked = false
-        val prevEffects = profile.allowedSideEffects
+        val prev = profile
         val p = ActionScopeGuard.analyze(t)
-        val keepPrev = repeatAllowed && p.allowedSideEffects.isEmpty() && prevEffects.isNotEmpty()
-        profile = if (keepPrev) p.copy(allowedSideEffects = prevEffects) else p
-        inheritedSideEffects = keepPrev
+        val continuation = ActionScopeGuard.isContinuationRequest(t)
+        val inheritWhole = !prev.empty && continuation
+        val keepEffects = !prev.empty && repeatAllowed && p.allowedSideEffects.isEmpty() && prev.allowedSideEffects.isNotEmpty()
+        profile = when {
+            inheritWhole -> prev.copy(raw = t, normalized = ActionScopeGuard.normalize(t))
+            keepEffects -> p.copy(allowedSideEffects = prev.allowedSideEffects)
+            else -> p
+        }
+        inheritedProfile = inheritWhole || keepEffects
+        if (!inheritWhole && !keepEffects) lastGoal = t
     }
 
     /** 같은 턴의 자막이 누적될 때마다 전체 발화로 프로파일을 갱신한다(카운터·잠금은 유지). */
@@ -664,14 +728,21 @@ class ActionScopeTracker(
             noProgressStreak = 0
             blockedStreak = 0
             locked = false
-            inheritedSideEffects = false
+            inheritedProfile = false
         }
-        val p = ActionScopeGuard.analyze(t)
-        val prev = profile.allowedSideEffects
-        profile = if (inheritedSideEffects && p.allowedSideEffects.isEmpty()) p.copy(allowedSideEffects = prev) else p
+        if (inheritedProfile && ActionScopeGuard.isContinuationRequest(t)) {
+            // 아직 이어가기·재개 발화가 누적 중 — 상속한 이전 프로파일을 유지한다(raw/normalized만 갱신).
+            profile = profile.copy(raw = t, normalized = ActionScopeGuard.normalize(t))
+            return
+        }
+        // 발화가 실제 새 요청으로 자랐으니 새로 분석한다(이전 턴의 허용을 덮어쓴다).
+        profile = ActionScopeGuard.analyze(t)
+        inheritedProfile = false
+        lastGoal = t
     }
 
     @Synchronized fun currentUtterance(): String = utterance
+    @Synchronized fun currentGoal(): String = lastGoal
     @Synchronized fun currentProfile(): ActionScopeGuard.Profile = profile
     @Synchronized fun isLocked(): Boolean = locked
     @Synchronized fun actionsUsed(): Int = actionsUsed
@@ -686,8 +757,9 @@ class ActionScopeTracker(
         noProgressStreak = 0
         blockedStreak = 0
         locked = false
-        inheritedSideEffects = false
+        inheritedProfile = false
         ackInherited = false
+        lastGoal = ""
     }
 
     /**

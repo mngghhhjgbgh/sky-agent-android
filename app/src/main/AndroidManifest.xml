@@ -14,7 +14,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- v1.2.8-test (code 57): 오버레이는 접근성 서비스의 TYPE_ACCESSIBILITY_OVERLAY 신뢰 창으로만 그리므로
+         SYSTEM_ALERT_WINDOW("다른 앱 위에 표시") 권한을 선언하지 않는다. -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />

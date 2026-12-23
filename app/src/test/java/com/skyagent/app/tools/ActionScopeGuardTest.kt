@@ -517,5 +517,103 @@ class ActionScopeGuardTest {
             ActionScopeGuard.evaluateTargetTap(ActionScopeGuard.analyze("이거 뭐야?"), messageWithDeleteCaption)?.reasonCode
         )
     }
+
+    // ------------------------------------------------------------ v1.2.8-test (code 57): 재개·상속·자연스러운 확인
+
+    @Test
+    fun resumeAfterReconnectKeepsSharePermission() {
+        val t = ActionScopeTracker()
+        t.onNewTurn("이거 공유해줘")
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), shareTarget))
+        // 재연결(세션 재개·새 세션·WebRTC→WS 폴백)은 트래커를 리셋하지 않는다 — 상태가 그대로 남아 있다.
+        for (u in listOf("다시말해봐", "다시 말해봐", "하던 거 다시 해", "하던거", "계속해", "계속", "이어서", "이어해", "마저 해", "그거 해", "그거", "진행해", "해줘", "빨리")) {
+            t.onNewTurn(u) // repeatAllowed=false 여도 이어가기 표현이면 상속
+            assertTrue("[$u] SHARE must stay allowed", ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+            assertNull("[$u] share tap allowed", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), shareTarget))
+            // 다른 부작용은 여전히 차단된다.
+            assertNotNull("[$u] like still blocked", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), likeTarget))
+        }
+    }
+
+    @Test
+    fun unrelatedNewQuestionClearsOldSideEffectPermission() {
+        val t = ActionScopeTracker()
+        t.onNewTurn("공유해줘")
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        t.onNewTurn("지금 몇 시야?")
+        assertFalse(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        assertNotNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), shareTarget))
+        assertEquals("지금 몇 시야?", t.currentGoal())
+    }
+
+    @Test
+    fun dmSendThenYesResumeKeepsSendPermission() {
+        val t = ActionScopeTracker()
+        t.onNewTurn("디엠 보내")
+        assertTrue(ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
+        t.onNewTurn("응 해")
+        assertTrue(ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
+        assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
+        // "어" 단독 맞장구도 프로파일(부작용 허용)은 유지한다.
+        t.onNewTurn("어")
+        assertTrue(ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
+        // "디엠 보내" 목표는 이어가기 후에도 그대로 남는다(재연결 컨텍스트용).
+        assertEquals("디엠 보내", t.currentGoal())
+    }
+
+    @Test
+    fun splitResumeChunksKeepSharePermission() {
+        val t = ActionScopeTracker()
+        t.onNewTurn("이거 공유해줘")
+        // 전사가 "다시" / "말해 봐" 로 끊겨 각각 새 턴으로 들어와도 이어가기로 인식한다.
+        t.onNewTurn("다시")
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        t.onNewTurn("말해 봐")
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), shareTarget))
+        // 같은 턴 안의 누적 자막도 이어가기면 상속을 유지한다.
+        t.onNewTurn("계속")
+        t.onUtterance("계속해")
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+    }
+
+    @Test
+    fun sideEffectConfirmationResumeUnlocksAndKeepsPermission() {
+        val t = ActionScopeTracker()
+        t.onNewTurn("이거 공유해줘")
+        // 부작용 버튼 차단(→ "정말 누를까요? 한 번만 말해 주세요." 확인 질문)으로 잠김.
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = true)
+        assertTrue(t.isLocked())
+        // 사용자가 "응 해"로 확인(이어가기 표현) — 새 턴 카운터·잠금은 풀리고 이전 허용(SHARE)은 그대로 쓴다.
+        t.onNewTurn("응 해")
+        assertFalse(t.isLocked())
+        assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
+        assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), shareTarget))
+        assertNull(t.checkTool("tap_text"))
+    }
+
+    @Test
+    fun continuationClassifierRejectsNewRequests() {
+        for (u in listOf("계속해", "계속", "이어서", "이어해", "하던 거", "하던거", "다시해", "다시 해", "다시말해봐", "다시 말해봐", "마저 해", "마저해", "그거 해", "그거", "진행해", "응", "어", "그래", "네", "해", "해줘", "빨리", "응 해", "continue", "keep going", "go ahead", "do it", "resume", "retry", "again")) {
+            assertTrue("[$u] should be continuation", ActionScopeGuard.isContinuationRequest(u))
+        }
+        for (u in listOf("지금 몇 시야?", "인스타 열어", "이거 공유해줘", "다시 공유해줘", "유튜브 다시 틀어줘", "그거 말고 이거 해")) {
+            assertFalse("[$u] should not be continuation", ActionScopeGuard.isContinuationRequest(u))
+        }
+    }
+
+    @Test
+    fun sideEffectBlockMessageIsNaturalNotBlame() {
+        val block = ActionScopeGuard.evaluateTargetTap(ActionScopeGuard.analyze("인스타에서 디엠 눌러"), shareTarget)
+        assertNotNull(block)
+        assertEquals(ActionScopeGuard.REASON_SIDE_EFFECT, block!!.reasonCode)
+        assertFalse(block.message.contains("명시적으로"))
+        assertFalse(block.message.contains("요청하지 않아"))
+        assertTrue(block.message.contains("정말 누를까요? 한 번만 말해 주세요."))
+        assertFalse(block.nextStepHint.contains("never asked for"))
+        assertTrue(block.nextStepHint.contains("Please just say once"))
+        assertTrue(block.nextStepHint.contains("Never say the user"))
+    }
 }
 

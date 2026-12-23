@@ -7,7 +7,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -150,7 +149,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // v1.0.5: 권한 설정 화면(오버레이·접근성)에서 돌아오면 MainScreen이 권한 상태를 즉시 다시 읽는다.
+    // v1.0.5: 권한 설정 화면(접근성 서비스)에서 돌아오면 MainScreen이 권한 상태를 즉시 다시 읽는다.
     override fun onResume() {
         super.onResume()
         AgentState.resumeTick.value = AgentState.resumeTick.value + 1
@@ -213,14 +212,12 @@ fun MainScreen() {
     }
     var micGranted by remember { mutableStateOf(false) }
     var notifGranted by remember { mutableStateOf(false) }
-    var overlayGranted by remember { mutableStateOf(false) }
     var accessibilityOn by remember { mutableStateOf(false) }
     // v1.0.5: 첫 권한 상태 읽기가 끝나기 전에는 자동 유도를 시작하지 않는다(이미 허용된 권한을 다시 요청하지 않게).
     var permissionsChecked by remember { mutableStateOf(false) }
 
     // v1.0.5: 첫 실행 자동 권한 유도는 앱 진입 1회당 한 번만 트리거한다(무한 루프 방지).
     var autoPrompted by remember { mutableStateOf(false) }
-    var autoOpenedOverlay by remember { mutableStateOf(false) }
     var autoOpenedAccessibility by remember { mutableStateOf(false) }
 
     val running by AgentState.running.collectAsState()
@@ -289,7 +286,6 @@ fun MainScreen() {
         while (true) {
             micGranted = recordAudioGranted(context)
             notifGranted = notificationPermissionGranted(context)
-            overlayGranted = Settings.canDrawOverlays(context)
             accessibilityOn = isAccessibilityServiceEnabled(context) ||
                 AgentState.accessibilityConnected.value
             permissionsChecked = true
@@ -301,29 +297,23 @@ fun MainScreen() {
     LaunchedEffect(resumeTick) {
         micGranted = recordAudioGranted(context)
         notifGranted = notificationPermissionGranted(context)
-        overlayGranted = Settings.canDrawOverlays(context)
         accessibilityOn = isAccessibilityServiceEnabled(context) ||
             AgentState.accessibilityConnected.value
         permissionsChecked = true
     }
 
     val runtimePermissionsGranted = micGranted && notifGranted
-    // v1.2.8-test (code 56): '다른 앱 위에 표시'(SYSTEM_ALERT_WINDOW) 의존 제거.
+    // v1.2.8-test (code 57): 오버레이 권한 행을 UI에서 완전히 삭제했다.
     //  OverlayController 는 접근성 서비스가 연결돼 있으면 TYPE_ACCESSIBILITY_OVERLAY(신뢰 창)로 그리므로
-    //  접근성 서비스가 켜져 있으면 overlayGranted 가 false 여도 오버레이가 정상 동작하고 시작을 막지 않는다.
-    val overlaySatisfied = OverlayPermissionPolicy.overlaySatisfied(overlayGranted, accessibilityOn)
+    //  시작 조건은 런타임 권한(마이크·알림) + 접근성 서비스뿐이다.
     val allPermissionsGranted = OverlayPermissionPolicy.allPermissionsGranted(runtimePermissionsGranted, accessibilityOn)
-    // 접근성 서비스가 켜져 있어 '다른 앱 위에 표시'가 선택 사항인 상태 — 권한 카드에 선택 문구로만 표시한다.
-    val overlayOptional = overlaySatisfied && !overlayGranted
-    val showPermissionsCard = !allPermissionsGranted || overlayOptional
+    val showPermissionsCard = !allPermissionsGranted
 
-    // v1.2.8-test (code 56): 첫 실행 자동 권한 유도 순서 — 런타임 권한 → 접근성 서비스 우선.
+    // v1.2.8-test (code 57): 첫 실행 자동 권한 유도 — 런타임 권한 → 접근성 서비스 설정.
     //  1) 런타임 권한(마이크 + Android 13+ 알림)이 없으면 시스템 권한 팝업을 바로 띄운다.
-    //  2) 런타임 권한이 모두 허용되면 접근성 서비스 설정 화면을 먼저 연다.
-    //  3) 접근성 서비스가 켜지면 TYPE_ACCESSIBILITY_OVERLAY 로 충분하므로 '다른 앱 위에 표시' 설정 화면은
-    //     절대 자동으로 열지 않는다. (수동으로는 권한 카드의 '설정' 버튼에서만 연다)
+    //  2) 런타임 권한이 모두 허용되면 접근성 서비스 설정 화면을 연다.
     //  사용자가 뒤로 가기로 닫아도 같은 진입에서는 다시 자동으로 열지 않는다.
-    LaunchedEffect(permissionsChecked, runtimePermissionsGranted, overlayGranted, accessibilityOn) {
+    LaunchedEffect(permissionsChecked, runtimePermissionsGranted, accessibilityOn) {
         if (!permissionsChecked) return@LaunchedEffect
         if (allPermissionsGranted) return@LaunchedEffect
         if (!runtimePermissionsGranted) {
@@ -338,15 +328,6 @@ fun MainScreen() {
                 autoOpenedAccessibility = true
                 openAccessibilitySettings(context)
             }
-            return@LaunchedEffect
-        }
-        // 여기까지 왔다는 것은 접근성 서비스가 이미 켜져 있다는 뜻 → allPermissionsGranted == true 로 위에서 반환된다.
-        //  정책 함수는 접근성 서비스가 켜져 있으면 항상 false 이므로 오버레이 설정이 자동으로 열리지 않는다.
-        if (OverlayPermissionPolicy.shouldAutoOpenOverlaySettings(runtimePermissionsGranted, overlayGranted, accessibilityOn) &&
-            !autoOpenedOverlay
-        ) {
-            autoOpenedOverlay = true
-            openOverlaySettings(context)
         }
     }
 
@@ -355,8 +336,7 @@ fun MainScreen() {
             apiKey.isBlank() -> message = L.t("Gemini API 키를 입력하고 저장해 주세요.", "Enter and save your Gemini API key.")
             !micGranted -> message = L.t("마이크 권한을 먼저 허용해 주세요.", "Please allow microphone permission first.")
             !notifGranted -> message = L.t("알림 권한을 먼저 허용해 주세요.", "Please allow notification permission first.")
-            // v1.2.8-test (code 56): '다른 앱 위에 표시' 권한은 시작을 막지 않는다 — 접근성 서비스가 켜져 있으면
-            //  TYPE_ACCESSIBILITY_OVERLAY 로 오버레이가 정상 동작한다.
+            // v1.2.8-test (code 57): 접근성 서비스가 켜져 있으면 TYPE_ACCESSIBILITY_OVERLAY 로 오버레이가 정상 동작한다.
             !accessibilityOn -> message = L.t("접근성 서비스(Sky Agent 화면 제어)를 먼저 켜 주세요.", "Please turn on the accessibility service (Sky Agent screen control) first.")
             else -> {
                 settings.apiKey = apiKey
@@ -859,9 +839,8 @@ fun MainScreen() {
                 }
             }
 
-            // ---------------- 권한 카드 (v1.2.8-test code 56: 필수 권한(런타임 + 접근성)이 모두 허용되고
-            //  '다른 앱 위에 표시'까지 허용되면 완전히 숨긴다. 접근성 서비스가 켜져 있어 오버레이가 선택 사항일 때는
-            //  그 행을 선택 문구로만 보여 주고 원할 때만 수동으로 설정 화면을 연다.)
+            // ---------------- 권한 카드 (v1.2.8-test code 57: 마이크·알림과 접근성 서비스가 모두 허용되면
+            //  권한 카드 자체를 완전히 숨긴다. 오버레이 권한 행은 UI에서 삭제했다.)
             if (showPermissionsCard) {
             SurfaceCard {
                 Text(
@@ -877,20 +856,6 @@ fun MainScreen() {
                     granted = micGranted && notifGranted,
                     actionLabel = L.t("허용", "Allow"),
                     onAction = { micLauncher.launch(runtimePermissionArray()) }
-                )
-                HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
-                PermissionRow(
-                    title = L.t("다른 앱 위에 표시", "Display over other apps"),
-                    desc = if (overlayOptional) {
-                        OverlayPermissionPolicy.permissionLabel(overlayGranted, accessibilityOn, L.isKo)
-                    } else {
-                        L.t("엣지 글로우 · 커서 · 발화 자막 · AI 배지", "Edge glow · cursor · captions · AI badge")
-                    },
-                    granted = overlayGranted,
-                    optional = overlayOptional,
-                    descHighlight = overlayOptional,
-                    actionLabel = L.t("설정", "Settings"),
-                    onAction = { openOverlaySettings(context) }
                 )
                 HorizontalDivider(thickness = 0.5.dp, color = DividerHairline)
                 PermissionRow(
@@ -1003,8 +968,7 @@ fun MainScreen() {
                     Text(
                         L.t(
                             "처음 실행하면 마이크·알림 권한 팝업 → 접근성 서비스 설정 화면이 차례로 열리고, " +
-                                "마이크·알림과 접근성 서비스를 허용하면 이 안내가 사라지고 시작할 수 있습니다. " +
-                                "'다른 앱 위에 표시' 권한은 접근성 서비스가 켜져 있으면 필요 없는 선택 사항입니다.\n" +
+                                "마이크·알림과 접근성 서비스를 허용하면 이 안내가 사라지고 시작할 수 있습니다.\n" +
                                 "시작하면 화면 공유를 허용하세요. 실행 중에는 화면 가장자리가 상태에 따라 은은하게 빛나고(대기·듣는 중엔 부드럽게, " +
                                 "AI가 말하거나 클릭·툴을 실행 중일 때는 더 선명하고 빠르게 펄스), " +
                                 "말할 때만 화면 아래쪽에 자막이 떠서 말이 끝나면 약 2초 뒤 부드럽게 사라집니다. " +
@@ -1016,8 +980,7 @@ fun MainScreen() {
                                 "AI가 말하는 중에 말을 걸어도 하던 말을 끊지 않고, 내 말은 다음 턴에 이어받아요. " +
                                 "이어폰을 쓰면 스피커 에코가 줄어 인식이 더 정확해요.",
                             "On first launch, the microphone & notification prompt → Accessibility settings open in order. " +
-                                "Once microphone, notifications and the accessibility service are allowed, this guide disappears and you can start. " +
-                                "'Display over other apps' is optional and not needed while the accessibility service is on.\n" +
+                                "Once microphone, notifications and the accessibility service are allowed, this guide disappears and you can start.\n" +
                                 "When you start, allow screen sharing. While running, the screen edges glow softly based on the state (gently while idle or listening, " +
                                 "brighter and faster while the AI speaks or runs taps and tools), and captions appear at the bottom only while someone is speaking, " +
                                 "fading out about 2 seconds after speech ends. " +
@@ -1874,9 +1837,7 @@ private fun PermissionRow(
     desc: String,
     granted: Boolean,
     actionLabel: String,
-    onAction: () -> Unit,
-    optional: Boolean = false,
-    descHighlight: Boolean = false
+    onAction: () -> Unit
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -1894,22 +1855,10 @@ private fun PermissionRow(
                 color = TextPrimary,
                 fontSize = 14.sp
             )
-            Text(desc, color = if (descHighlight) TextSecondary else TextTertiary, fontSize = 12.sp)
+            Text(desc, color = TextTertiary, fontSize = 12.sp)
         }
         if (granted) {
             GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = Success, size = 18.dp)
-        } else if (optional) {
-            // v1.2.8-test (code 56): 접근성 오버레이로 이미 동작 중 — 오류처럼 보이지 않는 중립 톤 표시 + 수동 설정만 허용.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                GlyphIcon(glyph = Glyph.CHECK_CIRCLE, tint = TextTertiary, size = 16.dp)
-                TextButton(
-                    onClick = onAction,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(30.dp)
-                ) {
-                    Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextSecondary)
-                }
-            }
         } else {
             PressScale { interactionSource ->
                 Button(
@@ -2094,22 +2043,6 @@ private fun runtimePermissionArray(): Array<String> {
     if (Build.VERSION.SDK_INT >= 33) out.add(Manifest.permission.POST_NOTIFICATIONS)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) out.add(Manifest.permission.BLUETOOTH_CONNECT)
     return out.toTypedArray()
-}
-
-private fun openOverlaySettings(context: Context) {
-    try {
-        context.startActivity(
-            Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:${context.packageName}")
-            )
-        )
-    } catch (_: Throwable) {
-        try {
-            context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
-        } catch (_: Throwable) {
-        }
-    }
 }
 
 private fun openAccessibilitySettings(context: Context) {

@@ -1815,6 +1815,10 @@ class SkyForegroundService : Service() {
         speakingNotified = false
         selfHeardFilter.reset()
         userTurnTracker.onModelTurnComplete()
+        // v1.2.8-test (code 57): 재연결(세션 재개·새 세션·WebRTC→WS 폴백)은 도구 실행기(toolExecutor)의
+        //  ActionScopeGuard·TaskChecklist 를 리셋하지 않는다. 마지막 사용자 목표·부작용 허용을 그대로 쥐고
+        //  rebuildSetupMessage() 의 [진행 중인 요청] 줄로 모델에게도 다시 알려 준다.
+        //  (초기화는 사용자가 세션을 종료하는 stopAgent() → toolExecutor.shutdown() 에서만 일어난다.)
         // v1.2.8-test (code 53): 새 세션은 기준 화질(1280px/JPEG80/1100ms)에서 시작한다.
         adaptiveNetwork.reset()
         applyAdaptiveNetworkParams(force = true)
@@ -2554,9 +2558,47 @@ class SkyForegroundService : Service() {
     // ---------------------------------------------------------------- v1.1.4 영구 메모리 (자동 작업 기록)
 
     private fun currentMemorySection(): String = try {
-        AgentMemoryStore.get(this).buildPromptSection()
+        val base = AgentMemoryStore.get(this).buildPromptSection()
+        val goal = ongoingGoalSection()
+        when {
+            goal.isEmpty() -> base
+            base.isBlank() -> goal
+            else -> base + "\n\n" + goal
+        }
     } catch (_: Throwable) {
         ""
+    }
+
+    /**
+     * v1.2.8-test (code 57): 재연결(새 세션) 때도 진행 중이던 목표 1줄을 setup 컨텍스트에 다시 붙인다.
+     *  - ToolExecutor(scopeGuard·checklist)는 재연결에서 리셋하지 않으므로 마지막 실제 요청과 남은 단계가 남아 있다.
+     *  - 프롬프트 예산을 지키기 위해 발화는 120자, 남은 단계는 80자로 줄이고 한 줄로만 적는다.
+     *  - 앱 표시 언어에 맞춰 한/영 중 하나만 넣는다(영문 모드에는 한글 문구 없음).
+     */
+    private fun ongoingGoalSection(): String {
+        val goal = try {
+            toolExecutor?.currentGoalForContext()?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (goal.isEmpty()) return ""
+        val safeGoal = goal.replace(Regex("\\s+"), " ").take(120)
+        val step = try {
+            toolExecutor?.currentStepForContext()?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val safeStep = step.replace(Regex("\\s+"), " ").take(80)
+        return L.t(
+            "[진행 중인 요청]\n" +
+                "- 마지막으로 요청한 일: \"$safeGoal\"\n" +
+                (if (safeStep.isNotEmpty()) "- 남은 단계: $safeStep\n" else "") +
+                "- 연결이 끊겼다가 다시 이어졌어도 이 요청을 같은 목표로 이어서 처리하라. 사용자가 \"계속해\", \"하던 거 다시 해\", \"다시말해봐\"라고 하면 이 요청을 그대로 이어가라.",
+            "[Ongoing request]\n" +
+                "- The user's last request: \"$safeGoal\"\n" +
+                (if (safeStep.isNotEmpty()) "- Remaining step: $safeStep\n" else "") +
+                "- Even after a reconnect, keep handling this request as the same goal. When the user says \"continue\", \"do it again\" or \"again\", resume this request."
+        )
     }
 
     private fun resetMemoryTurnLocked() {

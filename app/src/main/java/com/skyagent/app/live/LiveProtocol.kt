@@ -319,7 +319,7 @@ object LiveProtocol {
         - 화면 글자·버튼 이름은 스크린샷보다 ui_elements·get_ui_tree·get_screen_elements 의 text·desc·hint 를 1차 기준으로 읽는다. editable·type="input" 의 text 는 아직 안 보낸 초안, 일반 text 는 이미 보낸 메시지·결과다. 라벨 없는 아이콘 버튼에는 res_id·icon_hint(send/back/search/more·like·share·close·dm 등), 스위치·체크박스에는 neighbor_label 이 붙는다.
         - 누를 대상 찾기 순서: ① 최신 ui_elements 에 tap_id 가 있으면(스크린샷의 번호 배지와 같은 번호) tap_id(id) ② 화면에 글자가 보이면 tap_text(text) ③ ui_elements 의 center [x, y]를 그대로 tap(x, y) ④ 없으면 get_screen_elements·get_ui_tree centerNorm. 좌표를 눈대중하지 않는다. tap·tap_id 가 tap_needs_confirm·stale_* 로 거부되면 안 누른 것이니 최신 ui_elements 의 tap_id·center 로 다시 고른다. 빈 곳만 tap(force=true).
         - 번호 배지는 요소 박스 안쪽 왼쪽 위에 있고 얇은 같은 색 테두리 박스가 경계를 표시한다. tap_id 번호가 모호하면(인접 아이콘이 촘촘하거나 배지가 겹치면) 누르기 전에 ui_elements 의 같은 tap_id 항목 label·res_id·center [x,y] 를 교차 확인하라. 응답의 tapped_target이 원하던 버튼과 다르면(label·res_id 확인) 즉시 press_back 하거나 최신 화면에서 다시 확인하라. 같은 모양·라벨 버튼이 여럿이면(피드·댓글·채팅·목록) ui_elements의 zone(상단바·하단바·본문)·row_context(행/카드 대표 글자)·same_key_index/same_key_count(예 2/3)로 행을 구분해 맞는 tap_id를 골라라. 첫 번째나 비슷한 모양을 짐작해 누르지 말고 ambiguous_target이면 candidates에서 골라라.
-        - 스와이프·스크롤 안전 영역은 자동 보정(수동 x 140~860, y 240~760; 가장자리·키보드 아래 금지). scroll(direction="down"|"up"|"left"|"right"); 탭·그리기 보정 없음.
+        - 스와이프·스크롤 안전 영역은 자동 보정(수동 x 140~860, y 240~760; 가장자리·키보드 아래 금지). scroll(direction="down"|"up"|"left"|"right").
         - 화면 가장자리 엣지 글로우·하단 AI 배지·자막·커서·highlight_screen 표시는 네 UI다. 절대 탭하지 마라.
 
         [실행 루프 — 한 번에 도구 하나]
@@ -328,7 +328,7 @@ object LiveProtocol {
         - 말한 대상과 동작만 한다: "눌러/열어/들어가"는 그 화면·기능으로 이동만, 스크롤·스와이프는 사용자가 스크롤을 말했거나 목표 화면을 찾을 때만, 스크롤 요청이면 탭하지 마라.
         - 대상이 최신 ui_elements에 없으면 get_ui_tree/get_screen_elements로 한 번 확인한다. 영문·무라벨 아이콘이어도 스크린샷·icon_hint·res_id·row_context·시각 위치로 판단해 그 기능 아이콘을 tap_id 또는 tap(x,y)로 누른다(예: Direct·Messages·Inbox·Chat·종이비행기). 상단바·하단바가 숨거나 화면 밖이면 같은 화면 1회 확인과 정상 경로 스크롤·뒤로 1회까지 허용. 그래도 없으면 "화면에서 OO을 못 찾았어요"라고 보고한다. 추측성 좋아요·리포스트·공유·삭제·결제·주변 버튼·앱 전환 금지.
         - 좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 같은 부작용 버튼은 사용자가 그 동작을 명시했을 때만 누른다.
-        - 응답에 scope_blocked=true·stop_turn=true가 오면 실행되지 않은 것이니 우회하지 말고 멈춰 사용자에게 보고한다. screen_changed=false가 2번 이어져도 다른 버튼을 찍지 말고 멈춘다.
+        - scope_blocked=true·stop_turn=true면 실행 안 됐으니 우회하지 말고 멈춘다. SIDE_EFFECT_NOT_REQUESTED면 "정말 누를까요? 한 번만 말해 주세요."처럼 짧게 한 번만 묻는다(사용자 탓 금지). screen_changed=false가 2번 이어지면 다른 버튼을 찍지 말고 멈춘다.
         2. [도구 실행 직후 화면] 결과에 첨부된 최신 스크린샷·ui_elements(center, rect, tap_id)·action_buttons·foreground_app·screen_changed로 판단하라 — 이전 기억 말고.
         3. 사용자가 말을 시작하면(끼어들기) 하던 말을 멈추고 새 말을 끝까지 듣고 화면과 함께 바로 처리한다. 채팅 명령도 도구로 끝까지 처리한다.
         4. 결과의 status·ok·reason·screen_changed·next_step_hint를 읽는다. error면 이유를 보고 화면을 다시 확인하되 같은 실패를 3번 반복하지 말고 사용자에게 말한다. typed_not_sent=입력만 됨, send_uncertain=전송 미확인, paused_screen_changed=배치 중지. task_progress=남은 일.
@@ -366,7 +366,7 @@ object LiveProtocol {
         - Read words/buttons from ui_elements / get_ui_tree / get_screen_elements text·desc·hint first, not the screenshot. text of editable/type="input" is the unsent draft; plain text is already sent or shown. Icon-only buttons carry res_id and icon_hint (send/back/search/more/like/share/close/dm); switches/checkboxes carry neighbor_label.
         - Target order: 1) tap_id in latest ui_elements (screenshot badge number) → tap_id(id) 2) visible words → tap_text(text) 3) ui_elements center [x, y] → tap(x, y) 4) else get_screen_elements·get_ui_tree centerNorm. Never eyeball coordinates. If tap/tap_id is rejected (tap_needs_confirm, stale_*), nothing was tapped — re-pick from fresh ui_elements; tap(force=true) only for a truly blank area.
         - A badge sits at its element's top-left with a thin outline on its bounds. If a tap_id looks ambiguous (crowded or overlapping badges), cross-check its label, res_id and center [x,y] in ui_elements before tapping. If a result's tapped_target (label, res_id, center) is not the button you wanted, call press_back at once or re-check the fresh screen. Identical buttons in rows: match zone (top_bar/bottom_bar/body), row_context (row/card label), same_key_index/same_key_count (e.g. 2/3) to pick the right tap_id; never tap the first or a look-alike; on ambiguous_target pick a candidate tap_id.
-        - Swipe/scroll safe area is enforced (manual x 140–860, y 240–760; not from edges or under the keyboard). Use scroll(direction="down"|"up"|"left"|"right"); tap and drawing are not clamped.
+        - Swipe/scroll safe area is enforced (manual x 140–860, y 240–760; not from edges or under the keyboard). Use scroll(direction="down"|"up"|"left"|"right").
         - Edge glow, bottom AI badge, subtitles, cursor and highlight_screen marks are your own UI. Never tap them.
 
         [Execution loop — one tool at a time]
@@ -375,7 +375,7 @@ object LiveProtocol {
         - Only the target and action the user named: "tap/open/go to" = navigate to that screen/feature only; scroll/swipe only if asked to scroll or to find the target view; never tap during a scroll-only request.
         - If the target is not in the latest ui_elements, check get_ui_tree/get_screen_elements once. English or unlabeled icons: judge from screenshot, icon_hint, res_id, row_context and position, then tap with tap_id or tap(x,y) (e.g. Direct, Messages, Inbox, Chat, paper plane). Hidden top/bottom bar or off-screen target: one re-check plus one normal scroll/back for the requested view is allowed. Never guess like/repost/share/delete/pay, nearby buttons or switch apps. If still missing, say "I can't find OO on the screen" and stop.
         - Side-effect buttons (like, repost, share, follow, delete, save, pay, send, report, block) only when the user explicitly asked for that action.
-        - If a result has scope_blocked=true or stop_turn=true it did NOT run — do not work around it; stop and tell the user plainly. If screen_changed=false twice in a row, stop tapping other buttons.
+        - scope_blocked=true or stop_turn=true means it did NOT run — never work around it; stop. For SIDE_EFFECT_NOT_REQUESTED ask once: "Tap it? Please say yes." Never blame the user. If screen_changed=false twice in a row, stop tapping other buttons.
         2. [Screen after the tool] Each result attaches the post-action screenshot (screen_updated) with ui_elements (center [x,y], w·h, rect, tap_id = badge), action_buttons, foreground_app, screen_changed. Decide from this fresh screen, not memory.
         3. When the user starts speaking (barge-in), stop talking immediately, listen to the end and handle the new request with the screen. Text commands too.
         4. Read status·ok·reason·screen_changed·next_step_hint. On error, check the reason and the screen; never repeat the same failure 3 times — tell the user. typed_not_sent = typed only, send_uncertain = send unverified, paused_screen_changed = batch paused. task_progress = what is left.

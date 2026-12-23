@@ -118,4 +118,22 @@ class TaskChecklistTest {
         assertFalse(TaskChecklist.isContinuationUtterance("인스타 열고 수연에게 안녕이라고 보내줘"))
         assertFalse(TaskChecklist.isContinuationUtterance("다시 인스타 열어서 메시지 보내줘"))
     }
+
+    @Test
+    fun resumePhrasesKeepChecklistAndCurrentStepLabel() {
+        val c = TaskChecklist()
+        c.registerBatch(batch())
+        // v1.2.8-test (code 57): 재개·이어가기 표현은 체크리스트를 리셋하지 않는다.
+        assertFalse(c.onUserUtterance("다시말해봐"))
+        assertFalse(c.onUserUtterance("하던 거 다시 해"))
+        assertFalse(c.onUserUtterance("계속해"))
+        assertFalse(c.onUserUtterance("응 해"))
+        assertEquals(4, c.size())
+        assertEquals("open_app 인스타그램", c.currentStepLabel())
+        c.markStepDone(0, "ok")
+        assertEquals("tap_text 수연", c.currentStepLabel())
+        // 전혀 다른 요청은 리셋되고 남은 단계도 비워진다.
+        assertTrue(c.onUserUtterance("지금 몇 시야?"))
+        assertEquals("", c.currentStepLabel())
+    }
 }
