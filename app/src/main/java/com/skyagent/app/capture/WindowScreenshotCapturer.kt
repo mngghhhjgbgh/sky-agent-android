@@ -4,7 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.HardwareBuffer
+import android.hardware.HardwareBuffer
 import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
