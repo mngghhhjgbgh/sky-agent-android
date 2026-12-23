@@ -19,6 +19,7 @@ import com.skyagent.app.AgentState
 import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
+import com.skyagent.app.capture.WindowCapturePolicy
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.ActionScopeGuard
@@ -40,6 +41,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -2253,6 +2255,99 @@ class SkyAccessibilityService : AccessibilityService() {
             out
         } catch (_: Throwable) {
             emptyList()
+        }
+    }
+
+    /**
+     * v1.2.8-test (code 53): 창 단위 캡처(takeScreenshotOfWindow, API 34+)용 창 목록.
+     * WindowOcclusion 판정과 같은 getWindows() 메타데이터(bounds·layer·active·focused·type·패키지)를
+     * 순수 정책 [WindowCapturePolicy] 가 쓰는 형태로 돌려준다.
+     */
+    fun windowCaptureWindows(): List<WindowCapturePolicy.WindowInfo> {
+        val out = ArrayList<WindowCapturePolicy.WindowInfo>()
+        try {
+            val wins = windows
+            if (wins != null) {
+                for (win in wins) {
+                    try {
+                        val type = win.type
+                        val rect = Rect()
+                        try {
+                            win.getBoundsInScreen(rect)
+                        } catch (_: Throwable) {
+                            rect.setEmpty()
+                        }
+                        val root = try {
+                            win.root
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        val pkg = try {
+                            root?.packageName?.toString().orEmpty()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        val isApplication = type == AccessibilityWindowInfo.TYPE_APPLICATION
+                        val own = pkg == packageName || (root != null && isOwnOverlayWindowRoot(root))
+                        out.add(
+                            WindowCapturePolicy.WindowInfo(
+                                windowId = try {
+                                    win.id
+                                } catch (_: Throwable) {
+                                    -1
+                                },
+                                packageName = pkg,
+                                isApplication = isApplication,
+                                ownPackage = own,
+                                left = rect.left,
+                                top = rect.top,
+                                right = rect.right,
+                                bottom = rect.bottom,
+                                active = try {
+                                    win.isActive
+                                } catch (_: Throwable) {
+                                    false
+                                },
+                                focused = try {
+                                    win.isFocused
+                                } catch (_: Throwable) {
+                                    false
+                                },
+                                layer = try {
+                                    win.layer
+                                } catch (_: Throwable) {
+                                    0
+                                },
+                                overlay = !isApplication
+                            )
+                        )
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    /**
+     * v1.2.8-test (code 53): Android 14+(API 34) `takeScreenshotOfWindow` 래퍼.
+     * 대상 창의 내용만 캡처하므로 우리 HUD(하단 배지·자막·커서·글로우)가 찍히지 않는다.
+     * 접근성 서비스 메타데이터에 `android:canTakeScreenshot="true"` 가 필요하다.
+     */
+    fun requestWindowScreenshot(
+        windowId: Int,
+        executor: Executor,
+        callback: AccessibilityService.TakeScreenshotCallback
+    ): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        if (windowId < 0) return false
+        return try {
+            takeScreenshotOfWindow(windowId, executor, callback)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "takeScreenshotOfWindow failed: ${t.message}")
+            false
         }
     }
 

@@ -38,7 +38,7 @@ class ScreenCapturer(
     private val stateKeyProvider: () -> String = { "" },
     private val onFrame: (ByteArray, Int, Int) -> Unit,
     private val onContentSizeChanged: (screenW: Int, screenH: Int, capW: Int, capH: Int) -> Unit = { _, _, _, _ -> }
-) {
+) : FrameSource {
 
     // v1.2.7 (code 45): 화면 프레임은 긴 변 1280px · JPEG 80 으로 줄인다.
     //  - code 44 까지는 짧은 변 1080px(1080×2400)·JPEG 90 → 프레임당 600KB~1MB가 700ms마다 나가
@@ -109,10 +109,10 @@ class ScreenCapturer(
     private var lastDeliveredFromCache: Boolean = false
 
     /** v1.2.7-test (code 50): 방금 전달된(또는 캐시된) 프레임이 획득된 시점의 화면 상태 키. */
-    fun frameStateKey(): String = lastFrameStateKey
+    override fun frameStateKey(): String = lastFrameStateKey
 
     /** v1.2.7-test (code 50): 방금 전달된 fresh 프레임이 캐시 폴백이었는가. */
-    fun lastDeliveredWasCache(): Boolean = lastDeliveredFromCache
+    override fun lastDeliveredWasCache(): Boolean = lastDeliveredFromCache
 
     /** v1.2.7-test (code 50): 마지막 실제 프레임 획득 후 경과(ms). */
     fun frameAgeMs(): Long {
@@ -178,7 +178,7 @@ class ScreenCapturer(
      * 마지막으로 캡처해 둔 프레임을 돌려준다. 콜백을 조용히 버리지 않으므로 호출자가 900ms 타임아웃까지
      * 멈추거나 최신 스크린샷을 잃는 일이 없다.
      */
-    fun requestFreshFrame(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
+    override fun requestFreshFrame(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
         val h = handler
         if (!running || h == null) return false
         freshCallbacks.add(onCaptured)

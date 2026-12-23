@@ -78,7 +78,8 @@ class LiveInteractionsProtocolTest {
             transport = LiveTransportPolicy.TRANSPORT_WS_INTERACTIONS
         )
         val gc = body.getJSONObject("generation_config")
-        assertEquals("medium", gc.getString("thinking_level"))
+        // Bidi setup 의 MINIMAL 은 duplex 에서 금지라 "low" 로 보정된다(생략 시 기본 medium).
+        assertEquals("low", gc.getString("thinking_level"))
         val audio = gc.getJSONObject("audio_config")
         assertEquals("auto", audio.getString("vad_mode"))
         assertEquals("audio/pcm;rate=16000", audio.getString("input_stream"))

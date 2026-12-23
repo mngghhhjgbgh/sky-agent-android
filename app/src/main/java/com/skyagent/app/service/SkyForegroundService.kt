@@ -34,8 +34,11 @@ import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.audio.FullDuplexAudioRouter
 import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.ScreenCapturer
+import com.skyagent.app.capture.FrameSource
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.capture.SomOverlayRenderer
+import com.skyagent.app.capture.WindowCapturePolicy
+import com.skyagent.app.capture.WindowScreenshotCapturer
 import com.skyagent.app.i18n.L
 import com.skyagent.app.live.AdaptiveNetworkPolicy
 import com.skyagent.app.live.DualTransportLiveClient
@@ -96,6 +99,14 @@ class SkyForegroundService : Service() {
     /** v1.2.7-test (code 52): 블루투스 이어폰 마이크 자동 라우팅(SCO/BLE) — 세션 시작·기기 연결/해제 시 자동. */
     private var btMicRouter: BluetoothMicRouter? = null
     private var screenCapturer: ScreenCapturer? = null
+    /** v1.2.8-test (code 53): API 34+ 창 단위 캡처(takeScreenshotOfWindow, HUD 제외). 실패 시 MediaProjection 폴백. */
+    private var windowCapturer: WindowScreenshotCapturer? = null
+
+    @Volatile
+    private var windowCaptureActive: Boolean = false
+
+    @Volatile
+    private var windowCaptureReason: String = ""
     private var mediaProjection: MediaProjection? = null
     private var toolExecutor: ToolExecutor? = null
 
@@ -689,6 +700,9 @@ class SkyForegroundService : Service() {
                 stopAgent()
                 return
             }
+            // v1.2.8-test (code 53): Android 14+ 에서는 HUD 가 찍히지 않는 창 단위 캡처(takeScreenshotOfWindow)를
+            // 우선 시도하고, 실패·미지원(API 26~33)·비전체화면 창이면 MediaProjection 으로 자동 폴백한다.
+            startWindowCapturerIfAvailable()
         } else {
             AgentState.screenCaptureActive.value = false
             AgentState.addToolLog(L.t("화면 캡처 없이 시작 (음성 + 접근성)", "Started without screen capture (voice + accessibility)"))
@@ -893,7 +907,8 @@ class SkyForegroundService : Service() {
                 }
             },
             onFrame = { jpeg, cw, ch ->
-                deliverFrame(jpeg, cw, ch, fresh = false)
+                // v1.2.8-test (code 53): 창 단위 캡처(HUD 제외)가 활성일 때는 MediaProjection 프레임을 버린다.
+                if (!windowCaptureActive) deliverFrame(jpeg, cw, ch, fresh = false)
             },
             onContentSizeChanged = { newSw, newSh, newCw, newCh ->
                 handleContentSizeChanged(newSw, newSh, newCw, newCh)
@@ -941,30 +956,125 @@ class SkyForegroundService : Service() {
     // ---------------------------------------------------------------- 화면 크기 변경
 
     /**
+     * v1.2.8-test (code 53): Android 14+(API 34) 접근성 `takeScreenshotOfWindow` 기반 창 캡처를 시작한다.
+     *  - API 34 미만 · 접근성 서비스 없음이면 시작하지 않고 MediaProjection 폴백을 유지한다.
+     *  - 창 캡처가 활성(windowCaptureActive=true)이면 ScreenCapturer(MediaProjection) 프레임은 버려지고,
+     *    실패(스로틀링·FLAG_SECURE·무효 창)·비전체화면 창(분할 화면·팝업·다이얼로그)이면 정책이 MediaProjection 으로 폴백한다.
+     *  - 진단 카드: "Capture: Window (API 34+, HUD excluded)" / "Capture: MediaProjection (fallback)".
+     */
+    private fun startWindowCapturerIfAvailable() {
+        if (Build.VERSION.SDK_INT < WindowCapturePolicy.MIN_API) {
+            windowCaptureActive = false
+            windowCaptureReason = "api<34"
+            return
+        }
+        if (SkyAccessibilityService.instance == null) {
+            windowCaptureActive = false
+            windowCaptureReason = "no_accessibility"
+            return
+        }
+        try {
+            val wc = WindowScreenshotCapturer(
+                apiLevel = Build.VERSION.SDK_INT,
+                ownPackage = packageName,
+                windowsProvider = {
+                    try {
+                        SkyAccessibilityService.instance?.windowCaptureWindows() ?: emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                },
+                accessibilityAvailable = { SkyAccessibilityService.instance != null },
+                displaySizeProvider = { ScreenMetrics.displaySize(this) },
+                stateKeyProvider = {
+                    try {
+                        SkyAccessibilityService.instance?.screenStateKey() ?: ""
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                },
+                encodingProvider = { appliedMaxLongSide to appliedJpegQuality },
+                requestScreenshot = { windowId, executor, callback ->
+                    try {
+                        SkyAccessibilityService.instance?.requestWindowScreenshot(windowId, executor, callback) ?: false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                },
+                onFrame = { jpeg, cw, ch ->
+                    if (windowCaptureActive) {
+                        try {
+                            deliverFrame(jpeg, cw, ch, fresh = false)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                },
+                onStateChanged = { active, reason ->
+                    windowCaptureActive = active
+                    windowCaptureReason = reason
+                    refreshDiagnostics()
+                }
+            )
+            if (wc.start()) {
+                windowCapturer = wc
+            } else {
+                windowCaptureReason = "start_failed"
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "window capturer start failed", t)
+            windowCaptureActive = false
+            windowCaptureReason = "start_failed"
+        }
+    }
+
+    /** v1.2.8-test (code 53): 현재 활성 프레임 소스(창 캡처 우선, 아니면 MediaProjection)에 신선한 프레임을 요청한다. */
+    private fun requestFreshFrameActive(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
+        val wc = windowCapturer
+        if (windowCaptureActive && wc != null) {
+            try {
+                if (wc.requestFreshFrame(onCaptured)) return true
+            } catch (_: Throwable) {
+            }
+        }
+        val c = screenCapturer ?: return false
+        return c.requestFreshFrame(onCaptured)
+    }
+
+    private fun activeFrameSource(): FrameSource? {
+        val wc = windowCapturer
+        if (windowCaptureActive && wc != null) return wc
+        return screenCapturer
+    }
+
+    private fun activeFrameStateKey(): String = try {
+        activeFrameSource()?.frameStateKey() ?: ""
+    } catch (_: Throwable) {
+        ""
+    }
+
+    private fun activeLastDeliveredWasCache(): Boolean = try {
+        activeFrameSource()?.lastDeliveredWasCache() ?: false
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
      * v1.0.5: 도구 실행 직후 최신 화면을 한 장 캡처해 돌려준다. ToolExecutor가 이 호출 직후에 sendToolResponse 를 보낸다.
      * v1.2.7 (code 45): 이 최신 스크린샷은 toolResponse.functionResponses[].parts[].inlineData 로 원자 첨부된다.
      * realtimeInput.video 로도 보내되 1 FPS 페이서(VideoFramePacer)가 허용할 때만 나간다 — rate limit 초과로
      * 사라지던 '행동 직후 화면'이 이제는 응답에 직접 붙어 모델에게 확실히 보인다.
      */
     private suspend fun sendFreshScreenFrame(timeoutMs: Long = 900L): Boolean {
-        val capturer = screenCapturer ?: return false
+        if (screenCapturer == null && windowCapturer == null) return false
         if (liveClient == null) return false
         if (!running) return false
         val deferred = CompletableDeferred<Boolean>()
         val accepted = try {
-            capturer.requestFreshFrame { jpeg, cw, ch ->
+            requestFreshFrameActive { jpeg, cw, ch ->
                 try {
                     // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
-                    pendingToolScreenshotStateKey = try {
-                        capturer.frameStateKey()
-                    } catch (_: Throwable) {
-                        ""
-                    }
-                    pendingToolScreenshotFromCache = try {
-                        capturer.lastDeliveredWasCache()
-                    } catch (_: Throwable) {
-                        false
-                    }
+                    pendingToolScreenshotStateKey = activeFrameStateKey()
+                    pendingToolScreenshotFromCache = activeLastDeliveredWasCache()
                     // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
                     // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
                     deliverFrame(jpeg, cw, ch, fresh = true)
@@ -992,10 +1102,10 @@ class SkyForegroundService : Service() {
      * 나가지 않고, 전환·애니메이션이 끝나 같은 화면이 반복되는지를 revision 으로 판정하는 데만 쓴다.
      */
     private fun probeScreenCapture() {
-        val capturer = screenCapturer ?: return
+        if (screenCapturer == null && windowCapturer == null) return
         if (!running) return
         try {
-            capturer.requestFreshFrame { jpeg, cw, ch ->
+            requestFreshFrameActive { jpeg, cw, ch ->
                 try {
                     deliverFrame(jpeg, cw, ch, fresh = false)
                 } catch (_: Throwable) {
@@ -1010,10 +1120,10 @@ class SkyForegroundService : Service() {
      * (내용이 그대로여도 한 장 다시 보내 새 세션 컨텍스트에 현재 화면을 넣는다 — 1 FPS 쿨다운은 페이서가 지킨다)
      */
     private fun requestImmediateFrame() {
-        val capturer = screenCapturer ?: return
+        if (screenCapturer == null && windowCapturer == null) return
         if (!running) return
         try {
-            capturer.requestFreshFrame { jpeg, cw, ch ->
+            requestFreshFrameActive { jpeg, cw, ch ->
                 try {
                     deliverFrame(jpeg, cw, ch, fresh = false, force = true)
                 } catch (_: Throwable) {
@@ -1127,17 +1237,33 @@ class SkyForegroundService : Service() {
             if (lastFrameSkipReason != "-") {
                 sb.append(L.t(" · 최근 스킵=", " · last skip=")).append(lastFrameSkipReason)
             }
-            val c = screenCapturer
-            if (c != null) {
-                sb.append("\n").append(L.t("캡처 ", "capture ")).append(c.framesCaptured)
-                    .append(L.t("장 · 빈 이미지 ", " · empty ")).append(c.nullAcquires)
-                    .append(L.t(" · 인코딩 실패 ", " · encode errors ")).append(c.encodeErrors)
-                    .append(L.t(" · 마지막 ", " · last ")).append(c.lastFrameSize() / 1024).append("KB")
-                if (c.framesCaptured == 0L) {
+            // v1.2.8-test (code 53): 캡처 방식(창 캡처 = HUD 제외 / MediaProjection 폴백) 1줄 + 활성 소스 통계.
+            val wc = windowCapturer
+            val usingWindow = windowCaptureActive && wc != null
+            sb.append("\n").append(WindowCapturePolicy.captureLabel(usingWindow))
+            if (!usingWindow && windowCaptureReason.isNotBlank()) {
+                sb.append(" · ").append(windowCaptureReason)
+            }
+            if (usingWindow) {
+                sb.append("\n").append(L.t("캡처(창) ", "capture(window) ")).append(wc?.framesCaptured ?: 0L)
+                    .append(L.t("장 · 인코딩 실패 ", " · encode errors ")).append(wc?.encodeErrors ?: 0L)
+                    .append(L.t(" · 마지막 ", " · last ")).append((wc?.lastFrameSize() ?: 0) / 1024).append("KB")
+                if ((wc?.framesCaptured ?: 0L) == 0L) {
                     sb.append("\n⚠ ").append(L.t("아직 캡처된 화면이 없어요 — 화면 공유 상태를 확인하세요", "No captured frame yet — check screen sharing"))
                 }
             } else {
-                sb.append("\n").append(L.t("화면 캡처 없음", "No screen capture"))
+                val c = screenCapturer
+                if (c != null) {
+                    sb.append("\n").append(L.t("캡처 ", "capture ")).append(c.framesCaptured)
+                        .append(L.t("장 · 빈 이미지 ", " · empty ")).append(c.nullAcquires)
+                        .append(L.t(" · 인코딩 실패 ", " · encode errors ")).append(c.encodeErrors)
+                        .append(L.t(" · 마지막 ", " · last ")).append(c.lastFrameSize() / 1024).append("KB")
+                    if (c.framesCaptured == 0L) {
+                        sb.append("\n⚠ ").append(L.t("아직 캡처된 화면이 없어요 — 화면 공유 상태를 확인하세요", "No captured frame yet — check screen sharing"))
+                    }
+                } else {
+                    sb.append("\n").append(L.t("화면 캡처 없음", "No screen capture"))
+                }
             }
             sb.append("\n").append(L.t("모델 ", "model ")).append(modelId.ifBlank { "-" })
                 .append(L.t(" · 페이서 전송 ", " · pacer sent ")).append(videoPacer.totalSentCount()).append(L.t("장", ""))
@@ -1706,7 +1832,7 @@ class SkyForegroundService : Service() {
                     showSessionNotice("🔄 " + L.sessionFreshNotice())
                 }
                 updateStatus(
-                    if (screenCapturer != null) L.t("듣는 중", "Listening")
+                    if (screenCapturer != null || windowCapturer != null) L.t("듣는 중", "Listening")
                     else L.t("듣는 중 · 화면 캡처 없음", "Listening · no screen capture"),
                     COLOR_GREEN
                 )
@@ -2601,6 +2727,13 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
 
+        try {
+            windowCapturer?.stop()
+        } catch (_: Throwable) {
+        }
+        windowCapturer = null
+        windowCaptureActive = false
+        windowCaptureReason = ""
         try {
             screenCapturer?.stop()
         } catch (_: Throwable) {
