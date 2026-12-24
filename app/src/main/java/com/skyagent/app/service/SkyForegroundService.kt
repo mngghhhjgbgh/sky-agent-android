@@ -49,7 +49,6 @@ import com.skyagent.app.live.LiveInteractionsWebRtcClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.LiveSessionClient
 import com.skyagent.app.live.LiveTransportPolicy
-import com.skyagent.app.live.LocalReflexPolicy
 import com.skyagent.app.live.WebRtcFallbackPolicy
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.SendClaimGuard
@@ -70,7 +69,6 @@ import com.skyagent.app.tools.ToolExecutor
 import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -874,10 +872,9 @@ class SkyForegroundService : Service() {
                 //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
                 // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
                 //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
-                isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
-                // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서 200ms 이상 사용자 발화 뒤 380ms 무음이면
-                //         audioStreamEnd 를 발화당 정확히 1회 보내 서버 VAD 가 발화 끝을 더 빨리 확정하게 한다.
-                onAudioStreamEnd = { liveClient?.sendAudioStreamEnd() }
+                isSpeakerOutput = { isSpeakerOrBuiltinOutput() }
+                // v1.2.8-test (code 60): 발화 종료용 자동 audioStreamEnd(Hybrid VAD)를 중단했다 — 서버 VAD(700ms/LOW)
+                //         보다 먼저 턴을 확정해 말이 중간에 끊기던 원인. audioStreamEnd 는 음소거(toggleMute) 때만 보낸다.
             )
             audioRouter = router
             router.start()
@@ -1313,76 +1310,6 @@ class SkyForegroundService : Service() {
                 try {
                     overlay.setCaptureHidden(false)
                 } catch (_: Throwable) {
-                }
-            }
-        }
-    }
-
-    /** v1.2.8-test (code 59) #14: 온디바이스 로컬 고속 라우터 — 명확한 단발 명령만 즉시 실행한다. */
-    @Volatile
-    private var lastReflexText: String = ""
-
-    @Volatile
-    private var lastReflexAt: Long = 0L
-
-    private fun maybeRunLocalReflex(fullUtterance: String) {
-        if (!running) return
-        val t = fullUtterance.trim()
-        if (t.isEmpty() || t == lastReflexText) return
-        val m = try {
-            LocalReflexPolicy.match(t)
-        } catch (_: Throwable) {
-            null
-        } ?: return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastReflexAt < LOCAL_REFLEX_COOLDOWN_MS) return
-        lastReflexText = t
-        lastReflexAt = now
-        when (m.action) {
-            LocalReflexPolicy.Action.BACK -> {
-                val ok = try {
-                    SkyAccessibilityService.instance?.performBack() == true
-                } catch (_: Throwable) {
-                    false
-                }
-                if (ok) {
-                    toolExecutor?.noteLocalReflexExecuted("press_back")
-                    AgentState.addToolLog(L.t("⚡ 바로 실행 · 뒤로", "⚡ Instant · Back"))
-                }
-            }
-            LocalReflexPolicy.Action.HOME -> {
-                val ok = try {
-                    SkyAccessibilityService.instance?.performHome() == true
-                } catch (_: Throwable) {
-                    false
-                }
-                if (ok) {
-                    toolExecutor?.noteLocalReflexExecuted("press_home")
-                    AgentState.addToolLog(L.t("⚡ 바로 실행 · 홈", "⚡ Instant · Home"))
-                }
-            }
-            LocalReflexPolicy.Action.SCROLL_UP, LocalReflexPolicy.Action.SCROLL_DOWN -> {
-                val dir = if (m.action == LocalReflexPolicy.Action.SCROLL_UP) "up" else "down"
-                val svc = SkyAccessibilityService.instance ?: return
-                toolExecutor?.noteLocalReflexExecuted("scroll")
-                AgentState.addToolLog(L.t("⚡ 바로 실행 · 스크롤", "⚡ Instant · Scroll"))
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate).launch {
-                    try {
-                        svc.scrollNormalized(dir, 260L)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-            LocalReflexPolicy.Action.OPEN_APP -> {
-                val svc = SkyAccessibilityService.instance ?: return
-                if (m.appQuery.isBlank()) return
-                toolExecutor?.noteLocalReflexExecuted("open_app")
-                AgentState.addToolLog(L.t("⚡ 바로 실행 · ${m.appQuery} 열기", "⚡ Instant · open ${m.appQuery}"))
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
-                    try {
-                        svc.openApp(m.appQuery, "")
-                    } catch (_: Throwable) {
-                    }
                 }
             }
         }
@@ -1832,12 +1759,24 @@ class SkyForegroundService : Service() {
         }
     }
 
+    /** v1.2.8-test (code 60): 진단 로그 머리말용 실제 설치본 버전 — 하드코딩된 옛 버전 표기를 없앤다. */
+    private fun appVersionLabel(): String = try {
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        val name = pi.versionName ?: "?"
+        val code = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(pi)
+        "v$name (code $code)"
+    } catch (_: Throwable) {
+        "v?"
+    }
+
     /** 진단 카드 "복사" 버튼이 읽는 텍스트(머리말+진단 요약+최근 로그 10건)를 AgentState 에 올린다. */
     private fun publishTapLog() {
         try {
             val d = AgentState.diagnostics.value
             val header = StringBuilder()
-                .append("Sky Agent v1.2.7-test (code 50) log — ")
+                .append("Sky Agent ")
+                .append(appVersionLabel())
+                .append(" log — ")
                 .append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
             if (d.isNotBlank()) header.append('\n').append(d.replace('\n', ' '))
             AgentState.setTapLog(tapLog.format(header.toString()))
@@ -2370,12 +2309,6 @@ class SkyForegroundService : Service() {
                 // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
                 // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).
                 if (turnEvent.newTurn) requestImmediateFrame()
-                // v1.2.8-test (code 59) #14: "뒤로 가/홈으로/위로 올려/유튜브 열어줘" 같은 명확한 단발 명령은
-                // 클라우드 왕복 없이 로컬에서 즉시 실행한다(결과만 세션 컨텍스트에 동기화).
-                try {
-                    maybeRunLocalReflex(fullUtterance)
-                } catch (_: Throwable) {
-                }
                 lastInputDiag = clean.take(40)
                 if (turnEvent.newTurn) refreshDiagnostics()
                 noteMemoryUserDelta(clean)
@@ -3579,8 +3512,6 @@ class SkyForegroundService : Service() {
         /** v1.2.8-test (code 54): 최종 연결 실패 배지("연결 실패")를 보여 주는 시간. */
         private const val CONNECTION_FAILED_BADGE_MS = 2_000L
 
-        /** v1.2.8-test (code 59) #14: 로컬 반사 연속 실행 방지 창(ms). */
-        private const val LOCAL_REFLEX_COOLDOWN_MS = 1_200L
         /** v1.2.6: 재연결 중 보관하는 toolResponse 최대 개수·유지 시간. */
         private const val MAX_PENDING_TOOL_RESPONSES = 16
         private const val PENDING_TOOL_TTL_MS = 90_000L

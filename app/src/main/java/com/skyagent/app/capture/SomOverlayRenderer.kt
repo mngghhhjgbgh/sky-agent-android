@@ -16,7 +16,7 @@ import java.io.ByteArrayOutputStream
  *  - v1.2.8-test (code 59) #1: 캡처가 넘겨준 **Bitmap 위에 바로** 배지를 그리고 JPEG 을 딱 1회만 인코딩한다
  *    ([renderBitmap]). 예전에는 ScreenCapturer 가 JPEG 80 으로 압축한 것을 다시 디코딩 → 비트맵 복사 →
  *    배지 그리기 → JPEG 재압축하는 이중 압축이었다(그 경로는 [render] 로 남아 폴백에서만 쓰인다).
- *  - 화질: 960px · JPEG 70 (ScreenCapturer 기본값) — 작은 글자가 읽히는 선에서 전송량을 줄인다.
+ *  - 화질: 1280px · JPEG 80 (ScreenCapturer 기본값, code 60 복원) — 작은 숫자·글자가 읽히게 유지한다.
  *  - 배지는 요소 박스 안쪽 왼쪽 위 모서리(작은 요소만 박스 중심), 4색 고대비 팔레트 + 1px 어두운 외곽선,
  *    같은 번호의 배지와 요소 테두리 박스는 항상 같은 색.
  */

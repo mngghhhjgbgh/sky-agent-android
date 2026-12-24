@@ -179,7 +179,13 @@ class AudioPlayer {
                     } catch (_: InterruptedException) {
                         break
                     }
-                    if (running && generation == myGen) recreateTrackLocked()
+                    // v1.2.8-test (code 60): recreateTrackLocked 는 trackLock 보유를 전제한다 — flush()/stop() 과
+                    // 경합하지 않게 락 안에서 호출한다.
+                    if (running && generation == myGen) {
+                        synchronized(trackLock) {
+                            if (running && generation == myGen) recreateTrackLocked()
+                        }
+                    }
                     // 이 조각의 나머지는 버리고 다음 조각부터 새 트랙으로 쓴다.
                     break
                 }

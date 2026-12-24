@@ -95,6 +95,37 @@ class LiveProtocolTest {
     }
 
     @Test
+    fun code60VadRestoresFullSentenceDetection() {
+        // v1.2.8-test (code 60): code 59 의 400ms/HIGH 조기 절단을 되돌리고 700ms/LOW 로 복원.
+        val setup = LiveProtocol.buildSetupMessage(
+            modelId = "gemini-4-live",
+            screenWidth = 1440,
+            screenHeight = 3200,
+            captureWidth = 576,
+            captureHeight = 1280,
+            includeThinkingConfig = false,
+            english = false,
+            includeContextWindowCompression = false,
+            includeRecognitionTuning = true,
+            includeBlockingFunctions = false,
+            includeTurnCoverage = false
+        ).getJSONObject("setup")
+        val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
+        assertEquals("END_SENSITIVITY_LOW", vad.getString("endOfSpeechSensitivity"))
+        assertEquals("START_SENSITIVITY_HIGH", vad.getString("startOfSpeechSensitivity"))
+        assertEquals(700, vad.getInt("silenceDurationMs"))
+        assertEquals(500, vad.getInt("prefixPaddingMs"))
+        // 화질: MEDIA_RESOLUTION_HIGH 복원 + 한국어 앱 이름 음성 편향 어휘 ≤ 100개
+        assertEquals("MEDIA_RESOLUTION_HIGH", setup.getJSONObject("generationConfig").getString("mediaResolution"))
+        val vocab = setup.getJSONObject("inputAudioTranscription").getJSONArray("customVocabulary")
+        assertTrue("customVocabulary count=${vocab.length()} <= 100", vocab.length() <= 100)
+        val joined = (0 until vocab.length()).joinToString("|") { vocab.getString(it) }
+        for (term in listOf("토스", "배민", "넷플릭스", "틱톡", "카카오맵")) {
+            assertTrue("vocab has $term", joined.contains(term))
+        }
+    }
+
+    @Test
     fun earlierActionFirstAndScopeGuidanceIsKept() {
         // code 54 Action-First
         assertTrue(ko.contains("되묻지 말고 즉시 실행"))

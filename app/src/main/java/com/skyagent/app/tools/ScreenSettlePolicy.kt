@@ -26,10 +26,11 @@ object ScreenSettlePolicy {
     /**
      * v1.2.8 (code 46): 액션 이후 UI 이벤트가 들어온 뒤 이 시간(ms) 동안 추가 변화가 없으면
      * 화면이 자리 잡은 것으로 본다.
-     * v1.2.8-test (code 59) 초고속화: 240ms → 96ms — 이벤트가 조용해진 것을 푸시로 깨워(awaitUiEventAfter)
-     * 즉시 캡처한다. 캡처↔스캔 상태 키 대조(screen_synced)와 재시도가 뒤에서 정합성을 지킨다.
+     * v1.2.8-test (code 60): code 59 의 96ms 는 안드로이드 페이지 전환·슬라이드(250~300ms) 도중에
+     * 캡처해 반쪽/로딩 화면과 엇박자 배지를 모델에 넘겼다. 이벤트 푸시 대기(awaitUiEventAfter)는 유지하고
+     * 조용 시간만 240ms 로 복원한다 — 폴링 지연 없이 전환이 끝났을 때만 캡처한다.
      */
-    const val EVENT_QUIET_MS = 96L
+    const val EVENT_QUIET_MS = 240L
 
     /**
      * v1.2.7-test (code 49): 캡처↔UI 스캔 일관성 재시도 — 캡처 전 화면 상태 키와 스캔 스냅샷 키가
@@ -61,8 +62,8 @@ object ScreenSettlePolicy {
 
     /**
      * 도구별 대기 규격.
-     *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 300ms, 최대 2000ms
-     *    (v1.2.8-test code 59: 상호작용 요소 2개가 보이면 이벤트 푸시로 즉시 진행 — eventMinMs 150ms)
+     *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 500ms, 최대 2000ms
+     *    (v1.2.8-test code 60: code 59 의 150ms 는 스플래시·전환 도중 캡처를 유발해 500ms 로 복원. 상호작용 요소 2개 이상이면 이벤트 푸시로 통과)
      *    (v1.2.6 code 47: 스플래시/로딩 과도기에는 상호작용 요소가 준비될 때까지 최대 2초까지 대기)
      *  - tap/tap_id/tap_text/back/home: 최소 250ms, 최대 1200ms
      *  - swipe/scroll: 최소 250ms, 최대 900ms
@@ -73,7 +74,7 @@ object ScreenSettlePolicy {
      *  - 그 밖(읽기 전용 도구 등): 0ms
      */
     fun specFor(toolName: String, submit: Boolean = false, waitMs: Long = 800L): Spec = when (canonical(toolName)) {
-        "open_app" -> Spec(300L, 2000L, eventMinMs = 150L, requireContentReady = true)
+        "open_app" -> Spec(500L, 2000L, eventMinMs = 500L, requireContentReady = true)
         "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
         "swipe", "scroll" -> Spec(250L, 900L)
         "input_text" -> if (submit) Spec(150L, 900L) else Spec(120L, 500L)

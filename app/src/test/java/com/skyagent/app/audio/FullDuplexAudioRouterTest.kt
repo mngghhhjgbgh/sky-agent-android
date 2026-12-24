@@ -22,15 +22,13 @@ class FullDuplexAudioRouterTest {
         var now: Long = 10_000L
         val sent = ArrayList<ByteArray>()
         val gate = EchoGate()
-        var audioStreamEnds = 0
         val router = FullDuplexAudioRouter(
             sendAudio = { sent.add(it) },
             isAiSpeaking = { speaking },
             aecActive = { aec },
             isSpeakerOutput = { speaker },
             gate = gate,
-            clock = { now },
-            onAudioStreamEnd = { audioStreamEnds += 1 }
+            clock = { now }
         )
     }
 
@@ -250,8 +248,10 @@ class FullDuplexAudioRouterTest {
     }
 
     @Test
-    fun hybridVadSendsAudioStreamEndOnceAfterSpeechThenSilence() {
-        // v1.2.8 (code 46): 평상시(에코 윈도우 밖) 200ms 연속 발화 + 380ms 무음 → audioStreamEnd 딱 1회.
+    fun microphoneFramesAreForwardedThroughTheWholeTurnWithoutAudioStreamEnd() {
+        // v1.2.8-test (code 60): 발화 종료용 audioStreamEnd 자동 전송을 중단했다(서버 VAD 단일화).
+        // 평상시 200ms 연속 발화 + 2초 넘는 무음이 이어져도 라우터는 마이크 프레임을 그대로 전달할 뿐
+        // audioStreamEnd 를 보내지 않는다(서버 silenceDurationMs 700ms/LOW 가 턴을 끝낸다).
         val h = Harness(speaker = true)
         h.router.start()
         h.speaking = false
@@ -260,60 +260,20 @@ class FullDuplexAudioRouterTest {
             h.router.onAudioChunkFromMic(pcm(2000))
             h.now += 20L
         }
-        assertEquals(0, h.audioStreamEnds)
-        // 첫 무음 프레임부터 380ms 가 차는 20번째 무음 프레임에서 1회
-        repeat(HybridVadController.MIN_SPEECH_FRAMES * 2) {
+        repeat(120) {
             h.router.onAudioChunkFromMic(pcm(0))
             h.now += 20L
         }
-        assertEquals(1, h.audioStreamEnds)
-        // 이후 계속 무음이어도 다시 보내지 않는다
-        repeat(50) {
-            h.router.onAudioChunkFromMic(pcm(0))
-            h.now += 20L
-        }
-        assertEquals(1, h.audioStreamEnds)
-    }
-
-    @Test
-    fun hybridVadNeverSendsAudioStreamEndDuringEchoWindow() {
-        // v1.2.8 (code 46): AI 발화·잔향(에코 윈도우) 중에는 절대 audioStreamEnd 를 보내지 않는다.
-        val h = Harness(speaker = true)
-        h.router.start()
-        h.speaking = true
-        h.now = 120_000L
-        repeat(10) {
-            h.router.onAudioChunkFromMic(pcm(2500))
-            h.now += 20L
-        }
-        repeat(40) {
-            h.router.onAudioChunkFromMic(pcm(0))
-            h.now += 20L
-        }
-        assertEquals(0, h.audioStreamEnds)
-        // 발화 종료 + 쿨다운이 지나 평상시가 된 뒤에만 Hybrid VAD 가 동작한다.
-        h.speaking = false
-        h.now += FullDuplexAudioRouter.ECHO_COOLDOWN_MS + 20L
-        repeat(HybridVadController.MIN_SPEECH_FRAMES) {
-            h.router.onAudioChunkFromMic(pcm(2000))
-            h.now += 20L
-        }
-        repeat(HybridVadController.MIN_SPEECH_FRAMES * 2) {
-            h.router.onAudioChunkFromMic(pcm(0))
-            h.now += 20L
-        }
-        assertEquals(1, h.audioStreamEnds)
-        // modelTurn 수신 시 대기 상태가 즉시 취소된다.
-        h.now = 200_000L
-        repeat(HybridVadController.MIN_SPEECH_FRAMES) {
-            h.router.onAudioChunkFromMic(pcm(2000))
-            h.now += 20L
-        }
+        // 모든 프레임(발화+무음 140개)이 변형 없이 그대로 전달된다 —
+        // HybridVadController 를 호출하던 시절에도 전송은 그대로였고, 이제 streamEnd 신호도 없다.
+        assertEquals(140, h.sent.size)
+        assertTrue(h.sent[0].any { it != 0.toByte() })
+        assertTrue(isSilence(h.sent[139]))
+        // 라우터에는 audioStreamEnd 콜백 자체가 없다(컴파일 타임 보장) — 재연결·인터럽트·모델턴 호출은 no-op 이어야 한다.
         h.router.onModelTurn()
-        repeat(40) {
-            h.router.onAudioChunkFromMic(pcm(0))
-            h.now += 20L
-        }
-        assertEquals(1, h.audioStreamEnds)
+        h.router.onToolCall()
+        h.router.onTurnComplete()
+        h.router.onInterrupted()
+        assertEquals(140, h.sent.size)
     }
 }

@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.Rect
-import android.graphics.RectF
 import android.graphics.Region
 import android.os.Build
 import android.os.Bundle
@@ -224,7 +223,13 @@ class SkyAccessibilityService : AccessibilityService() {
         val last = lastUiEventMs.get()
         if (last > baselineUptime && last <= now) return last
         val d = kotlinx.coroutines.CompletableDeferred<Long>()
-        synchronized(uiEventLock) { uiEventWaiters.add(d) }
+        // v1.2.8-test (code 60): 등록 직후 다시 확인해 '확인→등록' 사이에 도착한 이벤트를 놓치지 않는다
+        // (예전에는 그 이벤트를 놓쳐 타임아웃까지 괜히 기다렸다).
+        synchronized(uiEventLock) {
+            val again = lastUiEventMs.get()
+            if (again > baselineUptime && again <= SystemClock.uptimeMillis()) return again
+            uiEventWaiters.add(d)
+        }
         return try {
             withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { d.await() } ?: 0L
         } catch (ce: CancellationException) {
@@ -1765,30 +1770,19 @@ class SkyAccessibilityService : AccessibilityService() {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
         return gestureMutex.withLock {
             val svc = SkyForegroundService.instance
-            // v1.2.8-test (code 59) #5: 경로가 배지/채팅창 영역과 겹칠 때만 패스스루를 토글한다.
-            val bounds = RectF()
-            try {
-                path.computeBounds(bounds, true)
-            } catch (_: Throwable) {
-            }
-            val overlap = try {
-                svc?.overlapsBadgeWindow(bounds.left, bounds.top, bounds.right, bounds.bottom)
-            } catch (_: Throwable) {
-                null
-            }
-            val toggle = overlap ?: true
+            // v1.2.8-test (code 60): code 59 의 '배지 영역과 겹칠 때만 패스스루'를 되돌하고 항상 패스스루를 켠다.
+            //  배지·채팅창 사각형이 레이아웃·IME 이동으로 한 박자 늦으면 배지가 터치를 가로채 엉뚱한 채팅이 열릴 수 있다.
+            //  비용은 토글+24ms 정도로 작고, 항상 차단하는 편이 안전하다. 해제는 80ms 후 비동기(세대 카운터).
             val gen = passThroughGen.incrementAndGet()
-            if (toggle) {
-                svc?.setAiGesturePassThrough(true)
-                // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
-                // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
-                // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
-                try {
-                    delay(PASS_THROUGH_SETTLE_MS)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                }
+            svc?.setAiGesturePassThrough(true)
+            // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
+            // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
+            // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
+            try {
+                delay(PASS_THROUGH_SETTLE_MS)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
             }
             val outcome = try {
                 withContext(Dispatchers.Main.immediate) {
@@ -1796,7 +1790,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 }
             } finally {
                 // v1.2.8-test (code 59) #5: 80ms 유지 후 복원을 비동기 타이머로 돌린다(제스처 응답을 막지 않음).
-                if (toggle) schedulePassThroughRelease(gen, svc)
+                schedulePassThroughRelease(gen, svc)
             }
             outcome
         }
@@ -4180,66 +4174,10 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         val tapX = if (verdict != null && verdict.found) verdict.liveX else item.centerX
         val tapY = if (verdict != null && verdict.found) verdict.liveY else item.centerY
-        // v1.2.8-test (code 59) #5: tap_id 는 클릭 가능한 노드에 ACTION_CLICK 을 먼저 실행한다(5~15ms).
-        // 실패하면 기존처럼 제스처(패스스루 토글 + dispatchGesture)로 폴백한다.
-        val sendPreFast = try {
-            captureSendPreState(nx = tapX, ny = tapY)
-        } catch (_: Throwable) {
-            null
-        }
-        val fast = try {
-            actionClickForSomItem(id, item, scopeProfile, mp)
-        } catch (_: Throwable) {
-            null
-        }
-        if (fast?.block != null) return fast.block
-        if (fast != null && fast.clicked) {
-            Log.i(
-                TAP_TAG,
-                "tap_id $id ACTION_CLICK pixel=(${fast.centerPxX},${fast.centerPxY}) center=($tapX,$tapY) label=${item.label} res=${item.resId}"
-            )
-            startCursorMove(fast.centerPxX.toFloat(), fast.centerPxY.toFloat(), CURSOR_TAP_MOVE_MS)
-            val r = okJson(
-                "탭했어요 (ACTION_CLICK). 내부용 좌표: 화면 픽셀 (${fast.centerPxX}, ${fast.centerPxY}) · 정규화 ($tapX, $tapY). " +
-                    "이 좌표는 사용자에게 말하지 말고 결과만 짧게 말하세요."
-            )
-            r.put("x", fast.centerPxX)
-            r.put("y", fast.centerPxY)
-            r.put("normalizedX", tapX)
-            r.put("normalizedY", tapY)
-            r.put("requested_norm", JSONArray().put(tapX).put(tapY))
-            r.put("screenWidth", fast.screenW)
-            r.put("screenHeight", fast.screenH)
-            r.put("captureRegion", mappingJson(mp))
-            r.put("durationMs", 0)
-            r.put("method", "ACTION_CLICK")
-            r.put("snapped", false)
-            r.put("tap_id", id)
-            r.put("mark_method", "tap_id")
-            if (item.label.isNotBlank()) r.put("label", item.label)
-            if (item.resId.isNotBlank()) r.put("res_id", item.resId)
-            if (item.zone.isNotBlank()) r.put("zone", item.zone)
-            if (item.rowContext.isNotBlank()) r.put("row_context", item.rowContext.take(60))
-            if (item.sameKeyCount >= 2) {
-                r.put("same_key_index", item.sameKeyIndex)
-                r.put("same_key_count", item.sameKeyCount)
-                if (item.ordinal.isNotBlank()) r.put("ordinal", item.ordinal)
-            }
-            val ttFast = JSONObject()
-                .put("found", true)
-                .put("snapped", false)
-                .put("reason", "tap_id")
-                .put("tap_id", id)
-                .put("center", JSONArray().put(tapX).put(tapY))
-            if (item.label.isNotBlank()) ttFast.put("label", item.label.take(60))
-            if (item.resId.isNotBlank()) ttFast.put("res_id", item.resId.take(60))
-            if (item.zone.isNotBlank()) ttFast.put("zone", item.zone)
-            if (item.rowContext.isNotBlank()) ttFast.put("row_context", item.rowContext.take(60))
-            if (item.ordinal.isNotBlank()) ttFast.put("ordinal", item.ordinal)
-            r.put("tapped_target", ttFast)
-            if (sendPreFast != null) verifyAndApplySendTap(r, sendPreFast)
-            return r
-        }
+        // v1.2.8-test (code 60): code 59 의 tap_id ACTION_CLICK 우선 실행을 되돌렸다.
+        //  AOSP View.performAccessibilityActionInternal(ACTION_CLICK)은 isClickable() 만 참이면 실제 OnClickListener
+        //  실행·UI 변화와 무관하게 true 를 반환한다. 조상 래퍼에 먹히면 아무 일도 없는데 "탭했어요"만 돌려주고
+        //  제스처 폴백을 건너뛰어 오탭·무반응으로 보였다. 실제 터치 경로(dispatchGesture)로 누른다.
         val r = tapNormalized(tapX.toFloat(), tapY.toFloat(), allowSnap = false)
         r.put("tap_id", id)
         r.put("mark_method", "tap_id")
@@ -4272,86 +4210,6 @@ class SkyAccessibilityService : AccessibilityService() {
                 "label=${item.label} res=${item.resId} match=${verdict?.matchBy ?: "none"}"
         )
         return r
-    }
-
-    /** v1.2.8-test (code 59) #5: tap_id 대상 노드에 ACTION_CLICK 을 직접 실행한 결과. */
-    private class ActionClickOutcome(
-        val clicked: Boolean,
-        val block: JSONObject? = null,
-        val centerPxX: Int = 0,
-        val centerPxY: Int = 0,
-        val screenW: Int = 0,
-        val screenH: Int = 0
-    )
-
-    /**
-     * v1.2.8-test (code 59) #5: tap_id 스냅샷 요소를 현재 화면 후보에서 다시 찾아
-     * 클릭 가능한 노드(자신/조상)에 ACTION_CLICK 을 실행한다. 대상이 입력창/비밀번호/못 찾음/실패면 null → 제스처 폴백.
-     */
-    private fun actionClickForSomItem(
-        id: Int,
-        item: SomElementMap.SomItem,
-        scopeProfile: ActionScopeGuard.Profile?,
-        mp: CoordinateSpace.Mapping
-    ): ActionClickOutcome? {
-        if (item.type == "input" || item.action == "send") return null
-        val scan = scanWindows()
-        if (scan.roots.isEmpty()) return null
-        val (w, h) = screenSize()
-        if (w <= 0 || h <= 0) return null
-        val cands = collectCandidates(scan, w, h)
-        val rid = item.resId.trim()
-        val lbl = item.label.trim().take(TapTargetSnap.LABEL_MATCH_CHARS)
-        if (rid.isEmpty() && lbl.isEmpty()) return null
-        var best: NodeCandidate? = null
-        var bestDist = Int.MAX_VALUE
-        for (nc in cands) {
-            val ui = nc.ui
-            if (!ui.visible || ui.password || !ui.enabled) continue
-            if (ui.width <= 0 || ui.height <= 0) continue
-            val label = UiReadPolicy.displayLabel(ui).take(TapTargetSnap.LABEL_MATCH_CHARS)
-            val resId = ui.viewId.take(60)
-            val resMatch = rid.isNotEmpty() && resId.equals(rid, ignoreCase = true)
-            val lblMatch = lbl.isNotEmpty() && label.equals(lbl, ignoreCase = true)
-            if (rid.isNotEmpty() && lbl.isNotEmpty()) {
-                if (!(resMatch && lblMatch)) continue
-            } else if (rid.isNotEmpty()) {
-                if (!resMatch) continue
-            } else {
-                if (!lblMatch) continue
-            }
-            val cx = pxToNormX((ui.left + ui.width / 2f).coerceIn(0f, (w - 1).toFloat()), mp)
-            val cy = pxToNormY((ui.top + ui.height / 2f).coerceIn(0f, (h - 1).toFloat()), mp)
-            val d = kotlin.math.abs(cx - item.centerX) + kotlin.math.abs(cy - item.centerY)
-            if (d > ACTION_CLICK_MAX_NORM) continue
-            if (d < bestDist) {
-                bestDist = d
-                best = nc
-            }
-        }
-        val target = best ?: return null
-        val ui = target.ui
-        val liveLabel = UiReadPolicy.displayLabel(ui).trim().take(60)
-        // 부작용 게이트(라이브 대상 기준) — 막히면 ACTION_CLICK 전에 그대로 차단 응답을 돌려준다.
-        scopeBlockJson(
-            scopeProfile, liveLabel, ui.desc.trim(), ui.viewId,
-            UiReadPolicy.iconHint(ui), ui.zone, ui.rowContext
-        )?.let { return ActionClickOutcome(clicked = false, block = it.put("tap_id", id)) }
-        val clickable = try {
-            val self = target.node
-            if (self.isClickable && self.isEnabled) self else findClickableSelfOrAncestor(self, 2)
-        } catch (_: Throwable) {
-            null
-        } ?: return null
-        val clicked = try {
-            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        } catch (_: Throwable) {
-            false
-        }
-        if (!clicked) return null
-        val cxPx = ui.centerX.coerceIn(0, (w - 1).coerceAtLeast(0))
-        val cyPx = ui.centerY.coerceIn(0, (h - 1).coerceAtLeast(0))
-        return ActionClickOutcome(true, null, cxPx, cyPx, w, h)
     }
 
     /**
@@ -5054,9 +4912,6 @@ class SkyAccessibilityService : AccessibilityService() {
 
         /** v1.2.7-test (code 50): 후보 ↔ tap_id/스냅샷 요소 매칭 허용 중심 거리(0~1000 정규화 합). */
         private const val TAP_ID_MATCH_NORM = 8
-
-        /** v1.2.8-test (code 59) #5: ACTION_CLICK 대상으로 인정할 최대 이동량(0~1000 정규화 합). */
-        private const val ACTION_CLICK_MAX_NORM = 90
 
         /** v1.2.8-test (code 59) #12: wait_for_text 화면 재확인 간격(ms). */
         private const val WAIT_FOR_TEXT_POLL_MS = 120L

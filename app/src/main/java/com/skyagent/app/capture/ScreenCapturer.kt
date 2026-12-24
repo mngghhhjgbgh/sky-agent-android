@@ -764,13 +764,15 @@ class ScreenCapturer(
         const val MAX_IMAGES = 3
 
         /**
-         * v1.2.8-test (code 59) 초고속화: 캡처 출력 크기는 '긴 변' 기준 960px 이하.
-         * VirtualDisplay/ImageReader 를 이 크기로 직접 생성해 GPU 하드웨어 다운스케일링을 활용한다(CPU 스케일 0).
+         * v1.2.8-test (code 60): 캡처 출력 크기는 '긴 변' 기준 1280px 이하 (code 59 의 960px 되돌림).
+         * 960px + MEDIA_RESOLUTION_MEDIUM 에서 작은 한글·SoM 번호 배지가 뭉개져 오인식·오탭이 늘었다.
+         * VirtualDisplay/ImageReader 를 이 크기로 직접 생성해 GPU 하드웨어 다운스케일링을 그대로 활용한다
+         * (CPU 스케일 0 — 무손실 속도 이점은 유지).
          */
-        const val DEFAULT_MAX_LONG_SIDE = 960
+        const val DEFAULT_MAX_LONG_SIDE = 1280
 
-        /** v1.2.8-test (code 59): JPEG 80 → 70 — 960px 와 함께 전송량을 줄이고 TTFT 를 당긴다. */
-        const val DEFAULT_JPEG_QUALITY = 70
+        /** v1.2.8-test (code 60): JPEG 70 → 80 복원 — 글자·배지 선명도를 위해 code 58 값을 복원한다. */
+        const val DEFAULT_JPEG_QUALITY = 80
 
         /** v1.2.8-test (code 59): 핸들러 스레드 setup/cleanup 대기 상한(ms). */
         private const val START_WAIT_MS = 1200L

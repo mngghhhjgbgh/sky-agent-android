@@ -83,21 +83,6 @@ class ToolExecutor(
     /** 단조 시계(테스트·진단용으로 바꿀 수 있게 열어 둔다). */
     private val clock: () -> Long = { SystemClock.elapsedRealtime() }
 
-    /**
-     * v1.2.8-test (code 59) #14: 온디바이스 로컬 반사 실행 직후, 같은 발화를 들은 클라우드 모델이
-     * 같은 도구를 다시 부를 때 한 번 건너뛰기 위한 기록.
-     */
-    @Volatile
-    private var localReflexTool: String = ""
-
-    @Volatile
-    private var localReflexAtMs: Long = 0L
-
-    fun noteLocalReflexExecuted(tool: String) {
-        localReflexTool = CommandDeduplicator.canonicalToolName(tool)
-        localReflexAtMs = SystemClock.elapsedRealtime()
-    }
-
     /** v1.2.6: 지금 실행 중이거나 대기 중인 도구가 있는지 (GoAway 안전 재연결 판정용). */
     fun isBusy(): Boolean = jobs.isNotEmpty()
 
@@ -508,15 +493,6 @@ class ToolExecutor(
                 "접근성 서비스가 꺼져 있어요. 설정 > 접근성에서 'Sky Agent 화면 제어'를 켜 주세요",
                 retryable = true
             )
-
-        // v1.2.8-test (code 59) #14: 로컬 반사가 방금 실행한 같은 동작을 모델이 재호출하면 한 번 건너뛴다.
-        if (localReflexTool.isNotEmpty() && SystemClock.elapsedRealtime() - localReflexAtMs in 0 until LOCAL_REFLEX_DEDUPE_MS) {
-            if (CommandDeduplicator.canonicalToolName(name) == localReflexTool) {
-                localReflexTool = ""
-                localReflexAtMs = 0L
-                return ok("이미 방금 기기에서 바로 실행했어요").put("local_reflex_dedup", true)
-            }
-        }
 
         return when (name) {
             "open_app" -> service.openApp(
@@ -1482,15 +1458,13 @@ class ToolExecutor(
         private const val TAG = "SkyToolExecutor"
         /** v1.2.8 (code 46): 단계별 ms 계측 로그 태그. */
         private const val PERF_TAG = "SkyPerf"
-        /** v1.2.8-test (code 59) #8: 도구 응답 경량화 — 직전과 같은 16개 요소만 싣는다(24→16). */
-        private const val UI_ELEMENTS_IN_RESULT = 16
+        /** v1.2.8-test (code 60): code 59 의 16 → 24 복원 — 배지 상한(20) 전체가 ui_elements 에 매핑되게 한다. */
+        private const val UI_ELEMENTS_IN_RESULT = 24
         /** v1.2.8-test (code 59) #6: 이벤트 기반 화면 안정화 확인 간격(ms). */
         private const val EVENT_POLL_MS = 40L
 
         /** v1.2.8-test (code 59) #6: open_app 상호작용 요소 준비 재확인 간격(ms). */
         private const val OPEN_APP_READY_POLL_MS = 100L
 
-        /** v1.2.8-test (code 59) #14: 로컬 반사 직후 같은 도구 재실행을 건너뛰는 시간 창(ms). */
-        private const val LOCAL_REFLEX_DEDUPE_MS = 2_500L
     }
 }

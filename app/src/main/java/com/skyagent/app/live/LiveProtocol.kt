@@ -66,9 +66,12 @@ object LiveProtocol {
 
         val generationConfig = JSONObject()
         generationConfig.put("responseModalities", JSONArray().put("AUDIO"))
-        // v1.2.8-test (code 59) 초고속화: MEDIA_RESOLUTION_HIGH → MEDIUM (프레임당 비전 토큰 절감 → TTFT 단축).
-        // 캡처 자체를 긴 변 960px·JPEG 70 으로 직접 생성하므로 글자 가독성은 확보된다.
-        generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_MEDIUM")
+        // v1.2.8-test (code 60): MEDIA_RESOLUTION_MEDIUM → HIGH 복원.
+        //  공식 문서 기준 Gemini 3/4 계열에서 MEDIUM 은 비디오 프레임을 HIGH(280토큰)의 1/4(70토큰),
+        //  toolResponse 이미지를 HIGH(1,120토큰)의 1/2(560토큰)로 줄인다. 1 FPS 화면 프레임은 비디오 경로로
+        //  처리되므로 작은 한글 글씨·SoM 번호 배지가 뭉개져 오인식·오탭이 늘었다 (code 59 실기기 제보
+        //  "또 말 못알아듣고 이상한짓해"). 정확도를 위해 HIGH 를 유지한다.
+        generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
         // v1.1.2 속도: 모델별로 안전하게 지원하는 최소 추론 설정.
         //  - gemini-live-1 / gemini-4-live / gemini-3.1-flash-live: thinkingLevel MINIMAL (기본 초저지연)
         //  - extended-thinking 모델: MINIMAL 이 거부되므로 LOW
@@ -132,21 +135,17 @@ object LiveProtocol {
         val vad = JSONObject()
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-        // v1.2.8-test (code 59) 초고속화: 말 끝 감지를 650ms → 400ms·END_SENSITIVITY_HIGH 로 단축해
-        // 사용자가 말을 마치자마자 모델이 반응하게 한다(Fast Mode 기본).
+        // v1.2.8-test (code 60): code 59 의 silenceDurationMs 400 + END_SENSITIVITY_HIGH 는 한국어 어절
+        // 사이 짧은 숨 고르기마다 발화를 중간에 끊어 문장이 토막 났다(오인식·엉뚱한 실행의 주원인).
+        // 공식 권장 500~800ms 범위에서 700ms + END_SENSITIVITY_LOW 로 되돌려 한 문장을 통째로 받는다.
+        // (650ms·LOW 였던 v1.2.3~v1.2.6 동작에 여유를 조금 더 준 값. AI 발화 중 바지인은
+        //  FullDuplexAudioRouter/EchoGate 가 사용자 발화를 서버로 보내 interrupted:true 를 받아낸다.)
         // v1.2.3: 공식 문서의 보조 설명대로 prefixPaddingMs 는 VAD 가 발화를 감지하기 전까지의
         // "되짚어 포함" 구간이다. 300ms → 500ms 로 늘려 늦게 시작하는 첫 음절(된소리·ㅅ/ㅎ 계열)이
-        // 잘리지 않게 한다.
+        // 잘리지 않게 한다. START_SENSITIVITY_HIGH(작은 첫 음절도 시작으로 감지)도 유지한다.
         vad.put("prefixPaddingMs", 500)
-        // v1.2.3: 공식 권장 silenceDurationMs 는 500~800ms(서버 기본 약 800ms). 400ms 는 한국어의
-        // 자연스러운 호흡·어절 경계에서 발화를 끊어 문장이 조각나 인식률과 문맥 이해가 떨어졌다.
-        // 650ms 로 늘려 한 문장을 통째로 받는다 (응답 지연은 +250ms 수준).
-        // v1.2.6(code 44): 짧은 한국어 명령("어", "보내", "눌러")을 놓치지 않도록 점검함 —
-        //  START_SENSITIVITY_HIGH(작은 첫 음절도 시작으로 감지) + END_SENSITIVITY_LOW(짧은 무음에 끊지 않음) +
-        //  prefixPaddingMs 500(감지 전 500ms까지 되짚어 포함) 유지. AI 발화 중 바지인은
-        //  FullDuplexAudioRouter/EchoGate 가 사용자 발화를 서버로 보내 interrupted:true 를 받아낸다.
-        vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-        vad.put("silenceDurationMs", 400)
+        vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+        vad.put("silenceDurationMs", 700)
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
@@ -260,7 +259,8 @@ object LiveProtocol {
         "네이버", "네이버 지도", "네이버 페이", "쿠팡", "당근", "당근마켓", "인스타그램", "인스타",
         "디스코드", "크롬", "지메일", "캘린더", "설정", "갤러리", "카메라", "계산기", "시계",
         "메시지", "메시지함", "디엠", "다엠", "디엠창", "종이비행기", "채팅방", "전화", "연락처", "플레이스토어", "지마켓", "번개장터", "듀오링고", "티켓링크",
-        "CGV", "메가박스", "롯데시네마", "배달의민족", "배민", "스와이프", "스크롤", "탭", "입력",
+        "CGV", "메가박스", "롯데시네마", "배달의민족", "배민", "쿠팡이츠", "토스", "틱톡", "넷플릭스", "왓챠", "멜론", "티맵", "카카오맵", "카카오 T", "노션", "릴스", "스토리",
+        "스와이프", "스크롤", "탭", "입력",
         "검색", "뒤로 가기", "홈", "하이라이트", "캡처", "자막", "음소거", "열어 줘", "검색해 줘",
         "보여 줘", "그려 줘"
     )

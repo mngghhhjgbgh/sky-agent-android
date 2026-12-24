@@ -7,7 +7,8 @@ import kotlin.math.sqrt
 /**
  * 마이크 입력 라우터 (v1.1.1 하드웨어 AEC + 소프트웨어 Self-Echo Suppression → v1.1.4 바지인 복원
  * → v1.2.3 프리롤·히스테리시스·적응형 에코 게이트 → v1.2.6 업링크 정지 + audioStreamEnd
- * → v1.2.6(code 44) 스피커에서도 적응형 바지인 → v1.2.7(code 45) 연속 무음 유지·audioStreamEnd 오남용 제거).
+ * → v1.2.6(code 44) 스피커에서도 적응형 바지인 → v1.2.7(code 45) 연속 무음 유지·audioStreamEnd 오남용 제거
+ * → v1.2.8-test(code 60) 발화 종료 자동 audioStreamEnd 중단 — 턴 종료는 서버 VAD 단일화).
  *
  *  - 평상시(AI 재생 중이 아니고 잔향 쿨다운도 끝난 뒤): AudioStreamer가 올려 준 마이크 20ms 프레임을
  *    게이팅·버퍼링 없이 그대로 실시간 전송한다. (지연 0) 이때 [EchoGate.onIdleFrame] 으로 학습한
@@ -16,7 +17,10 @@ import kotlin.math.sqrt
  *      · v1.2.7 (code 45): 에코 윈도우 진입 시 realtimeInput.audioStreamEnd 를 보내지 않는다.
  *        audioStreamEnd 는 "마이크가 꺼져 오디오 스트림이 끝났다(서버가 캐시한 오디오를 즉시 확정하라)"는
  *        신호라, AI 가 말을 시작하는 순간 보내면 사용자가 끼어들던 발화의 앞부분이 서버에서 잘렸다.
- *        (이제 audioStreamEnd 는 사용자가 마이크를 실제로 음소거할 때만 서비스가 보낸다)
+ *      · v1.2.8-test (code 60): code 46~59 는 로컬 Hybrid VAD 로 380ms 무음마다 발화 종료용 audioStreamEnd 를
+ *        자동 전송했는데, 공식 문서상 audioStreamEnd 는 서버 silenceDurationMs 를 우회해 즉시 턴을 확정한다.
+ *        그래서 서버 VAD 를 700ms/LOW 로 늘려도 체감 컷오프는 380ms 로 고정돼 한국어 문장이 자주 토막났다.
+ *        이제 발화 종료에는 보내지 않고(서버 VAD 단일화), 사용자가 음소거할 때만 서비스가 보낸다.
  *      · v1.2.7 (code 45): 게이트가 닫힌 동안에도 같은 길이의 **0 PCM 무음 프레임**을 계속 보낸다.
  *        프레임을 아예 버리면 서버 쪽 오디오 스트림에 구멍이 생기고, 끼어들기 첫 음절이 서버 VAD 에
  *        뚝뚝 끊겨 도착해 인식·바지인이 망가졌다. 무음은 정상 마이크 침묵과 같아 스트림이 매끄럽다.
@@ -41,14 +45,7 @@ class FullDuplexAudioRouter(
     private val echoCooldownMs: Long = ECHO_COOLDOWN_MS,
     private val gate: EchoGate = EchoGate(),
     /** v1.2.7: 단위 테스트에서 시각을 주입할 수 있는 단조 시계(기본 uptimeMillis). */
-    private val clock: () -> Long = { SystemClock.uptimeMillis() },
-    /**
-     * v1.2.8 (code 46): 조건부 Hybrid VAD 가 사용자 발화의 끝을 감지했을 때 딱 1회 호출된다.
-     * 서비스가 `liveClient?.sendAudioStreamEnd()` 로 연결한다.
-     */
-    private val onAudioStreamEnd: () -> Unit = {},
-    /** v1.2.8 (code 46): 조건부 Hybrid VAD 제어기(순수 로직). 에코 윈도우에서는 절대 동작하지 않는다. */
-    private val hybridVad: HybridVadController = HybridVadController()
+    private val clock: () -> Long = { SystemClock.uptimeMillis() }
 ) {
 
     @Volatile
@@ -79,7 +76,6 @@ class FullDuplexAudioRouter(
         inEchoWindow = false
         lastSpeaker = null
         gate.reset()
-        hybridVad.reset()
         // v1.2.6(code 44): 스피커에서도 강제 차단하지 않는다.
         gate.setHardMute(false)
     }
@@ -87,7 +83,6 @@ class FullDuplexAudioRouter(
     fun stop() {
         running = false
         inEchoWindow = false
-        hybridVad.reset()
         gate.endWindow()
     }
 
@@ -99,7 +94,6 @@ class FullDuplexAudioRouter(
         gatedFrames = 0L
         passedDuringEcho = 0L
         gate.reset()
-        hybridVad.reset()
     }
 
     /** 서버가 interrupted:true 를 보냈을 때 호출 — 재생이 즉시 멈추므로 에코 윈도우도 즉시 끝낸다. */
@@ -107,26 +101,22 @@ class FullDuplexAudioRouter(
         lastSpeakingAt = 0L
         inEchoWindow = false
         gate.endWindow()
-        hybridVad.reset()
     }
 
     /** 서버가 모델 응답을 만들고 있음. (재생 여부는 isAiSpeaking 프로바이더로 판단) */
     fun onModelActivity() {
     }
 
-    /** v1.2.8 (code 46): 서버 modelTurn 수신 — Hybrid VAD 대기 상태를 즉시 취소·리셋한다. */
+    /** v1.2.8 (code 46): 서버 modelTurn 수신 — Hybrid VAD 대기 상태를 취소한다. (code 60: 자동 종료 중단으로 no-op) */
     fun onModelTurn() {
-        hybridVad.onModelTurn()
     }
 
-    /** v1.2.8 (code 46): toolCall 수신 — Hybrid VAD 대기 상태를 즉시 취소·리셋한다. */
+    /** v1.2.8 (code 46): toolCall 수신 — Hybrid VAD 대기 상태를 취소한다. (code 60: 자동 종료 중단으로 no-op) */
     fun onToolCall() {
-        hybridVad.onToolCall()
     }
 
     /** 서버 turnComplete 수신. 재생이 끝난 뒤 쿨다운이 지나야 게이트가 열린다. */
     fun onTurnComplete() {
-        hybridVad.reset()
     }
 
     /** 사용자 음소거 등으로 비울 대기 프레임이 없다. */
@@ -157,25 +147,10 @@ class FullDuplexAudioRouter(
             // v1.2.6(code 44): 평상시 프레임마다 학습한 에코 피크를 빠르게 식힌다.
             gate.onIdleFrame()
             sendFrame(frame)
-            // v1.2.8 (code 46): 조건부 Hybrid VAD — 에코 윈도우 밖에서만, 200ms 이상 사용자 발화 뒤
-            //  380ms 무음이 이어지면 audioStreamEnd 를 발화당 정확히 1회 보낸다.
-            val endNow = try {
-                hybridVad.onMicFrame(rms, now)
-            } catch (_: Throwable) {
-                false
-            }
-            if (endNow) {
-                Log.i(TAG, "hybrid vad: audioStreamEnd sent once after user speech + silence")
-                try {
-                    onAudioStreamEnd()
-                } catch (_: Throwable) {
-                }
-            }
+            // v1.2.8-test (code 60): 발화 종료용 audioStreamEnd 자동 전송을 중단했다.
+            //  서버 silenceDurationMs 를 우회해 턴을 즉시 확정하므로 서버 VAD(700ms/LOW)보다 먼저 발화를 끊었다.
             return
         }
-
-        // v1.2.8 (code 46): 에코 윈도우(AI 발화·잔향) 중에는 Hybrid VAD 를 절대 활성화하지 않는다.
-        hybridVad.onEchoWindow()
 
         val speaker = try {
             isSpeakerOutput()
