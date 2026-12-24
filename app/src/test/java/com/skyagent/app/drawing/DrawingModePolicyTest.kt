@@ -51,7 +51,8 @@ class DrawingModePolicyTest {
         assertTrue(DrawingModePolicy.needsEditorHint("com.samsung.android.app.notes"))
         // Round 8 P1-1: 펜업은 여는 순간이 캔버스라 editorHint 없이 바로 TOUCH_CANVAS
         assertFalse(DrawingModePolicy.needsEditorHint("com.sec.android.app.penup"))
-        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("", "com.sec.android.app.penup", editorHint = false))
+        // 서비스는 삼성 노트만 편집 툴바로 판별하고 펜업은 항상 editorHint=true 로 넘긴다
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("", "com.sec.android.app.penup"))
         assertFalse(DrawingModePolicy.needsEditorHint("jp.ne.ibis.ibispaintx.app"))
         // 명시 mode 는 editorHint 보다 우선
         assertEquals(
