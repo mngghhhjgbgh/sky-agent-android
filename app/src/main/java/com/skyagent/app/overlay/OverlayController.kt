@@ -481,6 +481,11 @@ class OverlayController(
     fun updateActivityState(state: AgentActivityState) {
         activityState = state
         if (state != AgentActivityState.EXECUTING) executingLabel = ""
+        // v1.2.8-test (code 61): 새 실행·발화가 시작되면 800ms "중단됨" 임시 문구를 즉시 걷어낸다.
+        if (state == AgentActivityState.EXECUTING || state == AgentActivityState.SPEAKING) {
+            transientLabel = ""
+            mainHandler.removeCallbacks(transientLabelRunnable)
+        }
         val action = Runnable {
             try {
                 if (sessionShown) applyBadgeVisualLocked()
@@ -494,6 +499,8 @@ class OverlayController(
     fun setExecutingLabel(text: String) {
         executingLabel = text
         activityState = AgentActivityState.EXECUTING
+        transientLabel = ""
+        mainHandler.removeCallbacks(transientLabelRunnable)
         val action = Runnable {
             try {
                 if (sessionShown) applyBadgeVisualLocked()

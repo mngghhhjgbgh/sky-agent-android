@@ -381,6 +381,30 @@ class ToolExecutor(
         return cancelledAny
     }
 
+    /**
+     * v1.2.8-test (code 61): 배지 정지 버튼·수동 바지인 전용 취소.
+     *  - 서버는 이 정지를 모르므로, BLOCKING 함수 호출 모드에서 서버가 toolResponse 를 영원히 기다리지 않게
+     *    이번에 취소한 모든 호출 id/name 을 돌려준다 → 서비스가 즉시 cancelled_by_user 응답을 보낸다.
+     *  - 응답은 stale 로도 표시해 잔향으로 돌아오는 원래 응답은 폐기한다.
+     */
+    fun onManualBargeIn(): List<Pair<String, String>> {
+        val pending = ArrayList<Pair<String, String>>()
+        try {
+            rememberCancelled(jobs.keys.toList())
+        } catch (_: Throwable) {
+        }
+        for ((id, job) in jobs) {
+            val name = jobNames[id].orEmpty()
+            if (id.isNotBlank()) {
+                staleResponseIds.add(id)
+                pending.add(id to name)
+                deduplicator.cancel(listOf(id))
+            }
+            job.cancel(CancellationException("manual_barge_in: $name"))
+        }
+        return pending
+    }
+
     /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. (v1.2.6 code 44: executed_now=false 등 미완료 표시) */
     private fun duplicateSuppressed(name: String, decision: CommandDeduplicator.Decision.SkipSameCommand): JSONObject {
         val s = ToolResultPolicy.suppressed(decision.reason, decision.windowMs, decision.elapsedMs)

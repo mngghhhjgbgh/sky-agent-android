@@ -176,6 +176,22 @@ class SkyForegroundService : Service() {
     private val thinkingSlowRunnable = Runnable { applyStallActivity(AgentActivityState.THINKING_SLOW) }
     private val waitingServerRunnable = Runnable { applyStallActivity(AgentActivityState.WAITING_SERVER) }
 
+    /** v1.2.8-test (code 61): 확정 델타 없이 끊긴 잔정 발화가 화면에 고착되지 않도록 4초 뒤 자동 만료. */
+    private val interimExpireRunnable = Runnable {
+        try {
+            if (AgentState.userInterim.value.isNotEmpty() || AgentState.userProvisional.value) {
+                // v1.2.8-test (code 61): 4초 안에 확정 응답이 없으면 잔정 슬롯·잔정 표시를 둘 다 내린다.
+                AgentState.clearInterim()
+                overlay.updateTranscript(AgentState.turns.value)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.8-test (code 61): 이번 사용자 턴에서 모델이 이미 응답(오디오·전사·툴·턴)을 시작했는지. */
+    @Volatile
+    private var modelRespondedInTurn: Boolean = false
+
     /** v1.2.8-test (code 61): 배치 진행 문구 상단 알림 스로틀(최소 1000ms 간격). */
     @Volatile
     private var lastProgressNotifyAt: Long = 0L
@@ -825,6 +841,8 @@ class SkyForegroundService : Service() {
                 if (running) {
                     setActivity(AgentActivityState.LISTENING)
                     updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                    // v1.2.8-test (code 61): 도구가 끝난 뒤 서버가 다음 도구를 고르는 틈에도 무응답 안내 타이머를 새로 건다.
+                    if (currentToolName == null) restartStallTimers()
                 }
                 maybeRunPendingGoAway()
             },
@@ -2277,6 +2295,8 @@ class SkyForegroundService : Service() {
                 if (suppressServerOutput) return
                 liveGotResponse = true
                 modelGenerating = true
+                // v1.2.8-test (code 61): 이번 턴에 모델 응답이 시작됐다 — 늦게 온 WS 사용자 전사의 잔정 되돌림 방지.
+                modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
                 selfHeardFilter.recordModelAudio(SystemClock.uptimeMillis())
@@ -2297,10 +2317,11 @@ class SkyForegroundService : Service() {
                 //         대기 중 도구는 취소·이미 실행된 도구는 stale 응답을 보내지 않게 한다.
                 audioRouter?.onInterrupted()
                 // v1.2.8-test (code 61): 묶음 작업·대기는 남은 스텝까지 즉시 취소된다.
-                toolExecutor?.onInterrupted()
+                val cancelledTools = toolExecutor?.onInterrupted() ?: false
                 userTurnTracker.onModelInterrupted()
                 sendClaimGuard.onModelTurnComplete()
                 modelGenerating = false
+                modelRespondedInTurn = false
                 speakingNotified = false
                 suppressServerOutput = false
                 mainHandler.removeCallbacks(suppressTimeoutRunnable)
@@ -2313,6 +2334,8 @@ class SkyForegroundService : Service() {
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
                 overlay.onTurnComplete()
+                // v1.2.8-test (code 61): 묶음 작업을 끊은 직후 반쯤 바뀐 화면을 1 FPS 쿨다운을 기다리지 않고 1회 보낸다.
+                if (cancelledTools) mainHandler.postDelayed({ requestImmediateFrame() }, BARGE_IN_FRAME_DELAY_MS)
                 if (running && currentToolName == null) updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 maybeRunPendingGoAway()
             }
@@ -2329,6 +2352,7 @@ class SkyForegroundService : Service() {
                 if (!isCurrent()) return
                 speakingNotified = false
                 modelGenerating = false
+                modelRespondedInTurn = false
                 // v1.2.8-test (code 61): 턴 종료 — 무응답 타이머·잠정 자막·수동 정지 억제를 정리하고 듣기로 돌아간다.
                 cancelStallTimers()
                 AgentState.clearInterim()
@@ -2368,20 +2392,23 @@ class SkyForegroundService : Service() {
                 suppressServerOutput = false
                 mainHandler.removeCallbacks(suppressTimeoutRunnable)
                 AgentState.clearUserInterim()
-                if (liveUsingWebRtc) {
-                    AgentState.clearUserProvisional()
-                } else {
-                    // WS inputTranscription 은 모델 응답 전까지 잠정 스타일(기울임)로 보여 준다(표시 전용).
-                    AgentState.markUserProvisional()
+                // v1.2.8-test (code 61): 도구 실행 중에는 무응답 타이머를 시작하지 않는다(EXECUTING를 THINKING 이 덮지 않게).
+                if (currentToolName == null) {
+                    cancelStallTimers()
+                    restartStallTimers()
                 }
-                cancelStallTimers()
-                restartStallTimers()
+                mainHandler.removeCallbacks(interimExpireRunnable)
+                mainHandler.postDelayed(interimExpireRunnable, INTERIM_EXPIRE_MS)
                 setActivity(AgentActivityState.LISTENING)
                 if (currentToolName == null && AgentState.status.value != L.t("듣는 중", "Listening")) {
                     updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
                 }
                 // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
                 val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
+                // v1.2.8-test (code 61): 새 사용자 턴이면 응답 플래그 초기화. WS 경로에서만 모델 응답 전까지
+                //  잠정 스타일(기울임)로 보여 준다. 단 모델 응답이 이미 시작된 뒤 늦게 도착한 확정 조각은 되돌리지 않는다.
+                if (turnEvent.newTurn) modelRespondedInTurn = false
+                if (!liveUsingWebRtc && !modelRespondedInTurn) AgentState.markUserProvisional()
                 // v1.2.7-test (code 51): 조각(delta)이 아니라 이번 턴의 누적 전체 발화를 넘겨야
                 //  의도-범위 가드·체크리스트가 "인스타에서 디엠 눌러" 전체를 본다.
                 val fullUtterance = userTurnTracker.currentUtterance()
@@ -2417,14 +2444,21 @@ class SkyForegroundService : Service() {
                 val nowMs = SystemClock.uptimeMillis()
                 if (selfHeardFilter.isSelfHeard(clean, nowMs)) return
                 lastInputDiag = clean.take(40)
+                // v1.2.8-test (code 61): 정지 직후 바로 새 말을 걸면 다음 모델 응답부터 억제를 푼다.
+                suppressServerOutput = false
+                mainHandler.removeCallbacks(suppressTimeoutRunnable)
                 AgentState.setUserInterim(clean)
                 overlay.updateTranscript(AgentState.turns.value)
-                if (currentToolName == null && AgentState.status.value != L.t("듣는 중", "Listening")) {
-                    updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                mainHandler.removeCallbacks(interimExpireRunnable)
+                mainHandler.postDelayed(interimExpireRunnable, INTERIM_EXPIRE_MS)
+                if (currentToolName == null) {
+                    if (AgentState.status.value != L.t("듣는 중", "Listening")) {
+                        updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+                    }
+                    setActivity(AgentActivityState.LISTENING)
+                    cancelStallTimers()
+                    restartStallTimers()
                 }
-                setActivity(AgentActivityState.LISTENING)
-                cancelStallTimers()
-                restartStallTimers()
             }
 
             override fun onOutputTranscription(text: String) {
@@ -2443,6 +2477,7 @@ class SkyForegroundService : Service() {
                 lastOutputDeltaAt = nowMs
                 liveGotResponse = true
                 modelGenerating = true
+                modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
                 if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
@@ -2468,6 +2503,7 @@ class SkyForegroundService : Service() {
             override fun onModelTurn() {
                 if (!isCurrent()) return
                 if (suppressServerOutput) return
+                modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
                 audioRouter?.onModelTurn()
@@ -2494,6 +2530,7 @@ class SkyForegroundService : Service() {
                 }
                 liveGotResponse = true
                 modelGenerating = true
+                modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
                 audioRouter?.onToolCall()
@@ -2518,6 +2555,7 @@ class SkyForegroundService : Service() {
                 pendingGoAwayReconnect = false
                 mainHandler.removeCallbacks(goAwayCheckRunnable)
                 modelGenerating = false
+                modelRespondedInTurn = false
                 // v1.2.8-test (code 61): 끊긴 세션의 무응답 타이머·잠정 자막·수동 정지 억제를 정리한다.
                 cancelStallTimers()
                 AgentState.clearInterim()
@@ -2573,6 +2611,7 @@ class SkyForegroundService : Service() {
                 pendingGoAwayReconnect = false
                 mainHandler.removeCallbacks(goAwayCheckRunnable)
                 modelGenerating = false
+                modelRespondedInTurn = false
                 // v1.2.8-test (code 61): 끊긴 세션의 무응답 타이머·잠정 자막·수동 정지 억제를 정리한다.
                 cancelStallTimers()
                 AgentState.clearInterim()
@@ -3282,6 +3321,10 @@ class SkyForegroundService : Service() {
         // v1.1.4: Gemini 모드 텍스트 명령도 새 작업 요청으로 기록한다.
         noteMemoryUserFull(t)
         try {
+            // v1.2.8-test (code 61): 수동 정지 뒤 바로 새 텍스트 명령을 보내면 다음 모델 응답부터 억제를 푼다.
+            suppressServerOutput = false
+            mainHandler.removeCallbacks(suppressTimeoutRunnable)
+            modelRespondedInTurn = false
             // v1.2.8-test (code 61): 텍스트 명령 전송 전에 직전 음성의 잔여 잠정 자막(userInterim)을 비운다.
             AgentState.clearInterim()
             // v1.1.7: 채팅 명령은 새 턴으로 깔끔히 시작한다(이전 턴 자막과 섞이지 않게).
@@ -3487,12 +3530,26 @@ class SkyForegroundService : Service() {
     fun manualBargeIn() {
         if (!running) return
         try {
-            val cancelled = toolExecutor?.onInterrupted() ?: false
+            // v1.2.8-test (code 61): 서버는 이 정지를 모른다. 진행 중·대기 중인 호출을 모두 취소하고,
+            //  BLOCKING 함수 호출 모드 서버가 응답을 영원히 기다리지 않도록 cancelled_by_user 를 즉시 보낸다.
+            val pending = toolExecutor?.onManualBargeIn().orEmpty()
+            val cancelled = pending.isNotEmpty()
+            val cancelledJson = JSONObject().apply {
+                put("status", "cancelled_by_user")
+                put("reason", "The user stopped the action.")
+            }
+            for ((id, name) in pending) {
+                try {
+                    sendOrQueueToolResponse(id, name, cancelledJson)
+                } catch (_: Throwable) {
+                }
+            }
             audioPlayer?.flush()
             audioRouter?.onInterrupted()
             userTurnTracker.onModelInterrupted()
             sendClaimGuard.onModelTurnComplete()
             modelGenerating = false
+            modelRespondedInTurn = false
             speakingNotified = false
             // v1.2.8-test (code 61): WS 에는 생성을 끊는 클라이언트 메시지가 없으므로 남은 출력(오디오·전사)을
             //  폐기하고, 남은 도구 호출은 실행하지 않고 취소 응답만 보낸다(8초 안전 타임아웃).
@@ -3500,6 +3557,7 @@ class SkyForegroundService : Service() {
             mainHandler.removeCallbacks(suppressTimeoutRunnable)
             mainHandler.postDelayed(suppressTimeoutRunnable, SUPPRESS_OUTPUT_TIMEOUT_MS)
             cancelStallTimers()
+            mainHandler.removeCallbacks(interimExpireRunnable)
             AgentState.clearInterim()
             AgentState.closeTurn()
             overlay.onTurnComplete()
@@ -3508,6 +3566,8 @@ class SkyForegroundService : Service() {
             if (cancelled) {
                 overlay.showBargeInStopped()
                 AgentState.addToolLog(L.t("사용자가 중단함", "Stopped by user"))
+                // 묶음 작업을 끊은 직후 반쯤 바뀐 화면을 바로 보낸다(1 FPS 쿨다운 우회는 페이서 규칙에 맡김).
+                mainHandler.postDelayed({ requestImmediateFrame() }, BARGE_IN_FRAME_DELAY_MS)
             } else {
                 AgentState.addToolLog(L.t("사용자가 말을 끊음", "User interrupted"))
             }
@@ -3759,6 +3819,12 @@ class SkyForegroundService : Service() {
 
         /** v1.2.8-test (code 61): 배치 진행 문구의 상단 알림 갱신 최소 간격(ms). */
         private const val PROGRESS_NOTIFY_MIN_INTERVAL_MS = 1000L
+
+        /** v1.2.8-test (code 61): 잔정 발화(userInterim) 자동 만료(ms) — 계정 없이 끊긴 잔정 텍스트 고착 방지. */
+        private const val INTERIM_EXPIRE_MS = 4000L
+
+        /** v1.2.8-test (code 61): 바지인 취소 직후 최신 화면 1장을 밀어 넣기 전 짧은 지연(ms). */
+        private const val BARGE_IN_FRAME_DELAY_MS = 150L
 
         const val ACTION_START = "com.skyagent.app.action.START"
         const val ACTION_STOP = "com.skyagent.app.action.STOP"
