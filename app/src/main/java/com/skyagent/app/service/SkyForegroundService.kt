@@ -632,6 +632,16 @@ class SkyForegroundService : Service() {
     }
 
     /**
+     * v1.2.8-test (code 59) #5: AI 제스처 경로가 배지·채팅창 창과 겹치는지(오버레이 위임).
+     * null = 아직 모름(호출자는 안전하게 패스스루를 토글).
+     */
+    fun overlapsBadgeWindow(left: Float, top: Float, right: Float, bottom: Float): Boolean? = try {
+        overlay.overlapsBadgeWindow(left, top, right, bottom)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
      * v1.2.8-test (code 59): startForegroundService() 로 시작된 서비스의 조기 반환용 —
      * 최소한 startForeground() 를 한 번 거친 뒤 포그라운드 해제하며 종료한다(계약 위반 크래시 방지).
      */

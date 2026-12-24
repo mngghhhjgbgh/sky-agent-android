@@ -26,6 +26,7 @@ import com.skyagent.app.capture.WindowCapturePolicy
 import com.skyagent.app.drawing.DrawingEngine
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.ActionScopeGuard
+import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
 import com.skyagent.app.tools.TapDiagnosticLog

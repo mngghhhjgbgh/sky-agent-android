@@ -276,9 +276,9 @@ class AudioPlayer {
 object AudioWriteRecovery {
     fun backoffMs(consecutiveErrors: Int): Long = when {
         consecutiveErrors <= 0 -> 0L
-        1 -> 16L
-        2 -> 48L
-        3 -> 96L
+        consecutiveErrors == 1 -> 16L
+        consecutiveErrors == 2 -> 48L
+        consecutiveErrors == 3 -> 96L
         else -> 200L
     }
 }
