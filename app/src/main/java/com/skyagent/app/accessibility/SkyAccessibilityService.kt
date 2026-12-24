@@ -1778,13 +1778,15 @@ class SkyAccessibilityService : AccessibilityService() {
             // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
             // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
             // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
+            // v1.2.8-test (code 61): 대기(delay) 중에 바지인으로 코루틴이 취소돼도 반드시 패스스루를 풀도록
+            //  delay + 제스처 전체를 try/finally 로 감쌌다(예전에는 이 구간 취소 시 배지가 영구 터치 불가가 됐다).
             try {
-                delay(PASS_THROUGH_SETTLE_MS)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-            }
-            val outcome = try {
+                try {
+                    delay(PASS_THROUGH_SETTLE_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
                 withContext(Dispatchers.Main.immediate) {
                     dispatchGestureAndAwait(path, strokeMs)
                 }
@@ -1792,7 +1794,6 @@ class SkyAccessibilityService : AccessibilityService() {
                 // v1.2.8-test (code 59) #5: 80ms 유지 후 복원을 비동기 타이머로 돌린다(제스처 응답을 막지 않음).
                 schedulePassThroughRelease(gen, svc)
             }
-            outcome
         }
     }
 

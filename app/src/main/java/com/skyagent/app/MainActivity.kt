@@ -200,6 +200,9 @@ fun MainScreen() {
     var memoryEnabled by remember { mutableStateOf(settings.memoryEnabled) }
     var memoryCount by remember { mutableStateOf(memoryStore.totalCount()) }
     var showMemoryDialog by remember { mutableStateOf(false) }
+    // v1.2.8-test (code 61): 자막 표시 설정 · 1회성 웰컴 팁 카드 표시 여부.
+    var captionsEnabled by remember { mutableStateOf(settings.captionsEnabled) }
+    var showWelcomeGuide by remember { mutableStateOf(!settings.hasSeenOverlayGuide) }
     // v1.1.11: 할당량 초과로 서비스가 모델을 자동 전환하면 UI에도 즉시 반영한다.
     val activeModel by AgentState.activeModel.collectAsState()
     LaunchedEffect(activeModel) {
@@ -300,6 +303,8 @@ fun MainScreen() {
         accessibilityOn = isAccessibilityServiceEnabled(context) ||
             AgentState.accessibilityConnected.value
         permissionsChecked = true
+        // v1.2.8-test (code 61): 세션을 한 번 마치고 돌아오면 웰컴 팁 카드를 자동으로 닫는다.
+        showWelcomeGuide = !settings.hasSeenOverlayGuide
     }
 
     val runtimePermissionsGranted = micGranted && notifGranted
@@ -847,6 +852,58 @@ fun MainScreen() {
                 }
             }
 
+            // ---------------- v1.2.8-test (code 61): 첫 사용 1회성 비차단 웰컴 팁 카드 (강제 모달 아님)
+            if (allPermissionsGranted && showWelcomeGuide) {
+                SurfaceCard {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            L.t("처음 쓰는 분을 위한 3가지 신호", "3 quick visual cues"),
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = {
+                                settings.hasSeenOverlayGuide = true
+                                showWelcomeGuide = false
+                            }
+                        ) {
+                            Text(
+                                L.t("알겠어요", "Got it"),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AccentLive
+                            )
+                        }
+                    }
+                    WelcomeTipRow(
+                        color = AccentLive,
+                        text = L.t(
+                            "테두리 빛 — AI가 듣거나 화면을 조작할 때 켜져요",
+                            "Edge glow — Lit while listening or acting"
+                        )
+                    )
+                    WelcomeTipRow(
+                        color = Color(0xFF60A5FA),
+                        text = L.t(
+                            "하단 배지 — 현재 상태를 보여줘요. 누르면 채팅, 실행 중엔 정지 버튼으로 바로 멈춰요",
+                            "Bottom badge — Shows status. Tap for chat, or Stop to cancel"
+                        )
+                    )
+                    WelcomeTipRow(
+                        color = TextTertiary,
+                        text = L.t(
+                            "실시간 자막 — 흐린 기울임은 듣는 중, 선명해지면 인식 완료예요",
+                            "Live captions — Dim italic while hearing, bright when confirmed"
+                        )
+                    )
+                }
+            }
+
             // ---------------- 권한 카드 (v1.2.8-test code 57: 마이크·알림과 접근성 서비스가 모두 허용되면
             //  권한 카드 자체를 완전히 숨긴다. 오버레이 권한 행은 UI에서 삭제했다.)
             if (showPermissionsCard) {
@@ -1015,6 +1072,15 @@ fun MainScreen() {
             SettingsDialog(
                 memoryEnabled = memoryEnabled,
                 memoryCount = memoryCount,
+                captionsEnabled = captionsEnabled,
+                onCaptionsEnabledChange = { enabled ->
+                    captionsEnabled = enabled
+                    settings.captionsEnabled = enabled
+                    try {
+                        SkyForegroundService.instance?.onCaptionsSettingChanged(enabled)
+                    } catch (_: Throwable) {
+                    }
+                },
                 appLanguage = appLanguage,
                 onLanguageChange = { lang ->
                     appLanguage = lang
@@ -1077,6 +1143,8 @@ private fun SettingsButton(onClick: () -> Unit) {
 private fun SettingsDialog(
     memoryEnabled: Boolean,
     memoryCount: Int,
+    captionsEnabled: Boolean,
+    onCaptionsEnabledChange: (Boolean) -> Unit,
     appLanguage: AppLanguage,
     onLanguageChange: (AppLanguage) -> Unit,
     onMemoryEnabledChange: (Boolean) -> Unit,
@@ -1169,6 +1237,51 @@ private fun SettingsDialog(
                     label = L.t("저장된 기억 보기 (${memoryCount}개)", "View saved memories (${memoryCount})"),
                     onClick = onOpenMemory
                 )
+
+                HorizontalDivider(color = DividerHairline)
+
+                // v1.2.8-test (code 61): 자막 표시 설정 — 꺼져 있으면 플로팅 자막만 숨긴다.
+                Text(
+                    L.t("자막", "Captions"),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            L.t("자막 표시", "Show captions"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextPrimary
+                        )
+                        Text(
+                            L.t(
+                                "음성 대화와 실행 상태를 화면 아래에 자막으로 보여줘요.",
+                                "Shows spoken words and activity as captions at the bottom."
+                            ),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Switch(
+                        checked = captionsEnabled,
+                        onCheckedChange = onCaptionsEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AccentLive,
+                            checkedBorderColor = AccentLive,
+                            uncheckedThumbColor = TextSecondary,
+                            uncheckedTrackColor = Surface3,
+                            uncheckedBorderColor = BorderSubtle
+                        )
+                    )
+                }
 
                 HorizontalDivider(color = DividerHairline)
 
@@ -1890,6 +2003,27 @@ private fun PermissionRow(
 // ---------------------------------------------------------------- 미니멀 벡터 글리프 (이모지 대체)
 
 internal enum class Glyph { PLAY, STOP, MIC, MIC_OFF, CHECK_CIRCLE, CHEVRON, SETTINGS }
+
+/** v1.2.8-test (code 61): 웰컴 팁 카드의 한 줄(작은 색 점 + 설명). */
+@Composable
+private fun WelcomeTipRow(color: Color, text: String) {
+    Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .padding(top = 5.dp)
+                .size(6.dp)
+                .background(color, CircleShape)
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text,
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            color = TextSecondary,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
 
 @Composable
 internal fun GlyphIcon(

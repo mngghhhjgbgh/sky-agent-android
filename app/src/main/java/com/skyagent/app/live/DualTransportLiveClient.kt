@@ -226,6 +226,11 @@ class DualTransportLiveClient(
             if (active()) listener.onInputTranscription(text)
         }
 
+        // v1.2.8-test (code 61): 잠정 사용자 전사(표시 전용)도 그대로 전달한다.
+        override fun onInputInterim(text: String) {
+            if (active()) listener.onInputInterim(text)
+        }
+
         override fun onOutputTranscription(text: String) {
             if (active()) listener.onOutputTranscription(text)
         }

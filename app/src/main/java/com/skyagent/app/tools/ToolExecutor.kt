@@ -15,7 +15,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
@@ -56,11 +58,19 @@ class ToolExecutor(
      * v1.2.8-test (code 59) #6: 접근성 이벤트 푸시 대기 — [baselineUptime] 이후 다음 UI 이벤트 시각을 기다린다.
      * 0 이면 타임아웃(이벤트 없음).
      */
-    private val awaitUiEvent: suspend (baselineUptime: Long, timeoutMs: Long) -> Long = { _, _ -> 0L }
+    private val awaitUiEvent: suspend (baselineUptime: Long, timeoutMs: Long) -> Long = { _, _ -> 0L },
+    /**
+     * v1.2.8-test (code 61): 배치(execute_actions) 스텝 진행 콜백 — step 은 1부터, total 은 전체 스텝 수.
+     * 배지에 "누르는 중 · 2/4" 처럼 보여 주는 데 쓴다(취소된 다음 스텝은 호출하지 않는다).
+     */
+    private val onToolProgress: (step: Int, total: Int, stepName: String) -> Unit = { _, _, _ -> }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val jobs = ConcurrentHashMap<String, Job>()
+
+    /** v1.2.8-test (code 61): call.id → 도구 이름 (바지인 시 취소 대상인지 판정용). */
+    private val jobNames = ConcurrentHashMap<String, String>()
     private val actionMutex = Mutex()
 
     /** v1.2.5: 같은 call.id 재수신·같은 도구+인자 단시간 재호출(모델 중복 호출)을 걸러 한 명령이 한 번만 실행되게 한다. */
@@ -307,8 +317,12 @@ class ToolExecutor(
             onToolFinished(name, response.optString("status", "?") + " · " + response.optString("message", ""))
         }
         if (id.isNotBlank()) {
+            jobNames[id] = name
             jobs[id] = job
-            job.invokeOnCompletion { jobs.remove(id, job) }
+            job.invokeOnCompletion {
+                jobs.remove(id, job)
+                jobNames.remove(id, name)
+            }
         }
     }
 
@@ -334,22 +348,37 @@ class ToolExecutor(
     /**
      * v1.2.6: serverContent.interrupted=true — 아직 실행 전인 대기 도구는 취소하고,
      * 실행을 시작한 도구는 끝나더라도 stale toolResponse 를 보내지 않게 표시한다.
+     *
+     * v1.2.8-test (code 61): 묶음 실행(execute_actions)·대기(wait/wait_for_text)는 이미 시작했더라도
+     * job 을 실제로 취소해 남은 스텝이 계속 실행되지 않게 한다(Stale barge-in 제거).
+     * 단발 제스처는 기존처럼 원자적으로 끝나게 두고 응답만 폐기(stale)한다.
+     * @return 이번 인터럽트로 실제로 취소(cancel)된 작업이 하나 이상 있었는지.
      */
-    fun onInterrupted() {
+    fun onInterrupted(): Boolean {
+        var cancelledAny = false
         try {
             rememberCancelled(jobs.keys.toList())
         } catch (_: Throwable) {
         }
         for ((id, job) in jobs) {
+            val toolName = jobNames[id].orEmpty()
             if (startedIds.contains(id)) {
                 // 이미 OS 동작을 시작했으면 중복 재실행을 막기 위해 명령 기록을 남기고 응답만 폐기한다.
                 staleResponseIds.add(id)
+                if (ToolCancelPolicy.shouldCancelOnBargeIn(toolName)) {
+                    // 남은 스텝을 즉시 멈춘다 — 응답은 stale 이므로 보내지 않는다.
+                    deduplicator.cancel(listOf(id))
+                    job.cancel(CancellationException("barge_in: $toolName"))
+                    cancelledAny = true
+                }
             } else {
                 deduplicator.cancel(listOf(id))
                 staleResponseIds.add(id)
-                job.cancel()
+                job.cancel(CancellationException("barge_in"))
+                cancelledAny = true
             }
         }
+        return cancelledAny
     }
 
     /** v1.2.5: 중복 명령을 건너뛰었을 때 모델에게 돌려주는 합성 응답. (v1.2.6 code 44: executed_now=false 등 미완료 표시) */
@@ -1174,6 +1203,8 @@ class ToolExecutor(
             -1L
         }
         for (i in 0 until steps.length()) {
+            // v1.2.8-test (code 61): 바지인·수동 정지로 job 이 취소되면 다음 스텝으로 넘어가지 않는다.
+            coroutineContext.ensureActive()
             val step = steps.optJSONObject(i)
             if (step == null) {
                 failedStep = i
@@ -1233,6 +1264,12 @@ class ToolExecutor(
                 failureResult = scopeBlockedResponse(stepBlock)
                 checklist.markFailed(i, stepBlock.reasonCode)
                 break
+            }
+            coroutineContext.ensureActive()
+            // v1.2.8-test (code 61): 배지에 스텝 진행을 보여 준다(취소된 다음 스텝 번호는 깜박이지 않는다).
+            try {
+                onToolProgress(i + 1, steps.length(), stepName)
+            } catch (_: Throwable) {
             }
             val stepStartUptime = SystemClock.uptimeMillis()
             val res = try {

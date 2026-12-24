@@ -27,11 +27,16 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Layout
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.RoundedCorner
 import android.view.KeyEvent
 import android.view.View
@@ -50,6 +55,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.skyagent.app.AgentState
 import com.skyagent.app.R
 import com.skyagent.app.DialogTurn
 import com.skyagent.app.TranscriptSanitizer
@@ -207,7 +213,39 @@ class OverlayController(
     private var badgeRoot: FrameLayout? = null
     private var badgePill: LinearLayout? = null
     private var badgeLabel: TextView? = null
+    /** v1.2.8-test (code 61): 배지 좌측 미니 활동 인디케이터(점/3-dot/3-bar). */
+    private var badgeIndicator: ActivityIndicatorView? = null
+    /** v1.2.8-test (code 61): 실행·발화 중에만 배지 우측에 나타나는 정지 버튼(■). */
+    private var badgeStopButton: FrameLayout? = null
+    private var badgeDivider: View? = null
     private var badgeParams: WindowManager.LayoutParams? = null
+
+    /** v1.2.8-test (code 61): 배지 활동 상태(연결 상태와 분리). 기본 LISTENING. */
+    @Volatile
+    private var activityState: AgentActivityState = AgentActivityState.LISTENING
+
+    /** v1.2.8-test (code 61): EXECUTING 일 때 배지에 보여 줄 도구 진행 문구(예: "누르는 중 · 2/4"). */
+    private var executingLabel: String = ""
+
+    /** v1.2.8-test (code 61): 바지인 중단 직후 800ms 동안만 보여 주는 문구("중단됨"). */
+    private var transientLabel: String = ""
+    private val transientLabelRunnable = Runnable {
+        try {
+            transientLabel = ""
+            applyBadgeVisualLocked()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 정지 버튼 직후 연타로 배지 채팅이 열리지 않게 하는 쿨다운(ms). */
+    private var stopCooldownUntil: Long = 0L
+
+    /** v1.2.8-test (code 61): 배지 정지 버튼을 눌렀을 때 서비스가 받는 콜백(수동 바지인). */
+    var onStopRequested: (() -> Unit)? = null
+
+    /** v1.2.8-test (code 61): 자막 표시 설정(메인 설정 창에서 켜고 끔). 꺼져 있으면 플로팅 자막만 숨긴다. */
+    @Volatile
+    private var captionsEnabled: Boolean = true
     private var chatBar: LinearLayout? = null
     private var chatInput: EditText? = null
     private var chatSend: ImageView? = null
@@ -404,6 +442,91 @@ class OverlayController(
         activeLabel = usageBadgeLabel(modelNameProvider())
     )
 
+    /**
+     * v1.2.8-test (code 61): 연결 상태 + 활동 상태를 합친 배지 문구.
+     *  - 연결 중/실패는 연결 문구가 최우선이며, 연결된 동안에는 기본 모델 라벨 + 활동 문구(실행·지연)만 잠시 바뀐다.
+     */
+    private fun computeBadgeText(): String {
+        if (transientLabel.isNotEmpty()) return transientLabel
+        return ActivityStatePolicy.badgeLabel(
+            connection = connectionBadgeState,
+            activity = activityState,
+            executingLabel = executingLabel,
+            defaultActiveLabel = usageBadgeLabel(modelNameProvider()),
+            korean = L.isKo
+        )
+    }
+
+    /** 배지 라벨·인디케이터·정지 버튼을 현재 상태에 맞게 반영한다(메인 스레드). */
+    private fun applyBadgeVisualLocked() {
+        val label = badgeLabel ?: return
+        label.text = computeBadgeText()
+        label.setTextColor(
+            if (connectionBadgeState == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
+        )
+        try {
+            badgeIndicator?.setMode(ActivityStatePolicy.indicatorMode(connectionBadgeState, activityState))
+        } catch (_: Throwable) {
+        }
+        val showStop = ActivityStatePolicy.showsStopButton(connectionBadgeState, activityState)
+        val vis = if (showStop) View.VISIBLE else View.GONE
+        try {
+            if (badgeDivider?.visibility != vis) badgeDivider?.visibility = vis
+            if (badgeStopButton?.visibility != vis) badgeStopButton?.visibility = vis
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.8-test (code 61): 활동 상태(듣는 중/생각 중/실행 중/말하는 중) 갱신 — 즉시 반영. */
+    fun updateActivityState(state: AgentActivityState) {
+        activityState = state
+        if (state != AgentActivityState.EXECUTING) executingLabel = ""
+        val action = Runnable {
+            try {
+                if (sessionShown) applyBadgeVisualLocked()
+            } catch (_: Throwable) {
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe { action.run() }
+    }
+
+    /** v1.2.8-test (code 61): 실행 중 도구 진행 문구 설정(예: "누르는 중" · "누르는 중 · 2/4"). */
+    fun setExecutingLabel(text: String) {
+        executingLabel = text
+        activityState = AgentActivityState.EXECUTING
+        val action = Runnable {
+            try {
+                if (sessionShown) applyBadgeVisualLocked()
+            } catch (_: Throwable) {
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe { action.run() }
+    }
+
+    /** v1.2.8-test (code 61): 바지인으로 중단됐을 때 800ms 동안만 배지에 "중단됨"을 보여 준다. */
+    fun showBargeInStopped() {
+        postSafe {
+            if (!sessionShown) return@postSafe
+            transientLabel = ActivityStatePolicy.stoppedLabel(L.isKo)
+            applyBadgeVisualLocked()
+            mainHandler.removeCallbacks(transientLabelRunnable)
+            mainHandler.postDelayed(transientLabelRunnable, TRANSIENT_LABEL_MS)
+        }
+    }
+
+    /** v1.2.8-test (code 61): 자막 표시 설정. 꺼져 있으면 플로팅 자막만 숨긴다(배지·대화 기록은 유지). */
+    fun setCaptionsEnabled(enabled: Boolean) {
+        captionsEnabled = enabled
+        if (!enabled) {
+            postSafe {
+                try {
+                    hideSubtitleImmediatelyLocked()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
     fun show(state: ConnectionBadgeState = ConnectionBadgeState.CONNECTING) {
         connectionBadgeState = state
         postSafe { showLockedInternal() }
@@ -458,10 +581,7 @@ class OverlayController(
         val action = Runnable {
             try {
                 if (!sessionShown) return@Runnable
-                badgeLabel?.text = badgeTextForState(state)
-                badgeLabel?.setTextColor(
-                    if (state == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
-                )
+                applyBadgeVisualLocked()
             } catch (_: Throwable) {
             }
         }
@@ -841,9 +961,13 @@ class OverlayController(
      * 부드럽게 페이드 인한 뒤, 2.0초 무음/완료 타이머를 다시 시작한다.
      */
     fun updateTranscript(turns: List<DialogTurn>) {
+        // v1.2.8-test (code 61): 잠정(interim) 전사·잠정 표시 플래그 스냅샷(표시 전용 — 기억·가드에는 쓰지 않음).
+        val interimSnap = AgentState.userInterim.value
+        val provisionalSnap = AgentState.userProvisional.value
         postSafe {
             if (!sessionShown) return@postSafe
-            if (turns.isEmpty()) {
+            // v1.2.8-test (code 61): 자막 설정이 꺼져 있거나 인라인 채팅을 펼친 동안에는 플로팅 자막을 숨긴다.
+            if (!captionsEnabled || chatExpanded) {
                 hideSubtitleImmediatelyLocked()
                 return@postSafe
             }
@@ -851,17 +975,26 @@ class OverlayController(
             // v1.1.7: 제어문자·<noise>·깨진 유니코드 등이 자막에 그대로 나오지 않게 정리한다.
             val curUser = TranscriptSanitizer.cleanDisplay(current?.userText.orEmpty())
             val curAgent = TranscriptSanitizer.cleanDisplay(current?.agentText.orEmpty())
-            if (curUser.isEmpty() && curAgent.isEmpty()) {
+            val curInterim = TranscriptSanitizer.cleanDisplay(interimSnap)
+            if (curUser.isEmpty() && curAgent.isEmpty() && curInterim.isEmpty()) {
                 hideSubtitleImmediatelyLocked()
                 return@postSafe
             }
 
             // 줄 수(나 4줄 · Sky 6줄) 안에 들어가도록 뒤쪽(최신) 글자를 남기고 앞을 줄인다.
             val userShown = tailTrim(curUser, SUBTITLE_USER_MAX_CHARS)
+            val interimShown = tailTrim(curInterim, SUBTITLE_USER_MAX_CHARS)
             val agentShown = tailTrim(curAgent, SUBTITLE_AGENT_MAX_CHARS)
             userLine?.apply {
-                text = if (userShown.isNotEmpty()) "${L.t("나", "You")} · $userShown" else ""
-                visibility = if (userShown.isNotEmpty()) View.VISIBLE else View.GONE
+                if (userShown.isNotEmpty() || interimShown.isNotEmpty()) {
+                    // v1.2.8-test (code 61): 잠정 발화(interim, 또는 WS 잠정 표시 중)는 기울임+저불투명,
+                    //  확정된 사용자 말은 기존 색 그대로 보여 준다.
+                    text = buildUserCaption(userShown, interimShown, provisional = provisionalSnap && interimShown.isEmpty())
+                    visibility = View.VISIBLE
+                } else {
+                    text = ""
+                    visibility = View.GONE
+                }
             }
             agentLine?.apply {
                 text = if (agentShown.isNotEmpty()) "Sky · $agentShown" else ""
@@ -987,6 +1120,32 @@ class OverlayController(
         v.visibility = View.GONE
     }
 
+    /**
+     * v1.2.8-test (code 61): 사용자 자막 줄을 만든다.
+     *  - 확정 말은 기본 색, 잠정 발화(interim)는 기울임 + 저불투명(#A1A1AA, alpha 0.62).
+     *  - WS 처럼 델타만 오는 경우(provisional=true)에는 모델 응답 전까지 확정 말도 잠정 스타일로 보여 준다.
+     */
+    private fun buildUserCaption(confirmed: String, interim: String, provisional: Boolean): CharSequence {
+        val sb = SpannableStringBuilder()
+        sb.append(L.t("나", "You")).append(" · ")
+        if (confirmed.isNotEmpty()) {
+            if (provisional) appendProvisionalSpan(sb, confirmed) else sb.append(confirmed)
+        }
+        if (interim.isNotEmpty()) {
+            if (confirmed.isNotEmpty()) sb.append(" ")
+            appendProvisionalSpan(sb, interim)
+        }
+        return sb
+    }
+
+    private fun appendProvisionalSpan(sb: SpannableStringBuilder, text: String) {
+        val start = sb.length
+        sb.append(text)
+        val end = sb.length
+        sb.setSpan(StyleSpan(Typeface.ITALIC), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(ForegroundColorSpan(COLOR_USER_INTERIM), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
     /** 자막이 길어지면 최신 부분이 보이도록 뒤쪽 maxChars만 남긴다. */
     private fun tailTrim(text: String, maxChars: Int): String {
         return if (text.length <= maxChars) text else "…" + text.takeLast(maxChars)
@@ -1024,6 +1183,16 @@ class OverlayController(
                 contentDescription = L.t("Sky Agent 채팅 입력 열기", "Open Sky Agent chat input")
                 setOnClickListener { onBadgeTapped() }
             }
+            // v1.2.8-test (code 61): 좌측 미니 활동 인디케이터 (듣는 중 점 호흡 / 생각 중 3-dot / 실행 중 링 / 말하는 중 3-bar).
+            val indicator = ActivityIndicatorView(hostContext).apply {
+                contentDescription = null
+                isClickable = false
+                isFocusable = false
+            }
+            pill.addView(
+                indicator,
+                LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(7) }
+            )
             val label = TextView(hostContext).apply {
                 // v1.2.8-test (code 54): 시작 직후에는 "연결 중" — 연결 완료 시 updateConnectionState(ACTIVE) 로 바뀐다.
                 text = badgeTextForState(connectionBadgeState)
@@ -1032,10 +1201,48 @@ class OverlayController(
                 maxLines = 1
                 includeFontPadding = false
                 letterSpacing = 0.01f
+                // v1.2.8-test (code 61): 스텝 숫자(2/4) 가 바뀔 때 배지 폼이 떨리지 않게 고정폭 숫자.
+                fontFeatureSettings = "tnum"
                 isClickable = false
                 isFocusable = false
             }
             pill.addView(label)
+
+            // v1.2.8-test (code 61): 실행·발화 중에만 나타나는 우측 정지 버튼(■).
+            val divider = View(hostContext).apply {
+                setBackgroundColor(COLOR_BORDER)
+                visibility = View.GONE
+            }
+            pill.addView(
+                divider,
+                LinearLayout.LayoutParams(dp(1), dp(14)).apply {
+                    marginStart = dp(9)
+                    marginEnd = dp(1)
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+            )
+            val stop = FrameLayout(hostContext).apply {
+                visibility = View.GONE
+                isClickable = true
+                isFocusable = false
+                contentDescription = L.t("실행 중단", "Stop")
+                setOnClickListener { onBadgeStopTappedLocked() }
+            }
+            val stopSquare = View(hostContext).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpf(2f)
+                    setColor(COLOR_TEXT_PRIMARY)
+                }
+            }
+            stop.addView(
+                stopSquare,
+                FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER)
+            )
+            pill.addView(
+                stop,
+                LinearLayout.LayoutParams(dp(30), dp(16))
+            )
             root.addView(
                 pill,
                 FrameLayout.LayoutParams(
@@ -1174,6 +1381,10 @@ class OverlayController(
             badgeRoot = root
             badgePill = pill
             badgeLabel = label
+            badgeIndicator = indicator
+            badgeDivider = divider
+            badgeStopButton = stop
+            applyBadgeVisualLocked()
             chatBar = bar
             chatInput = input
             chatSend = send
@@ -1269,8 +1480,24 @@ class OverlayController(
 
     private fun onBadgeTapped() {
         if (aiGesturePassThrough) return
+        // v1.2.8-test (code 61): 정지 버튼 직후 연타가 배지 본체에 닿아 채팅이 열리지 않게 400ms 쿨다운.
+        if (SystemClock.uptimeMillis() < stopCooldownUntil) return
         if (chatExpanded) return
         expandChatLocked()
+    }
+
+    /** v1.2.8-test (code 61): 배지 우측 정지 버튼(■) — 진행 중인 묶음 작업·발화를 즉시 중단한다. */
+    private fun onBadgeStopTappedLocked() {
+        if (aiGesturePassThrough) return
+        stopCooldownUntil = SystemClock.uptimeMillis() + STOP_OPEN_COOLDOWN_MS
+        try {
+            badgeRoot?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } catch (_: Throwable) {
+        }
+        try {
+            onStopRequested?.invoke()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun expandedBarWidthPx(): Int {
@@ -1937,7 +2164,9 @@ class OverlayController(
             try {
                 if (!sessionShown) return@postSafe
                 badgePill?.contentDescription = L.t("Sky Agent 채팅 입력 열기", "Open Sky Agent chat input")
-                badgeLabel?.text = badgeTextForState(connectionBadgeState)
+                badgeStopButton?.contentDescription = L.t("실행 중단", "Stop")
+                // v1.2.8-test (code 61): 언어를 바꾸면 연결·활동 문구와 중단 문구까지 현재 언어로 다시 계산한다.
+                applyBadgeVisualLocked()
                 chatBar?.contentDescription = L.t("Gemini에게 메시지 입력", "Message Gemini")
                 chatInput?.hint = L.t("Gemini에게 말하기…", "Talk to Gemini…")
                 chatSend?.contentDescription = L.t("보내기", "Send")
@@ -2946,6 +3175,10 @@ class OverlayController(
             sessionShown = false
             pendingShow = false
             connectionBadgeState = ConnectionBadgeState.CONNECTING
+            activityState = AgentActivityState.LISTENING
+            executingLabel = ""
+            transientLabel = ""
+            mainHandler.removeCallbacks(transientLabelRunnable)
             unregisterConfigCallback()
             removeAllOverlaysLocked()
             cursorPlaced = false
@@ -3063,6 +3296,11 @@ class OverlayController(
         private val COLOR_TEXT_PRIMARY = 0xFFE4E4E7.toInt()
         /** v1.2.8-test (code 54): 연결 실패 배지 문구 색. */
         private val COLOR_BADGE_FAILED = 0xFFFCA5A5.toInt()
+
+        /** v1.2.8-test (code 61): 잠정 사용자 자막 색(#A1A1AA, alpha 0.62)과 배지 중단 문구 유지 시간·정지 버튼 쿨다운. */
+        private val COLOR_USER_INTERIM = 0x9EA1A1AA.toInt()
+        private const val TRANSIENT_LABEL_MS = 800L
+        private const val STOP_OPEN_COOLDOWN_MS = 400L
         private val COLOR_TEXT_SECONDARY = 0xFF9AA3B2.toInt()
         private val COLOR_TEXT_TERTIARY = 0xFF7A8291.toInt()
 

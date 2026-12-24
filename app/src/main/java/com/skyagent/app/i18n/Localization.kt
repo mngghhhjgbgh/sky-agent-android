@@ -79,10 +79,29 @@ object L {
         AppLanguage.EN -> "English"
     }
 
-    /** 상태 문자열이 '말하는 중 / 실행 중'에 해당하는지 (엣지 글로우 활성 강도 판별). */
-    fun isActiveStatus(text: String): Boolean =
-        text.contains("말하는") || text.startsWith("실행 중") ||
+    /**
+     * 상태 문자열이 '말하는 중 / 실행 중'에 해당하는지 (엣지 글로우 활성 강도 판별).
+     * v1.2.8-test (code 61): 내부 도구 이름 대신 사람 말 진행 문구(누르는 중·입력하는 중 등)를 쓰므로
+     * 활동 문구도 활성으로 인식한다.
+     */
+    fun isActiveStatus(text: String): Boolean {
+        if (text.contains("말하는") || text.startsWith("실행 중") ||
             text.contains("Speaking", ignoreCase = true) || text.startsWith("Running", ignoreCase = true)
+        ) return true
+        return ACTIVITY_ACTIVE_KO.any { text.contains(it) } || ACTIVITY_ACTIVE_EN.any { text.contains(it) }
+    }
+
+    private val ACTIVITY_ACTIVE_KO = listOf(
+        "누르는 중", "입력하는 중", "화면 넘기는 중", "앱 여는 중", "화면 읽는 중", "기다리는 중",
+        "그리는 중", "표시하는 중", "작업 실행 중", "화면 이동 중", "기억 정리 중", "작업 중",
+        "잠시 생각 중", "응답 기다리는 중"
+    )
+
+    private val ACTIVITY_ACTIVE_EN = listOf(
+        "Tapping", "Typing", "Scrolling", "Opening app", "Reading screen", "Waiting", "Drawing",
+        "Highlighting", "Running task", "Navigating", "Updating memory", "Working",
+        "Still thinking", "Waiting for reply"
+    )
 
     /** 상태 문자열이 오류/실패에 해당하는지 (상태 점 색상 판별). */
     fun isErrorStatus(text: String): Boolean {

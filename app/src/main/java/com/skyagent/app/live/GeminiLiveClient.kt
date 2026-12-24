@@ -32,6 +32,12 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
         fun onGenerationComplete()
         fun onTurnComplete()
         fun onInputTranscription(text: String)
+        /**
+         * v1.2.8-test (code 61): 아직 확정되지 않은 잠정 사용자 전사(표시 전용).
+         * Live Interactions(WebRTC)의 interim 델타·WS interimInputTranscription 이 여기로 온다.
+         * 기억·가드·턴 추적에는 절대 넣지 않는다.
+         */
+        fun onInputInterim(text: String) {}
         fun onOutputTranscription(text: String)
         fun onToolCall(id: String, name: String, args: JSONObject)
         fun onToolCallCancellation(ids: List<String>)
@@ -527,6 +533,10 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
                 listener.onInterrupted()
             }
 
+            // v1.2.8-test (code 61): 잠정 전사(표시 전용) — 있으면 먼저 전달한다.
+            sc.optJSONObject("interimInputTranscription")?.optString("text", "")?.let {
+                if (it.isNotEmpty()) listener.onInputInterim(it)
+            }
             sc.optJSONObject("inputTranscription")?.optString("text", "")?.let {
                 if (it.isNotEmpty()) listener.onInputTranscription(it)
             }

@@ -31,6 +31,45 @@ object AgentState {
     /** v1.1.11: 현재 활성 모델 ID. 할당량 초과로 자동 전환되면 즉시 갱신되어 UI에 보인다. */
     val activeModel = MutableStateFlow("")
     val turns = MutableStateFlow<List<DialogTurn>>(emptyList())
+
+    /**
+     * v1.2.8-test (code 61): 아직 확정되지 않은 잠정 사용자 전사(기울임·저불투명 표시 전용).
+     *  - 대화 기록(turns) · 영구 메모리 · UserTurnTracker · ActionScopeGuard · SendClaimGuard 에는 넣지 않는다.
+     *  - WebRTC(Live Interactions)의 interim 전사는 항상 최신 값으로 교체하고, final 델타가 오면 비운다.
+     */
+    val userInterim = MutableStateFlow("")
+
+    /**
+     * v1.2.8-test (code 61): WS inputTranscription 처럼 델타로 도착했지만 모델 응답 전까지는
+     * 잠정 스타일(기울임)로 보여 줄지 여부(표시 전용). 모델 응답·턴 종료 시 false.
+     */
+    val userProvisional = MutableStateFlow(false)
+
+    /** 잠정 사용자 전사 교체(빈 문자열이면 지움). */
+    fun setUserInterim(text: String) {
+        val clean = TranscriptSanitizer.cleanDisplay(text)
+        userInterim.value = clean
+        if (clean.isNotEmpty()) userProvisional.value = false
+    }
+
+    fun clearUserInterim() {
+        if (userInterim.value.isNotEmpty()) userInterim.value = ""
+    }
+
+    fun markUserProvisional() {
+        if (!userProvisional.value) userProvisional.value = true
+    }
+
+    fun clearUserProvisional() {
+        if (userProvisional.value) userProvisional.value = false
+    }
+
+    /** 턴 종료·인터럽트·재연결·수동 정지 등에서 잠정 표시를 모두 지운다. */
+    fun clearInterim() {
+        if (userInterim.value.isNotEmpty()) userInterim.value = ""
+        if (userProvisional.value) userProvisional.value = false
+    }
+
     val toolLog = MutableStateFlow<List<String>>(emptyList())
     val accessibilityConnected = MutableStateFlow(false)
 
@@ -228,6 +267,8 @@ object AgentState {
     fun resetTranscript() {
         turns.value = emptyList()
         toolLog.value = emptyList()
+        userInterim.value = ""
+        userProvisional.value = false
         nextTurnId = 1L
         currentTurnClosed = false
         lastUpdatedAt = 0L

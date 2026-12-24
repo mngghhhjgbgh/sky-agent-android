@@ -86,8 +86,41 @@ class SecureSettings(context: Context) {
             }
         }
 
+    // ---------------------------------------------------------------- v1.2.8-test (code 61)
+
+    /** 자막 표시 설정(기본 true). 꺼져 있으면 플로팅 자막만 숰긴다. */
+    var captionsEnabled: Boolean
+        get() = try {
+            prefs.getBoolean(KEY_CAPTIONS_ENABLED, true)
+        } catch (_: Throwable) {
+            true
+        }
+        set(value) {
+            try {
+                prefs.edit().putBoolean(KEY_CAPTIONS_ENABLED, value).apply()
+            } catch (_: Throwable) {
+            }
+        }
+
+    /** v1.2.8-test (code 61): 첫 사용 웰컴 팁 카드를 이미 봤는지(기본 false). "알겠어요" 또는 세션 1회 종료 시 true. */
+    var hasSeenOverlayGuide: Boolean
+        get() = try {
+            prefs.getBoolean(KEY_SEEN_OVERLAY_GUIDE, false)
+        } catch (_: Throwable) {
+            false
+        }
+        set(value) {
+            try {
+                prefs.edit().putBoolean(KEY_SEEN_OVERLAY_GUIDE, value).apply()
+            } catch (_: Throwable) {
+            }
+        }
+
     companion object {
         private const val TAG = "SkySecureSettings"
+
+        private const val KEY_CAPTIONS_ENABLED = "captions_enabled"
+        private const val KEY_SEEN_OVERLAY_GUIDE = "seen_overlay_guide"
 
         /** v1.2.8 (code 46): 기본 모델 = gemini-4-live (GA). */
         const val DEFAULT_MODEL = "gemini-4-live"

@@ -48,12 +48,18 @@ class LiveInteractionsEventDispatcher(
                 transcripts.onStart(ev.transcriptId, ev.source)
 
             LiveInteractionsProtocol.EVENT_TRANSCRIPT_DELTA -> {
-                if (ev.interim || ev.text.isEmpty()) return
+                if (ev.text.isEmpty()) return
                 // v1.2.8 (code 53): 자막 원문 이벤트에 과도한 제어문자가 섞여 오면 기존 서비스 필터와 같은
                 //   경로(onInputTranscription/onOutputTranscription)로 넘긴다(TranscriptSanitizer 가 서비스에서 처리).
                 if (transcripts.sourceOf(ev.transcriptId) == "user") {
-                    listener.onInputTranscription(ev.text)
-                } else {
+                    // v1.2.8-test (code 61): 사용자 잠정(interim) 전사는 버리지 않고 표시 전용 콜백으로 넘긴다.
+                    //  (서버 가설 전체 교체형 — 확정 델타가 아닌 UI 전용이다. 모델 출력 interim 은 쓰지 않는다)
+                    if (ev.interim) {
+                        listener.onInputInterim(ev.text)
+                    } else {
+                        listener.onInputTranscription(ev.text)
+                    }
+                } else if (!ev.interim) {
                     listener.onOutputTranscription(ev.text)
                 }
             }

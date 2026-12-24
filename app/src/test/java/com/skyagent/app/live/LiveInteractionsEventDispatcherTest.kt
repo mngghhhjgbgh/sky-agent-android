@@ -18,6 +18,7 @@ class LiveInteractionsEventDispatcherTest {
         override fun onGenerationComplete() { events.add("genComplete") }
         override fun onTurnComplete() { events.add("turnComplete") }
         override fun onInputTranscription(text: String) { events.add("in:$text") }
+        override fun onInputInterim(text: String) { events.add("inInterim:$text") }
         override fun onOutputTranscription(text: String) { events.add("out:$text") }
         override fun onToolCall(id: String, name: String, args: JSONObject) { events.add("tool:$id:$name") }
         override fun onToolCallCancellation(ids: List<String>) { events.add("cancel") }
@@ -51,7 +52,7 @@ class LiveInteractionsEventDispatcherTest {
     }
 
     @Test
-    fun transcriptDeltasRouteBySourceAndSkipInterim() {
+    fun transcriptDeltasRouteBySourceAndDeliverUserInterimOnly() {
         val l = FakeListener()
         val d = dispatcher("gemini-live-1", l)
         d.dispatch("""{"event_type":"output.transcript.start","transcript_id":"u1","source":"user"}""")
@@ -59,7 +60,9 @@ class LiveInteractionsEventDispatcherTest {
         d.dispatch("""{"event_type":"output.transcript.delta","transcript_id":"u1","text":"인스타 열어","transcription_type":"final"}""")
         d.dispatch("""{"event_type":"output.transcript.delta","transcript_id":"u1","text":"인스","transcription_type":"interim"}""")
         d.dispatch("""{"event_type":"output.transcript.delta","transcript_id":"m1","text":"열었어요","transcription_type":"final"}""")
-        assertEquals(listOf("in:인스타 열어", "out:열었어요"), l.events)
+        d.dispatch("""{"event_type":"output.transcript.delta","transcript_id":"m1","text":"열었","transcription_type":"interim"}""")
+        // v1.2.8-test (code 61): 사용자 interim 은 표시 전용 콜백으로 전달, 모델 interim 은 쓰지 않는다.
+        assertEquals(listOf("in:인스타 열어", "inInterim:인스", "out:열었어요"), l.events)
     }
 
     @Test
