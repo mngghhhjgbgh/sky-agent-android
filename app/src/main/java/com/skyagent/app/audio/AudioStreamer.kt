@@ -38,7 +38,12 @@ class AudioStreamer(
      * v1.2.7-test (code 52): 블루투스 헤드셋 마이크 라우팅 중인지(BluetoothMicRouter.isRouted).
      * true 면 VOICE_COMMUNICATION 을 1순위로 연다. 폰 마이크일 때는 VOICE_RECOGNITION 이 1순위다.
      */
-    private val bluetoothMicActive: () -> Boolean = { false }
+    private val bluetoothMicActive: () -> Boolean = { false },
+    /**
+     * v1.2.8-test (code 59): reopen 재시도를 모두 소진해 마이크 읽기를 포기할 때 알림.
+     * (code 58 까지는 스레드만 조용히 죽고 UI 에는 "듣는 중"이 계속 떠 있었다)
+     */
+    private val onMicStopped: (String) -> Unit = {}
 ) {
 
     @Volatile
@@ -65,6 +70,9 @@ class AudioStreamer(
     private var worker: Thread? = null
     private var aec: AcousticEchoCanceler? = null
 
+    /** v1.2.8-test (code 59): reopenRecord() 와 stop() 의 네이티브 리소스 해제를 직렬화한다. */
+    private val recordLock = Any()
+
     /**
      * v1.2.7-test (code 52): 블루투스 이어폰 연결/해제로 마이크 라우팅이 바뀔 때 서비스가 호출한다.
      * 모드가 실제로 바뀌면 읽기 루프가 AudioRecord 를 새 소스 순서로 다시 연다(세션 중에도 자동 전환).
@@ -90,15 +98,20 @@ class AudioStreamer(
         reopenRequested = false
         val rec = createRecord() ?: return false
         enableAudioEffects(rec)
-        record = rec
+        synchronized(recordLock) { record = rec }
         running = true
         try {
             rec.startRecording()
         } catch (t: Throwable) {
             Log.e(TAG, "startRecording failed", t)
             running = false
-            rec.release()
-            record = null
+            synchronized(recordLock) {
+                record = null
+                try {
+                    rec.release()
+                } catch (_: Throwable) {
+                }
+            }
             return false
         }
         worker = thread(start = true, name = "SkyAudioInput", isDaemon = true) { loop(rec) }
@@ -207,6 +220,12 @@ class AudioStreamer(
         Log.e(TAG, "AudioRecord reopen failed (attempt=$next)")
         if (AudioRecoveryPolicy.giveUp(next)) {
             Log.e(TAG, "AudioRecord giving up after $next failed reopen attempts")
+            // v1.2.8-test (code 59): 포기 시 running=false + 상위 콜백(마이크 먹통을 UI 에 알린다).
+            running = false
+            try {
+                onMicStopped("give_up_after_$next")
+            } catch (_: Throwable) {
+            }
             return -1
         }
         return next
@@ -214,37 +233,40 @@ class AudioStreamer(
 
     @SuppressLint("MissingPermission")
     private fun reopenRecord(): AudioRecord? {
-        try {
-            aec?.enabled = false
-            aec?.release()
-        } catch (_: Throwable) {
-        }
-        aec = null
-        aecEnabled = false
-        val old = record
-        try {
-            old?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            old?.release()
-        } catch (_: Throwable) {
-        }
-        record = null
-        val fresh = createRecord() ?: return null
-        enableAudioEffects(fresh)
-        try {
-            fresh.startRecording()
-        } catch (t: Throwable) {
-            Log.e(TAG, "startRecording failed on reopen", t)
+        synchronized(recordLock) {
             try {
-                fresh.release()
+                aec?.enabled = false
+                aec?.release()
             } catch (_: Throwable) {
             }
-            return null
+            aec = null
+            aecEnabled = false
+            val old = record
+            try {
+                old?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                old?.release()
+            } catch (_: Throwable) {
+            }
+            record = null
+            if (!running) return null
+            val fresh = createRecord() ?: return null
+            enableAudioEffects(fresh)
+            try {
+                fresh.startRecording()
+            } catch (t: Throwable) {
+                Log.e(TAG, "startRecording failed on reopen", t)
+                try {
+                    fresh.release()
+                } catch (_: Throwable) {
+                }
+                return null
+            }
+            record = fresh
+            return fresh
         }
-        record = fresh
-        return fresh
     }
 
     private fun sleepQuietly(ms: Long) {
@@ -260,7 +282,9 @@ class AudioStreamer(
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         } catch (_: Throwable) {
         }
-        var rec = initial
+        // v1.2.8-test (code 59): rec 을 nullable 로 관리한다 — reopen 실패로 해제된 AudioRecord 를
+        // 다시 읽어 네이티브 크래시·재시도 즉시 소진을 일으키지 않는다.
+        var rec: AudioRecord? = initial
         val frame = ByteArray(FRAME_BYTES)
         var filled = 0
         var consecutiveFailures = 0
@@ -270,10 +294,10 @@ class AudioStreamer(
             if (reopenRequested) {
                 reopenRequested = false
                 val reopened = reopenRecord()
+                rec = reopened
+                filled = 0
+                zeroReads = 0
                 if (reopened != null) {
-                    rec = reopened
-                    filled = 0
-                    zeroReads = 0
                     consecutiveFailures = 0
                     Log.i(TAG, "AudioRecord reopened after route change (bluetoothMic=$bluetoothMic)")
                     try {
@@ -283,8 +307,17 @@ class AudioStreamer(
                     continue
                 }
             }
+            val current = rec
+            if (current == null) {
+                consecutiveFailures = tryRecover(consecutiveFailures)
+                if (consecutiveFailures < 0) break
+                rec = synchronized(recordLock) { record }
+                filled = 0
+                zeroReads = 0
+                continue
+            }
             val n = try {
-                rec.read(frame, filled, FRAME_BYTES - filled)
+                current.read(frame, filled, FRAME_BYTES - filled)
             } catch (t: Throwable) {
                 Log.w(TAG, "read failed", t)
                 READ_FAILED
@@ -293,7 +326,8 @@ class AudioStreamer(
                 Log.w(TAG, "AudioRecord.read error=$n (failures=$consecutiveFailures)")
                 consecutiveFailures = tryRecover(consecutiveFailures)
                 if (consecutiveFailures < 0) break
-                rec = record ?: rec
+                // 해제된 객체를 재사용하지 않는다 — reopen 실패면 null → 다음 반복에서 백오프 후 재시도.
+                rec = synchronized(recordLock) { record }
                 filled = 0
                 zeroReads = 0
                 continue
@@ -305,7 +339,7 @@ class AudioStreamer(
                     Log.w(TAG, "AudioRecord returned 0 for $zeroReads reads — reopening")
                     consecutiveFailures = tryRecover(consecutiveFailures)
                     if (consecutiveFailures < 0) break
-                    rec = record ?: rec
+                    rec = synchronized(recordLock) { record }
                     filled = 0
                     zeroReads = 0
                     continue
@@ -329,29 +363,42 @@ class AudioStreamer(
     }
 
     fun stop() {
+        // v1.2.8-test (code 59): running=false → record?.stop() → worker.interrupt() 순서로
+        // 막혀 있는 read() 를 먼저 깨운 뒤 인터럽트한다. 해제는 join 뒤 recordLock 안에서 한다.
         running = false
-        try {
-            worker?.join(600)
-        } catch (_: Throwable) {
-        }
-        worker = null
-        val rec = record
-        record = null
+        val rec = synchronized(recordLock) { record }
         try {
             rec?.stop()
         } catch (_: Throwable) {
         }
         try {
-            rec?.release()
+            worker?.interrupt()
         } catch (_: Throwable) {
         }
         try {
-            aec?.enabled = false
-            aec?.release()
+            worker?.join(600)
         } catch (_: Throwable) {
         }
-        aec = null
-        aecEnabled = false
+        worker = null
+        synchronized(recordLock) {
+            val r = record
+            record = null
+            try {
+                r?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                r?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                aec?.enabled = false
+                aec?.release()
+            } catch (_: Throwable) {
+            }
+            aec = null
+            aecEnabled = false
+        }
     }
 
     companion object {

@@ -26,10 +26,10 @@ object ScreenSettlePolicy {
     /**
      * v1.2.8 (code 46): 액션 이후 UI 이벤트가 들어온 뒤 이 시간(ms) 동안 추가 변화가 없으면
      * 화면이 자리 잡은 것으로 본다.
-     * v1.2.7-test (code 49): 150 → 240ms — 페이지 전환(슬라이드 250~300ms) 중간 프레임을 찍어
-     * 배지·좌표가 이동 중 화면에 찍히던 간헐적 오클릭을 막는다. (notificationTimeout 100ms 코얼레싱 여유 포함)
+     * v1.2.8-test (code 59) 초고속화: 240ms → 96ms — 이벤트가 조용해진 것을 푸시로 깨워(awaitUiEventAfter)
+     * 즉시 캡처한다. 캡처↔스캔 상태 키 대조(screen_synced)와 재시도가 뒤에서 정합성을 지킨다.
      */
-    const val EVENT_QUIET_MS = 240L
+    const val EVENT_QUIET_MS = 96L
 
     /**
      * v1.2.7-test (code 49): 캡처↔UI 스캔 일관성 재시도 — 캡처 전 화면 상태 키와 스캔 스냅샷 키가
@@ -61,7 +61,8 @@ object ScreenSettlePolicy {
 
     /**
      * 도구별 대기 규격.
-     *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 500ms, 최대 2000ms
+     *  - open_app: 콜드 스타트·앱 전환 여유 — 최소 300ms, 최대 2000ms
+     *    (v1.2.8-test code 59: 상호작용 요소 2개가 보이면 이벤트 푸시로 즉시 진행 — eventMinMs 150ms)
      *    (v1.2.6 code 47: 스플래시/로딩 과도기에는 상호작용 요소가 준비될 때까지 최대 2초까지 대기)
      *  - tap/tap_id/tap_text/back/home: 최소 250ms, 최대 1200ms
      *  - swipe/scroll: 최소 250ms, 최대 900ms
@@ -72,7 +73,7 @@ object ScreenSettlePolicy {
      *  - 그 밖(읽기 전용 도구 등): 0ms
      */
     fun specFor(toolName: String, submit: Boolean = false, waitMs: Long = 800L): Spec = when (canonical(toolName)) {
-        "open_app" -> Spec(500L, 2000L, eventMinMs = 500L, requireContentReady = true)
+        "open_app" -> Spec(300L, 2000L, eventMinMs = 150L, requireContentReady = true)
         "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
         "swipe", "scroll" -> Spec(250L, 900L)
         "input_text" -> if (submit) Spec(150L, 900L) else Spec(120L, 500L)

@@ -6,6 +6,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -25,6 +26,7 @@ import androidx.core.app.ServiceCompat
 import com.skyagent.app.AgentState
 import com.skyagent.app.MainActivity
 import com.skyagent.app.R
+import com.skyagent.app.SecretRedactor
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.audio.AudioPlayer
@@ -47,6 +49,7 @@ import com.skyagent.app.live.LiveInteractionsWebRtcClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.LiveSessionClient
 import com.skyagent.app.live.LiveTransportPolicy
+import com.skyagent.app.live.LocalReflexPolicy
 import com.skyagent.app.live.WebRtcFallbackPolicy
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.SendClaimGuard
@@ -67,6 +70,7 @@ import com.skyagent.app.tools.ToolExecutor
 import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -179,6 +183,22 @@ class SkyForegroundService : Service() {
     /** v1.2.7-test (code 50): pendingToolScreenshot 이 캐시 폴백이었는지. */
     @Volatile
     private var pendingToolScreenshotFromCache: Boolean = false
+
+    /**
+     * v1.2.8-test (code 59) #1: 도구 직후 캡처한 **Bitmap** — SoM 배지를 그린 뒤 JPEG 1회만 인코딩한다
+     * (이중 압축 제거). 일부 캡처러가 Bitmap 을 못 주면 pendingToolScreenshot(JPEG) 로 폴백한다.
+     */
+    @Volatile
+    private var pendingToolBitmap: Bitmap? = null
+
+    @Volatile
+    private var pendingToolBitmapAt: Long = 0L
+
+    @Volatile
+    private var pendingToolBitmapCw: Int = 0
+
+    @Volatile
+    private var pendingToolBitmapCh: Int = 0
 
     /** v1.2.7-test (code 50): 최근 탭·도구 로그 링 버퍼(최대 10건) — 진단 카드 "복사" 버튼용. */
     private val tapLog = com.skyagent.app.tools.TapDiagnosticLog(com.skyagent.app.tools.TapDiagnosticLog.DEFAULT_CAPACITY)
@@ -459,6 +479,16 @@ class SkyForegroundService : Service() {
         apiKey = settings.apiKey.trim()
         modelId = settings.modelId
         AgentState.activeModel.value = modelId
+        val projCode = resultCode
+        val projData = data
+        val hasProjection = projCode != 0 && projData != null
+        // v1.2.8-test (code 59): 조기 반환 경로에서도 startForeground() 를 먼저 거쳐
+        // startForegroundService() 계약(ForegroundServiceDidNotStartInTimeException)을 지킨다.
+        val micOnlyFgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
         if (apiKey.isBlank()) {
             Log.e(TAG, "Missing API key")
             AgentState.recordErrorMessage(
@@ -468,15 +498,12 @@ class SkyForegroundService : Service() {
                     "The Gemini API key is empty. Enter and save it in the app."
                 )
             )
-            stopSelf()
+            stopSelfAfterForeground(micOnlyFgType)
             return
         }
-        val projCode = resultCode
-        val projData = data
-        val hasProjection = projCode != 0 && projData != null
         if (!hasProjection) {
             updateStatus(L.t("화면 공유 권한을 받지 못했어요", "Screen sharing permission was not granted"), COLOR_RED)
-            stopSelf()
+            stopSelfAfterForeground(micOnlyFgType)
             return
         }
 
@@ -538,6 +565,7 @@ class SkyForegroundService : Service() {
         lastFrameCw = 0
         lastFrameCh = 0
         pendingToolScreenshot = null
+        clearPendingToolBitmap()
         pendingToolScreenshotAt = 0L
         pendingToolScreenshotStateKey = ""
         pendingToolScreenshotFromCache = false
@@ -601,6 +629,22 @@ class SkyForegroundService : Service() {
                 stopAgent()
             }
         }, OVERLAY_FIRST_FRAME_DELAY_MS)
+    }
+
+    /**
+     * v1.2.8-test (code 59): startForegroundService() 로 시작된 서비스의 조기 반환용 —
+     * 최소한 startForeground() 를 한 번 거친 뒤 포그라운드 해제하며 종료한다(계약 위반 크래시 방지).
+     */
+    private fun stopSelfAfterForeground(fgType: Int) {
+        try {
+            startForegroundSafely(fgType)
+        } catch (_: Throwable) {
+        }
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {
+        }
+        stopSelf()
     }
 
     /**
@@ -720,6 +764,7 @@ class SkyForegroundService : Service() {
                 currentToolName = name
                 // v1.2.7 (code 45): 새 도구가 시작되면 이전 도구 화면 스크린샷은 스테일이므로 버린다.
                 pendingToolScreenshot = null
+                clearPendingToolBitmap()
                 lastToolDiag = L.t("$name 실행 중", "$name running")
                 refreshDiagnostics()
                 updateStatus(L.t("실행 중: $name", "Running: $name"), COLOR_BLUE)
@@ -748,6 +793,14 @@ class SkyForegroundService : Service() {
             openAppContentReady = {
                 val svc = SkyAccessibilityService.instance
                 if (svc == null) true else ScreenSettlePolicy.openAppContentReady(svc.interactiveElementCount())
+            },
+            // v1.2.8-test (code 59) #6: 40ms 폴링 대신 접근성 이벤트 푸시로 즉시 깨운다.
+            awaitUiEvent = { baselineUptime, timeoutMs ->
+                try {
+                    SkyAccessibilityService.instance?.awaitUiEventAfter(baselineUptime, timeoutMs) ?: 0L
+                } catch (_: Throwable) {
+                    0L
+                }
             }
         )
 
@@ -837,7 +890,18 @@ class SkyForegroundService : Service() {
         if (audioStreamer == null) {
             val streamer = AudioStreamer(
                 onAudioChunk = { chunk -> audioRouter?.onAudioChunkFromMic(chunk) },
-                bluetoothMicActive = { btMicRouter?.isRouted == true }
+                bluetoothMicActive = { btMicRouter?.isRouted == true },
+                // v1.2.8-test (code 59): reopen 재시도 소진으로 마이크 읽기를 포기하면 상태를 알린다(먹통 방지).
+                onMicStopped = { reason ->
+                    try {
+                        Log.e(TAG, "microphone input stopped ($reason)")
+                        AgentState.addToolLog(L.t("✦ 마이크 입력이 멈췄어요", "✦ Microphone input stopped"))
+                        if (running) {
+                            updateStatus(L.t("마이크를 다시 열지 못했어요", "Couldn't reopen the microphone"), COLOR_ORANGE)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
             )
             audioStreamer = streamer
             if (!streamer.start()) {
@@ -1106,6 +1170,19 @@ class SkyForegroundService : Service() {
         return c.requestFreshFrame(onCaptured)
     }
 
+    /** v1.2.8-test (code 59) #1: 도구 결과 스크린샷용 Bitmap 요청(활성 소스 우선). */
+    private fun requestFreshShotActive(onCaptured: (Bitmap?, ByteArray?, Int, Int) -> Unit): Boolean {
+        val wc = windowCapturer
+        if (windowCaptureActive && wc != null) {
+            try {
+                if (wc.requestFreshScreenshot(onCaptured)) return true
+            } catch (_: Throwable) {
+            }
+        }
+        val c = screenCapturer ?: return false
+        return c.requestFreshScreenshot(onCaptured)
+    }
+
     private fun activeFrameSource(): FrameSource? {
         val wc = windowCapturer
         if (windowCaptureActive && wc != null) return wc
@@ -1192,15 +1269,20 @@ class SkyForegroundService : Service() {
         try {
             val deferred = CompletableDeferred<Boolean>()
             val accepted = try {
-                requestFreshFrameActive { jpeg, cw, ch ->
+                // v1.2.8-test (code 59) #1·#3: 도구 직후 화면은 Bitmap 으로 받아 배지를 그린 뒤 JPEG 1회만
+                // 인코딩해 toolResponse.parts[].inlineData 로 **한 번만** 보낸다(realtimeInput.video 이중 전송 제거).
+                requestFreshShotActive { bitmap, jpegFallback, cw, ch ->
                     try {
                         // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
                         pendingToolScreenshotStateKey = activeFrameStateKey()
                         pendingToolScreenshotFromCache = activeLastDeliveredWasCache()
-                        // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
-                        // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
-                        deliverFrame(jpeg, cw, ch, fresh = true)
-                        if (!deferred.isCompleted) deferred.complete(true)
+                        if (bitmap != null) {
+                            storePendingToolBitmap(bitmap, cw, ch)
+                            noteFrameChangedFromSource(cw, ch)
+                        } else if (jpegFallback != null) {
+                            deliverFrame(jpegFallback, cw, ch, fresh = true)
+                        }
+                        if (!deferred.isCompleted) deferred.complete(bitmap != null || jpegFallback != null)
                     } catch (t: Throwable) {
                         Log.w(TAG, "fresh frame send failed", t)
                         if (!deferred.isCompleted) deferred.complete(false)
@@ -1221,6 +1303,76 @@ class SkyForegroundService : Service() {
                 try {
                     overlay.setCaptureHidden(false)
                 } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    /** v1.2.8-test (code 59) #14: 온디바이스 로컬 고속 라우터 — 명확한 단발 명령만 즉시 실행한다. */
+    @Volatile
+    private var lastReflexText: String = ""
+
+    @Volatile
+    private var lastReflexAt: Long = 0L
+
+    private fun maybeRunLocalReflex(fullUtterance: String) {
+        if (!running) return
+        val t = fullUtterance.trim()
+        if (t.isEmpty() || t == lastReflexText) return
+        val m = try {
+            LocalReflexPolicy.match(t)
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReflexAt < LOCAL_REFLEX_COOLDOWN_MS) return
+        lastReflexText = t
+        lastReflexAt = now
+        when (m.action) {
+            LocalReflexPolicy.Action.BACK -> {
+                val ok = try {
+                    SkyAccessibilityService.instance?.performBack() == true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    toolExecutor?.noteLocalReflexExecuted("press_back")
+                    AgentState.addToolLog(L.t("⚡ 바로 실행 · 뒤로", "⚡ Instant · Back"))
+                }
+            }
+            LocalReflexPolicy.Action.HOME -> {
+                val ok = try {
+                    SkyAccessibilityService.instance?.performHome() == true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) {
+                    toolExecutor?.noteLocalReflexExecuted("press_home")
+                    AgentState.addToolLog(L.t("⚡ 바로 실행 · 홈", "⚡ Instant · Home"))
+                }
+            }
+            LocalReflexPolicy.Action.SCROLL_UP, LocalReflexPolicy.Action.SCROLL_DOWN -> {
+                val dir = if (m.action == LocalReflexPolicy.Action.SCROLL_UP) "up" else "down"
+                val svc = SkyAccessibilityService.instance ?: return
+                toolExecutor?.noteLocalReflexExecuted("scroll")
+                AgentState.addToolLog(L.t("⚡ 바로 실행 · 스크롤", "⚡ Instant · Scroll"))
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate).launch {
+                    try {
+                        svc.scrollNormalized(dir, 260L)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            LocalReflexPolicy.Action.OPEN_APP -> {
+                val svc = SkyAccessibilityService.instance ?: return
+                if (m.appQuery.isBlank()) return
+                toolExecutor?.noteLocalReflexExecuted("open_app")
+                AgentState.addToolLog(L.t("⚡ 바로 실행 · ${m.appQuery} 열기", "⚡ Instant · open ${m.appQuery}"))
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
+                    try {
+                        svc.openApp(m.appQuery, "")
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -1279,7 +1431,14 @@ class SkyForegroundService : Service() {
         lastFrameJpeg = jpeg
         lastFrameCw = cw
         lastFrameCh = ch
-        val digest = frameDigest(jpeg)
+        // v1.2.8-test (code 59) #7: 프레임 소스가 있으면 테두리 글로우를 제외한 내용 다이제스트를 쓴다
+        // (22fps 글로우 때문에 매 프레임 CRC 가 달라져 중복 생략이 무력화되던 문제 완화).
+        val sourceDigest = try {
+            activeFrameSource()?.lastDeliveredDigest() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        val digest = if (sourceDigest != 0L) sourceDigest else frameDigest(jpeg)
         val changed = !hasFrameDigest || digest != lastFrameDigest
         if (changed) {
             lastFrameDigest = digest
@@ -1287,8 +1446,11 @@ class SkyForegroundService : Service() {
             frameRevision += 1L
         }
         if (fresh) {
+            // v1.2.8-test (code 59) #3: 도구 직후 화면은 toolResponse.parts[].inlineData 로만 보낸다
+            // (여기서 realtimeInput.video 로도 보내면 같은 이미지가 두 번 나가 업로드 대역폭을 낭비한다).
             pendingToolScreenshot = jpeg
             pendingToolScreenshotAt = SystemClock.elapsedRealtime()
+            return false
         }
         if (!fresh && !force && currentToolName != null) return false
         val now = SystemClock.elapsedRealtime()
@@ -1303,14 +1465,14 @@ class SkyForegroundService : Service() {
         sampleAdaptiveNetwork()
         val kind = when {
             force -> VideoFramePacer.Kind.FORCE
-            fresh -> VideoFramePacer.Kind.FRESH
             else -> VideoFramePacer.Kind.PERIODIC
         }
+        // v1.2.8-test (code 59) #2: 판정은 마지막으로 **전송된** 프레임 다이제스트 기준으로 한다.
         val decision = videoPacer.decide(
             kind,
             now,
             digest,
-            changed && digest != videoPacer.lastSentDigestValue()
+            digest != videoPacer.lastSentDigestValue()
         )
         if (!decision.send) {
             lastFrameSkipReason = decision.reason
@@ -1337,12 +1499,79 @@ class SkyForegroundService : Service() {
         return sent
     }
 
+    /** v1.2.8-test (code 59) #1: Bitmap 캡처를 보관한다(이전 것은 즉시 recycle). */
+    private fun storePendingToolBitmap(bitmap: Bitmap, cw: Int, ch: Int) {
+        val old = pendingToolBitmap
+        pendingToolBitmap = bitmap
+        pendingToolBitmapAt = SystemClock.elapsedRealtime()
+        pendingToolBitmapCw = cw
+        pendingToolBitmapCh = ch
+        pendingToolScreenshot = null
+        if (old != null && old !== bitmap) {
+            try {
+                old.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun clearPendingToolBitmap() {
+        val old = pendingToolBitmap
+        pendingToolBitmap = null
+        pendingToolBitmapAt = 0L
+        pendingToolBitmapCw = 0
+        pendingToolBitmapCh = 0
+        if (old != null) {
+            try {
+                old.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * v1.2.8-test (code 59) #1: Bitmap 으로 받은 fresh 프레임을 frameRevision 에 반영한다.
+     * 다이제스트는 테두리 글로우를 제외한 내용으로 계산(소스 다이제스트가 0 이면 Bitmap 에서 직접).
+     */
+    private fun noteFrameChangedFromSource(cw: Int, ch: Int) {
+        if (cw > 0 && ch > 0 && (cw != captureWidth || ch != captureHeight)) {
+            captureWidth = cw
+            captureHeight = ch
+        }
+        val d = try {
+            activeFrameSource()?.lastDeliveredDigest() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        if (d == 0L) return
+        val changed = !hasFrameDigest || d != lastFrameDigest
+        if (changed) {
+            lastFrameDigest = d
+            hasFrameDigest = true
+            frameRevision += 1L
+        }
+    }
+
     /** v1.2.7 (code 45): 도구 응답용 스크린샷을 꺼낸다(5초 지난 스테일은 첨부하지 않는다). */
     private fun takePendingToolScreenshot(now: Long): ByteArray? {
         val jpeg = pendingToolScreenshot ?: return null
         pendingToolScreenshot = null
         if (now - pendingToolScreenshotAt > TOOL_SCREENSHOT_TTL_MS) return null
         return jpeg
+    }
+
+    /** v1.2.8-test (code 59): 도구 응답용 Bitmap 을 꺼낸다(5초 지난 스테일은 recycle 후 버린다). */
+    private fun takePendingToolBitmap(now: Long): Bitmap? {
+        val bmp = pendingToolBitmap ?: return null
+        pendingToolBitmap = null
+        if (now - pendingToolBitmapAt > TOOL_SCREENSHOT_TTL_MS) {
+            try {
+                bmp.recycle()
+            } catch (_: Throwable) {
+            }
+            return null
+        }
+        return bmp
     }
 
     /**
@@ -1518,7 +1747,7 @@ class SkyForegroundService : Service() {
         recordSendStateFromResponse(response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
         // v1.2.8 (code 46): AI에게 보내는 JPEG 사본에만 Set-of-Mark 번호 배지를 그린다(사용자 화면에는 절대 안 그림).
-        val screenshot = renderSomScreenshot(takePendingToolScreenshot(now), response)
+        val screenshot = renderSomScreenshotBitmap(takePendingToolBitmap(now), takePendingToolScreenshot(now), response)
         val client = liveClient
         val sent = try {
             client?.sendToolResponse(id, name, response, screenshot) ?: false
@@ -1654,13 +1883,20 @@ class SkyForegroundService : Service() {
 
     /**
      * v1.2.8 (code 46): ui_elements 가 함께 오는 toolResponse 스크린샷에만 Set-of-Mark 번호 배지를 그린 사본을 만든다.
-     * 원본 해상도(긴 변 1280px)·JPEG 품질(80)은 그대로 유지한다. 사용자 화면에는 아무것도 그리지 않는다.
+     * v1.2.8-test (code 59) #1: Bitmap 이 있으면 여기에 배지를 직접 그리고 JPEG 을 1회만 인코딩한다(이중 압축 제거).
+     * Bitmap 이 없을 때만 예전처럼 JPEG 바이트를 디코딩해 그린다. 사용자 화면에는 아무것도 그리지 않는다.
+     * [bitmap] 소유권은 이 함수(→SomOverlayRenderer.renderBitmap)로 넘어가 항상 recycle 된다.
      */
-    private fun renderSomScreenshot(jpeg: ByteArray?, response: JSONObject): ByteArray? {
-        if (jpeg == null || !response.has("ui_elements")) return jpeg
-        lastUiElementsResponseAt = SystemClock.elapsedRealtime()
-        val svc = SkyAccessibilityService.instance
-        return try {
+    private fun renderSomScreenshotBitmap(bitmap: Bitmap?, jpegFallback: ByteArray?, response: JSONObject): ByteArray? {
+        var bmp = bitmap
+        try {
+            if (bmp == null && jpegFallback == null) return null
+            val quality = appliedJpegQuality
+            if (!response.has("ui_elements")) {
+                return if (bmp != null) SomOverlayRenderer.renderBitmap(bmp, emptyList(), quality) else jpegFallback
+            }
+            lastUiElementsResponseAt = SystemClock.elapsedRealtime()
+            val svc = SkyAccessibilityService.instance
             var badges = svc?.currentSomBadges() ?: emptyList()
             // v1.2.7-test (code 50): 캡처 프레임과 ui_elements 스캔이 다른 화면(screen_synced=false)이면
             //  옛 사진 위에 새 번호 배지를 그리지 않는다.
@@ -1675,14 +1911,25 @@ class SkyForegroundService : Service() {
                 }
                 if (badges.isEmpty()) {
                     response.put("badges_omitted", true)
-                    return jpeg
+                    return if (bmp != null) SomOverlayRenderer.renderBitmap(bmp, emptyList(), quality) else jpegFallback
                 }
                 response.put("badges_stable_only", true)
                 response.put("badges_stable_count", badges.size)
             }
-            if (badges.isEmpty()) jpeg else SomOverlayRenderer.render(jpeg, badges)
+            return if (bmp != null) {
+                SomOverlayRenderer.renderBitmap(bmp, badges, quality)
+            } else {
+                SomOverlayRenderer.render(jpegFallback!!, badges, quality)
+            }
         } catch (_: Throwable) {
-            jpeg
+            if (bmp != null) {
+                try {
+                    bmp.recycle()
+                } catch (_: Throwable) {
+                }
+                bmp = null
+            }
+            return jpegFallback
         }
     }
 
@@ -1902,7 +2149,7 @@ class SkyForegroundService : Service() {
         try {
             connectLiveInternal()
         } catch (t: Throwable) {
-            Log.e(TAG, "connectLive failed", t)
+            Log.e(TAG, "connectLive failed: ${SecretRedactor.redactThrowable(t)}")
             AgentState.recordCrash(L.t("Live 연결 오류", "Live connection error"), t)
             updateStatus(L.t("연결 오류 · 재연결 중…", "Connection error · reconnecting…"), COLOR_ORANGE)
             scheduleReconnect(2000L)
@@ -2003,6 +2250,7 @@ class SkyForegroundService : Service() {
                 videoPacer.onNewSession()
                 lastSentFrameDigest = 0L
                 pendingToolScreenshot = null
+                clearPendingToolBitmap()
                 requestImmediateFrame()
                 refreshDiagnostics()
                 maybeRunPendingGoAway()
@@ -2112,6 +2360,12 @@ class SkyForegroundService : Service() {
                 // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
                 // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).
                 if (turnEvent.newTurn) requestImmediateFrame()
+                // v1.2.8-test (code 59) #14: "뒤로 가/홈으로/위로 올려/유튜브 열어줘" 같은 명확한 단발 명령은
+                // 클라우드 왕복 없이 로컬에서 즉시 실행한다(결과만 세션 컨텍스트에 동기화).
+                try {
+                    maybeRunLocalReflex(fullUtterance)
+                } catch (_: Throwable) {
+                }
                 lastInputDiag = clean.take(40)
                 if (turnEvent.newTurn) refreshDiagnostics()
                 noteMemoryUserDelta(clean)
@@ -2224,7 +2478,7 @@ class SkyForegroundService : Service() {
 
             override fun onFailure(t: Throwable) {
                 if (!isCurrent() || !running) return
-                Log.w(TAG, "Live failure: ${t.message}", t)
+                Log.w(TAG, "Live failure: ${SecretRedactor.redact(t.message.orEmpty()).take(300)}")
                 pendingGoAwayReconnect = false
                 mainHandler.removeCallbacks(goAwayCheckRunnable)
                 modelGenerating = false
@@ -2377,6 +2631,19 @@ class SkyForegroundService : Service() {
             liveSocketOpened && code != 1006
         }
         if (!setupRejected) return false
+        // v1.2.8-test (code 59): 재개 핸들을 싣고 연결했는데 setup 이 거부됐다면, 현관 문제는 만료된 핸들이다.
+        // 예전에는 압축→인식튜닝→BLOCKING→turnCoverage 를 순서대로 꺼 버린 뒤 5번째에야 핸들을 비워
+        // 무관한 3개 기능이 영구 비활성화됐다. 이제는 핸들을 최우선으로 비우고, 혹시 앞서 꺼 둔 플래그가 있으면 모두 복구한다.
+        if (connectingWithHandle && !resumptionFallbackTried) {
+            resumptionFallbackTried = true
+            resumptionHandle = ""
+            pendingFreshSessionNotice = true
+            restoreSetupFlagsAfterHandleFallback()
+            Log.i(TAG, "setup rejected with resumption handle — clearing handle and starting a new session")
+            AgentState.addToolLog(L.t("재개 토큰이 만료되어 새 세션으로 연결합니다", "Resume token expired — connecting a new session"))
+            rebuildSetupMessage()
+            return true
+        }
         if (contextCompressionEnabled && !compressionFallbackTried) {
             compressionFallbackTried = true
             contextCompressionEnabled = false
@@ -2386,7 +2653,6 @@ class SkyForegroundService : Service() {
             return true
         }
         // v1.2.3: 음성 인식 튜닝(languageCodes/customVocabulary)이 거부되면 기본 inputAudioTranscription {} 로 재연결.
-        //          (재개 핸들보다 먼저 시도해 — 핸들은 살린 채로 다시 연결한다)
         if (recognitionTuningEnabled && !recognitionFallbackTried) {
             recognitionFallbackTried = true
             recognitionTuningEnabled = false
@@ -2413,18 +2679,22 @@ class SkyForegroundService : Service() {
             rebuildSetupMessage()
             return true
         }
-        if (connectingWithHandle && !resumptionFallbackTried) {
-            resumptionFallbackTried = true
-            resumptionHandle = ""
-            pendingFreshSessionNotice = true
-            // 압축·인식 튜닝 문제가 아니라 핸들 문제였으므로, 압축은 다시 켜고 새 세션으로 연결한다.
-            if (compressionFallbackTried) contextCompressionEnabled = true
-            Log.i(TAG, "setup rejected with resumption handle — clearing handle and starting a new session")
-            AgentState.addToolLog(L.t("재개 토큰이 만료되어 새 세션으로 연결합니다", "Resume token expired — connecting a new session"))
-            rebuildSetupMessage()
-            return true
-        }
         return false
+    }
+
+    /**
+     * v1.2.8-test (code 59): 재개 핸들 만료 폴백 시 기능 플래그를 일괄 복구한다.
+     * (code 58 까지는 contextCompressionEnabled 만 되돌려 인식튜닝·BLOCKING 도구·turnCoverage 가 영구히 꺼졌다)
+     */
+    private fun restoreSetupFlagsAfterHandleFallback() {
+        contextCompressionEnabled = true
+        compressionFallbackTried = false
+        recognitionTuningEnabled = true
+        recognitionFallbackTried = false
+        blockingFunctionsEnabled = true
+        blockingFallbackTried = false
+        turnCoverageEnabled = true
+        turnCoverageFallbackTried = false
     }
 
     /** onFailure 메시지가 setup 거부성 오류(서버 오류 응답)인지 — 단순 IO/네트워크 단절과 구분한다. */
@@ -2989,6 +3259,7 @@ class SkyForegroundService : Service() {
         modelGenerating = false
         synchronized(pendingToolLock) { pendingToolResponses.clear() }
         pendingToolScreenshot = null
+        clearPendingToolBitmap()
         videoPacer.onNewSession()
         videoPacer.resetMinIntervalMs()
         adaptiveNetwork.reset()
@@ -3106,8 +3377,18 @@ class SkyForegroundService : Service() {
         refreshNotification()
     }
 
-    /** 현재 상태로 알림을 즉시 다시 그린다. (RemoteInput 답장 처리 후 알림 갱신에도 쓴다) */
+    /** 현재 상태로 알림을 즉시 다시 그린다. (RemoteInput 답장 처리 후 알림 갱신에도 쓴다)
+     *  v1.2.8-test (code 59): 메인 핸들러에서만 반영하고, 세션이 멈춘 뒤 돌아온 지연 갱신은 버린다(좀비 알림 방지). */
     private fun refreshNotification() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            refreshNotificationOnMain()
+        } else {
+            mainHandler.post { refreshNotificationOnMain() }
+        }
+    }
+
+    private fun refreshNotificationOnMain() {
+        if (!running) return
         try {
             val nm = getSystemService(NotificationManager::class.java)
             nm?.notify(SkyAgentApp.NOTIF_ID, buildNotification(AgentState.status.value))
@@ -3287,6 +3568,9 @@ class SkyForegroundService : Service() {
 
         /** v1.2.8-test (code 54): 최종 연결 실패 배지("연결 실패")를 보여 주는 시간. */
         private const val CONNECTION_FAILED_BADGE_MS = 2_000L
+
+        /** v1.2.8-test (code 59) #14: 로컬 반사 연속 실행 방지 창(ms). */
+        private const val LOCAL_REFLEX_COOLDOWN_MS = 1_200L
         /** v1.2.6: 재연결 중 보관하는 toolResponse 최대 개수·유지 시간. */
         private const val MAX_PENDING_TOOL_RESPONSES = 16
         private const val PENDING_TOOL_TTL_MS = 90_000L

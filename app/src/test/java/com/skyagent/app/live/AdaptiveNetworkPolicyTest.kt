@@ -8,17 +8,17 @@ import org.junit.Test
 class AdaptiveNetworkPolicyTest {
 
     @Test
-    fun baselineIsFixed1280Jpeg80High1100ms() {
+    fun baselineIs960Jpeg70Medium1100ms() {
         val p = AdaptiveNetworkPolicy.BASELINE
-        assertEquals(1280, p.maxLongSide)
-        assertEquals(80, p.jpegQuality)
+        assertEquals(960, p.maxLongSide)
+        assertEquals(70, p.jpegQuality)
         assertEquals(1100L, p.videoIntervalMs)
-        assertEquals("MEDIA_RESOLUTION_HIGH", p.mediaResolution)
+        assertEquals("MEDIA_RESOLUTION_MEDIUM", p.mediaResolution)
         val policy = AdaptiveNetworkPolicy()
         assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.mode)
         assertEquals(AdaptiveNetworkPolicy.BASELINE, policy.params())
-        assertTrue(policy.networkLabel().contains("1280px/JPEG80"))
-        assertTrue(policy.networkLabel().contains("HIGH"))
+        assertTrue(policy.networkLabel().contains("960px/JPEG70"))
+        assertTrue(policy.networkLabel().contains("MEDIUM"))
     }
 
     @Test
@@ -37,10 +37,10 @@ class AdaptiveNetworkPolicyTest {
         assertEquals("한 번은 아직 기준 유지", AdaptiveNetworkPolicy.BASELINE, policy.params())
         assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.onSample(400_000L, 900L))
         assertEquals(AdaptiveNetworkPolicy.THROTTLED, policy.params())
-        // 픽셀 크기·MEDIA_RESOLUTION_HIGH 는 유지, 품질·간격만 낮춘다
-        assertEquals(1280, policy.params().maxLongSide)
-        assertEquals("MEDIA_RESOLUTION_HIGH", policy.params().mediaResolution)
-        assertTrue(policy.params().jpegQuality < 80)
+        // 픽셀 크기·MEDIA_RESOLUTION_MEDIUM 유지, 품질·간격만 낮춘다
+        assertEquals(960, policy.params().maxLongSide)
+        assertEquals("MEDIA_RESOLUTION_MEDIUM", policy.params().mediaResolution)
+        assertTrue(policy.params().jpegQuality < 70)
         assertTrue(policy.params().videoIntervalMs > 1100L)
         assertTrue(policy.networkLabel().contains("throttled"))
     }
@@ -60,12 +60,12 @@ class AdaptiveNetworkPolicyTest {
         assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.mode)
         // 한 번 맑아져도 아직 복귀 안 함
         assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.onSample(10_000L, 20L))
-        // 두 번 연속 맑으면 즉시 기준값 1280/80/1100/HIGH 복귀
+        // 두 번 연속 맑으면 즉시 기준값 960/70/1100/MEDIUM 복귀
         assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(10_000L, 20L))
-        assertEquals(1280, policy.params().maxLongSide)
-        assertEquals(80, policy.params().jpegQuality)
+        assertEquals(960, policy.params().maxLongSide)
+        assertEquals(70, policy.params().jpegQuality)
         assertEquals(1100L, policy.params().videoIntervalMs)
-        assertEquals("MEDIA_RESOLUTION_HIGH", policy.params().mediaResolution)
+        assertEquals("MEDIA_RESOLUTION_MEDIUM", policy.params().mediaResolution)
     }
 
     @Test

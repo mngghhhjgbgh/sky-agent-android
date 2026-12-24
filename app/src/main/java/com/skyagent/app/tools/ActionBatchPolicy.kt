@@ -21,9 +21,14 @@ object ActionBatchPolicy {
     /** 한 번에 실행할 수 있는 최대 스텝 수. (v1.2.6 code 47: 6 → 8) */
     const val MAX_STEPS = 8
 
-    /** execute_actions 에서 허용하는 동작(정식 이름). (v1.2.6 code 47: swipe 추가 = 10종) */
+    /**
+     * execute_actions 에서 허용하는 동작(정식 이름). (v1.2.6 code 47: swipe 추가 = 10종)
+     * v1.2.8-test (code 59): `wait_for_text` 로컬 조건 대기 스텝 추가 = 11종 —
+     *  "앱 열기 → 검색 버튼 → 텍스트 입력 → wait_for_text → 제출" 같은 연속 작업을 클라우드 1회 호출로 처리한다.
+     */
     val ALLOWED_ACTIONS: Set<String> = linkedSetOf(
-        "tap", "tap_id", "tap_text", "input_text", "swipe", "press_back", "press_home", "scroll", "wait", "open_app"
+        "tap", "tap_id", "tap_text", "input_text", "swipe", "press_back", "press_home", "scroll", "wait", "open_app",
+        "wait_for_text"
     )
 
     /** 별칭을 정식 동작 이름으로 합친다. 허용 목록에 없으면 그대로 lowercase 로 돌려준다. */
@@ -54,6 +59,20 @@ object ActionBatchPolicy {
     /** 화면 지문 두 개가 다르면 화면이 바뀐 것으로 본다(둘 중 하나라도 알 수 없으면 바뀌지 않은 것으로 본다). */
     fun screenChanged(previousFingerprint: Long, currentFingerprint: Long): Boolean =
         previousFingerprint >= 0L && currentFingerprint >= 0L && previousFingerprint != currentFingerprint
+
+    /**
+     * v1.2.8-test (code 59): execute_actions 스텝 직전 안전 정지 판정.
+     * 배치 시작 전에 고정 캡처한 [initialFingerprint] 와 지금 지문 [currentFingerprint] 를 비교한다.
+     * (code 51~58 은 스텝이 끝날 때마다 기준 지문을 덮어써서, 앞 스텝이 화면을 바꿔도
+     *  `prevFp == curFp` 가 되어 안전 정지가 한 번도 걸리지 않았다 — stale 좌표 오클릭 원인)
+     */
+    fun batchPauseForStaleScreen(
+        stepIndex: Int,
+        action: String,
+        initialFingerprint: Long,
+        currentFingerprint: Long
+    ): Boolean = stepIndex > 0 && requiresFreshScreen(action) &&
+        screenChanged(initialFingerprint, currentFingerprint)
 
     /** 한 스텝 응답의 플래그를 판정에 쓰는 형태로 요약. */
     data class StepOutcome(

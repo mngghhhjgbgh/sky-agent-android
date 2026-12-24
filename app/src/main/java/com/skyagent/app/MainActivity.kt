@@ -821,7 +821,15 @@ fun MainScreen() {
                                     modelId = settings.modelId
                                     customModel = modelId !in ModelPresets.IDS
                                     customModelText = if (customModel) modelId else ""
-                                    message = L.t("API 키와 모델을 암호화 저장했어요.", "API key and model saved securely.")
+                                    message = if (settings.isSecureStorage) {
+                                        L.t("API 키와 모델을 암호화 저장했어요.", "API key and model saved securely.")
+                                    } else {
+                                        // v1.2.8-test (code 59): 암호화 저장소를 열지 못하면 평문으로 저장하지 않고 이번 실행에만 쓴다.
+                                        L.t(
+                                            "암호화 저장소를 열지 못해 이번 실행에만 사용해요. 앱을 다시 켜면 다시 입력해야 해요.",
+                                            "Secure storage is unavailable; the key is kept for this run only and must be re-entered after restart."
+                                        )
+                                    }
                                 }
                             },
                             interactionSource = interactionSource,

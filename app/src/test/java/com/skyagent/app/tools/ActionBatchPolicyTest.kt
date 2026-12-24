@@ -19,9 +19,12 @@ class ActionBatchPolicyTest {
         assertEquals(8, ActionBatchPolicy.MAX_STEPS)
         val expected = setOf(
             "tap", "tap_id", "tap_text", "input_text", "swipe",
-            "press_back", "press_home", "scroll", "wait", "open_app"
+            "press_back", "press_home", "scroll", "wait", "open_app", "wait_for_text"
         )
         assertEquals(expected, ActionBatchPolicy.ALLOWED_ACTIONS)
+
+        assertTrue(ActionBatchPolicy.isAllowed("wait_for_text"))
+        assertFalse(ActionBatchPolicy.requiresFreshScreen("wait_for_text"))
 
         assertTrue(ActionBatchPolicy.isAllowed("tap"))
         assertTrue(ActionBatchPolicy.isAllowed("tap_id"))
@@ -42,6 +45,22 @@ class ActionBatchPolicyTest {
         assertFalse(ActionBatchPolicy.isAllowed("draw_path"))
         assertFalse(ActionBatchPolicy.isAllowed("execute_actions"))
         assertFalse(ActionBatchPolicy.isAllowed(""))
+    }
+
+    @Test
+    fun batchPauseForStaleScreenUsesFixedInitialFingerprint() {
+        // 배치 시작 지문(100)이 고정 기준이다 — 스텝이 끝날 때마다 갱신하지 않는다.
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(0, "tap", 100L, 200L))
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "tap", 100L, 100L))
+        assertTrue(ActionBatchPolicy.batchPauseForStaleScreen(1, "tap", 100L, 200L))
+        assertTrue(ActionBatchPolicy.batchPauseForStaleScreen(2, "tap_id", 100L, 200L))
+        // tap_text·input_text·wait·wait_for_text 는 화면이 바뀌어도 계속 진행한다.
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "tap_text", 100L, 200L))
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "input_text", 100L, 200L))
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "wait_for_text", 100L, 200L))
+        // 지문을 알 수 없으면 막지 않는다.
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "tap", -1L, 200L))
+        assertFalse(ActionBatchPolicy.batchPauseForStaleScreen(1, "tap", 100L, -1L))
     }
 
     @Test

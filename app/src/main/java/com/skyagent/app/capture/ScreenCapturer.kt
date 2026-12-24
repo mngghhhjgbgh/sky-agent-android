@@ -1,6 +1,7 @@
 package com.skyagent.app.capture
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -12,7 +13,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.CRC32
 import kotlin.math.roundToInt
 
 /**
@@ -67,6 +72,16 @@ class ScreenCapturer(
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
 
+    /** v1.2.8-test (code 59): VirtualDisplay/ImageReader 가 실제로 생성된 캡처 크기(px). */
+    private var readerWidth: Int = 0
+    private var readerHeight: Int = 0
+
+    /** v1.2.8-test (code 59): 테두리 글로우를 뺀 내용 다이제스트(재용 버퍼). */
+    private var digestPixels: IntArray = IntArray(0)
+
+    @Volatile
+    private var lastContentDigest: Long = 0L
+
     @Volatile
     private var contentWidth: Int = initialWidth
 
@@ -86,7 +101,13 @@ class ScreenCapturer(
     private var systemReportedContentSize: Boolean = false
 
     /** v1.0.5: 도구 실행 직후 즉시 1장 캡처를 기다리는 콜백들. 캡처 스레드에서 호출한다. */
-    private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
+    private val freshCallbacks = ConcurrentLinkedQueue<(ByteArray, Int, Int) -> Unit>()
+
+    /**
+     * v1.2.8-test (code 59): SoM 배지를 그린 뒤 JPEG 을 1회만 인코딩하기 위해 Bitmap 으로 전달하는 콜백들.
+     * (bitmap, jpegFallback, cw, ch) — bitmap 이 null 이 아닌 경우 소유권은 콜백으로 넘어간다(콜백이 recycle).
+     */
+    private val freshShotCallbacks = ConcurrentLinkedQueue<(Bitmap?, ByteArray?, Int, Int) -> Unit>()
 
     /** v1.2.7 (code 45): 마지막으로 인코딩한 프레임 캐시 — 새 이미지가 없을 때(정지 화면) 그대로 돌려준다. */
     @Volatile
@@ -114,6 +135,9 @@ class ScreenCapturer(
     /** v1.2.7-test (code 50): 방금 전달된 fresh 프레임이 캐시 폴백이었는가. */
     override fun lastDeliveredWasCache(): Boolean = lastDeliveredFromCache
 
+    /** v1.2.8-test (code 59): 마지막 전달 프레임의 내용 다이제스트(테두리 글로우 16dp 제외). */
+    override fun lastDeliveredDigest(): Long = lastContentDigest
+
     /** v1.2.7-test (code 50): 마지막 실제 프레임 획득 후 경과(ms). */
     fun frameAgeMs(): Long {
         val t = lastFrameAcquiredElapsed
@@ -136,13 +160,42 @@ class ScreenCapturer(
     fun lastFrameSize(): Int = lastFrameJpeg?.size ?: 0
 
     fun start(): Boolean {
+        if (running) return true
         return try {
-            val reader = ImageReader.newInstance(initialWidth, initialHeight, PixelFormat.RGBA_8888, MAX_IMAGES)
-            imageReader = reader
+            val ht = HandlerThread("SkyScreenCapture")
+            ht.start()
+            val h = Handler(ht.looper)
+            thread = ht
+            handler = h
+            val ok = AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            h.post {
+                ok.set(setupInternal())
+                latch.countDown()
+            }
+            latch.await(START_WAIT_MS, TimeUnit.MILLISECONDS)
+            if (ok.get()) {
+                true
+            } else {
+                stop()
+                false
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Screen capture start failed", t)
+            stop()
+            false
+        }
+    }
+
+    /** v1.2.8-test (code 59): 모든 네이티브 리소스 생성은 SkyScreenCapture 핸들러 스레드에서 한다. */
+    private fun setupInternal(): Boolean {
+        return try {
+            val (capW, capH) = outputSizeFor(initialWidth, initialHeight, captureMaxLongSide)
+            val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, MAX_IMAGES)
             val vd = mediaProjection.createVirtualDisplay(
                 "SkyAgentScreen",
-                initialWidth,
-                initialHeight,
+                capW,
+                capH,
                 densityDpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
@@ -151,23 +204,23 @@ class ScreenCapturer(
             )
             if (vd == null) {
                 Log.e(TAG, "createVirtualDisplay returned null")
-                reader.close()
-                imageReader = null
+                try {
+                    reader.close()
+                } catch (_: Throwable) {
+                }
                 return false
             }
+            imageReader = reader
             virtualDisplay = vd
+            readerWidth = capW
+            readerHeight = capH
             contentWidth = initialWidth
             contentHeight = initialHeight
-            val ht = HandlerThread("SkyScreenCapture")
-            ht.start()
-            thread = ht
-            handler = Handler(ht.looper)
             running = true
             handler?.post(loop)
             true
         } catch (t: Throwable) {
-            Log.e(TAG, "Screen capture start failed", t)
-            stop()
+            Log.e(TAG, "Screen capture setup failed", t)
             false
         }
     }
@@ -184,6 +237,81 @@ class ScreenCapturer(
         freshCallbacks.add(onCaptured)
         h.postAtFrontOfQueue { freshCaptureAttempt(onCaptured, retriesLeft = 1) }
         return true
+    }
+
+    /**
+     * v1.2.8-test (code 59): 도구 결과 스크린샷용 — SoM 배지를 Bitmap 위에 직접 그린 뒤 JPEG 을 1회만
+     * 인코딩할 수 있게 JPEG 대신 Bitmap 을 돌려준다(이중 압축 제거).
+     */
+    fun requestFreshScreenshot(onCaptured: (Bitmap?, ByteArray?, Int, Int) -> Unit): Boolean {
+        val h = handler
+        if (!running || h == null) return false
+        freshShotCallbacks.add(onCaptured)
+        h.postAtFrontOfQueue { freshShotAttempt(onCaptured, retriesLeft = 1) }
+        return true
+    }
+
+    private fun freshShotAttempt(onCaptured: (Bitmap?, ByteArray?, Int, Int) -> Unit, retriesLeft: Int) {
+        if (!running) {
+            freshShotCallbacks.remove(onCaptured)
+            return
+        }
+        val delivered = try {
+            captureOnce()
+        } catch (t: Throwable) {
+            Log.w(TAG, "fresh shot capture failed", t)
+            false
+        }
+        if (delivered || !freshShotCallbacks.contains(onCaptured)) return
+        if (retriesLeft > 0) {
+            handler?.postDelayed({ freshShotAttempt(onCaptured, retriesLeft - 1) }, FRESH_RETRY_MS)
+            return
+        }
+        freshShotCallbacks.remove(onCaptured)
+        val cached = lastFrameJpeg
+        if (cached != null && lastFrameCw > 0 && lastFrameCh > 0) {
+            lastDeliveredFromCache = true
+            val bmp = try {
+                BitmapFactory.decodeByteArray(cached, 0, cached.size)
+            } catch (_: Throwable) {
+                null
+            }
+            if (bmp != null) {
+                try {
+                    onCaptured(bmp, null, lastFrameCw, lastFrameCh)
+                } catch (_: Throwable) {
+                    try {
+                        bmp.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                try {
+                    onCaptured(null, cached, lastFrameCw, lastFrameCh)
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            handler?.postDelayed({
+                val j = lastFrameJpeg
+                if (running && j != null && lastFrameCw > 0 && lastFrameCh > 0) {
+                    val bmp = try {
+                        BitmapFactory.decodeByteArray(j, 0, j.size)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    try {
+                        if (bmp != null) onCaptured(bmp, null, lastFrameCw, lastFrameCh)
+                        else onCaptured(null, j, lastFrameCw, lastFrameCh)
+                    } catch (_: Throwable) {
+                        try {
+                            bmp?.recycle()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }, FRESH_RETRY_MS)
+        }
     }
 
     /** 캡처 스레드에서 실행: 새 프레임을 시도하고, 없으면 재시도 후 캐시 프레임으로 콜백을 반드시 끝낸다. */
@@ -252,13 +380,19 @@ class ScreenCapturer(
     private fun resizeInternal(width: Int, height: Int, fromSystem: Boolean = false) {
         if (!running) return
         if (width <= 0 || height <= 0) return
-        if (width == contentWidth && height == contentHeight && imageReader != null) {
+        val (capW, capH) = outputSizeFor(width, height, captureMaxLongSide)
+        if (width == contentWidth && height == contentHeight && imageReader != null &&
+            readerWidth == capW && readerHeight == capH
+        ) {
             if (fromSystem) systemReportedContentSize = true
             return
         }
-        Log.i(TAG, "Resize capture ${contentWidth}x${contentHeight} -> ${width}x${height} (dpi=$densityDpi)")
+        Log.i(TAG, "Resize capture ${contentWidth}x${contentHeight} -> ${width}x${height} (dpi=$densityDpi, buf=${capW}x${capH})")
+        var newReader: ImageReader? = null
         try {
-            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, MAX_IMAGES)
+            // v1.2.8-test (code 59): ImageReader 도 캡처 출력 크기(긴 변 960px)로 직접 만들어
+            // CPU createScaledBitmap 없이 GPU 하드웨어 다운스케일링을 그대로 활용한다.
+            newReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, MAX_IMAGES)
             val vd = virtualDisplay
             if (vd != null) {
                 // Android 14+ 회전 시 새 Surface를 붙이기 전에 기존 Surface를 떼어낸다.
@@ -266,24 +400,31 @@ class ScreenCapturer(
                     vd.setSurface(null)
                 } catch (_: Throwable) {
                 }
-                vd.resize(width, height, densityDpi)
+                vd.resize(capW, capH, densityDpi)
                 vd.setSurface(newReader.surface)
             }
             val old = imageReader
             imageReader = newReader
+            newReader = null // 소유권이 imageReader 로 이전
+            readerWidth = capW
+            readerHeight = capH
             contentWidth = width
             contentHeight = height
             try {
                 old?.close()
             } catch (_: Throwable) {
             }
-            val (capW, capH) = outputSizeFor(width, height, captureMaxLongSide)
             try {
                 onContentSizeChanged(width, height, capW, capH)
             } catch (_: Throwable) {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Resize capture failed", t)
+            // v1.2.8-test (code 59): 리사이즈 중 예외가 나도 새 ImageReader 를 새지 않게 닫는다.
+            try {
+                newReader?.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -309,6 +450,14 @@ class ScreenCapturer(
                 if (curW > 0 && curH > 0 && (curW != contentWidth || curH != contentHeight)) {
                     resizeInternal(curW, curH)
                 }
+            }
+        } catch (_: Throwable) {
+        }
+        // v1.2.8-test (code 59): 적응형 인코딩(긴 변)이 바뀌면 버퍼 크기도 따라 맞춘다.
+        try {
+            val (wantW, wantH) = outputSizeFor(contentWidth, contentHeight, captureMaxLongSide)
+            if (imageReader != null && (wantW != readerWidth || wantH != readerHeight)) {
+                resizeInternal(contentWidth, contentHeight)
             }
         } catch (_: Throwable) {
         }
@@ -414,15 +563,52 @@ class ScreenCapturer(
             }
 
             val (outW, outH) = outputSizeFor(frame.width, frame.height, captureMaxLongSide)
+            // v1.2.8-test (code 59): ImageReader 가 이미 출력 크기(긴 변 960px)로 생성되므로 보통
+            // scaled === frame 이다(CPU 스케일링 0ms). 다른 경로(비표준 버퍼)일 때만 스케일한다.
             val scaled = if (frame.width != outW || frame.height != outH) {
                 Bitmap.createScaledBitmap(frame, outW, outH, true)
             } else {
                 frame
             }
 
+            // v1.2.8-test (code 59) #1: 도구 결과 스크린샷 요청은 JPEG 로 압축하지 않고 Bitmap 을 넘긴다
+            // (호출자가 SoM 배지를 그린 뒤 JPEG 1회만 인코딩).
+            val shotCbs = drainQueue(freshShotCallbacks)
+            if (shotCbs.isNotEmpty() && running) {
+                if (scaled.width <= 0 || scaled.height <= 0) {
+                    if (scaled !== frame) scaled.recycle()
+                    frame.recycle()
+                    return false
+                }
+                lastFrameCw = outW
+                lastFrameCh = outH
+                lastDeliveredFromCache = false
+                framesCaptured += 1L
+                lastContentDigest = computeContentDigest(scaled)
+                if (scaled !== frame) frame.recycle()
+                delivered = true
+                var transferred = false
+                for (cb in shotCbs) {
+                    try {
+                        cb(scaled, null, outW, outH)
+                        transferred = true
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (!transferred) {
+                    try {
+                        scaled.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return delivered
+            }
+
             val bos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, captureJpegQuality, bos)
             val bytes = bos.toByteArray()
+            // v1.2.8-test (code 59) #7: 다이제스트는 테두리 16dp 글로우를 제외한 내용으로 계산한다.
+            lastContentDigest = computeContentDigest(scaled)
 
             if (scaled !== frame) scaled.recycle()
             frame.recycle()
@@ -437,9 +623,8 @@ class ScreenCapturer(
                 delivered = true
                 // 이번 캡처를 기다리는 콜백(도구 직후 즉시 전송 등)이 있으면 그쪽으로만 전달하고,
                 // 없으면 일반 onFrame 경로로 보낸다. (같은 프레임이 두 번 전송되지 않게)
-                val pending = if (freshCallbacks.isEmpty()) emptyList() else freshCallbacks.toList()
+                val pending = drainQueue(freshCallbacks)
                 if (pending.isNotEmpty()) {
-                    freshCallbacks.clear()
                     for (cb in pending) {
                         try {
                             cb(bytes, outW, outH)
@@ -465,13 +650,51 @@ class ScreenCapturer(
     fun stop() {
         running = false
         freshCallbacks.clear()
+        freshShotCallbacks.clear()
         lastFrameJpeg = null
         lastFrameCw = 0
         lastFrameCh = 0
+        lastContentDigest = 0L
+        // v1.2.8-test (code 59): 생성·리사이즈·해제를 모두 SkyScreenCapture 핸들러 스레드에서 한다.
+        // (메인 스레드가 캡처 스레드의 image.planes 버퍼 읽기 / resizeInternal 과 동시에 close·release 하던
+        //  use-after-close(SIGSEGV·IllegalStateException) 를 막는다)
+        val h = handler
+        val ht = thread
+        if (h != null) {
+            try {
+                h.removeCallbacksAndMessages(null)
+            } catch (_: Throwable) {
+            }
+            val done = CountDownLatch(1)
+            val posted = try {
+                h.post {
+                    releaseInternal()
+                    done.countDown()
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (posted) {
+                try {
+                    done.await(STOP_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                }
+            } else {
+                releaseInternal()
+            }
+        } else {
+            releaseInternal()
+        }
         try {
-            handler?.removeCallbacksAndMessages(null)
+            ht?.quitSafely()
         } catch (_: Throwable) {
         }
+        thread = null
+        handler = null
+    }
+
+    /** 핸들러 스레드에서만 호출: VirtualDisplay·ImageReader 해제. */
+    private fun releaseInternal() {
         try {
             virtualDisplay?.release()
         } catch (_: Throwable) {
@@ -482,12 +705,51 @@ class ScreenCapturer(
         } catch (_: Throwable) {
         }
         imageReader = null
-        try {
-            thread?.quitSafely()
-        } catch (_: Throwable) {
+        readerWidth = 0
+        readerHeight = 0
+    }
+
+    private fun <T> drainQueue(q: ConcurrentLinkedQueue<T>): List<T> {
+        val out = ArrayList<T>(2)
+        while (true) {
+            val item = q.poll() ?: break
+            out.add(item)
         }
-        thread = null
-        handler = null
+        return out
+    }
+
+    /**
+     * v1.2.8-test (code 59) #7: 테두리 글로우(16dp)를 제외한 화면 내용만으로 CRC32 다이제스트를 만든다.
+     * 22fps 로 변하는 모서리 글로우 때문에 매 프레임 다이제스트가 달라져 중복 프레임 생략이 무력화되던 문제를 막는다.
+     */
+    private fun computeContentDigest(bitmap: Bitmap): Long {
+        return try {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return 0L
+            val scale = if (contentWidth > 0) w.toFloat() / contentWidth.toFloat() else 1f
+            val border = ((16f * densityDpi / 160f) * scale).roundToInt().coerceAtLeast(4)
+            val x0 = border.coerceAtMost(w / 4)
+            val y0 = border.coerceAtMost(h / 4)
+            val rw = (w - 2 * x0).coerceAtLeast(1)
+            val rh = (h - 2 * y0).coerceAtLeast(1)
+            val need = rw * rh
+            if (digestPixels.size < need) digestPixels = IntArray(need)
+            bitmap.getPixels(digestPixels, 0, rw, x0, y0, rw, rh)
+            val crc = CRC32()
+            var i = 0
+            while (i < need) {
+                val px = digestPixels[i]
+                crc.update(px and 0xFF)
+                crc.update((px ushr 8) and 0xFF)
+                crc.update((px ushr 16) and 0xFF)
+                i += 4
+            }
+            val v = crc.value
+            if (v == 0L) 1L else v
+        } catch (_: Throwable) {
+            0L
+        }
     }
 
     companion object {
@@ -502,13 +764,17 @@ class ScreenCapturer(
         const val MAX_IMAGES = 3
 
         /**
-         * v1.2.7 (code 45): 캡처 출력 크기는 '긴 변' 기준 1280px 이하 — 공식 Live API 화면 공유 권장
-         * (긴 변 1280px · JPEG 0.8)에 맞춰 모바일 업링크와 오디오 PCM 전송을 보호한다.
+         * v1.2.8-test (code 59) 초고속화: 캡처 출력 크기는 '긴 변' 기준 960px 이하.
+         * VirtualDisplay/ImageReader 를 이 크기로 직접 생성해 GPU 하드웨어 다운스케일링을 활용한다(CPU 스케일 0).
          */
-        const val DEFAULT_MAX_LONG_SIDE = 1280
+        const val DEFAULT_MAX_LONG_SIDE = 960
 
-        /** v1.2.7 (code 45): JPEG 90 → 80 — 업링크 병목·오디오 지연을 줄인다. 글자는 ui_elements 가 1차 기준. */
-        const val DEFAULT_JPEG_QUALITY = 80
+        /** v1.2.8-test (code 59): JPEG 80 → 70 — 960px 와 함께 전송량을 줄이고 TTFT 를 당긴다. */
+        const val DEFAULT_JPEG_QUALITY = 70
+
+        /** v1.2.8-test (code 59): 핸들러 스레드 setup/cleanup 대기 상한(ms). */
+        private const val START_WAIT_MS = 1200L
+        private const val STOP_WAIT_MS = 800L
 
         /**
          * 캡처 JPEG 출력 크기(px). 화면 가로·세로 비율을 정확히 유지하면서

@@ -589,6 +589,7 @@ class OverlayController(
         badgePill = null
         badgeLabel = null
         badgeParams = null
+        badgeTouchRect = null
         chatBar = null
         chatInput = null
         chatClose = null
@@ -1178,6 +1179,20 @@ class OverlayController(
             chatSend = send
             chatPanelDrawable = panelBg
             badgeParams = lp
+            // v1.2.8-test (code 59) #5: 배지·채팅창 창의 화면 좌표 영역을 캐시 — AI 탭/스와이프가 이 영역과
+            // 겹칠 때만 패스스루(FLAG_NOT_TOUCHABLE)를 토글하기 위해서다.
+            val updateRect = { _: View ->
+                try {
+                    val loc = IntArray(2)
+                    root.getLocationOnScreen(loc)
+                    if (root.width > 0 && root.height > 0) {
+                        badgeTouchRect = Rect(loc[0], loc[1], loc[0] + root.width, loc[1] + root.height)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            root.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> updateRect(v) }
+            root.post { updateRect(root) }
 
             // v1.1.9: 키보드(IME) 인셋·전역 레이아웃 변화를 추적해 입력 바를 키보드 위로 유지한다.
             //   - API 30+: OnApplyWindowInsetsListener 의 ime() 인셋을 읽는다.
@@ -1787,6 +1802,20 @@ class OverlayController(
      * 제스처가 끝나면 복원한다. AI 는 이 배지를 절대 누를 수 없고 터치는 100% 뒤쪽 앱 화면으로 통과한다.
      * 다른 스레드에서 불려도 메인 스레드에서 즉시 창 플래그를 바꾸고, 끝날 때까지 짧게 기다린다(sync).
      */
+    /** v1.2.8-test (code 59) #5: 배지·채팅창 창의 최근 화면 좌표(px). 레이아웃이 바뀌면 갱신된다. */
+    @Volatile
+    private var badgeTouchRect: Rect? = null
+
+    /**
+     * v1.2.8-test (code 59) #5: AI 제스처 경로(탭·스와이프)가 배지/채팅창 영역과 겹치는지.
+     * @return true=겹침(패스스루 필요) / false=안 겹침(토글 불필요) / null=아직 모름(안전하게 토글)
+     */
+    fun overlapsBadgeWindow(left: Float, top: Float, right: Float, bottom: Float, slopPx: Float = 24f): Boolean? {
+        val r = badgeTouchRect ?: return null
+        return left <= r.right + slopPx && right >= r.left - slopPx &&
+            top <= r.bottom + slopPx && bottom >= r.top - slopPx
+    }
+
     fun setAiGesturePassThrough(enabled: Boolean) {
         val action = Runnable {
             aiGesturePassThrough = enabled
@@ -1815,6 +1844,15 @@ class OverlayController(
     private fun applyBadgeTouchFlagsLocked() {
         val lp = badgeParams ?: return
         val badge = badgeRoot ?: return
+        // v1.2.8-test (code 59) #5: 최신 화면 좌표를 함께 갱신한다(IME·회전으로 위치가 바뀌었을 수 있음).
+        try {
+            val loc = IntArray(2)
+            badge.getLocationOnScreen(loc)
+            if (badge.width > 0 && badge.height > 0) {
+                badgeTouchRect = Rect(loc[0], loc[1], loc[0] + badge.width, loc[1] + badge.height)
+            }
+        } catch (_: Throwable) {
+        }
         lp.flags = if (aiGesturePassThrough) {
             lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         } else {

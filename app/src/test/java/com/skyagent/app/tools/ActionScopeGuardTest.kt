@@ -200,12 +200,60 @@ class ActionScopeGuardTest {
 
         val home = ActionScopeGuard.analyze("홈으로 가")
         assertNull(ActionScopeGuard.violationForTool(home, "press_home", null))
-        assertNotNull(ActionScopeGuard.violationForTool(home, "press_back", null))
+        // v1.2.8-test (code 59): 기본 화면 이동(뒤로)은 실행 턴에서 막지 않는다.
+        assertNull(ActionScopeGuard.violationForTool(home, "press_back", null))
 
         val close = ActionScopeGuard.analyze("이 팝업 닫아")
         assertEquals(ActionScopeGuard.Intent.SYSTEM_NAV, close.intent)
         assertTrue(close.allowsTap)
         assertTrue(close.allowsBack)
+    }
+
+    /**
+     * v1.2.8-test (code 59): "나가라니까 홈화면으로 못 가게 돼 있어요" 제보 회귀 방지 —
+     * 나가기·이전·닫기·종료·바탕화면 같은 기본 화면 이동 발화에서 press_back / press_home 이 막히지 않는다.
+     */
+    @Test
+    fun exitAndPreviousScreenPhrasesAllowBackAndHome() {
+        val bothAllowed = listOf(
+            "나가", "나가줘", "나와", "나와줘", "앱 꺼", "꺼줘", "닫아", "종료", "바탕화면",
+            "메인", "처음", "이전", "이전 화면", "이전화면", "돌아가", "홈으로 나가"
+        )
+        for (u in bothAllowed) {
+            val p = ActionScopeGuard.analyze(u)
+            assertEquals("[$u] SYSTEM_NAV", ActionScopeGuard.Intent.SYSTEM_NAV, p.intent)
+            assertFalse("[$u] observeOnly", p.observeOnly)
+            assertTrue("[$u] allowsBack", p.allowsBack)
+            assertTrue("[$u] allowsHome", p.allowsHome)
+            assertNull("[$u] press_back", ActionScopeGuard.violationForTool(p, "press_back", null))
+            assertNull("[$u] press_home", ActionScopeGuard.violationForTool(p, "press_home", null))
+        }
+        val prev = ActionScopeGuard.analyze("이전 화면으로 가")
+        assertTrue(prev.allowsBack)
+        assertTrue(prev.allowsHome)
+        assertNull(ActionScopeGuard.violationForTool(prev, "press_back", null))
+        assertNull(ActionScopeGuard.violationForTool(prev, "press_home", null))
+        // 순수 관찰 질문은 여전히 조작을 막는다.
+        for (u in listOf("어디 있어?", "화면에 뭐가 있어?")) {
+            val q = ActionScopeGuard.analyze(u)
+            assertTrue("[$u] observeOnly", q.observeOnly)
+            assertFalse(q.allowsBack)
+            assertFalse(q.allowsHome)
+            assertEquals(
+                ActionScopeGuard.REASON_OBSERVE_ONLY,
+                ActionScopeGuard.violationForTool(q, "press_home", null)?.reasonCode
+            )
+        }
+    }
+
+    /** v1.2.8-test (code 59): 다른 실행 턴(스크롤·입력·그리기)에서도 뒤로 가기는 막지 않는다. */
+    @Test
+    fun backIsAllowedInOtherExecutionIntents() {
+        for (u in listOf("아래로 내려줘", "이거 입력해", "동그라미 그려줘")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertTrue("[$u] allowsBack", p.allowsBack)
+            assertNull("[$u] press_back", ActionScopeGuard.violationForTool(p, "press_back", null))
+        }
     }
 
     @Test

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.2.8-test (code 59): Android 12+(API 31+) 클라우드 백업·기기 간 직접 전송(D2D)에서
+  암호화 설정(Keystore 로 묶인 EncryptedSharedPreferences)·영구 메모리·크래시 기록을 제외한다.
+  (새 기기로 복사되면 Keystore 복호화가 실패하고, 평문 폴백·설정 손실을 유발하므로 전송하지 않는다)
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="sky_agent_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="sky_agent_fallback_prefs.xml" />
+        <exclude domain="file" path="agent_memory.json" />
+        <exclude domain="file" path="last_crash.txt" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="sky_agent_secure_prefs.xml" />
+        <exclude domain="sharedpref" path="sky_agent_fallback_prefs.xml" />
+        <exclude domain="file" path="agent_memory.json" />
+        <exclude domain="file" path="last_crash.txt" />
+    </device-transfer>
+</data-extraction-rules>

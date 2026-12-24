@@ -12,6 +12,7 @@ import android.hardware.HardwareBuffer
 import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 
@@ -106,6 +107,9 @@ class WindowScreenshotCapturer(
 
     private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
 
+    /** v1.2.8-test (code 59): SoM 배지를 그린 뒤 JPEG 1회만 인코딩하도록 Bitmap 으로 전달하는 콜백들. */
+    private val freshShotCallbacks = ConcurrentLinkedQueue<(Bitmap?, ByteArray?, Int, Int) -> Unit>()
+
     fun start(): Boolean {
         if (running) return true
         running = true
@@ -131,6 +135,7 @@ class WindowScreenshotCapturer(
         handler = null
         thread = null
         freshCallbacks.clear()
+        freshShotCallbacks.clear()
         setActive(false, "stopped")
     }
 
@@ -168,6 +173,24 @@ class WindowScreenshotCapturer(
         h.post {
             if (!running) {
                 freshCallbacks.remove(onCaptured)
+                return@post
+            }
+            try {
+                attempt(fromFreshRequest = true)
+            } catch (_: Throwable) {
+            }
+        }
+        return true
+    }
+
+    /** v1.2.8-test (code 59): 도구 결과 스크린샷용으로 Bitmap 을 요청한다(이중 JPEG 압축 제거). */
+    fun requestFreshScreenshot(onCaptured: (Bitmap?, ByteArray?, Int, Int) -> Unit): Boolean {
+        val h = handler ?: return false
+        if (!running) return false
+        freshShotCallbacks.add(onCaptured)
+        h.post {
+            if (!running) {
+                freshShotCallbacks.remove(onCaptured)
                 return@post
             }
             try {
@@ -346,6 +369,44 @@ class WindowScreenshotCapturer(
             } else {
                 displayFrame
             }
+            // v1.2.8-test (code 59) #1: 도구 결과 스크린샷 요청이 있으면 JPEG 압축 없이 Bitmap 을 넘긴다.
+            val shotCbs = drainShots()
+            if (shotCbs.isNotEmpty()) {
+                val stateKey = try {
+                    stateKeyProvider()
+                } catch (_: Throwable) {
+                    ""
+                }
+                lastFrameCw = outW
+                lastFrameCh = outH
+                lastFrameStateKey = stateKey
+                lastDeliveredFromCache = false
+                framesCaptured += 1
+                lastErrorCode = 0
+                cooldownUntilMs = 0L
+                setActive(true, "window")
+                // 소유권을 콜백으로 이전 — finally 가 같은 비트맵을 recycle 하지 않게 참조를 뗀다.
+                if (scaled === soft) {
+                    soft = null
+                } else if (scaled === composite) {
+                    composite = null
+                }
+                var transferred = false
+                for (cb in shotCbs) {
+                    try {
+                        cb(scaled, null, outW, outH)
+                        transferred = true
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (!transferred) {
+                    try {
+                        scaled.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+                return
+            }
             val bos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(20, 95), bos)
             if (scaled !== displayFrame && scaled !== src) {
@@ -418,7 +479,50 @@ class WindowScreenshotCapturer(
         }
     }
 
+    private fun drainShots(): List<(Bitmap?, ByteArray?, Int, Int) -> Unit> {
+        val out = ArrayList<(Bitmap?, ByteArray?, Int, Int) -> Unit>(2)
+        while (true) {
+            val cb = freshShotCallbacks.poll() ?: break
+            out.add(cb)
+        }
+        return out
+    }
+
     private fun deliverFreshFromCacheOrDrop() {
+        val pendingShots = drainShots()
+        if (pendingShots.isNotEmpty()) {
+            val jpeg = lastFrameJpeg
+            if (jpeg != null && lastFrameCw > 0 && lastFrameCh > 0) {
+                lastDeliveredFromCache = true
+                val bmp = try {
+                    android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                } catch (_: Throwable) {
+                    null
+                }
+                for ((idx, cb) in pendingShots.withIndex()) {
+                    try {
+                        if (bmp != null) {
+                            val shot = if (idx == pendingShots.lastIndex) bmp else try {
+                                bmp.copy(Bitmap.Config.ARGB_8888, true)
+                            } catch (_: Throwable) {
+                                null
+                            }
+                            cb(shot, null, lastFrameCw, lastFrameCh)
+                        } else {
+                            cb(null, jpeg, lastFrameCw, lastFrameCh)
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                for (cb in pendingShots) {
+                    try {
+                        cb(null, null, 0, 0)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
         val pending = ArrayList(freshCallbacks)
         freshCallbacks.clear()
         if (pending.isEmpty()) return

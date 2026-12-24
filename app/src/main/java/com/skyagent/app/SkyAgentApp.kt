@@ -47,7 +47,7 @@ class SkyAgentApp : Application() {
             val f = crashFile()
             if (f.exists()) {
                 val text = f.readText().trim()
-                if (text.isNotEmpty()) AgentState.lastCrash.value = text
+                if (text.isNotEmpty()) AgentState.lastCrash.value = SecretRedactor.redact(text)
             }
         } catch (_: Throwable) {
         }
@@ -71,8 +71,8 @@ class SkyAgentApp : Application() {
                             .lineSequence().take(30).joinToString("\n")
                     )
                 }
-                crashFile().writeText(text)
-                Log.e(TAG, "Uncaught exception on ${thread.name}", throwable)
+                crashFile().writeText(SecretRedactor.redact(text))
+                Log.e(TAG, "Uncaught exception on ${thread.name}: ${SecretRedactor.redactThrowable(throwable)}")
             } catch (_: Throwable) {
             }
             previous?.uncaughtException(thread, throwable)

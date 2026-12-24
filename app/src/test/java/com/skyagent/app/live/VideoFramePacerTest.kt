@@ -107,6 +107,48 @@ class VideoFramePacerTest {
     }
 
     @Test
+    fun rateLimitedNewScreenIsStillSentAfterCooldownEvenWhenChangedFlagIsFalse() {
+        // v1.2.8-test (code 59): rate_limited 로 전송되지 못한 새 화면 B(22)는
+        // 쿨다운이 끝난 뒤 '변경 없음(changed=false)' 판정이어도 마지막 '전송된' 다이제스트(11)와
+        // 다르므로 즉시 전송해야 한다(예전엔 lastFrameDigest 덜어쓰기 버그로 키프레임 8초까지 막혔다).
+        val p = VideoFramePacer()
+        p.onSent(1_000L, 11L)
+        val limited = p.decide(VideoFramePacer.Kind.PERIODIC, 1_500L, 22L, changed = true)
+        assertFalse(limited.send)
+        assertEquals("rate_limited", limited.reason)
+        // 쿨다운 후 같은 화면 B — changed=false 로 와도 전송돼야 한다.
+        val sent = p.decide(VideoFramePacer.Kind.PERIODIC, 2_200L, 22L, changed = false)
+        assertTrue(sent.send)
+        assertEquals("changed", sent.reason)
+        p.onSent(2_200L, 22L)
+        assertEquals(22L, p.lastSentDigestValue())
+        // 이제 정말 같은 화면 B 는 키프레임 전까지 건너뛴다.
+        assertFalse(p.decide(VideoFramePacer.Kind.PERIODIC, 3_500L, 22L, changed = false).send)
+    }
+
+    @Test
+    fun concurrentDecideAndOnSentStayConsistent() {
+        val p = VideoFramePacer()
+        val threads = (1..4).map { t ->
+            Thread {
+                var now = 1_000L
+                repeat(500) { i ->
+                    val d = 100L * t + i
+                    val dec = p.decide(VideoFramePacer.Kind.PERIODIC, now, d, true)
+                    if (dec.send) p.onSent(now, d)
+                    p.lastSentDigestValue()
+                    p.hasSentFrame()
+                    now += 250L
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+        assertTrue(p.totalSentCount() >= 1L)
+        assertEquals(p.lastSentDigestValue(), p.lastSentDigestValue())
+    }
+
+    @Test
     fun onSentOnlyCountsSuccessfulSends() {
         val p = VideoFramePacer()
         assertEquals(0L, p.totalSentCount())

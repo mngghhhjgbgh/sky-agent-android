@@ -17,4 +17,10 @@ interface FrameSource {
 
     /** 마지막으로 전달한 프레임이 캐시 폴백이었는지. */
     fun lastDeliveredWasCache(): Boolean
+
+    /**
+     * v1.2.8-test (code 59): 마지막으로 전달한 프레임의 내용 다이제스트(테두리 16dp 글로우 영역 제외).
+     * 0 이면 미제공 — 호출자는 JPEG CRC32 로 폴백한다.
+     */
+    fun lastDeliveredDigest(): Long = 0L
 }

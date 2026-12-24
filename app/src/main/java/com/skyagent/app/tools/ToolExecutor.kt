@@ -11,7 +11,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -49,7 +51,12 @@ class ToolExecutor(
     /** v1.2.8 (code 46): 마지막 접근성 UI 이벤트 시각(uptimeMillis, 없으면 0) — 이벤트 기반 화면 안정화 판정용. */
     private val lastUiEventProvider: () -> Long = { 0L },
     /** v1.2.6 (code 47): open_app 스플래시/로딩 판정 — 화면에 상호작용 요소가 준비됐는지 (기본: 준비됨). */
-    private val openAppContentReady: () -> Boolean = { true }
+    private val openAppContentReady: () -> Boolean = { true },
+    /**
+     * v1.2.8-test (code 59) #6: 접근성 이벤트 푸시 대기 — [baselineUptime] 이후 다음 UI 이벤트 시각을 기다린다.
+     * 0 이면 타임아웃(이벤트 없음).
+     */
+    private val awaitUiEvent: suspend (baselineUptime: Long, timeoutMs: Long) -> Long = { _, _ -> 0L }
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -75,6 +82,21 @@ class ToolExecutor(
 
     /** 단조 시계(테스트·진단용으로 바꿀 수 있게 열어 둔다). */
     private val clock: () -> Long = { SystemClock.elapsedRealtime() }
+
+    /**
+     * v1.2.8-test (code 59) #14: 온디바이스 로컬 반사 실행 직후, 같은 발화를 들은 클라우드 모델이
+     * 같은 도구를 다시 부를 때 한 번 건너뛰기 위한 기록.
+     */
+    @Volatile
+    private var localReflexTool: String = ""
+
+    @Volatile
+    private var localReflexAtMs: Long = 0L
+
+    fun noteLocalReflexExecuted(tool: String) {
+        localReflexTool = CommandDeduplicator.canonicalToolName(tool)
+        localReflexAtMs = SystemClock.elapsedRealtime()
+    }
 
     /** v1.2.6: 지금 실행 중이거나 대기 중인 도구가 있는지 (GoAway 안전 재연결 판정용). */
     fun isBusy(): Boolean = jobs.isNotEmpty()
@@ -487,6 +509,15 @@ class ToolExecutor(
                 retryable = true
             )
 
+        // v1.2.8-test (code 59) #14: 로컬 반사가 방금 실행한 같은 동작을 모델이 재호출하면 한 번 건너뛴다.
+        if (localReflexTool.isNotEmpty() && SystemClock.elapsedRealtime() - localReflexAtMs in 0 until LOCAL_REFLEX_DEDUPE_MS) {
+            if (CommandDeduplicator.canonicalToolName(name) == localReflexTool) {
+                localReflexTool = ""
+                localReflexAtMs = 0L
+                return ok("이미 방금 기기에서 바로 실행했어요").put("local_reflex_dedup", true)
+            }
+        }
+
         return when (name) {
             "open_app" -> service.openApp(
                 appName = args.optString("app_name", ""),
@@ -580,6 +611,13 @@ class ToolExecutor(
             "wait" -> {
                 val ms = args.optLong("duration_ms", 800L).coerceIn(100L, 5000L)
                 ok("${ms}ms 기다렸어요")
+            }
+
+            // v1.2.8-test (code 59) #12: 로컬 조건 대기 스텝 — 화면에 그 글자가 나타날 때까지 기다린다.
+            "wait_for_text" -> {
+                val text = args.optString("text", "").ifBlank { args.optString("query", "") }
+                if (text.isBlank()) error("wait_for_text에는 text가 필요해요", retryable = true)
+                else service.waitForText(text, args.optLong("timeout_ms", 1500L))
             }
 
             "get_ui_tree" -> service.getUiTree(args.optInt("max_nodes", 100))
@@ -743,14 +781,26 @@ class ToolExecutor(
                 // v1.2.6 (code 47): open_app 은 스플래시/로딩 과도기에 끝나지 않도록 상호작용 요소 준비도 확인한다.
                 val contentReady = if (spec.requireContentReady) safeOpenAppContentReady() else true
                 if (ScreenSettlePolicy.isSettledByEvents(spec, elapsed, true, sinceLastEvent, contentReady = contentReady)) break
-                try {
-                    delay(EVENT_POLL_MS)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    break
+                // v1.2.8-test (code 59) #6: 40ms 폴링 대신 다음 이벤트(또는 조용 시간·maxMs 도달)까지 푸시로 잔다.
+                val remaining = (spec.maxMs - elapsed).coerceAtLeast(1L)
+                if (contentReady) {
+                    val quietWait = (ScreenSettlePolicy.EVENT_QUIET_MS - sinceLastEvent).coerceAtLeast(1L)
+                    safeAwaitUiEvent(lastEvent, minOf(remaining, quietWait))
+                    continue
+                } else {
+                    // 상호작용 요소가 아직 부족(스플래시): 다음 이벤트를 기다리고, 없으면 100ms 뒤 다시 확인한다.
+                    val woke = safeAwaitUiEvent(now, minOf(remaining, OPEN_APP_READY_POLL_MS))
+                    if (woke <= 0L) {
+                        try {
+                            delay(20L)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            break
+                        }
+                    }
+                    continue
                 }
-                continue
             }
             if (elapsed >= spec.minMs) {
                 // 이벤트가 오지 않는 앱: 기존 revision 폴백 (probe → poll → revision 비교).
@@ -774,16 +824,29 @@ class ToolExecutor(
                 val totalElapsed = spec.minMs + (SystemClock.uptimeMillis() - startedAt)
                 if (ScreenSettlePolicy.isSettled(spec, totalElapsed, revs)) break
             } else {
-                try {
-                    delay(EVENT_POLL_MS)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    break
+                // 최소 대기 전: 다음 이벤트가 오거나 최소 대기 경계까지 잔다(폴링 제거).
+                val waitMs = minOf(spec.minMs - elapsed, EVENT_POLL_MS).coerceAtLeast(1L)
+                val woke = safeAwaitUiEvent(eventBaselineUptime, waitMs)
+                if (woke <= 0L) {
+                    try {
+                        delay(EVENT_POLL_MS)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        break
+                    }
                 }
             }
         }
         return (SystemClock.uptimeMillis() - startedAt).coerceAtLeast(0L)
+    }
+
+    private suspend fun safeAwaitUiEvent(baseline: Long, timeoutMs: Long): Long = try {
+        awaitUiEvent(baseline, timeoutMs)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        0L
     }
 
     private fun safeLastUiEvent(): Long = try {
@@ -838,7 +901,7 @@ class ToolExecutor(
             null
         }
         var frameSent = false
-        var elements: JSONArray? = null
+        var snapshot: SkyAccessibilityService.UiSnapshot? = null
         var captureRetries = 0
         var stateBefore = ""
         var snapshotKey = ""
@@ -849,28 +912,36 @@ class ToolExecutor(
             } catch (_: Throwable) {
                 ""
             }
-            frameSent = try {
-                onFreshFrame(name)
-            } catch (t: Throwable) {
-                Log.w(TAG, "fresh frame failed after $name", t)
-                false
+            // v1.2.8-test (code 59) #4: 화면 캡처(onFreshFrame)와 UI 트리 단일 스캔을 async 로 병렬 수행한다.
+            // captureUiSnapshot() 1회 결과로 ui_elements·action_buttons·foregroundApp·som_rev 를 함께 만든다.
+            val parallel = coroutineScope {
+                val frameDeferred = async {
+                    try {
+                        onFreshFrame(name)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "fresh frame failed after $name", t)
+                        false
+                    }
+                }
+                val snapDeferred = async(Dispatchers.IO) {
+                    try {
+                        svcForScan?.captureUiSnapshot(UI_ELEMENTS_IN_RESULT)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "ui snapshot failed after $name", t)
+                        null
+                    }
+                }
+                frameDeferred.await() to snapDeferred.await()
             }
+            frameSent = parallel.first
+            snapshot = parallel.second
             frameKey = try {
                 freshFrameStateKeyProvider()
             } catch (_: Throwable) {
                 ""
             }
-            elements = try {
-                svcForScan?.uiElementsArray(UI_ELEMENTS_IN_RESULT)
-            } catch (_: Throwable) {
-                null
-            }
-            snapshotKey = try {
-                svcForScan?.somSnapshotStateKey() ?: ""
-            } catch (_: Throwable) {
-                ""
-            }
-            if (svcForScan == null || elements == null || !frameSent) break
+            snapshotKey = snapshot?.stateKey ?: ""
+            if (svcForScan == null || snapshot == null || !frameSent) break
             // v1.2.7-test (code 50): 캡처 프레임이 획득된 시점의 상태 키(frameKey)와 스캔 상태 키(snapshotKey)도 대조한다.
             //  (cache 폴백으로 옛 JPEG 이 온 경우 stateBefore·snapshotKey 는 둘 다 새 화면이라 같아도 frameKey 가 달라 잡힌다)
             if (!ScreenSettlePolicy.shouldRetryCapture(captureRetries, stateBefore, snapshotKey) &&
@@ -923,14 +994,13 @@ class ToolExecutor(
                 }
             } catch (_: Throwable) {
             }
-            val fg = try {
-                SkyAccessibilityService.instance?.foregroundAppInfo()
-            } catch (_: Throwable) {
-                null
-            }
-            if (fg != null) {
-                response.put("foreground_package", fg.first)
-                response.put("foreground_app", fg.second)
+            // v1.2.8-test (code 59) #4: 병렬 단일 스캔(snapshot)의 결과를 그대로 싣는다.
+            val snap = snapshot
+            val fgPkg = snap?.foregroundPackage.orEmpty()
+            val fgApp = snap?.foregroundApp.orEmpty()
+            if (fgApp.isNotBlank() || fgPkg.isNotBlank()) {
+                response.put("foreground_package", fgPkg)
+                response.put("foreground_app", fgApp.ifBlank { fgPkg })
             }
             // v1.0.6: 지금 막 갱신된 화면의 조작 가능 UI 요소를 toolResponse에 함께 넣어
             // 모델이 눈대중 없이 정확한 center [x, y]로 바로 다음 tap을 할 수 있게 한다.
@@ -938,14 +1008,15 @@ class ToolExecutor(
             // v1.2.7-test (code 48): get_screen_elements/get_ui_tree 도 예외 없이 **fresh 캡처 뒤에** 다시 스캔한다.
             // v1.2.7-test (code 49): 그 스캔을 캡처↔스캔 일관성 루프 안에서 수행한다(위 while).
             try {
-                val scanElements = elements
+                val scanElements = snapshot?.elements
                 if (scanElements != null && scanElements.length() > 0) {
                     response.put("ui_elements", scanElements)
                     if (response.has("count")) response.put("count", scanElements.length())
                 }
-                if (svcForScan != null) response.put("som_rev", svcForScan.somRevision())
+                if (snapshot != null) response.put("som_rev", snapshot.somRevision)
+                else if (svcForScan != null) response.put("som_rev", svcForScan.somRevision())
                 if (!response.has("action_buttons")) {
-                    val actions = svcForScan?.actionButtonsArray()
+                    val actions = snapshot?.actionButtons
                     if (actions != null && actions.length() > 0) {
                         response.put("action_buttons", actions)
                     }
@@ -1025,6 +1096,7 @@ class ToolExecutor(
             } else ""
             "scroll" -> args.optString("direction", "")
             "wait" -> args.opt("duration_ms")?.toString() ?: ""
+            "wait_for_text" -> args.optString("text", "").trim().take(30)
             "open_app" -> args.optString("app_name", "").ifBlank { args.optString("package_name", "") }
             else -> ""
         }
@@ -1117,7 +1189,10 @@ class ToolExecutor(
         var pausedReason = ""
         var pausedResult: JSONObject? = null
         var lastCompletedAction = ""
-        var prevFp = try {
+        // v1.2.8-test (code 59): 배치 시작 전 화면 지문을 1회만 고정 캡처한다.
+        // 예전에는 스텝이 끝날 때마다 prevFp 를 덮어써서, 앞 스텝이 화면을 바꿔도 다음 반복에서
+        // prevFp == curFp 가 되어 안전 정지(paused_screen_changed)가 한 번도 걸리지 않았다.
+        val batchInitialFp = try {
             service?.screenFingerprint() ?: -1L
         } catch (_: Throwable) {
             -1L
@@ -1147,13 +1222,13 @@ class ToolExecutor(
                 break
             }
             // v1.2.6 (code 47): 앞 스텝이 화면을 바꿨는데 이 스텝이 tap_id/tap(x,y) 라면 stale 위험 → 안전 일시정지.
-            if (i > 0 && ActionBatchPolicy.requiresFreshScreen(stepName)) {
+            if (ActionBatchPolicy.requiresFreshScreen(stepName)) {
                 val curFp = try {
                     service?.screenFingerprint() ?: -1L
                 } catch (_: Throwable) {
                     -1L
                 }
-                if (ActionBatchPolicy.screenChanged(prevFp, curFp)) {
+                if (ActionBatchPolicy.batchPauseForStaleScreen(i, stepName, batchInitialFp, curFp)) {
                     pausedStep = i
                     pausedAction = stepName
                     pausedReason = ToolStatus.PAUSED_SCREEN_CHANGED
@@ -1243,11 +1318,10 @@ class ToolExecutor(
                         -1L
                     }
                     try {
-                        val stepChanged = ActionBatchPolicy.screenChanged(prevFp, curFp)
+                        val stepChanged = ActionBatchPolicy.screenChanged(batchInitialFp, curFp)
                         scopeGuard.noteExecuted(ToolStatus.isExecSucceeded(res.optString("status", "ok")), stepChanged)
                     } catch (_: Throwable) {
                     }
-                    prevFp = curFp
                 }
             }
         }
@@ -1408,9 +1482,15 @@ class ToolExecutor(
         private const val TAG = "SkyToolExecutor"
         /** v1.2.8 (code 46): 단계별 ms 계측 로그 태그. */
         private const val PERF_TAG = "SkyPerf"
-        /** v1.2.6(code 44): 모든 도구 결과에 붙이는 ui_elements 상한. */
-        private const val UI_ELEMENTS_IN_RESULT = 24
-        /** v1.2.8 (code 46): 이벤트 기반 화면 안정화 확인 간격(ms). */
+        /** v1.2.8-test (code 59) #8: 도구 응답 경량화 — 직전과 같은 16개 요소만 싣는다(24→16). */
+        private const val UI_ELEMENTS_IN_RESULT = 16
+        /** v1.2.8-test (code 59) #6: 이벤트 기반 화면 안정화 확인 간격(ms). */
         private const val EVENT_POLL_MS = 40L
+
+        /** v1.2.8-test (code 59) #6: open_app 상호작용 요소 준비 재확인 간격(ms). */
+        private const val OPEN_APP_READY_POLL_MS = 100L
+
+        /** v1.2.8-test (code 59) #14: 로컬 반사 직후 같은 도구 재실행을 건너뛰는 시간 창(ms). */
+        private const val LOCAL_REFLEX_DEDUPE_MS = 2_500L
     }
 }

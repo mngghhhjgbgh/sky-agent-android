@@ -45,8 +45,23 @@ class AudioPlayer {
     private val queue = LinkedBlockingQueue<ByteArray>()
     private var worker: Thread? = null
 
+    /** v1.2.8-test (code 59): write() 와 flush()/stop()/트랙 재생성을 직렬화한다. */
+    private val trackLock = Any()
+
     fun start(): Boolean {
         if (running) return true
+        val t = synchronized(trackLock) { buildTrack() } ?: return false
+        track = t
+        running = true
+        worker = Thread({ loop() }, "SkyAudioOut").apply {
+            isDaemon = true
+            start()
+        }
+        return true
+    }
+
+    /** 새 AudioTrack(24kHz 16-bit mono stream) 을 만들어 play() 까지 마친다. 실패하면 null. */
+    private fun buildTrack(): AudioTrack? {
         val minBuf = AudioTrack.getMinBufferSize(
             OUTPUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -54,7 +69,7 @@ class AudioPlayer {
         )
         if (minBuf <= 0) {
             Log.e(TAG, "Invalid AudioTrack min buffer size: $minBuf")
-            return false
+            return null
         }
         val bufferSize = maxOf(minBuf * 2, 4800)
         val t = try {
@@ -75,26 +90,21 @@ class AudioPlayer {
                 .setBufferSizeInBytes(bufferSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-        } catch (t: Throwable) {
-            Log.e(TAG, "AudioTrack build failed", t)
-            return false
+        } catch (e: Throwable) {
+            Log.e(TAG, "AudioTrack build failed", e)
+            return null
         }
-        track = t
-        running = true
         try {
             t.play()
         } catch (e: Throwable) {
             Log.e(TAG, "AudioTrack play failed", e)
-            running = false
-            t.release()
-            track = null
-            return false
+            try {
+                t.release()
+            } catch (_: Throwable) {
+            }
+            return null
         }
-        worker = Thread({ loop(t) }, "SkyAudioOut").apply {
-            isDaemon = true
-            start()
-        }
-        return true
+        return t
     }
 
     fun isSpeaking(): Boolean = speaking
@@ -117,7 +127,8 @@ class AudioPlayer {
         queue.offer(pcm)
     }
 
-    private fun loop(t: AudioTrack) {
+    private fun loop() {
+        var consecutiveErrors = 0
         while (running) {
             val data = try {
                 queue.poll(40, TimeUnit.MILLISECONDS)
@@ -133,26 +144,66 @@ class AudioPlayer {
             var offset = 0
             while (running && generation == myGen && offset < data.size) {
                 val len = minOf(4096, data.size - offset)
-                val written = try {
-                    t.write(data, offset, len, AudioTrack.WRITE_NON_BLOCKING)
-                } catch (e: Throwable) {
-                    Log.w(TAG, "write failed", e)
-                    break
+                val written = synchronized(trackLock) {
+                    val t = track
+                    if (t == null) {
+                        AudioTrack.ERROR_INVALID_OPERATION
+                    } else {
+                        try {
+                            t.write(data, offset, len, AudioTrack.WRITE_NON_BLOCKING)
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "write failed", e)
+                            AudioTrack.ERROR_INVALID_OPERATION
+                        }
+                    }
                 }
                 if (written > 0) {
                     offset += written
+                    consecutiveErrors = 0
                     onBytesWritten(written)
-                } else {
+                } else if (written == 0) {
+                    // 버퍼가 가득 찬 정상 상태 — 잠시 쉬었다 다시 쓴다.
                     try {
                         Thread.sleep(8)
                     } catch (_: InterruptedException) {
                         break
                     }
+                } else {
+                    // v1.2.8-test (code 59): ERROR_DEAD_OBJECT(-6) 등 음수 반환에서 8ms 무한 스핀루프에
+                    // 빠져 speaking=true 가 영구 유지되던 버그 수정 — 백오프 후 AudioTrack 을 재생성한다.
+                    Log.w(TAG, "AudioTrack write error=$written — recreating track")
+                    consecutiveErrors++
+                    val backoff = AudioWriteRecovery.backoffMs(consecutiveErrors)
+                    try {
+                        Thread.sleep(backoff)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (running && generation == myGen) recreateTrackLocked()
+                    // 이 조각의 나머지는 버리고 다음 조각부터 새 트랙으로 쓴다.
+                    break
                 }
             }
             // v1.2.7: 써 넣기가 끝났고 큐도 비었으면 다음 poll(40ms)을 기다리지 않고 즉시
             // speaking 을 내린다. 남은 소리 구간은 playbackEndAtMs 창이 덮는다.
             if (queue.isEmpty()) speaking = false
+        }
+    }
+
+    /** 트랙을 안전하게 닫고 새 AudioTrack 으로 교체한다(trackLock 보유 상태). */
+    private fun recreateTrackLocked() {
+        val old = track
+        track = null
+        try {
+            old?.pause()
+            old?.flush()
+            old?.release()
+        } catch (_: Throwable) {
+        }
+        val fresh = buildTrack()
+        if (fresh != null) {
+            track = fresh
+            Log.i(TAG, "AudioTrack recreated")
         }
     }
 
@@ -170,13 +221,15 @@ class AudioPlayer {
         queue.clear()
         speaking = false
         tail.reset()
-        val t = track ?: return
-        try {
-            t.pause()
-            t.flush()
-            if (running) t.play()
-        } catch (e: Throwable) {
-            Log.w(TAG, "flush failed", e)
+        synchronized(trackLock) {
+            val t = track ?: return
+            try {
+                t.pause()
+                t.flush()
+                if (running) t.play()
+            } catch (e: Throwable) {
+                Log.w(TAG, "flush failed", e)
+            }
         }
     }
 
@@ -187,17 +240,20 @@ class AudioPlayer {
         tail.reset()
         queue.clear()
         try {
+            worker?.interrupt()
             worker?.join(400)
         } catch (_: Throwable) {
         }
         worker = null
-        val t = track
-        track = null
-        try {
-            t?.pause()
-            t?.flush()
-            t?.release()
-        } catch (_: Throwable) {
+        synchronized(trackLock) {
+            val t = track
+            track = null
+            try {
+                t?.pause()
+                t?.flush()
+                t?.release()
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -210,6 +266,20 @@ class AudioPlayer {
 
         /** AudioTrack 내부 버퍼·출력 지연을 덮는 짧은 꼬리(ms). 판정 시 한 번만 더한다. */
         const val HARDWARE_TAIL_MS = 120L
+    }
+}
+
+/**
+ * v1.2.8-test (code 59): AudioTrack.write() 가 음수(ERROR_DEAD_OBJECT 등)를 반환했을 때의
+ * 재생성 백오프 — 8ms 무한 스핀루프에 빠지지 않고 점점 간격을 늘린다(최대 200ms).
+ */
+object AudioWriteRecovery {
+    fun backoffMs(consecutiveErrors: Int): Long = when {
+        consecutiveErrors <= 0 -> 0L
+        1 -> 16L
+        2 -> 48L
+        3 -> 96L
+        else -> 200L
     }
 }
 

@@ -170,7 +170,14 @@ object ActionScopeGuard {
         "뒤로", "back", "나가", "돌아가", "이전", "취소", "그만", "멈춰", "cancel"
     )
 
-    private val HOME_CUES = listOf("홈", "home", "바탕화면")
+    /**
+     * v1.2.8-test (code 59): "나가라니까 홈화면으로 못 가게 돼 있어요" 제보 수정 —
+     * 나가기·닫기·종료·바탕화면·메인/처음으로 같은 발화는 홈 이동(press_home)도 허용한다.
+     */
+    private val HOME_CUES = listOf(
+        "홈", "home", "바탕화면", "나가", "나와", "앱꺼", "꺼줘", "닫아", "종료", "메인", "처음",
+        "이전", "돌아가"
+    )
 
     private val CLOSE_CUES = listOf("닫아", "닫기", "닫어", "close", "나와")
 
@@ -185,6 +192,7 @@ object ActionScopeGuard {
         "보내", "전송", "발송", "send", "submit", "게시", "등록", "제출", "답장", "댓글",
         "지워", "삭제", "제거", "delete", "remove", "저장", "save", "켜", "꺼",
         "뒤로", "홈", "home", "back", "닫아", "close", "취소", "cancel", "그려", "draw",
+        "나가", "나와", "이전", "이전화면", "돌아가", "바탕화면", "종료", "꺼줘", "메인", "처음",
         "좋아요", "리포스트", "공유", "팔로우", "구독", "결제", "구매", "주문", "전화", "신고", "차단"
     )
 
@@ -460,10 +468,11 @@ object ActionScopeGuard {
                 allowsInput = false, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
+            // v1.2.8-test (code 59): 스크롤·입력·그리기 턴에서도 기본 화면 이동(뒤로)은 막지 않는다.
             scrollCue -> Profile(
                 raw = raw, normalized = norm, intent = Intent.NAVIGATE_SCROLL, empty = false,
                 allowsTap = false, allowsScroll = true, allowsSwipe = true,
-                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsOpenApp = false, allowsBack = true, allowsHome = false,
                 allowsInput = false, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
@@ -471,21 +480,23 @@ object ActionScopeGuard {
             inputCue -> Profile(
                 raw = raw, normalized = norm, intent = Intent.INPUT_TEXT, empty = false,
                 allowsTap = true, allowsScroll = true, allowsSwipe = false,
-                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsOpenApp = false, allowsBack = true, allowsHome = false,
                 allowsInput = true, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
+            // v1.2.8-test (code 59): 나가기·닫기·종료·홈·바탕화면·메인·처음·이전 같은 발화는
+            // 뒤로(press_back)와 홈(press_home) 모두 허용한다 — 기본 화면 이동은 부작용이 아니다.
             kindNav -> Profile(
                 raw = raw, normalized = norm, intent = Intent.SYSTEM_NAV, empty = false,
                 allowsTap = closeCue, allowsScroll = false, allowsSwipe = false,
-                allowsOpenApp = false, allowsBack = backCue || closeCue, allowsHome = homeCue,
+                allowsOpenApp = false, allowsBack = true, allowsHome = homeCue || closeCue,
                 allowsInput = false, allowsDraw = false,
                 allowedSideEffects = sideEffects
             )
             else -> Profile(
                 raw = raw, normalized = norm, intent = Intent.DRAW, empty = false,
                 allowsTap = false, allowsScroll = false, allowsSwipe = false,
-                allowsOpenApp = false, allowsBack = false, allowsHome = false,
+                allowsOpenApp = false, allowsBack = true, allowsHome = false,
                 allowsInput = false, allowsDraw = true,
                 allowedSideEffects = sideEffects
             )
@@ -583,7 +594,8 @@ object ActionScopeGuard {
         message = "이번 요청 범위 밖이라 ${what}을(를) 실행하지 않았어요. 요청한 대상만 찾고, 없으면 멈추고 짧게 알려 주세요.",
         nextAction = nextAction,
         stopTurn = false,
-        nextStepHint = "This action is outside what the user asked for. Do not improvise swipes, taps, Back/Home, or app switches. Look at the latest ui_elements for the requested target; if it is not there, stop and tell the user you could not find it."
+        // v1.2.8-test (code 59): "홈 화면으로 못 가게 돼 있어요" 같은 로봇 거부문을 그대로 읊지 않게 한다.
+        nextStepHint = "This action is outside what the user asked for. Do not improvise swipes, taps, Back/Home, or app switches. Look at the latest ui_elements for the requested target; if it is not there, stop and tell the user naturally in one short sentence that you could not find it — never repeat internal restriction wording such as 'not allowed to go home'."
     )
 
     /**

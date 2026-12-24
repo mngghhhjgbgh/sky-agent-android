@@ -66,8 +66,9 @@ object LiveProtocol {
 
         val generationConfig = JSONObject()
         generationConfig.put("responseModalities", JSONArray().put("AUDIO"))
-        // v1.0.1(재빌드): 화면 글씨·좌표 인식 정확도를 높이기 위해 프레임당 비전 토큰을 HIGH로 할당한다.
-        generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
+        // v1.2.8-test (code 59) 초고속화: MEDIA_RESOLUTION_HIGH → MEDIUM (프레임당 비전 토큰 절감 → TTFT 단축).
+        // 캡처 자체를 긴 변 960px·JPEG 70 으로 직접 생성하므로 글자 가독성은 확보된다.
+        generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_MEDIUM")
         // v1.1.2 속도: 모델별로 안전하게 지원하는 최소 추론 설정.
         //  - gemini-live-1 / gemini-4-live / gemini-3.1-flash-live: thinkingLevel MINIMAL (기본 초저지연)
         //  - extended-thinking 모델: MINIMAL 이 거부되므로 LOW
@@ -131,7 +132,8 @@ object LiveProtocol {
         val vad = JSONObject()
         vad.put("disabled", false)
         vad.put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-        vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_LOW")
+        // v1.2.8-test (code 59) 초고속화: 말 끝 감지를 650ms → 400ms·END_SENSITIVITY_HIGH 로 단축해
+        // 사용자가 말을 마치자마자 모델이 반응하게 한다(Fast Mode 기본).
         // v1.2.3: 공식 문서의 보조 설명대로 prefixPaddingMs 는 VAD 가 발화를 감지하기 전까지의
         // "되짚어 포함" 구간이다. 300ms → 500ms 로 늘려 늦게 시작하는 첫 음절(된소리·ㅅ/ㅎ 계열)이
         // 잘리지 않게 한다.
@@ -143,7 +145,8 @@ object LiveProtocol {
         //  START_SENSITIVITY_HIGH(작은 첫 음절도 시작으로 감지) + END_SENSITIVITY_LOW(짧은 무음에 끊지 않음) +
         //  prefixPaddingMs 500(감지 전 500ms까지 되짚어 포함) 유지. AI 발화 중 바지인은
         //  FullDuplexAudioRouter/EchoGate 가 사용자 발화를 서버로 보내 interrupted:true 를 받아낸다.
-        vad.put("silenceDurationMs", 650)
+        vad.put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
+        vad.put("silenceDurationMs", 400)
 
         val realtimeInputConfig = JSONObject()
         realtimeInputConfig.put("automaticActivityDetection", vad)
@@ -455,7 +458,7 @@ object LiveProtocol {
     /** v1.2.8 (code 46): execute_actions 의 steps 배열 스키마 — 각 항목은 action + 그 동작의 인자. */
     private fun actionStepsSchema(description: String): JSONObject {
         val stepProps = JSONObject()
-            .put("action", str("tap | tap_id | tap_text | input_text | swipe | press_back | press_home | scroll | wait | open_app"))
+            .put("action", str("tap | tap_id | tap_text | input_text | swipe | press_back | press_home | scroll | wait | open_app | wait_for_text"))
             .put("id", int("tap_id: number badge id from ui_elements (1..16)"))
             .put("x", int("tap: 0-1000 normalized x"))
             .put("y", int("tap: 0-1000 normalized y"))
@@ -464,11 +467,12 @@ object LiveProtocol {
             .put("x2", int("swipe: 0-1000 end x"))
             .put("y2", int("swipe: 0-1000 end y"))
             .put("allow_edge", bool("swipe: true only for an intentional edge gesture, default false"))
-            .put("text", str("tap_text / input_text: text"))
+            .put("text", str("tap_text / input_text / wait_for_text: text"))
             .put("index", int("tap_text: match index, default 0"))
             .put("submit", bool("input_text: true = press Send/Submit and verify, default false"))
             .put("direction", str("scroll: \"down\" | \"up\" | \"left\" | \"right\""))
             .put("duration_ms", int("scroll / swipe / wait duration in ms"))
+            .put("timeout_ms", int("wait_for_text: max wait in ms, 100-5000, default 1500"))
             .put("app_name", str("open_app: app name"))
             .put("package_name", str("open_app: package name"))
         val step = JSONObject()
@@ -686,7 +690,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "Run up to 8 actions in one call, in order. Allowed action values: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app. Continues after input_text(submit=false). Pauses as paused_screen_changed (or send_uncertain) with remaining_steps when the screen changed before a tap/tap_id or a send is unverified; returns completed_steps, failed_step, failed_result, remaining_steps, plus the fresh screenshot and ui_elements.",
+                description = "Run up to 8 actions in one call, in order. Allowed action values: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. Continues after input_text(submit=false). wait_for_text(text, timeout_ms) polls locally until the text appears. Pauses as paused_screen_changed (or send_uncertain) with remaining_steps when the screen changed before a tap/tap_id or a send is unverified; returns completed_steps, failed_step, failed_result, remaining_steps, plus the fresh screenshot and ui_elements.",
                 properties = JSONObject()
                     .put("steps", actionStepsSchema("Ordered steps (max 8). Each step has action plus that action's arguments")),
                 required = listOf("steps")
@@ -901,7 +905,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "앱 안에서 최대 8개 동작을 순서대로 실행합니다. action 허용값: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app. input_text(submit=false) 뒤에도 계속 진행하고, 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed(또는 전송 미확인이면 send_uncertain)와 remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 최신 스크린샷·ui_elements를 돌려줍니다.",
+                description = "앱 안에서 최대 8개 동작을 순서대로 실행합니다. action 허용값: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. input_text(submit=false) 뒤에도 계속 진행하고, wait_for_text(text, timeout_ms)는 화면에 그 글자가 나타날 때까지 로컬에서 기다립니다. 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed(또는 전송 미확인이면 send_uncertain)와 remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 최신 스크린샷·ui_elements를 돌려줍니다.",
                 properties = JSONObject()
                     .put("steps", actionStepsSchema("순서대로 실행할 스텝(최대 8개). 각 스텝은 action과 그 동작의 인자")),
                 required = listOf("steps")

@@ -7,9 +7,12 @@ import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Region
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
@@ -74,6 +77,14 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 화면 안정화 판정용 — 마지막 접근성 UI 이벤트 시각(uptimeMillis). */
     private val lastUiEventMs = AtomicLong(0L)
+
+    /** v1.2.8-test (code 59) #6: 이벤트 푸시 대기자(awaitUiEventAfter) — onAccessibilityEvent 가 즉시 깨운다. */
+    private val uiEventLock = Any()
+    private val uiEventWaiters = ArrayList<kotlinx.coroutines.CompletableDeferred<Long>>()
+
+    /** v1.2.8-test (code 59) #5: 패스스루 해제를 gestureMutex 밖 비동기 타이머로 돌리기 위한 세대 카운터. */
+    private val passThroughGen = AtomicLong(0L)
+    private val gestureMainHandler = Handler(Looper.getMainLooper())
 
     /** v1.2.8 (code 46): 최신 ui_elements 의 Set-of-Mark 번호표(tap_id) 매핑. */
     private val somMap = SomElementMap()
@@ -183,11 +194,46 @@ class SkyAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // v1.2.8 (code 46): 화면 안정화(ScreenSettlePolicy.isSettledByEvents) 판정용으로 마지막 UI 이벤트
         //  시각만 가볍게 기록한다. 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
-        lastUiEventMs.set(SystemClock.uptimeMillis())
+        val now = SystemClock.uptimeMillis()
+        lastUiEventMs.set(now)
+        // v1.2.8-test (code 59) #6: 40ms 폴링 대신 이벤트가 오면 즉시 대기자를 깨운다(푸시).
+        try {
+            synchronized(uiEventLock) {
+                if (uiEventWaiters.isNotEmpty()) {
+                    val list = uiEventWaiters.toList()
+                    uiEventWaiters.clear()
+                    for (d in list) {
+                        if (d.isActive) d.complete(now)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /** v1.2.8 (code 46): 마지막 UI 이벤트 시각(uptimeMillis). 이벤트가 없었으면 0. */
     fun lastUiEventAt(): Long = lastUiEventMs.get()
+
+    /**
+     * v1.2.8-test (code 59) #6: [baselineUptime] 이후의 다음 접근성 UI 이벤트를 기다린다.
+     * 이미 이벤트가 있었으면 그 시각을 즉시 돌려주고, [timeoutMs] 안에 없으면 0.
+     */
+    suspend fun awaitUiEventAfter(baselineUptime: Long, timeoutMs: Long): Long {
+        val now = SystemClock.uptimeMillis()
+        val last = lastUiEventMs.get()
+        if (last > baselineUptime && last <= now) return last
+        val d = kotlinx.coroutines.CompletableDeferred<Long>()
+        synchronized(uiEventLock) { uiEventWaiters.add(d) }
+        return try {
+            withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { d.await() } ?: 0L
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            0L
+        } finally {
+            synchronized(uiEventLock) { uiEventWaiters.remove(d) }
+        }
+    }
 
     override fun onInterrupt() {
     }
@@ -252,9 +298,10 @@ class SkyAccessibilityService : AccessibilityService() {
         var found: Pair<Int, Int>? = null
         var matches = 0
         for (w in wins) {
+            var root: AccessibilityNodeInfo? = null
             try {
                 if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
-                val root = w.root ?: continue
+                root = w.root ?: continue
                 if (root.packageName?.toString() == packageName) continue
                 val rect = Rect()
                 w.getBoundsInScreen(rect)
@@ -265,6 +312,9 @@ class SkyAccessibilityService : AccessibilityService() {
                     if (matches == 1) found = rect.left to rect.top
                 }
             } catch (_: Throwable) {
+            } finally {
+                recycleNodeCompat(root)
+                recycleWindowCompat(w)
             }
         }
         return if (matches == 1) found else null
@@ -1647,7 +1697,9 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     private suspend fun dispatchStrokeSequence(strokes: List<PreparedStroke>): SequenceOutcome {
         return gestureMutex.withLock {
-            SkyForegroundService.instance?.setAiGesturePassThrough(true)
+            val svc = SkyForegroundService.instance
+            val gen = passThroughGen.incrementAndGet()
+            svc?.setAiGesturePassThrough(true)
             var completed = 0
             var failedIndex = -1
             var reason = "onCompleted"
@@ -1655,7 +1707,7 @@ class SkyAccessibilityService : AccessibilityService() {
             try {
                 for ((index, stroke) in strokes.withIndex()) {
                     try {
-                        SkyForegroundService.instance?.showPathTrace(stroke.path, stroke.durationMs)
+                        svc?.showPathTrace(stroke.path, stroke.durationMs)
                     } catch (_: Throwable) {
                     }
                     val result = withContext(Dispatchers.Main.immediate) {
@@ -1675,15 +1727,21 @@ class SkyAccessibilityService : AccessibilityService() {
                 if (ok) delay(ACTION_SETTLE_MS)
                 SequenceOutcome(ok, completed, failedIndex, reason)
             } finally {
-                withContext(NonCancellable) {
-                    try {
-                        delay(GESTURE_PASS_THROUGH_HOLD_MS)
-                    } catch (_: Throwable) {
-                    }
-                }
-                SkyForegroundService.instance?.setAiGesturePassThrough(false)
+                // v1.2.8-test (code 59) #5: 80ms 유지 후 복원을 gestureMutex 밖 비동기 타이머로 돌린다(블로킹 제거).
+                schedulePassThroughRelease(gen, svc)
             }
         }
+    }
+
+    /** v1.2.8-test (code 59) #5: 제스처 후 80ms 뒤 패스스루를 비동기로 복원한다(새 제스처가 시작됐으면 넘긴다). */
+    private fun schedulePassThroughRelease(gen: Long, svc: SkyForegroundService? = SkyForegroundService.instance) {
+        if (svc == null) return
+        gestureMainHandler.postDelayed({
+            try {
+                if (passThroughGen.get() == gen) svc.setAiGesturePassThrough(false)
+            } catch (_: Throwable) {
+            }
+        }, GESTURE_PASS_THROUGH_HOLD_MS)
     }
 
     /** 실제 픽셀 좌표를 [0, size-1]로 clamp해 탭 제스처를 보낸다. */
@@ -1705,32 +1763,39 @@ class SkyAccessibilityService : AccessibilityService() {
     private suspend fun dispatchPath(path: Path, durationMs: Long): GestureOutcome {
         val strokeMs = durationMs.coerceIn(MIN_STROKE_MS, MAX_STROKE_MS)
         return gestureMutex.withLock {
-            SkyForegroundService.instance?.setAiGesturePassThrough(true)
-            // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
-            // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
-            // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
+            val svc = SkyForegroundService.instance
+            // v1.2.8-test (code 59) #5: 경로가 배지/채팅창 영역과 겹칠 때만 패스스루를 토글한다.
+            val bounds = RectF()
             try {
-                delay(PASS_THROUGH_SETTLE_MS)
-            } catch (ce: CancellationException) {
-                throw ce
+                path.computeBounds(bounds, true)
             } catch (_: Throwable) {
             }
+            val overlap = try {
+                svc?.overlapsBadgeWindow(bounds.left, bounds.top, bounds.right, bounds.bottom)
+            } catch (_: Throwable) {
+                null
+            }
+            val toggle = overlap ?: true
+            val gen = passThroughGen.incrementAndGet()
+            if (toggle) {
+                svc?.setAiGesturePassThrough(true)
+                // v1.2.7-test (code 49): 배지 창 FLAG_NOT_TOUCHABLE 변경이 WindowManager→InputDispatcher 에
+                // 반영되기까지 1~2 VSync 가 걸린다. 그 틈에 제스처를 쏘면 배지 창 주변 탭이 배지에 가로채일 수 있어
+                // 한 프레임 남짓(24ms) 기다린 뒤 쏜다.
+                try {
+                    delay(PASS_THROUGH_SETTLE_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
+            }
             val outcome = try {
-                val result = withContext(Dispatchers.Main.immediate) {
+                withContext(Dispatchers.Main.immediate) {
                     dispatchGestureAndAwait(path, strokeMs)
                 }
-                // v1.2.8 (code 46): 제스처 완료 뒤 고정 100ms 대기(ACTION_SETTLE_MS) 제거 —
-                //  ToolExecutor 의 이벤트 기반 화면 안정화(무변화 240ms)가 반영을 기다린다.
-                result
             } finally {
-                // 제스처 완료 뒤 잠깐(GESTURE_PASS_THROUGH_HOLD_MS) 더 통과 상태를 유지한 뒤 복원한다.
-                withContext(NonCancellable) {
-                    try {
-                        delay(GESTURE_PASS_THROUGH_HOLD_MS)
-                    } catch (_: Throwable) {
-                    }
-                }
-                SkyForegroundService.instance?.setAiGesturePassThrough(false)
+                // v1.2.8-test (code 59) #5: 80ms 유지 후 복원을 비동기 타이머로 돌린다(제스처 응답을 막지 않음).
+                if (toggle) schedulePassThroughRelease(gen, svc)
             }
             outcome
         }
@@ -2147,8 +2212,8 @@ class SkyAccessibilityService : AccessibilityService() {
         response.put("screenWidth", w)
         response.put("screenHeight", h)
         response.put("captureRegion", mappingJson(mp))
-        target.node.text?.toString()?.let { if (it.isNotBlank()) response.put("nodeText", it.take(120)) }
-        target.node.contentDescription?.toString()?.let { if (it.isNotBlank()) response.put("nodeDesc", it.take(120)) }
+        target.node.text?.toString()?.let { if (it.isNotBlank() && !isPasswordNode(target.node)) response.put("nodeText", it.take(120)) }
+        target.node.contentDescription?.toString()?.let { if (it.isNotBlank() && !isPasswordNode(target.node)) response.put("nodeDesc", it.take(120)) }
         if (actionReason.isNotEmpty()) response.put("actionClickNote", actionReason)
         if (gestureReason.isNotEmpty()) response.put("gestureNote", gestureReason)
         // v1.2.7-test (code 52): 같은 모양 버튼 구분 정보(영역·행 맥락·같은 키 순번)를 응답에 남긴다.
@@ -2283,6 +2348,7 @@ class SkyAccessibilityService : AccessibilityService() {
             val wins = windows
             if (wins != null) {
                 for (win in wins) {
+                    var rootTmp: AccessibilityNodeInfo? = null
                     try {
                         val type = win.type
                         val rect = Rect()
@@ -2295,7 +2361,7 @@ class SkyAccessibilityService : AccessibilityService() {
                             win.root
                         } catch (_: Throwable) {
                             null
-                        }
+                        }.also { rootTmp = it }
                         val pkg = try {
                             root?.packageName?.toString().orEmpty()
                         } catch (_: Throwable) {
@@ -2369,6 +2435,10 @@ class SkyAccessibilityService : AccessibilityService() {
                             )
                         )
                     } catch (_: Throwable) {
+                    } finally {
+                        // v1.2.8-test (code 59) #11: 캡처용으로만 읽은 임시 노드·윈도우는 즉시 해제.
+                        recycleNodeCompat(rootTmp)
+                        recycleWindowCompat(win)
                     }
                 }
             }
@@ -2502,6 +2572,9 @@ class SkyAccessibilityService : AccessibilityService() {
                         )
                         if (!ownOverlay && root != null) rootByIdx[idx] = root
                     } catch (_: Throwable) {
+                    } finally {
+                        // v1.2.8-test (code 59) #11: getWindows() 가 준 WindowInfo 는 여기서만 쓰는 임시 객체다.
+                        recycleWindowCompat(win)
                     }
                 }
             }
@@ -2554,6 +2627,35 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     private fun collectWindowRoots(): List<AccessibilityNodeInfo> = scanWindows().rootList
 
+    /** v1.2.8-test (code 59): isPassword 안전 헬퍼 — 비밀번호 필드 원문을 LLM 으로 보내지 않는 모든 경로가 쓴다. */
+    private fun isPasswordNode(node: AccessibilityNodeInfo?): Boolean = try {
+        node?.isPassword == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    /**
+     * v1.2.8-test (code 59) #11: API 26~32 에서는 AccessibilityNodeInfo 를 recycle 해야 한다(API 33+ 에서는 no-op).
+     * 스캔 중 임시로 꺼낸 자식·부모·윈도우 객체에만 쓴다 — 호출자에게 돌려주거나 저장하는 노드는 절대 recycle 하지 않는다.
+     */
+    @Suppress("DEPRECATION")
+    private fun recycleNodeCompat(node: AccessibilityNodeInfo?) {
+        if (node == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+        try {
+            node.recycle()
+        } catch (_: Throwable) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun recycleWindowCompat(win: AccessibilityWindowInfo?) {
+        if (win == null || Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+        try {
+            win.recycle()
+        } catch (_: Throwable) {
+        }
+    }
+
     /** v1.2.6(code 44): 노드의 hintText (API 26+) — 빈 입력창의 placeholder 로 입력창을 찾을 때도 쓴다. */
     private fun hintTextOf(node: AccessibilityNodeInfo): String = try {
         node.hintText?.toString()?.trim().orEmpty()
@@ -2589,19 +2691,29 @@ class SkyAccessibilityService : AccessibilityService() {
         return try {
             if (root.packageName?.toString() != packageName) return false
             val wins = windows ?: return false
-            wins.any { w ->
+            for (w in wins) {
+                var wr: AccessibilityNodeInfo? = null
+                var own = false
                 try {
-                    w.type != AccessibilityWindowInfo.TYPE_APPLICATION && w.root == root
+                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        wr = w.root
+                        own = wr == root
+                    }
                 } catch (_: Throwable) {
-                    false
+                } finally {
+                    recycleNodeCompat(wr)
+                    recycleWindowCompat(w)
                 }
+                if (own) return true
             }
+            false
         } catch (_: Throwable) {
             false
         }
     }
 
     private fun matchScore(node: AccessibilityNodeInfo, query: String): Int {
+        if (isPasswordNode(node)) return 0
         val text = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         val hint = hintTextOf(node)
@@ -2658,7 +2770,9 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             true
         }
-        if (!requireVisible || visible) {
+        // v1.2.8-test (code 59): 비밀번호 필드(isPassword)는 매칭·반환하지 않는다 — 원문이 LLM 으로 넘어가는 경로 차단.
+        val passwordNode = isPasswordNode(node)
+        if (!passwordNode && (!requireVisible || visible)) {
             val score = matchScore(node, query)
             if (score > 0) {
                 val rect = Rect()
@@ -2698,7 +2812,12 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectMatches(child, query, out, depth + 1, counter, screenRect, requireVisible, windowIndex, occluders, imeTop)
+            try {
+                collectMatches(child, query, out, depth + 1, counter, screenRect, requireVisible, windowIndex, occluders, imeTop)
+            } finally {
+                // 매칭돼 결과에 남으면 tapText 가 쓰므로 해제하지 않는다.
+                if (out.none { it.node === child }) recycleNodeCompat(child)
+            }
         }
     }
 
@@ -2759,6 +2878,17 @@ class SkyAccessibilityService : AccessibilityService() {
             "입력창을 찾지 못했어요. 먼저 입력창을 tap_text 또는 tap으로 눌러 포커스를 주세요",
             retryable = true
         )
+        // v1.2.8-test (code 59): 비밀번호 필드 원문이 LLM 으로 전송되지 않게 입력 자체를 거부한다.
+        // (비밀번호 입력 화면 진입/탐색을 막는 것이 아니라, 대신 입력·읽기만 하지 않는다)
+        if (isPasswordNode(target)) {
+            return errorJson(
+                "비밀번호 입력창은 대신 입력할 수 없어요. 비밀번호는 직접 입력해 주세요.",
+                retryable = false
+            )
+                .put("password_field", true)
+                .put("executed_now", false)
+                .put("completed_action", false)
+        }
 
         val args = Bundle().apply {
             putCharSequence(
@@ -2885,6 +3015,8 @@ class SkyAccessibilityService : AccessibilityService() {
      * 이제는 대상 노드 자체를 refresh 해서 같은 노드의 글자만 읽는다. 읽을 수 없으면 null → send_uncertain.
      */
     private fun readFieldText(target: AccessibilityNodeInfo): String? {
+        // v1.2.8-test (code 59): 비밀번호 필드는 글자를 읽지 않는다(field_text·field_text_after 차단).
+        if (isPasswordNode(target)) return null
         val alive = try {
             target.refresh()
         } catch (_: Throwable) {
@@ -3238,20 +3370,35 @@ class SkyAccessibilityService : AccessibilityService() {
      */
     fun foregroundAppInfo(): Pair<String, String>? {
         return try {
-            var pkg = rootInActiveWindow?.packageName?.toString().orEmpty()
+            val activeRoot = try {
+                rootInActiveWindow
+            } catch (_: Throwable) {
+                null
+            }
+            var pkg = try {
+                activeRoot?.packageName?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            recycleNodeCompat(activeRoot)
             if (pkg.isEmpty() || pkg == packageName) {
                 val wins = windows
                 if (wins != null) {
                     for (w in wins) {
+                        var wr: AccessibilityNodeInfo? = null
                         try {
                             if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
-                                val p = w.root?.packageName?.toString().orEmpty()
+                                wr = w.root
+                                val p = wr?.packageName?.toString().orEmpty()
                                 if (p.isNotEmpty() && p != packageName) {
                                     pkg = p
                                     break
                                 }
                             }
                         } catch (_: Throwable) {
+                        } finally {
+                            recycleNodeCompat(wr)
+                            recycleWindowCompat(w)
                         }
                     }
                 }
@@ -3280,6 +3427,8 @@ class SkyAccessibilityService : AccessibilityService() {
             } ?: continue
             val found = findFirstEditable(child, depth + 1)
             if (found != null) return found
+            // 찾지 못한 자식만 해제한다(찾은 노드는 호출자가 사용).
+            recycleNodeCompat(child)
         }
         return null
     }
@@ -3447,6 +3596,8 @@ class SkyAccessibilityService : AccessibilityService() {
                             } catch (_: Throwable) {
                                 false
                             }
+                            // v1.2.8-test (code 59) #11: 자식 정보 확인용으로만 꺼낸 노드는 즉시 해제.
+                            recycleNodeCompat(ch)
                             if (c) {
                                 childClickable = true
                                 break
@@ -3479,7 +3630,7 @@ class SkyAccessibilityService : AccessibilityService() {
                                 text = text,
                                 desc = desc,
                                 hint = hint,
-                                stateDesc = stateDescriptionOf(node),
+                                stateDesc = if (password) "" else stateDescriptionOf(node),
                                 viewId = viewId,
                                 className = className,
                                 editable = editable,
@@ -3538,8 +3689,8 @@ class SkyAccessibilityService : AccessibilityService() {
         collectShortTexts(node, found, 0, 3, selfText, selfDesc)
         // 2) 같은 부모의 형제 텍스트 — 세로 범위가 겹치는 같은 행만 본다
         try {
-            val parent = node.parent
-            if (parent != null) {
+            val parent = node.parent ?: return ""
+            try {
                 val count = parent.childCount.coerceAtMost(24)
                 val rect = Rect()
                 try {
@@ -3553,19 +3704,26 @@ class SkyAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         null
                     } ?: continue
-                    if (sib == node) continue
-                    val sr = Rect()
                     try {
-                        sib.getBoundsInScreen(sr)
-                    } catch (_: Throwable) {
-                        continue
+                        if (sib == node) continue
+                        val sr = Rect()
+                        try {
+                            sib.getBoundsInScreen(sr)
+                        } catch (_: Throwable) {
+                            continue
+                        }
+                        if (rect.height() > 0 && sr.height() > 0) {
+                            val overlap = minOf(rect.bottom, sr.bottom) - maxOf(rect.top, sr.top)
+                            if (overlap <= 0) continue
+                        }
+                        collectShortTexts(sib, found, 1, 1, selfText, selfDesc)
+                    } finally {
+                        // v1.2.8-test (code 59) #11: 형제 노드는 글자만 복사하므로 즉시 해제.
+                        recycleNodeCompat(sib)
                     }
-                    if (rect.height() > 0 && sr.height() > 0) {
-                        val overlap = minOf(rect.bottom, sr.bottom) - maxOf(rect.top, sr.top)
-                        if (overlap <= 0) continue
-                    }
-                    collectShortTexts(sib, found, 1, 1, selfText, selfDesc)
                 }
+            } finally {
+                recycleNodeCompat(parent)
             }
         } catch (_: Throwable) {
         }
@@ -3598,7 +3756,11 @@ class SkyAccessibilityService : AccessibilityService() {
                 } catch (_: Throwable) {
                     null
                 } ?: continue
-                collectShortTexts(child, out, depth + 1, maxDepth, selfText, selfDesc)
+                try {
+                    collectShortTexts(child, out, depth + 1, maxDepth, selfText, selfDesc)
+                } finally {
+                    recycleNodeCompat(child)
+                }
             }
         } catch (_: Throwable) {
         }
@@ -3698,6 +3860,84 @@ class SkyAccessibilityService : AccessibilityService() {
         if (w <= 0 || h <= 0) return elements
         val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
         val candidates = collectCandidates(scan, w, h)
+        return buildUiElementsFrom(candidates, scan, w, h, limit, elements)
+    }
+
+    /** v1.2.8-test (code 59) #4: 한 번의 스캔으로 ui_elements·action_buttons·foregroundApp·상태 키를 함께 만든다. */
+    data class UiSnapshot(
+        val elements: JSONArray,
+        val actionButtons: JSONArray,
+        val foregroundPackage: String = "",
+        val foregroundApp: String = "",
+        val stateKey: String = "",
+        val somRevision: Long = 0L
+    )
+
+    fun captureUiSnapshot(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): UiSnapshot {
+        val elements = JSONArray()
+        val actions = JSONArray()
+        val scan = try {
+            scanWindows()
+        } catch (_: Throwable) {
+            return UiSnapshot(elements, actions)
+        }
+        val pkg = try {
+            scan.rootPackage
+        } catch (_: Throwable) {
+            ""
+        }
+        if (scan.roots.isEmpty()) {
+            somMap.clear()
+            lastTapSnapshot = null
+            return UiSnapshot(elements, actions, pkg, pkg)
+        }
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return UiSnapshot(elements, actions, pkg, pkg)
+        val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
+        val candidates = collectCandidates(scan, w, h)
+        buildUiElementsFrom(candidates, scan, w, h, limit, elements)
+        try {
+            val mp = mapping()
+            val picked = UiReadPolicy.actionButtons(
+                candidates.map { it.ui }, w, h, null, UiReadPolicy.MAX_ACTION_BUTTONS.coerceIn(1, 10)
+            )
+            appendActionButtonsJson(actions, picked, w, h, mp)
+        } catch (_: Throwable) {
+        }
+        val label = if (pkg.isNotBlank() && pkg != packageName) appLabelFor(pkg) else pkg
+        return UiSnapshot(
+            elements = elements,
+            actionButtons = actions,
+            foregroundPackage = pkg,
+            foregroundApp = label,
+            stateKey = try {
+                somMap.stateKey()
+            } catch (_: Throwable) {
+                ""
+            },
+            somRevision = try {
+                somMap.revision()
+            } catch (_: Throwable) {
+                0L
+            }
+        )
+    }
+
+    private fun appLabelFor(pkg: String): String = try {
+        val pm = packageManager
+        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+    } catch (_: Throwable) {
+        pkg
+    }
+
+    private fun buildUiElementsFrom(
+        candidates: List<NodeCandidate>,
+        scan: WindowScan,
+        w: Int,
+        h: Int,
+        limit: Int,
+        elements: JSONArray
+    ): JSONArray {
         // v1.2.7-test (code 49): 키보드가 올라와 있으면 입력창(화면 아래 35~45%)을 덮는다. 그 아래에 깔린
         //  요소는 화면에 보이지 않는데 bounds 중심으로 tap/tap_id 를 주면 키보드 키가 눌린다 → 중심이 IME 위인 것만 남긴다.
         val imeTopForScan = scan.imeTop
@@ -3810,8 +4050,10 @@ class SkyAccessibilityService : AccessibilityService() {
         if (node == null || depth > 24 || counter[0] >= FINGERPRINT_MAX_NODES) return
         counter[0]++
         try {
-            val t = node.text?.toString()?.trim().orEmpty()
-            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            // v1.2.8-test (code 59): 비밀번호 노드의 원문은 지문 계산에 포함하지 않는다.
+            val passwordNode = isPasswordNode(node)
+            val t = if (passwordNode) "" else node.text?.toString()?.trim().orEmpty()
+            val d = if (passwordNode) "" else node.contentDescription?.toString()?.trim().orEmpty()
             if (t.isNotEmpty() || d.isNotEmpty()) {
                 try {
                     node.getBoundsInScreen(rect)
@@ -3836,7 +4078,11 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectFingerprint(child, sb, counter, depth + 1, rect)
+            try {
+                collectFingerprint(child, sb, counter, depth + 1, rect)
+            } finally {
+                recycleNodeCompat(child)
+            }
         }
     }
 
@@ -3850,11 +4096,18 @@ class SkyAccessibilityService : AccessibilityService() {
             if (scan.roots.isEmpty()) return -1
             val (w, h) = screenSize()
             if (w <= 0 || h <= 0) return -1
-            collectCandidates(scan, w, h).count { c ->
+            // v1.2.8-test (code 59) #6: open_app 조기 탐지 — 상호작용 요소가 2개 보이는 순간 즉시 돌려준다(전체 트리 끝까지 세지 않음).
+            var count = 0
+            for (c in collectCandidates(scan, w, h)) {
                 val ui = c.ui
-                !ui.password && ui.enabled && UiReadPolicy.isOnScreen(ui, w, h) &&
+                if (!ui.password && ui.enabled && UiReadPolicy.isOnScreen(ui, w, h) &&
                     (ui.editable || ui.clickableSelf || ui.checkable)
+                ) {
+                    count++
+                    if (count >= ScreenSettlePolicy.OPEN_APP_MIN_INTERACTIVE_ELEMENTS) break
+                }
             }
+            count
         } catch (_: Throwable) {
             -1
         }
@@ -3926,6 +4179,66 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         val tapX = if (verdict != null && verdict.found) verdict.liveX else item.centerX
         val tapY = if (verdict != null && verdict.found) verdict.liveY else item.centerY
+        // v1.2.8-test (code 59) #5: tap_id 는 클릭 가능한 노드에 ACTION_CLICK 을 먼저 실행한다(5~15ms).
+        // 실패하면 기존처럼 제스처(패스스루 토글 + dispatchGesture)로 폴백한다.
+        val sendPreFast = try {
+            captureSendPreState(nx = tapX, ny = tapY)
+        } catch (_: Throwable) {
+            null
+        }
+        val fast = try {
+            actionClickForSomItem(id, item, scopeProfile, mp)
+        } catch (_: Throwable) {
+            null
+        }
+        if (fast?.block != null) return fast.block
+        if (fast != null && fast.clicked) {
+            Log.i(
+                TAP_TAG,
+                "tap_id $id ACTION_CLICK pixel=(${fast.centerPxX},${fast.centerPxY}) center=($tapX,$tapY) label=${item.label} res=${item.resId}"
+            )
+            startCursorMove(fast.centerPxX.toFloat(), fast.centerPxY.toFloat(), CURSOR_TAP_MOVE_MS)
+            val r = okJson(
+                "탭했어요 (ACTION_CLICK). 내부용 좌표: 화면 픽셀 (${fast.centerPxX}, ${fast.centerPxY}) · 정규화 ($tapX, $tapY). " +
+                    "이 좌표는 사용자에게 말하지 말고 결과만 짧게 말하세요."
+            )
+            r.put("x", fast.centerPxX)
+            r.put("y", fast.centerPxY)
+            r.put("normalizedX", tapX)
+            r.put("normalizedY", tapY)
+            r.put("requested_norm", JSONArray().put(tapX).put(tapY))
+            r.put("screenWidth", fast.screenW)
+            r.put("screenHeight", fast.screenH)
+            r.put("captureRegion", mappingJson(mp))
+            r.put("durationMs", 0)
+            r.put("method", "ACTION_CLICK")
+            r.put("snapped", false)
+            r.put("tap_id", id)
+            r.put("mark_method", "tap_id")
+            if (item.label.isNotBlank()) r.put("label", item.label)
+            if (item.resId.isNotBlank()) r.put("res_id", item.resId)
+            if (item.zone.isNotBlank()) r.put("zone", item.zone)
+            if (item.rowContext.isNotBlank()) r.put("row_context", item.rowContext.take(60))
+            if (item.sameKeyCount >= 2) {
+                r.put("same_key_index", item.sameKeyIndex)
+                r.put("same_key_count", item.sameKeyCount)
+                if (item.ordinal.isNotBlank()) r.put("ordinal", item.ordinal)
+            }
+            val ttFast = JSONObject()
+                .put("found", true)
+                .put("snapped", false)
+                .put("reason", "tap_id")
+                .put("tap_id", id)
+                .put("center", JSONArray().put(tapX).put(tapY))
+            if (item.label.isNotBlank()) ttFast.put("label", item.label.take(60))
+            if (item.resId.isNotBlank()) ttFast.put("res_id", item.resId.take(60))
+            if (item.zone.isNotBlank()) ttFast.put("zone", item.zone)
+            if (item.rowContext.isNotBlank()) ttFast.put("row_context", item.rowContext.take(60))
+            if (item.ordinal.isNotBlank()) ttFast.put("ordinal", item.ordinal)
+            r.put("tapped_target", ttFast)
+            if (sendPreFast != null) verifyAndApplySendTap(r, sendPreFast)
+            return r
+        }
         val r = tapNormalized(tapX.toFloat(), tapY.toFloat(), allowSnap = false)
         r.put("tap_id", id)
         r.put("mark_method", "tap_id")
@@ -3958,6 +4271,136 @@ class SkyAccessibilityService : AccessibilityService() {
                 "label=${item.label} res=${item.resId} match=${verdict?.matchBy ?: "none"}"
         )
         return r
+    }
+
+    /** v1.2.8-test (code 59) #5: tap_id 대상 노드에 ACTION_CLICK 을 직접 실행한 결과. */
+    private class ActionClickOutcome(
+        val clicked: Boolean,
+        val block: JSONObject? = null,
+        val centerPxX: Int = 0,
+        val centerPxY: Int = 0,
+        val screenW: Int = 0,
+        val screenH: Int = 0
+    )
+
+    /**
+     * v1.2.8-test (code 59) #5: tap_id 스냅샷 요소를 현재 화면 후보에서 다시 찾아
+     * 클릭 가능한 노드(자신/조상)에 ACTION_CLICK 을 실행한다. 대상이 입력창/비밀번호/못 찾음/실패면 null → 제스처 폴백.
+     */
+    private fun actionClickForSomItem(
+        id: Int,
+        item: SomElementMap.SomItem,
+        scopeProfile: ActionScopeGuard.Profile?,
+        mp: CoordinateSpace.Mapping
+    ): ActionClickOutcome? {
+        if (item.type == "input" || item.action == "send") return null
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return null
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return null
+        val cands = collectCandidates(scan, w, h)
+        val rid = item.resId.trim()
+        val lbl = item.label.trim().take(TapTargetSnap.LABEL_MATCH_CHARS)
+        if (rid.isEmpty() && lbl.isEmpty()) return null
+        var best: NodeCandidate? = null
+        var bestDist = Int.MAX_VALUE
+        for (nc in cands) {
+            val ui = nc.ui
+            if (!ui.visible || ui.password || !ui.enabled) continue
+            if (ui.width <= 0 || ui.height <= 0) continue
+            val label = UiReadPolicy.displayLabel(ui).take(TapTargetSnap.LABEL_MATCH_CHARS)
+            val resId = ui.viewId.take(60)
+            val resMatch = rid.isNotEmpty() && resId.equals(rid, ignoreCase = true)
+            val lblMatch = lbl.isNotEmpty() && label.equals(lbl, ignoreCase = true)
+            if (rid.isNotEmpty() && lbl.isNotEmpty()) {
+                if (!(resMatch && lblMatch)) continue
+            } else if (rid.isNotEmpty()) {
+                if (!resMatch) continue
+            } else {
+                if (!lblMatch) continue
+            }
+            val cx = pxToNormX((ui.left + ui.width / 2f).coerceIn(0f, (w - 1).toFloat()), mp)
+            val cy = pxToNormY((ui.top + ui.height / 2f).coerceIn(0f, (h - 1).toFloat()), mp)
+            val d = kotlin.math.abs(cx - item.centerX) + kotlin.math.abs(cy - item.centerY)
+            if (d > ACTION_CLICK_MAX_NORM) continue
+            if (d < bestDist) {
+                bestDist = d
+                best = nc
+            }
+        }
+        val target = best ?: return null
+        val ui = target.ui
+        val liveLabel = UiReadPolicy.displayLabel(ui).trim().take(60)
+        // 부작용 게이트(라이브 대상 기준) — 막히면 ACTION_CLICK 전에 그대로 차단 응답을 돌려준다.
+        scopeBlockJson(
+            scopeProfile, liveLabel, ui.desc.trim(), ui.viewId,
+            UiReadPolicy.iconHint(ui), ui.zone, ui.rowContext
+        )?.let { return ActionClickOutcome(clicked = false, block = it.put("tap_id", id)) }
+        val clickable = try {
+            val self = target.node
+            if (self.isClickable && self.isEnabled) self else findClickableSelfOrAncestor(self, 2)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val clicked = try {
+            clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        } catch (_: Throwable) {
+            false
+        }
+        if (!clicked) return null
+        val cxPx = ui.centerX.coerceIn(0, (w - 1).coerceAtLeast(0))
+        val cyPx = ui.centerY.coerceIn(0, (h - 1).coerceAtLeast(0))
+        return ActionClickOutcome(true, null, cxPx, cyPx, w, h)
+    }
+
+    /**
+     * v1.2.8-test (code 59) #12: wait_for_text — 현재 화면에 [text]가 나타날 때까지 로컬에서 기다린다.
+     * (execute_actions 안에서 "앱 열기 → 검색 → 입력 → 결과 확인 → 제출" 같은 연속 작업을 왕복 1회로 처리)
+     */
+    suspend fun waitForText(text: String, timeoutMs: Long = 1500L): JSONObject {
+        val q = text.trim()
+        if (q.isEmpty()) return errorJson("wait_for_text에는 text가 필요해요", retryable = true).put("found", false)
+        val waitMs = timeoutMs.coerceIn(100L, 5000L)
+        val deadline = SystemClock.uptimeMillis() + waitMs
+        var polls = 0
+        while (true) {
+            polls++
+            val found = try {
+                screenHasText(q)
+            } catch (_: Throwable) {
+                false
+            }
+            if (found) {
+                return okJson("화면에 '$q'가 나타났어요").put("text", q).put("found", true).put("polls", polls)
+            }
+            if (SystemClock.uptimeMillis() >= deadline) {
+                return errorJson("'$q'가 ${waitMs}ms 안에 화면에 나타나지 않았어요", retryable = true)
+                    .put("text", q)
+                    .put("found", false)
+                    .put("polls", polls)
+                    .put("completed_action", false)
+                    .put("not_done_yet", true)
+            }
+            delay(WAIT_FOR_TEXT_POLL_MS)
+        }
+    }
+
+    /** 현재 보이는 창들에서 [query]와 매칭되는 노드가 있는지(가림·IME 필터 적용). */
+    private fun screenHasText(query: String): Boolean {
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return false
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return false
+        val screenRect = Rect(0, 0, w, h)
+        for ((winIndex, root) in scan.roots) {
+            val out = ArrayList<NodeMatch>()
+            collectMatches(
+                root, query, out, 0, intArrayOf(0), screenRect, requireVisible = true,
+                windowIndex = winIndex, occluders = scan.occludersFor(winIndex), imeTop = scan.imeTop
+            )
+            if (out.isNotEmpty()) return true
+        }
+        return false
     }
 
     /** v1.2.7-test (code 49): tap_id 대상의 라이브 위치를 현재 화면 후보에서 다시 찾아 이동 여부를 판정한다. */
@@ -4236,7 +4679,18 @@ class SkyAccessibilityService : AccessibilityService() {
         val picked = UiReadPolicy.actionButtons(
             candidates.map { it.ui }, w, h, kind, maxButtons.coerceIn(1, 10)
         )
-        val mp = mapping()
+        appendActionButtonsJson(arr, picked, w, h, mapping())
+        return arr
+    }
+
+    /** v1.2.8-test (code 59) #4: 후보 목록에서 고른 action_buttons 를 JSON 배열로 채운다(스캔 재사용). */
+    private fun appendActionButtonsJson(
+        arr: JSONArray,
+        picked: List<UiReadPolicy.UiCandidate>,
+        w: Int,
+        h: Int,
+        mp: CoordinateSpace.Mapping
+    ) {
         for (c in picked) {
             val o = JSONObject()
             val label = UiReadPolicy.displayLabel(c).take(UiReadPolicy.MAX_TEXT_CHARS)
@@ -4269,7 +4723,6 @@ class SkyAccessibilityService : AccessibilityService() {
             o.put("bounds", JSONArray().put(c.left).put(c.top).put(c.right).put(c.bottom))
             arr.put(o)
         }
-        return arr
     }
 
     /** get_screen_elements 도구 응답. */
@@ -4376,14 +4829,13 @@ class SkyAccessibilityService : AccessibilityService() {
             true
         }
         if (!onlyVisible || visible) {
-            val password = try {
-                node.isPassword
-            } catch (_: Throwable) {
-                false
-            }
-            val text = if (password) "" else node.text?.toString()?.trim().orEmpty()
-            val desc = if (password) "" else node.contentDescription?.toString()?.trim().orEmpty()
-            val hint = if (password) "" else hintTextOf(node)
+            val password = isPasswordNode(node)
+            // v1.2.8-test (code 59): collectTree(get_ui_tree) 는 비밀번호 노드 자체를 내지 않는다
+            // (stateDescription·위치·편집 상태 노출 방지). 자식 노드는 아래에서 계속 순회한다.
+            if (!password) {
+                val text = node.text?.toString()?.trim().orEmpty()
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val hint = hintTextOf(node)
             val viewId = try {
                 node.viewIdResourceName?.substringAfterLast('/') ?: ""
             } catch (_: Throwable) {
@@ -4468,6 +4920,7 @@ class SkyAccessibilityService : AccessibilityService() {
                     counter[0]++
                 }
             }
+            }
         }
 
         val count = node.childCount
@@ -4478,7 +4931,11 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             } ?: continue
-            collectTree(child, out, counter, maxNodes, depth + 1, screenW, screenH, mp, onlyVisible)
+            try {
+                collectTree(child, out, counter, maxNodes, depth + 1, screenW, screenH, mp, onlyVisible)
+            } finally {
+                recycleNodeCompat(child)
+            }
         }
     }
 
@@ -4596,6 +5053,12 @@ class SkyAccessibilityService : AccessibilityService() {
 
         /** v1.2.7-test (code 50): 후보 ↔ tap_id/스냅샷 요소 매칭 허용 중심 거리(0~1000 정규화 합). */
         private const val TAP_ID_MATCH_NORM = 8
+
+        /** v1.2.8-test (code 59) #5: ACTION_CLICK 대상으로 인정할 최대 이동량(0~1000 정규화 합). */
+        private const val ACTION_CLICK_MAX_NORM = 90
+
+        /** v1.2.8-test (code 59) #12: wait_for_text 화면 재확인 간격(ms). */
+        private const val WAIT_FOR_TEXT_POLL_MS = 120L
 
         /** v1.2.7-test (code 52): row_context 수집 한도 — 조상 깊이·형제 수·방문 노드·글자 깊이. */
         private const val ROW_CONTEXT_MAX_DEPTH = 6

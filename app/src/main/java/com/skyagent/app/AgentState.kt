@@ -68,12 +68,13 @@ object AgentState {
         val sw = java.io.StringWriter()
         t.printStackTrace(java.io.PrintWriter(sw))
         val trace = sw.toString().lineSequence().take(10).joinToString("\n")
-        lastCrash.value = "[$where] ${t.javaClass.name}: ${t.message ?: ""}\n$trace".trim()
+        // v1.2.8-test (code 59): API 키(URL ?key=…·AIza…) 원문이 오류 카드에 남지 않게 마스킹한다.
+        lastCrash.value = SecretRedactor.redact("[$where] ${t.javaClass.name}: ${t.message ?: ""}\n$trace".trim())
     }
 
     /** v1.1.1: 예외 객체 없이 사람이 읽을 수 있는 오류 문구를 '최근 오류' 카드에 남긴다. */
     fun recordErrorMessage(where: String, message: String) {
-        val text = message.trim()
+        val text = SecretRedactor.redact(message.trim())
         if (text.isEmpty()) return
         lastCrash.value = "[$where] $text"
     }

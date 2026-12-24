@@ -1,5 +1,7 @@
 package com.skyagent.app.live
 
+import java.util.concurrent.atomic.AtomicLong
+
 /**
  * v1.2.7 (code 45): 화면 프레임(realtimeInput.video) 전송 페이싱 정책 — 순수 Kotlin.
  *
@@ -27,10 +29,13 @@ class VideoFramePacer(
     var minIntervalMs: Long = minIntervalMs
         private set
 
+    /** v1.2.8-test (code 59): 4개 스레드에서 동시에 변이되므로 모든 멤버 접근을 동기화한다. */
+    @Synchronized
     fun setMinIntervalMs(ms: Long) {
         minIntervalMs = ms.coerceIn(MIN_INTERVAL_MS, MAX_MIN_INTERVAL_MS)
     }
 
+    @Synchronized
     fun resetMinIntervalMs() {
         minIntervalMs = MIN_INTERVAL_MS
     }
@@ -42,30 +47,36 @@ class VideoFramePacer(
     private var hasSent: Boolean = false
     private var lastSentAtMs: Long = 0L
     private var lastSentDigest: Long = 0L
-    private var totalSent: Long = 0L
+    private val totalSent = AtomicLong(0L)
 
     /** 새 소켓/세션 재개: 이전 세션에 보낸 프레임 기억을 버린다(같은 화면이라도 다시 보내야 한다). */
+    @Synchronized
     fun onNewSession() {
         hasSent = false
         lastSentAtMs = 0L
         lastSentDigest = 0L
     }
 
+    @Synchronized
     fun hasSentFrame(): Boolean = hasSent
 
+    @Synchronized
     fun lastSentDigestValue(): Long = lastSentDigest
 
+    @Synchronized
     fun msSinceLastSend(nowMs: Long): Long = if (hasSent) (nowMs - lastSentAtMs).coerceAtLeast(0L) else Long.MAX_VALUE
 
-    fun totalSentCount(): Long = totalSent
+    fun totalSentCount(): Long = totalSent.get()
 
     /**
      * 지금 이 프레임을 realtimeInput.video 로 보낼지 결정한다.
      * @param kind PERIODIC(정기) / FRESH(도구 직후) / FORCE(재연결 직후)
      * @param nowMs 단조 시계(elapsedRealtime)
-     * @param digest 이번 프레임 JPEG 의 CRC32
-     * @param changed 마지막으로 본 프레임(전송 여부 무관)과 내용이 다른지
+     * @param digest 이번 프레임의 내용 다이제스트(테두리 16dp 제외)
+     * @param changed 마지막으로 **본** 프레임과 다른지 — 참고용. 전송 판정은 마지막으로 **전송한**
+     *              프레임의 다이제스트([lastSentDigest]) 로만 한다(v1.2.8-test code 59).
      */
+    @Synchronized
     fun decide(kind: Kind, nowMs: Long, digest: Long, changed: Boolean): Decision {
         // 1) 1 FPS 하드 쿨다운: 어떤 종류든 마지막 전송 후 minIntervalMs 안에는 보내지 않는다.
         if (hasSent && nowMs - lastSentAtMs < minIntervalMs) {
@@ -79,21 +90,25 @@ class VideoFramePacer(
         if (kind == Kind.FRESH) {
             return Decision(true, if (!hasSent) "first" else "fresh")
         }
-        // 4) 정기 프레임.
+        // 4) 정기 프레임 — 마지막으로 **전송된** 프레임과 비교한다.
+        //    v1.2.8-test (code 59): rate_limited 등으로 전송되지 못한 프레임의 다이제스트를 기준으로
+        //    삼으면(서비스의 lastFrameDigest 덮어쓰기 버그), 쿨다운이 끝난 뒤 같은 새 화면이 와도
+        //    '변경 없음'으로 오판되어 키프레임(8초)까지 새 화면이 전송되지 않았다.
         if (!hasSent) return Decision(true, "first")
         val sameAsSent = digest == lastSentDigest
-        if (changed && !sameAsSent) return Decision(true, "changed")
+        if (!sameAsSent) return Decision(true, "changed")
         // 화면이 그대로여도 키프레임 주기가 지났으면 다시 보낸다(컨텍스트 압축으로 사라진 화면 복구).
         if (nowMs - lastSentAtMs >= keyframeIntervalMs) return Decision(true, "keyframe")
-        return Decision(false, if (sameAsSent) "unchanged" else "unchanged_not_due")
+        return Decision(false, "unchanged")
     }
 
     /** 실제로 전송에 성공했을 때만 호출한다. */
+    @Synchronized
     fun onSent(nowMs: Long, digest: Long) {
         hasSent = true
         lastSentAtMs = nowMs
         lastSentDigest = digest
-        totalSent += 1L
+        totalSent.incrementAndGet()
     }
 
     companion object {

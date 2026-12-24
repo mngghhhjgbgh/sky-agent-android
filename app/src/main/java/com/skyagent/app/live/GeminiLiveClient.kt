@@ -2,15 +2,18 @@ package com.skyagent.app.live
 
 import android.util.Base64
 import android.util.Log
+import com.skyagent.app.SecretRedactor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.Buffer
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Gemini Live API BidiGenerateContent WebSocket 클라이언트.
@@ -55,6 +58,12 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
     @Volatile
     private var closeNotified: Boolean = false
 
+    /**
+     * v1.2.8-test (code 59): 한 세대에서 터미널 콜백(onClosed 또는 onFailure)은 정확히 1회만 상위로 보낸다.
+     * (code 58 까지는 onClosing → onFailure 가 둘 다 상위로 가 재연결 카운터·모델 폴백이 2회씩 돌았다)
+     */
+    private val terminalNotified = AtomicBoolean(false)
+
     private val sendLock = Any()
 
     /**
@@ -78,6 +87,7 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
         closed = false
         ready = false
         closeNotified = false
+        terminalNotified.set(false)
         val previous = socket
         socket = null
         if (previous != null) {
@@ -105,6 +115,9 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
                     return
                 }
                 Log.i(TAG, "WebSocket open (gen=$myGen)")
+                // v1.2.8-test (code 59): newWebSocket() 반환 전에 onOpen 이 먼저 도착하는 레이스에서도
+                // socket 이 비어 초기 전송(sendRaw)이 유실되지 않게 여기서도 연결한다.
+                socket = webSocket
                 listener.onOpen()
                 // 첫 메시지로 setup을 보낸다. setupComplete를 받기 전에는 입력을 보내지 않는다.
                 val ok = webSocket.send(setupMessage.toString())
@@ -123,12 +136,17 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (!guard.isCurrent(myGen)) return
-                Log.i(TAG, "WebSocket closing code=$code reason=$reason")
+                val first = terminalNotified.compareAndSet(false, true)
+                Log.i(TAG, "WebSocket closing code=$code reason=${SecretRedactor.redact(reason).take(200)}")
                 closed = true
                 ready = false
                 closeWriter()
-                // v1.1.4: 서버가 보낸 close code·reason(예: 1011 Internal Error)을 그대로 리스너에 전달한다.
-                notifyClosedOnce(code, reason)
+                if (first) {
+                    // v1.1.4: 서버가 보낸 close code·reason(예: 1011 Internal Error)을 그대로 리스너에 전달한다.
+                    notifyClosedOnce(code, SecretRedactor.redact(reason))
+                }
+                // v1.2.8-test (code 59): 이후 onClosed/onFailure 가 와도 콜백을 다시 부르지 않게 세대를 무효화한다.
+                guard.invalidate()
                 try {
                     webSocket.close(1000, null)
                 } catch (_: Throwable) {
@@ -137,16 +155,19 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!guard.isCurrent(myGen)) return
-                Log.i(TAG, "WebSocket closed code=$code reason=$reason")
+                if (!terminalNotified.compareAndSet(false, true)) return
+                Log.i(TAG, "WebSocket closed code=$code reason=${SecretRedactor.redact(reason).take(200)}")
                 closed = true
                 ready = false
                 closeWriter()
-                notifyClosedOnce(code, reason)
+                notifyClosedOnce(code, SecretRedactor.redact(reason))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!guard.isCurrent(myGen)) return
-                Log.w(TAG, "WebSocket failure: ${t.message}", t)
+                if (!terminalNotified.compareAndSet(false, true)) return
+                val safeMessage = SecretRedactor.redact(t.message ?: "")
+                Log.w(TAG, "WebSocket failure: ${safeMessage.take(300)}")
                 closed = true
                 ready = false
                 closeWriter()
@@ -158,10 +179,30 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
                     } catch (_: Throwable) {
                         null
                     }
+                    // v1.2.8-test (code 59): 응답 본문을 짧게만 읽어(최대 512B) 원인(API_KEY_INVALID 등)을 남기고
+                    // 응답을 반드시 닫는다(연결 반환 — 누수 방지). 본문·메시지는 키를 마스킹한다.
+                    var bodySnippet = ""
+                    if (response != null) {
+                        try {
+                            val body = response.body
+                            if (body != null) {
+                                val buf = Buffer()
+                                body.source().read(buf, 512L)
+                                bodySnippet = SecretRedactor.redact(buf.readUtf8())
+                                    .replace(Regex("\\s+"), " ").trim().take(240)
+                            }
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            response.close()
+                        } catch (_: Throwable) {
+                        }
+                    }
                     val failure = if (httpCode != null) {
-                        RuntimeException("HTTP $httpCode: ${t.message ?: ""}", t)
+                        val detail = listOf(safeMessage, bodySnippet).filter { it.isNotBlank() }.joinToString(" · ")
+                        RuntimeException("HTTP $httpCode: $detail", t)
                     } else {
-                        t
+                        if (safeMessage == (t.message ?: "")) t else RuntimeException(safeMessage, t)
                     }
                     listener.onFailure(failure)
                 } catch (_: Throwable) {
@@ -228,6 +269,14 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
     /** 화면 JPEG 프레임을 우선순위 큐의 최신 1장 슬롯에 넣는다. 수락되면 true. */
     override fun sendVideoFrame(jpeg: ByteArray): Boolean {
         if (!isReady() || jpeg.isEmpty()) return false
+        // v1.2.8-test (code 59) 백프레셔: OkHttp 송신 버퍼가 256KB 를 넘으면 주기적 비디오 프레임을 버린다
+        // (toolResponse·오디오 우선 — 16MB 오버플로로 소켓이 끊기는 것을 막는다). 페이서는 전송 성공 시에만 갱신된다.
+        val backlog = try {
+            socket?.queueSize() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        if (backlog > MAX_WS_BACKLOG_BYTES) return false
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
@@ -546,6 +595,9 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
 
     companion object {
         private const val TAG = "SkyLiveClient"
+
+        /** v1.2.8-test (code 59): WebSocket 송신 버퍼가 이 크기를 넘으면 비디오 프레임을 던진다. */
+        const val MAX_WS_BACKLOG_BYTES = 256L * 1024L
 
         /** v1.2.6 (code 47): toolResponse 첨부 스크린샷의 displayName (response.screen_after.$ref 와 같은 값). */
         const val SCREENSHOT_DISPLAY_NAME = "after_action_screen"
