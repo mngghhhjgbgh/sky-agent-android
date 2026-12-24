@@ -203,6 +203,7 @@ object DrawingEngine {
             "polygon", "다각형" -> "polygon"
             "star", "별", "별모양" -> "star"
             "heart", "하트", "심장" -> "heart"
+            "arrow", "화살표", "화살", "arrow_pointer" -> "arrow"
             else -> "circle"
         }
     }

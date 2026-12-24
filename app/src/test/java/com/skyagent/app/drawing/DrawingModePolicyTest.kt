@@ -1,0 +1,46 @@
+package com.skyagent.app.drawing
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.2.8-test (code 62): 그리기 모드 정책 — 일반 앱은 오버레이 잉크, 실제 드로잉 캔버스 앱만 자동 touch.
+ */
+class DrawingModePolicyTest {
+
+    @Test
+    fun genericAppsDefaultToOverlayInk() {
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("", "com.android.settings"))
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("", "com.instagram.android"))
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("", ""))
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("auto", "com.kakao.talk"))
+    }
+
+    @Test
+    fun knownCanvasAppsAutoSwitchToTouchCanvas() {
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("", "com.samsung.android.app.notes"))
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("", "jp.ne.ibis.ibispaintx.app"))
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("", "COM.SAMSUNG.ANDROID.APP.NOTES"))
+        assertTrue(DrawingModePolicy.isCanvasPackage("com.sec.android.mimage.photoretouching"))
+        assertFalse(DrawingModePolicy.isCanvasPackage("com.android.chrome"))
+    }
+
+    @Test
+    fun explicitModeOverridesAutoDetection() {
+        // 캔버스 앱이라도 mode="overlay" 면 화면 위 잉크로(예: "저 브러시 버튼에 동그라미 쳐줘")
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("overlay", "com.samsung.android.app.notes"))
+        assertEquals(DrawingModePolicy.Mode.OVERLAY, DrawingModePolicy.resolve("오버레이", "com.samsung.android.app.notes"))
+        // 일반 앱에서도 mode="touch" 면 실제 드래그
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("touch", "com.android.settings"))
+        assertEquals(DrawingModePolicy.Mode.TOUCH_CANVAS, DrawingModePolicy.resolve("캔버스", "com.android.settings"))
+    }
+
+    @Test
+    fun normalizeModeHandlesAliasesAndUnknown() {
+        assertEquals("overlay", DrawingModePolicy.normalizeMode(" ink "))
+        assertEquals("touch", DrawingModePolicy.normalizeMode("DRAW_APP"))
+        assertEquals("", DrawingModePolicy.normalizeMode("whatever"))
+    }
+}

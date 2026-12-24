@@ -12,7 +12,7 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 61
+        versionCode = 62
         versionName = "1.2.8-test-webrtc"
     }
 

@@ -17,6 +17,9 @@ class ToolCancelPolicyTest {
         assertTrue(ToolCancelPolicy.shouldCancelOnBargeIn("wait_for_text"))
         // 별칭·대문자도 정규화해서 같게 본다.
         assertTrue(ToolCancelPolicy.shouldCancelOnBargeIn(" EXECUTE_ACTIONS "))
+        // v1.2.8-test (code 62): 드로잉 캔버스 앱에서 dispatchGesture 로 긋는 중이면 남은 획을 즉시 취소
+        assertTrue(ToolCancelPolicy.shouldCancelOnBargeIn("draw_path"))
+        assertTrue(ToolCancelPolicy.shouldCancelOnBargeIn("draw_shape"))
     }
 
     @Test

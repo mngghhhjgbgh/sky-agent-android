@@ -17,7 +17,11 @@ object ToolCancelPolicy {
         "execute_actions",
         "execute_action_batch",
         "wait",
-        "wait_for_text"
+        "wait_for_text",
+        // v1.2.8-test (code 62): 드로잉 캔버스 앱에 dispatchGesture 로 여러 획을 긋는 중 바지인/정지하면
+        // 남은 획을 즉시 멈추고 패스스루를 복구한다(오버레이 잉크 모드는 즉시 표시 후 이미 끝나 있음).
+        "draw_path",
+        "draw_shape"
     )
 
     /** 이 도구가 바지인 시 즉시 취소(cancel)할 대상인지. */

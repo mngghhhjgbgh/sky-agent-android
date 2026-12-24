@@ -258,6 +258,17 @@ class OverlayController(
     private var lastChatSentText: String = ""
     private var lastChatSentAt: Long = 0L
     private var badgeAnimator: ValueAnimator? = null
+    /** v1.2.8-test (code 62): 하단 바 모션 — 등장/퇴장·라벨 크로스페이드·정지 버튼 폭·프레스 피드백 애니메이터 */
+    private var badgeShowAnimator: ValueAnimator? = null
+    private var badgeHideAnimator: ValueAnimator? = null
+    private var labelAnimator: ValueAnimator? = null
+    private var labelWidthAnimator: ValueAnimator? = null
+    private var stopAnimator: ValueAnimator? = null
+    private var badgeLabelText: String = ""
+    private var stopShown: Boolean = false
+    private var stopProgress: Float = 0f
+    private var hideAnimating: Boolean = false
+    private val pressAnimators = HashMap<View, ValueAnimator>()
     /** 접힌 배지의 마지막 실측 크기(px) — 이 크기에서 펼쳐진다 */
     private var collapsedW: Int = 0
     private var collapsedH: Int = 0
@@ -316,6 +327,13 @@ class OverlayController(
         var timeout: Runnable? = null
     }
     private val highlights = ArrayList<HighlightEntry>(MAX_HIGHLIGHTS)
+
+    // ---- v1.2.8-test (code 62): 화면 위 잉크 드로잉 레이어(draw_path·draw_shape) — HUD 아래 레이어
+    //  평소에는 1×1px(GONE) 로만 붙어 있고, 잉크가 생기면 그 순간에만 전체 화면으로 확장한다.
+    //  (항상 전체 화면 투명 창을 띄워 두면 금융 앱 setFilterTouchesWhenObscured 에 걸릴 수 있어서)
+    private var inkView: InkOverlayView? = null
+    private var inkParams: WindowManager.LayoutParams? = null
+    private var inkWindowExpanded: Boolean = false
 
     private var muted: Boolean = false
 
@@ -460,7 +478,8 @@ class OverlayController(
     /** 배지 라벨·인디케이터·정지 버튼을 현재 상태에 맞게 반영한다(메인 스레드). */
     private fun applyBadgeVisualLocked() {
         val label = badgeLabel ?: return
-        label.text = computeBadgeText()
+        val newText = computeBadgeText()
+        setBadgeLabelTextLocked(label, newText)
         label.setTextColor(
             if (connectionBadgeState == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
         )
@@ -469,12 +488,439 @@ class OverlayController(
         } catch (_: Throwable) {
         }
         val showStop = ActivityStatePolicy.showsStopButton(connectionBadgeState, activityState)
-        val vis = if (showStop) View.VISIBLE else View.GONE
+        updateStopButtonLocked(showStop)
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 62): 하단 바 부드러운 모션
+
+    private fun animationsEnabled(): Boolean = try {
+        ValueAnimator.areAnimatorsEnabled()
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun easeEmphasized(): PathInterpolator = PathInterpolator(
+        OverlayMotionPolicy.EXPAND_X1, OverlayMotionPolicy.EXPAND_Y1,
+        OverlayMotionPolicy.EXPAND_X2, OverlayMotionPolicy.EXPAND_Y2
+    )
+
+    private fun easeStandard(): PathInterpolator = PathInterpolator(
+        OverlayMotionPolicy.EASE_X1, OverlayMotionPolicy.EASE_Y1,
+        OverlayMotionPolicy.EASE_X2, OverlayMotionPolicy.EASE_Y2
+    )
+
+    private fun easeAccelExit(): PathInterpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
+
+    /**
+     * 배지 문구 교체 — 같은 문구면 no-op. 바뀌면 옛 문구 70ms 아웃(위로 4dp) → 새 문구 150ms 인(아래에서 올라 음).
+     * 숫자 스텝(누름는 중 · 2/4 → 3/4)만 바뀔 때는 슬라이드 없이 100ms 크로스페이드만 한다.
+     * 알약 창 폭은 실측 목표 폭으로 190ms 보간해 튐을 없앤다.
+     */
+    private fun setBadgeLabelTextLocked(label: TextView, newText: String) {
+        val oldText = badgeLabelText
+        if (newText == oldText && label.text.toString() == newText) return
+        labelAnimator?.cancel()
+        labelAnimator = null
+        if (oldText.isEmpty() || label.width <= 0 || !animationsEnabled()) {
+            // 첫 생성 시점·시스템 모션 끔 — 애니메이션 없이 바로 교체
+            label.animate().cancel()
+            label.text = newText
+            label.alpha = 1f
+            label.translationY = 0f
+            badgeLabelText = newText
+            animateBadgeWidthLocked()
+            return
+        }
+        val digitsOnly = OverlayMotionPolicy.differsOnlyInDigits(oldText, newText)
+        val outMs = if (digitsOnly) 45L else OverlayMotionPolicy.LABEL_OUT_MS
+        val inMs = if (digitsOnly) 55L else OverlayMotionPolicy.LABEL_IN_MS
+        val slide = if (digitsOnly) 0f else dpf(OverlayMotionPolicy.LABEL_SLIDE_DP)
+        val total = (outMs + inMs).coerceAtLeast(1L)
+        val startOutAlpha = label.alpha.coerceIn(0f, 1f)
+        var swapped = false
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = total
+        anim.interpolator = LinearInterpolator()
+        anim.addUpdateListener { va ->
+            try {
+                val t = (va.animatedValue as Float).coerceIn(0f, 1f)
+                val outFrac = outMs.toFloat() / total.toFloat()
+                if (t < outFrac) {
+                    val p = if (outFrac > 0f) t / outFrac else 1f
+                    label.alpha = startOutAlpha * (1f - p)
+                    label.translationY = -slide * p
+                } else {
+                    if (!swapped) {
+                        swapped = true
+                        label.text = newText
+                        badgeLabelText = newText
+                        animateBadgeWidthLocked()
+                        label.translationY = slide
+                    }
+                    val q = ((t - outFrac) / (1f - outFrac).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
+                    val eased = 1f - (1f - q) * (1f - q)
+                    label.alpha = eased
+                    label.translationY = slide * (1f - eased)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (labelAnimator !== animation) return
+                labelAnimator = null
+                if (!swapped) {
+                    label.text = newText
+                    badgeLabelText = newText
+                }
+                label.alpha = 1f
+                label.translationY = 0f
+            }
+        })
+        labelAnimator = anim
+        anim.start()
+    }
+
+    /**
+     * 접힌 배지 알약의 창 폭을 옛 폭 → 새 문구 실측 폭으로 부드럽게 보간한다.
+     * 끝나면 WRAP_CONTENT 로 돌려 다른 상태 변화에 자동으로 맞게 한다.
+     */
+    private fun animateBadgeWidthLocked() {
+        val root = badgeRoot ?: return
+        val pill = badgePill ?: return
+        val lp = badgeParams ?: return
+        if (chatExpanded || chatBar?.visibility == View.VISIBLE) return
+        val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         try {
-            if (badgeDivider?.visibility != vis) badgeDivider?.visibility = vis
-            if (badgeStopButton?.visibility != vis) badgeStopButton?.visibility = vis
+            pill.measure(unspec, unspec)
+        } catch (_: Throwable) {
+            return
+        }
+        val targetW = pill.measuredWidth.coerceAtLeast(1)
+        val curW = when {
+            lp.width > 0 -> lp.width
+            root.width > 0 -> root.width
+            else -> targetW
+        }
+        labelWidthAnimator?.cancel()
+        labelWidthAnimator = null
+        if (curW == targetW || !animationsEnabled()) {
+            if (lp.width != WindowManager.LayoutParams.WRAP_CONTENT) {
+                lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                try {
+                    hostWm.updateViewLayout(root, lp)
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
+        val anim = ValueAnimator.ofFloat(curW.toFloat(), targetW.toFloat())
+        anim.duration = OverlayMotionPolicy.LABEL_WIDTH_MS
+        anim.interpolator = easeStandard()
+        var cancelled = false
+        anim.addUpdateListener { va ->
+            try {
+                val w = (va.animatedValue as Float).roundToInt().coerceAtLeast(1)
+                if (lp.width != w) {
+                    lp.width = w
+                    hostWm.updateViewLayout(root, lp)
+                    syncSubtitlePositionLocked()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (cancelled) return
+                labelWidthAnimator = null
+                try {
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    hostWm.updateViewLayout(root, lp)
+                    syncSubtitlePositionLocked()
+                } catch (_: Throwable) {
+                }
+            }
+        })
+        labelWidthAnimator = anim
+        anim.start()
+    }
+
+    /**
+     * ■ 정지 버튼 + 1dp 구분선 등장/퇴장 — 폭(0↔30dp)·마진·알파·스케일(0.8↔1.0)을 함께 보간한다.
+     * 퇴장 시작 순간 isEnabled=false 로 연타 오열림을 막는다(code 61 400ms 쿨다운 유지).
+     */
+    private fun updateStopButtonLocked(show: Boolean) {
+        if (stopShown == show && stopAnimator == null) {
+            applyStopProgressLocked(if (show) 1f else 0f, show)
+            return
+        }
+        stopShown = show
+        val stop = badgeStopButton ?: return
+        val divider = badgeDivider ?: return
+        stopAnimator?.cancel()
+        stopAnimator = null
+        stop.isEnabled = show
+        val from = stopProgress.coerceIn(0f, 1f)
+        val to = if (show) 1f else 0f
+        if (!animationsEnabled() || from == to) {
+            applyStopProgressLocked(to, show)
+            return
+        }
+        val dur = if (show) OverlayMotionPolicy.STOP_IN_MS else OverlayMotionPolicy.STOP_OUT_MS
+        val anim = ValueAnimator.ofFloat(from, to)
+        anim.duration = dur
+        anim.interpolator = if (show) easeEmphasized() else easeAccelExit()
+        var cancelled = false
+        anim.addUpdateListener { va ->
+            try {
+                applyStopProgressLocked((va.animatedValue as Float).coerceIn(0f, 1f), show)
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (cancelled) return
+                stopAnimator = null
+                applyStopProgressLocked(to, show)
+            }
+        })
+        stopAnimator = anim
+        anim.start()
+    }
+
+    private fun applyStopProgressLocked(p: Float, show: Boolean) {
+        val stop = badgeStopButton ?: return
+        val divider = badgeDivider ?: return
+        stopProgress = p
+        val vis = if (p > 0.001f) View.VISIBLE else View.GONE
+        try {
+            if (stop.visibility != vis) stop.visibility = vis
+            if (divider.visibility != vis) divider.visibility = vis
+            stop.alpha = p
+            val sc = OverlayMotionPolicy.STOP_START_SCALE + (1f - OverlayMotionPolicy.STOP_START_SCALE) * p
+            stop.scaleX = sc
+            stop.scaleY = sc
+            divider.alpha = p
+            val stopLp = stop.layoutParams as? LinearLayout.LayoutParams
+            if (stopLp != null) {
+                stopLp.width = (dp(30) * p).roundToInt().coerceAtLeast(0)
+                stopLp.height = dp(16)
+                stop.layoutParams = stopLp
+            }
+            val divLp = divider.layoutParams as? LinearLayout.LayoutParams
+            if (divLp != null) {
+                divLp.width = (dp(1) * p).roundToInt().coerceAtLeast(0)
+                divLp.height = dp(14)
+                divLp.marginStart = (dp(9) * p).roundToInt().coerceAtLeast(0)
+                divLp.marginEnd = (dp(1) * p).roundToInt().coerceAtLeast(0)
+                divider.layoutParams = divLp
+            }
+            if (p <= 0.001f || !show) stop.isEnabled = show
         } catch (_: Throwable) {
         }
+    }
+
+    /** 버튼 터치 프레스 피드백 — DOWN 시 0.96 으로 눌리고 UP/CANCEL 시 1.0 으로 부드럽게 복귀. */
+    private fun attachPressFeedback(view: View, skipWhenExpanded: Boolean = false) {
+        view.setOnTouchListener { v, e ->
+            try {
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> if (!(skipWhenExpanded && chatExpanded)) {
+                        animatePressLocked(v, OverlayMotionPolicy.PRESS_SCALE, OverlayMotionPolicy.PRESS_IN_MS)
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> if (!(skipWhenExpanded && chatExpanded)) {
+                        animatePressLocked(v, 1f, OverlayMotionPolicy.PRESS_OUT_MS)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            false
+        }
+    }
+
+    private fun animatePressLocked(view: View, target: Float, durationMs: Long) {
+        pressAnimators.remove(view)?.cancel()
+        if (!animationsEnabled()) {
+            view.scaleX = target
+            view.scaleY = target
+            return
+        }
+        val from = view.scaleX
+        if (abs(from - target) < 0.001f) return
+        val a = ValueAnimator.ofFloat(from, target)
+        a.duration = OverlayMotionPolicy.durationFor(durationMs, true)
+        a.interpolator = easeStandard()
+        a.addUpdateListener { va ->
+            try {
+                val s = va.animatedValue as Float
+                view.scaleX = s
+                view.scaleY = s
+            } catch (_: Throwable) {
+            }
+        }
+        pressAnimators[view] = a
+        a.start()
+    }
+
+    /** 배지 등장: 창을 10dp 아래에서 올리며(로 y 감소) 알약이 0.94 → 1.0 스케일 + 페이드 인. */
+    private fun animateBadgeEntranceLocked() {
+        val root = badgeRoot ?: return
+        val pill = badgePill ?: return
+        val lp = badgeParams ?: return
+        badgeShowAnimator?.cancel()
+        badgeShowAnimator = null
+        badgeHideAnimator?.cancel()
+        badgeHideAnimator = null
+        hideAnimating = false
+        root.alpha = 1f
+        root.scaleX = 1f
+        root.scaleY = 1f
+        if (!animationsEnabled()) {
+            pill.alpha = 1f
+            pill.translationY = 0f
+            pill.scaleX = 1f
+            pill.scaleY = 1f
+            return
+        }
+        val baseY = lp.y
+        val slide = dpf(OverlayMotionPolicy.SHOW_SLIDE_DP)
+        pill.alpha = 0f
+        pill.scaleX = OverlayMotionPolicy.SHOW_START_SCALE
+        pill.scaleY = OverlayMotionPolicy.SHOW_START_SCALE
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = OverlayMotionPolicy.SHOW_MS
+        anim.interpolator = easeEmphasized()
+        var cancelled = false
+        anim.addUpdateListener { va ->
+            try {
+                val t = (va.animatedValue as Float).coerceIn(0f, 1f)
+                pill.alpha = t
+                val sc = OverlayMotionPolicy.SHOW_START_SCALE + (1f - OverlayMotionPolicy.SHOW_START_SCALE) * t
+                pill.scaleX = sc
+                pill.scaleY = sc
+                val wantY = baseY + (slide * (1f - t)).roundToInt()
+                if (badgeParams === lp && lp.y != wantY && !chatExpanded) {
+                    lp.y = wantY
+                    hostWm.updateViewLayout(root, lp)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (cancelled || badgeShowAnimator !== animation) return
+                badgeShowAnimator = null
+                try {
+                    pill.alpha = 1f
+                    pill.scaleX = 1f
+                    pill.scaleY = 1f
+                    if (badgeParams === lp && !chatExpanded && lp.y != baseY) {
+                        lp.y = baseY
+                        hostWm.updateViewLayout(root, lp)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        })
+        badgeShowAnimator = anim
+        anim.start()
+    }
+
+    /** 퇴장 애니메이션 도중·직후 show() 가 오면 지체 없이 정리하고 새로 띄운다. */
+    private fun abortPendingHideLocked() {
+        badgeHideAnimator?.cancel()
+        badgeHideAnimator = null
+        badgeShowAnimator?.cancel()
+        badgeShowAnimator = null
+        if (hideAnimating || badgeRoot != null) {
+            hideAnimating = false
+            removeAllOverlaysLocked()
+        }
+        hideAnimating = false
+    }
+
+    /** hide() — 배지 퇴장(아래로 10dp + 0.95 스케일 + 페이드 170ms) 후 모든 창을 정리한다. */
+    private fun beginHideLocked() {
+        val root = badgeRoot
+        val lp = badgeParams
+        sessionShown = false
+        pendingShow = false
+        connectionBadgeState = ConnectionBadgeState.CONNECTING
+        activityState = AgentActivityState.LISTENING
+        executingLabel = ""
+        transientLabel = ""
+        mainHandler.removeCallbacks(transientLabelRunnable)
+        badgeShowAnimator?.cancel()
+        badgeShowAnimator = null
+        labelAnimator?.cancel()
+        labelAnimator = null
+        labelWidthAnimator?.cancel()
+        labelWidthAnimator = null
+        stopAnimator?.cancel()
+        stopAnimator = null
+        if (root == null || lp == null || !animationsEnabled() || chatExpanded) {
+            finishHideCleanupLocked()
+            return
+        }
+        badgeHideAnimator?.cancel()
+        hideAnimating = true
+        val baseY = lp.y
+        val slide = dpf(10f)
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = OverlayMotionPolicy.HIDE_MS
+        anim.interpolator = easeAccelExit()
+        var cancelled = false
+        anim.addUpdateListener { va ->
+            try {
+                val t = (va.animatedValue as Float).coerceIn(0f, 1f)
+                root.alpha = 1f - t
+                val sc = 1f - 0.05f * t
+                root.scaleX = sc
+                root.scaleY = sc
+                val wantY = baseY + (slide * t).roundToInt()
+                if (badgeParams === lp && lp.y != wantY) {
+                    lp.y = wantY
+                    hostWm.updateViewLayout(root, lp)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (cancelled || badgeHideAnimator !== animation) return
+                badgeHideAnimator = null
+                hideAnimating = false
+                finishHideCleanupLocked()
+            }
+        })
+        badgeHideAnimator = anim
+        anim.start()
+    }
+
+    private fun finishHideCleanupLocked() {
+        hideAnimating = false
+        unregisterConfigCallback()
+        removeAllOverlaysLocked()
+        cursorPlaced = false
+        lastSpeechActivityAt = 0L
+        muted = false
     }
 
     /** v1.2.8-test (code 61): 활동 상태(듣는 중/생각 중/실행 중/말하는 중) 갱신 — 즉시 반영. */
@@ -560,6 +1006,8 @@ class OverlayController(
 
     private fun showLockedInternal() {
         if (sessionShown) return
+        // v1.2.8-test (code 62): 퇴장 애니메이션 중에 다시 show() 가 들어오면 즉시 정리하고 새로 붙인다.
+        abortPendingHideLocked()
         resolveHostLocked()
         // v1.1.10: 새 세션 시작 시 화면 크기 캐시 초기화
         cachedScreenW = 0
@@ -577,6 +1025,7 @@ class OverlayController(
         sessionShown = true
         registerConfigCallback()
         addAllOverlaysLocked()
+        animateBadgeEntranceLocked()
     }
 
     /**
@@ -630,6 +1079,8 @@ class OverlayController(
     }
 
     private fun addAllOverlaysLocked() {
+        // v1.2.8-test (code 62): 잉크 레이어를 가장 먼저 붙여 HUD(글로우·커서·자막·배지) 아래에 깔리게 한다.
+        addInkOverlayLocked()
         addEdgeGlowLocked()
         ensureGlowAnimatorLocked()
         ensureGlowFlowAnimatorLocked()
@@ -640,6 +1091,20 @@ class OverlayController(
     }
 
     private fun removeAllOverlaysLocked() {
+        // v1.2.8-test (code 62): 하단 바 모션 애니메이터·프레스 애니메이터 정리(누수·유령 제거 방지)
+        badgeShowAnimator?.cancel(); badgeShowAnimator = null
+        badgeHideAnimator?.cancel(); badgeHideAnimator = null
+        labelAnimator?.cancel(); labelAnimator = null
+        labelWidthAnimator?.cancel(); labelWidthAnimator = null
+        stopAnimator?.cancel(); stopAnimator = null
+        for (a in pressAnimators.values) {
+            try { a.cancel() } catch (_: Throwable) { }
+        }
+        pressAnimators.clear()
+        badgeLabelText = ""
+        stopShown = false
+        stopProgress = 0f
+        hideAnimating = false
         mainHandler.removeCallbacks(hideCheckRunnable)
         mainHandler.removeCallbacks(glowVerifyRunnable)
         glowVerifyScheduled = false
@@ -677,6 +1142,7 @@ class OverlayController(
         cornerGlowViews.clear()
         cornerGlowParams.clear()
         clearHighlightsLocked()
+        removeInkOverlayLocked()
 
         val cv = cursorView
         cursorView = null
@@ -715,6 +1181,9 @@ class OverlayController(
         badgeRoot = null
         badgePill = null
         badgeLabel = null
+        badgeIndicator = null
+        badgeDivider = null
+        badgeStopButton = null
         badgeParams = null
         badgeTouchRect = null
         chatBar = null
@@ -1391,6 +1860,12 @@ class OverlayController(
             badgeIndicator = indicator
             badgeDivider = divider
             badgeStopButton = stop
+            badgeLabelText = label.text.toString()
+            // v1.2.8-test (code 62): 버튼 프레스 피드백(0.96 스케일) — 배지·정지·보내기·닫기
+            attachPressFeedback(pill, skipWhenExpanded = true)
+            attachPressFeedback(stop)
+            attachPressFeedback(send)
+            attachPressFeedback(close)
             applyBadgeVisualLocked()
             chatBar = bar
             chatInput = input
@@ -1496,6 +1971,7 @@ class OverlayController(
     /** v1.2.8-test (code 61): 배지 우측 정지 버튼(■) — 진행 중인 묶음 작업·발화를 즉시 중단한다. */
     private fun onBadgeStopTappedLocked() {
         if (aiGesturePassThrough) return
+        if (!stopShown || stopProgress < 0.99f) return
         stopCooldownUntil = SystemClock.uptimeMillis() + STOP_OPEN_COOLDOWN_MS
         try {
             badgeRoot?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -1615,10 +2091,13 @@ class OverlayController(
         val curW = lp.width.takeIf { it > 0 } ?: if (expand) collapsedW else expandedBarWidthPx()
         val curH = lp.height.takeIf { it > 0 } ?: if (expand) collapsedH else expandedBarHeightPx()
         val startF = currentExpandFraction(curW, curH)
-        val fullMs = if (expand) CHAT_EXPAND_MS else CHAT_COLLAPSE_MS
+        // v1.2.8-test (code 62): 펼침=EASE_EMPHASIZED_DECEL · 접힘=EASE_STANDARD, 시스템 모션 설정 존중
+        val fullMs = if (expand) OverlayMotionPolicy.EXPAND_MS else OverlayMotionPolicy.COLLAPSE_MS
         val anim = ValueAnimator.ofFloat(startF, targetF)
-        anim.duration = (fullMs * abs(targetF - startF)).toLong().coerceAtLeast(90L)
-        anim.interpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
+        anim.duration = OverlayMotionPolicy.durationFor(
+            (fullMs * abs(targetF - startF)).toLong().coerceAtLeast(90L), animationsEnabled()
+        )
+        anim.interpolator = if (expand) easeEmphasized() else easeStandard()
         var cancelled = false
         anim.addUpdateListener { va ->
             try {
@@ -2957,15 +3436,156 @@ class OverlayController(
         view.addOnLayoutChangeListener(listener)
     }
 
-    /** 표시 중인 하이라이트를 모두 즉시 지운다. (clear_highlights 도구·세션 종료 시) */
+    /** 표시 중인 하이라이트를 모두 즉시 지운다. (clear_highlights 도구·세션 종료 시) — code 62: 그린 잉크도 함께 지운다. */
     fun clearHighlights() {
         postSafe {
             try {
                 clearHighlightsLocked()
+                clearInkLocked(immediate = false)
             } catch (t: Throwable) {
                 Log.w(TAG, "clear highlight failed", t)
             }
         }
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 62): 화면 위 잉크 드로잉
+
+    /**
+     * 잉크 드로잉 창(shrink 상태)을 만든다. addAllOverlaysLocked 맨 처음 — 다른 HUD 창들보다 아래에 깔린다.
+     * flags 의 FLAG_NOT_TOUCHABLE 로 아래 앱 터치는 100% 통과한다.
+     */
+    private fun addInkOverlayLocked() {
+        if (inkView != null) return
+        try {
+            val v = InkOverlayView(hostContext)
+            v.visibility = View.GONE
+            v.onEmpty = {
+                postSafe {
+                    try {
+                        if (!sessionShown) return@postSafe
+                        shrinkInkWindowLocked()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            val lp = baseLp(1, 1, "SkyAgentInk")
+            lp.alpha = if (hostType == WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) 1f else OVERLAY_WINDOW_ALPHA
+            hostWm.addView(v, lp)
+            inkView = v
+            inkParams = lp
+            inkWindowExpanded = false
+        } catch (t: Throwable) {
+            Log.w(TAG, "ink overlay add failed", t)
+        }
+    }
+
+    private fun removeInkOverlayLocked() {
+        val v = inkView
+        inkView = null
+        inkParams = null
+        inkWindowExpanded = false
+        if (v != null) {
+            try {
+                v.teardown()
+                hostWm.removeView(v)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** 잉크 창을 전체 화면으로 펼친다. 이후 첫 레이아웃이 끝나면 InkOverlayView 가 정규화 좌표를 픽셀로 빌드한다. */
+    private fun expandInkWindowLocked(): InkOverlayView? {
+        val v = inkView ?: run { addInkOverlayLocked(); inkView }
+        val lp = inkParams
+        if (v == null || lp == null) return null
+        if (!inkWindowExpanded) {
+            v.visibility = View.VISIBLE
+            lp.width = WindowManager.LayoutParams.MATCH_PARENT
+            lp.height = WindowManager.LayoutParams.MATCH_PARENT
+            lp.x = 0
+            lp.y = 0
+            try {
+                hostWm.updateViewLayout(v, lp)
+            } catch (t: Throwable) {
+                Log.w(TAG, "ink window expand failed", t)
+            }
+            inkWindowExpanded = true
+        }
+        return v
+    }
+
+    /** 잉크가 모두 사라지면 창을 1×1(GONE) 로 접어 다른 앱 터치 차단을 피한다. */
+    private fun shrinkInkWindowLocked() {
+        val v = inkView ?: return
+        val lp = inkParams ?: return
+        try {
+            v.visibility = View.GONE
+        } catch (_: Throwable) {
+        }
+        if (inkWindowExpanded) {
+            lp.width = 1
+            lp.height = 1
+            lp.x = 0
+            lp.y = 0
+            try {
+                hostWm.updateViewLayout(v, lp)
+            } catch (_: Throwable) {
+            }
+            inkWindowExpanded = false
+        }
+    }
+
+    /**
+     * v1.2.8-test (code 62): tool 결과용 잉크 그리기 — 정규화 좌표 스펙 목록 하나를 한 그룹으로 표시한다.
+     * (draw-in → hold → fade 는 InkOverlayView 가 시간 기반으로 처리)
+     */
+    fun drawInk(specs: List<InkStrokeSpec>): Boolean {
+        if (specs.isEmpty()) return false
+        var ok = false
+        val action = Runnable {
+            try {
+                if (!sessionShown) return@Runnable
+                val v = expandInkWindowLocked() ?: return@Runnable
+                v.addGroup(specs)
+                ok = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "drawInk failed", t)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+            return ok
+        }
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                action.run()
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(150, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return ok
+    }
+
+    /** 그린 잉크를 모두 지운다(180ms 페이드). */
+    fun clearInk(immediate: Boolean = false) {
+        postSafe {
+            try {
+                clearInkLocked(immediate)
+            } catch (t: Throwable) {
+                Log.w(TAG, "clearInk failed", t)
+            }
+        }
+    }
+
+    private fun clearInkLocked(immediate: Boolean) {
+        val v = inkView ?: return
+        v.clearAll(immediate)
+        if (immediate) shrinkInkWindowLocked()
     }
 
     private fun clearHighlightsLocked() {
@@ -3179,18 +3799,12 @@ class OverlayController(
 
     fun hide() {
         postSafe {
-            sessionShown = false
-            pendingShow = false
-            connectionBadgeState = ConnectionBadgeState.CONNECTING
-            activityState = AgentActivityState.LISTENING
-            executingLabel = ""
-            transientLabel = ""
-            mainHandler.removeCallbacks(transientLabelRunnable)
-            unregisterConfigCallback()
-            removeAllOverlaysLocked()
-            cursorPlaced = false
-            lastSpeechActivityAt = 0L
-            muted = false
+            try {
+                beginHideLocked()
+            } catch (t: Throwable) {
+                Log.w(TAG, "overlay hide failed", t)
+                finishHideCleanupLocked()
+            }
         }
     }
 

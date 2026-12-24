@@ -518,21 +518,25 @@ class ToolExecutor(
         val executed = response.optBoolean("executed_now", false) &&
             !response.optBoolean("duplicate_suppressed", false) &&
             ToolStatus.isExecSucceeded(status)
-        scopeGuard.noteExecuted(executed, changed)
+        // v1.2.8-test (code 62): 화면에 잉크를 그리는 도구는 앱 화면을 바꾸지 않는 것이 정상이다.
+        //  (code 51 무진전 스톨 잠금이 그림 두 번 그린 뒤 턴을 잠그던 오회귀 방지)
+        val overlayArt = tool == "draw_path" || tool == "draw_shape"
+        scopeGuard.noteExecuted(executed, changed || overlayArt)
     }
 
     private suspend fun execute(name: String, args: JSONObject): JSONObject {
         // v1.0.7: 화면 하이라이트 표시는 오버레이 창만 쓰므로 접근성 서비스가 없어도 동작한다.
         when (name) {
             "highlight_screen", "highlight", "show_highlight" -> return handleHighlight(args)
-            "clear_highlights", "clear_highlight" -> {
+            "clear_highlights", "clear_highlight", "clear_drawings", "clear_ink" -> {
+                // v1.2.8-test (code 62): 하이라이트와 함께 draw_path/draw_shape 로 그린 잉크도 지운다.
                 val cleared = try {
                     SkyForegroundService.instance?.clearHighlights() ?: false
                 } catch (_: Throwable) {
                     false
                 }
-                return if (cleared) ok("화면에 표시 중인 하이라이트를 모두 지웠어요")
-                else error("하이라이트를 지울 수 없어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
+                return if (cleared) ok("화면에 표시 중인 하이라이트와 그린 그림을 모두 지웠어요")
+                else error("하이라이트와 그림을 지울 수 없어요. 세션이 실행 중인지 확인해 주세요", retryable = false)
             }
             // v1.1.4: 영구 메모리 도구 — 접근성 서비스 없이도 동작한다.
             "remember_memory", "remember", "save_memory" -> return handleRememberMemory(args)

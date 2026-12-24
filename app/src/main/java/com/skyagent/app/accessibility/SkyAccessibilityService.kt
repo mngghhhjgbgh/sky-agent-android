@@ -23,6 +23,9 @@ import com.skyagent.app.capture.GestureSafeArea
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.capture.WindowCapturePolicy
 import com.skyagent.app.drawing.DrawingEngine
+import com.skyagent.app.drawing.DrawingModePolicy
+import com.skyagent.app.drawing.InkStyle
+import com.skyagent.app.overlay.InkStrokeSpec
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.tools.ActionScopeGuard
 import com.skyagent.app.tools.ScreenSettlePolicy
@@ -1205,7 +1208,9 @@ class SkyAccessibilityService : AccessibilityService() {
         val lengthPx: Float,
         val mode: String,
         val closed: Boolean,
-        val boundsPx: FloatArray
+        val boundsPx: FloatArray,
+        /** v1.2.8-test (code 62): 오버레이 잉크용 정규화 점 배열 [x0,y0,x1,y1,...] 0~1000. */
+        val normFlat: FloatArray
     )
 
     private data class SequenceOutcome(
@@ -1217,6 +1222,71 @@ class SkyAccessibilityService : AccessibilityService() {
 
     private fun isApi30OrNewer(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
 
+    // ---------------------------------------------------------------- v1.2.8-test (code 62): 그리기 공통 헬퍼
+
+    /** 현재 포그라운드 패키지명(드로잉 캔버스 앱 자동 감지용). 실패하면 빈 문자열 → 안전하게 OVERLAY. */
+    private fun foregroundPackageName(): String = try {
+        foregroundAppInfo()?.first.orEmpty()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** width_dp(2~10, 기본 4). draw_path 는 width 별칭도 허용하고 draw_shape 는 box width 와 충돌하므로 허용하지 않는다. */
+    private fun inkWidthDp(args: JSONObject, allowWidthAlias: Boolean): Float {
+        val w = args.optDouble("width_dp", Double.NaN)
+        val chosen = when {
+            !w.isNaN() -> w
+            allowWidthAlias -> args.optDouble("width", Double.NaN)
+            else -> Double.NaN
+        }
+        return InkStyle.clampWidthDp(if (chosen.isNaN()) InkStyle.DEFAULT_WIDTH_DP else chosen.toFloat())
+    }
+
+    /** ttl_ms(2~30초, 기본 10초) — hold_ms 별칭 허용. */
+    private fun inkHoldMs(args: JSONObject): Long =
+        InkStyle.clampHoldMs(args.optLong("ttl_ms", args.optLong("hold_ms", 0L)))
+
+    private fun normFlatOf(points: List<DrawingEngine.Pt>): FloatArray {
+        val out = FloatArray(points.size * 2)
+        for ((i, pt) in points.withIndex()) {
+            out[i * 2] = pt.x
+            out[i * 2 + 1] = pt.y
+        }
+        return out
+    }
+
+    /** prepared(화면 픽셀 경로) → 오버레이 잉크 스펙 목록. 획마다 draw-in 시간을 주고 STROKE_GAP_MS 간격으로 시작한다. */
+    private fun buildOverlaySpecs(
+        prepared: List<PreparedStroke>,
+        closed: Boolean,
+        smooth: Boolean,
+        colorKey: String,
+        widthDp: Float,
+        holdMs: Long,
+        requestedDrawMs: Long?
+    ): List<InkStrokeSpec> {
+        val specs = ArrayList<InkStrokeSpec>(prepared.size)
+        var delay = 0L
+        for (s in prepared) {
+            val drawMs = requestedDrawMs ?: InkStyle.clampDrawMs(s.durationMs)
+            if (specs.isNotEmpty() && delay + drawMs > InkStyle.MAX_TOTAL_DRAW_MS) break
+            specs.add(
+                InkStrokeSpec(
+                    pointsNorm = s.normFlat,
+                    closed = closed,
+                    smooth = smooth,
+                    colorKey = colorKey,
+                    widthDp = widthDp,
+                    drawMs = drawMs,
+                    holdMs = holdMs,
+                    startDelayMs = delay
+                )
+            )
+            delay += drawMs + InkStyle.STROKE_GAP_MS
+        }
+        return specs
+    }
+
     /**
      * v1.2.2: draw_path — 0~1000 정규화 좌표의 여러 점을 잇는 자유 곡선·대각선·닫힌 윤곽선을 그린다.
      *  - points: [x1,y1,x2,y2,...] (평평 배열 · [[x,y],...] 중첩 배열 · "x,y x,y" 문자열 모두 허용)
@@ -1224,7 +1294,9 @@ class SkyAccessibilityService : AccessibilityService() {
      *  - closed=true: 마지막 점을 첫 점과 이어 닫힌 윤곽선 (시작점 방향 4px 겹침으로 틈새 제거)
      *  - smooth=true: 모든 점을 정확히 지나는 Centripetal Catmull-Rom cubicTo 곡선 / false: 직선 연결
      *  - duration_ms: 생략 시 경로 길이(px)·기기 밀도·API 샘플링 주기에 비례해 자동 계산
-     *  - 각 획은 단일 contour Path → 1획=1 dispatchGesture, 획 사이 60ms 간격, 오버레이 터치 통과는 전체 1회 토글.
+     *  - v1.2.8-test (code 62): 기본은 화면 위 TYPE_ACCESSIBILITY_OVERLAY 잉크 레이어(어느 앱에서든 보임, 터치 통과).
+     *    현재 앱이 실제 드로잉 캔버스(삼성 노트·펜업·갤러리 편집 등)이거나 mode="touch" 면 기존처럼 dispatchGesture 로 캔버스에 직접 그린다.
+     *  - color(blue|cyan|amber|red|green|white), width_dp(2~10), ttl_ms(2~30초, 기본 10초), mode("overlay"|"touch", 기본 자동).
      */
     suspend fun drawPathNormalized(args: JSONObject): JSONObject {
         val m = mapping()
@@ -1290,9 +1362,9 @@ class SkyAccessibilityService : AccessibilityService() {
             val path = buildDrawPath(pts, closed, smooth, maxX, maxY)
             val len = PathMeasure(path, false).length
             if (len < 0.5f) continue
-            val mode = DrawingEngine.modeForStroke(pts.size, smooth)
+            val modeName = DrawingEngine.modeForStroke(pts.size, smooth)
             val dur = requested?.let { DrawingEngine.clampDurationMs(it, api30) }
-                ?: DrawingEngine.autoDurationMs(len, density, mode, api30)
+                ?: DrawingEngine.autoDurationMs(len, density, modeName, api30)
             var minX = Float.MAX_VALUE
             var minY = Float.MAX_VALUE
             var maxXv = -Float.MAX_VALUE
@@ -1303,15 +1375,17 @@ class SkyAccessibilityService : AccessibilityService() {
                 if (p.y < minY) minY = p.y
                 if (p.y > maxYv) maxYv = p.y
             }
+            val cleanNorm = DrawingEngine.cleanPoints(normPts).let { if (it.size >= 2) it else normPts }
             prepared.add(
                 PreparedStroke(
                     path = path,
                     durationMs = dur,
                     pointCount = pts.size,
                     lengthPx = len,
-                    mode = mode.name.lowercase(),
+                    mode = modeName.name.lowercase(),
                     closed = closed,
-                    boundsPx = floatArrayOf(minX, minY, maxXv, maxYv)
+                    boundsPx = floatArrayOf(minX, minY, maxXv, maxYv),
+                    normFlat = normFlatOf(cleanNorm)
                 )
             )
         }
@@ -1323,19 +1397,41 @@ class SkyAccessibilityService : AccessibilityService() {
             )
         }
 
-        val outcome = dispatchStrokeSequence(prepared)
-        if (!outcome.ok) {
-            return errorJson(
-                "그리기 실패: ${outcome.reason}. ${outcome.completed}/${prepared.size}획 완료 후 ${outcome.failedIndex + 1}번째 획에서 멈췄어요. 화면 상태를 확인하고 필요하면 나머지 획을 다시 draw_path로 그려 주세요.",
-                retryable = true
-            )
-                .put("failedStroke", outcome.failedIndex)
-                .put("completedStrokes", outcome.completed)
-                .put("totalStrokes", prepared.size)
-                .put("reason", outcome.reason)
-                .put("screenWidth", dw)
-                .put("screenHeight", dh)
-                .put("captureRegion", mappingJson(m))
+        val drawMode = DrawingModePolicy.resolve(args.optString("mode", ""), foregroundPackageName())
+        val colorKey = InkStyle.canonicalColor(args.optString("color", InkStyle.DEFAULT_COLOR))
+        val widthDp = inkWidthDp(args, allowWidthAlias = true)
+        val holdMs = inkHoldMs(args)
+        val requestedDraw = requested?.let { InkStyle.clampDrawMs(it) }
+        val overlayMode = drawMode == DrawingModePolicy.Mode.OVERLAY
+
+        if (overlayMode) {
+            val specs = buildOverlaySpecs(prepared, closed, smooth, colorKey, widthDp, holdMs, requestedDraw)
+            val shown = try {
+                SkyForegroundService.instance?.showInk(specs) ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            if (!shown) {
+                return errorJson(
+                    "화면에 그림을 표시하지 못했어요. 세션이 실행 중인지 확인해 주세요",
+                    retryable = true
+                )
+            }
+        } else {
+            val outcome = dispatchStrokeSequence(prepared)
+            if (!outcome.ok) {
+                return errorJson(
+                    "그리기 실패: ${outcome.reason}. ${outcome.completed}/${prepared.size}획 완료 후 ${outcome.failedIndex + 1}번째 획에서 멈췄어요. 화면 상태를 확인하고 필요하면 나머지 획을 다시 draw_path로 그려 주세요.",
+                    retryable = true
+                )
+                    .put("failedStroke", outcome.failedIndex)
+                    .put("completedStrokes", outcome.completed)
+                    .put("totalStrokes", prepared.size)
+                    .put("reason", outcome.reason)
+                    .put("screenWidth", dw)
+                    .put("screenHeight", dh)
+                    .put("captureRegion", mappingJson(m))
+            }
         }
 
         val details = JSONArray()
@@ -1347,11 +1443,12 @@ class SkyAccessibilityService : AccessibilityService() {
         var maxXv = -Float.MAX_VALUE
         var maxYv = -Float.MAX_VALUE
         for ((i, s) in prepared.withIndex()) {
+            val strokeDur = if (overlayMode) (requestedDraw ?: InkStyle.clampDrawMs(s.durationMs)) else s.durationMs
             val o = JSONObject()
                 .put("index", i)
                 .put("points", s.pointCount)
                 .put("lengthPx", s.lengthPx.roundToInt())
-                .put("durationMs", s.durationMs)
+                .put("durationMs", strokeDur)
                 .put("mode", s.mode)
                 .put("closed", s.closed)
                 .put(
@@ -1361,7 +1458,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 )
             details.put(o)
             totalPoints += s.pointCount
-            totalDuration += s.durationMs
+            totalDuration += strokeDur
             totalLength += s.lengthPx
             if (s.boundsPx[0] < minX) minX = s.boundsPx[0]
             if (s.boundsPx[1] < minY) minY = s.boundsPx[1]
@@ -1384,6 +1481,11 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("totalLengthPx", totalLength.roundToInt())
         r.put("totalDurationMs", totalDuration)
         r.put("strokeDetails", details)
+        r.put("mode", if (overlayMode) "overlay" else "touch")
+        r.put("rendered", if (overlayMode) "ink_overlay" else "gesture")
+        r.put("color", colorKey)
+        r.put("widthDp", widthDp)
+        r.put("ttlMs", holdMs)
         r.put(
             "drawnBoundsPx",
             JSONArray().put(minX.roundToInt()).put(minY.roundToInt())
@@ -1403,6 +1505,8 @@ class SkyAccessibilityService : AccessibilityService() {
     /**
      * v1.2.2: draw_shape — 지정한 0~1000 정규화 박스(x,y=중심, width·height=박스 크기)에 도형 윤곽선을
      * 화면 픽셀 기준으로 정확히 맞춰 그린다. (circle는 항상 픽셀 기준 진원 → 정규화 종횡비 왜곡 없음)
+     * v1.2.8-test (code 62): arrow 추가(to_x,to_y 있으면 x,y=꼬리→to_x,to_y=촉, 없으면 박스 ↘ 꼬리→↗ 촉 + rotation),
+     * 기본은 오버레이 잉크 · 드로잉 캔버스 앱/mode="touch" 만 실제 dispatchGesture.
      */
     suspend fun drawShapeNormalized(args: JSONObject): JSONObject {
         val m = mapping()
@@ -1446,58 +1550,134 @@ class SkyAccessibilityService : AccessibilityService() {
         val innerRatio = args.optDouble("inner_ratio", 0.4).toFloat().takeIf { it.isFinite() } ?: 0.4f
         val maxX = (m.displayW - 1).toFloat().coerceAtLeast(0f)
         val maxY = (m.displayH - 1).toFloat().coerceAtLeast(0f)
-        val shape = DrawingEngine.shapeOutline(
-            shapeRaw, left, top, right, bottom, rotation, sides, spikes, innerRatio, maxX, maxY
-        )
-        if (shape.points.size < 2) {
-            return errorJson(
-                "도형을 만들지 못했어요. shape 이름(${shapeRaw})과 x, y, width, height를 확인하세요",
-                retryable = true
-            )
-        }
-        val path = buildDrawPath(shape.points, shape.closed, shape.smooth, maxX, maxY)
-        val len = PathMeasure(path, false).length
-        if (len < 0.5f) {
-            return errorJson("도형 크기가 너무 작아 그릴 수 없어요. width·height를 키워 주세요", retryable = true)
-        }
         val api30 = isApi30OrNewer()
         val density = resources.displayMetrics.density
         val requested = args.optLong("duration_ms", 0L).takeIf { it > 0L }
-        val dur = requested?.let { DrawingEngine.clampDurationMs(it, api30) }
-            ?: DrawingEngine.autoDurationMs(len, density, shape.mode, api30)
+        val requestedDraw = requested?.let { InkStyle.clampDrawMs(it) }
+
+        val canonical = DrawingEngine.canonicalShape(shapeRaw)
+        val prepared = ArrayList<PreparedStroke>()
+
+        fun preparePx(pts: List<DrawingEngine.Pt>, closed: Boolean, smooth: Boolean, durOverride: Long? = null): PreparedStroke? {
+            val clean = DrawingEngine.cleanPoints(pts)
+            if (clean.size < 2) return null
+            val path = buildDrawPath(clean, closed, smooth, maxX, maxY)
+            val len = PathMeasure(path, false).length
+            if (len < 0.5f) return null
+            val modeName = DrawingEngine.modeForStroke(clean.size, smooth)
+            val dur = durOverride ?: (requested?.let { DrawingEngine.clampDurationMs(it, api30) }
+                ?: DrawingEngine.autoDurationMs(len, density, modeName, api30))
+            var mnX = Float.MAX_VALUE
+            var mnY = Float.MAX_VALUE
+            var mxX = -Float.MAX_VALUE
+            var mxY = -Float.MAX_VALUE
+            for (p in clean) {
+                if (p.x < mnX) mnX = p.x
+                if (p.x > mxX) mxX = p.x
+                if (p.y < mnY) mnY = p.y
+                if (p.y > mxY) mxY = p.y
+            }
+            val normPts = clean.map { DrawingEngine.Pt(pxToNormX(it.x, m), pxToNormY(it.y, m)) }
+            return PreparedStroke(
+                path = path,
+                durationMs = dur,
+                pointCount = clean.size,
+                lengthPx = len,
+                mode = modeName.name.lowercase(),
+                closed = closed,
+                boundsPx = floatArrayOf(mnX, mnY, mxX, mxY),
+                normFlat = normFlatOf(normPts)
+            )
+        }
+
+        if (canonical == "arrow") {
+            val toX = args.optDouble("to_x", Double.NaN)
+            val toY = args.optDouble("to_y", Double.NaN)
+            val capMin = InkStyle.ARROW_HEAD_MIN_DP * density
+            val capMax = InkStyle.ARROW_HEAD_MAX_DP * density
+            val geo = if (!toX.isNaN() && !toY.isNaN()) {
+                val tailPx = DrawingEngine.Pt(normToPxX(nx, m), normToPxY(ny, m))
+                val tipPx = DrawingEngine.Pt(
+                    normToPxX(toX.toFloat().coerceIn(0f, 1000f), m),
+                    normToPxY(toY.toFloat().coerceIn(0f, 1000f), m)
+                )
+                InkStyle.arrowFromPoints(tailPx, tipPx, maxX, maxY, capMin, capMax)
+            } else {
+                InkStyle.arrowGeometry(left, top, right, bottom, rotation, maxX, maxY, capMin, capMax)
+            }
+            preparePx(listOf(geo.tail, geo.tip), closed = false, smooth = false)?.let { prepared.add(it) }
+            preparePx(listOf(geo.wing1, geo.tip, geo.wing2), closed = false, smooth = false)?.let { prepared.add(it) }
+        } else {
+            val shape = DrawingEngine.shapeOutline(
+                shapeRaw, left, top, right, bottom, rotation, sides, spikes, innerRatio, maxX, maxY
+            )
+            preparePx(shape.points, shape.closed, shape.smooth)?.let { prepared.add(it) }
+        }
+
+        if (prepared.isEmpty()) {
+            return errorJson(
+                "도형을 만들지 못했어요. shape 이름($shapeRaw)과 x, y, width, height를 확인하세요",
+                retryable = true
+            )
+        }
+
+        val drawMode = DrawingModePolicy.resolve(args.optString("mode", ""), foregroundPackageName())
+        val colorKey = InkStyle.canonicalColor(args.optString("color", InkStyle.DEFAULT_COLOR))
+        val widthDp = inkWidthDp(args, allowWidthAlias = false)
+        val holdMs = inkHoldMs(args)
+        val overlayMode = drawMode == DrawingModePolicy.Mode.OVERLAY
+
+        if (overlayMode) {
+            val specs: List<InkStrokeSpec> = if (canonical == "arrow" && prepared.size == 2) {
+                val shaft = prepared[0]
+                val head = prepared[1]
+                val baseDraw = requestedDraw ?: InkStyle.clampDrawMs(shaft.durationMs)
+                val headDraw = (baseDraw * InkStyle.ARROW_HEAD_DRAW_FRAC).toLong().coerceAtLeast(InkStyle.MIN_DRAW_MS)
+                val headDelay = (baseDraw * InkStyle.ARROW_HEAD_START_FRAC).toLong()
+                listOf(
+                    InkStrokeSpec(shaft.normFlat, false, false, colorKey, widthDp, baseDraw, holdMs, 0L),
+                    InkStrokeSpec(head.normFlat, false, false, colorKey, widthDp, headDraw, holdMs, headDelay)
+                )
+            } else {
+                buildOverlaySpecs(prepared, prepared[0].closed, smoothArg(args), colorKey, widthDp, holdMs, requestedDraw)
+            }
+            val shown = try {
+                SkyForegroundService.instance?.showInk(specs) ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            if (!shown) {
+                return errorJson("화면에 도형을 표시하지 못했어요. 세션이 실행 중인지 확인해 주세요", retryable = true)
+            }
+        } else {
+            val outcome = dispatchStrokeSequence(prepared)
+            if (!outcome.ok) {
+                return errorJson(
+                    "도형 그리기 실패: ${outcome.reason}. 화면 상태를 확인한 뒤 다시 시도해 주세요.",
+                    retryable = true
+                )
+                    .put("reason", outcome.reason)
+                    .put("screenWidth", dw)
+                    .put("screenHeight", dh)
+                    .put("captureRegion", mappingJson(m))
+            }
+        }
+
+        val dur = if (overlayMode) (requestedDraw ?: InkStyle.clampDrawMs(prepared[0].durationMs)) else prepared[0].durationMs
         var minX = Float.MAX_VALUE
         var minY = Float.MAX_VALUE
         var maxXv = -Float.MAX_VALUE
         var maxYv = -Float.MAX_VALUE
-        for (p in shape.points) {
-            if (p.x < minX) minX = p.x
-            if (p.x > maxXv) maxXv = p.x
-            if (p.y < minY) minY = p.y
-            if (p.y > maxYv) maxYv = p.y
+        var totalPoints = 0
+        var totalLength = 0f
+        for (s in prepared) {
+            totalPoints += s.pointCount
+            totalLength += s.lengthPx
+            if (s.boundsPx[0] < minX) minX = s.boundsPx[0]
+            if (s.boundsPx[1] < minY) minY = s.boundsPx[1]
+            if (s.boundsPx[2] > maxXv) maxXv = s.boundsPx[2]
+            if (s.boundsPx[3] > maxYv) maxYv = s.boundsPx[3]
         }
-        val prepared = listOf(
-            PreparedStroke(
-                path = path,
-                durationMs = dur,
-                pointCount = shape.points.size,
-                lengthPx = len,
-                mode = shape.mode.name.lowercase(),
-                closed = shape.closed,
-                boundsPx = floatArrayOf(minX, minY, maxXv, maxYv)
-            )
-        )
-        val outcome = dispatchStrokeSequence(prepared)
-        if (!outcome.ok) {
-            return errorJson(
-                "도형 그리기 실패: ${outcome.reason}. 화면 상태를 확인한 뒤 다시 시도해 주세요.",
-                retryable = true
-            )
-                .put("reason", outcome.reason)
-                .put("screenWidth", dw)
-                .put("screenHeight", dh)
-                .put("captureRegion", mappingJson(m))
-        }
-        val canonical = DrawingEngine.canonicalShape(shapeRaw)
         val (capW, capH) = try {
             SkyForegroundService.instance?.currentCaptureSize() ?: (dw to dh)
         } catch (_: Throwable) {
@@ -1510,11 +1690,16 @@ class SkyAccessibilityService : AccessibilityService() {
                 "최신 화면 캡처를 보고 요청한 위치·크기와 맞는지 확인하세요."
         )
         r.put("shape", canonical)
-        r.put("points", shape.points.size)
-        r.put("lengthPx", len.roundToInt())
+        r.put("points", totalPoints)
+        r.put("lengthPx", totalLength.roundToInt())
         r.put("durationMs", dur)
-        r.put("mode", shape.mode.name.lowercase())
-        r.put("closed", shape.closed)
+        r.put("mode", prepared[0].mode)
+        r.put("drawMode", if (overlayMode) "overlay" else "touch")
+        r.put("rendered", if (overlayMode) "ink_overlay" else "gesture")
+        r.put("color", colorKey)
+        r.put("widthDp", widthDp)
+        r.put("ttlMs", holdMs)
+        r.put("closed", prepared[0].closed)
         r.put(
             "boxPx",
             JSONArray().put(left.roundToInt()).put(top.roundToInt())
@@ -1535,6 +1720,9 @@ class SkyAccessibilityService : AccessibilityService() {
         r.put("captureRegion", mappingJson(m))
         return r
     }
+
+    /** draw_shape 에 smooth 인자가 없으면 false(도형은 기본 직선/곡선 샘플). 추후 확장 여지용. */
+    private fun smoothArg(args: JSONObject): Boolean = args.optBoolean("smooth", false)
 
     private fun firstNonNullArg(args: JSONObject, vararg keys: String): Any? {
         for (k in keys) {

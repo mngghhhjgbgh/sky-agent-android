@@ -181,7 +181,26 @@ object ActionScopeGuard {
 
     private val CLOSE_CUES = listOf("닫아", "닫기", "닫어", "close", "나와")
 
-    private val DRAW_CUES = listOf("그려", "그리기", "draw", "스케치")
+    /**
+     * v1.2.8-test (code 62): 화면 그림 그리기(DRAW) 큐 보강 — "동그라미 쳐줘", "밑줄 쳐줘"처럼
+     * "쳐"가 INPUT_CUES("쳐줘"=타자)와 겹쳐 그리기가 차단되던 문제를 해결한다(제미나이 Round 5).
+     *  - DRAW_PHRASE_CUES: 드로잉 명사+동사 조합을 INPUT 판정보다 먼저 본다.
+     *  - "highlight/mark/point" 같은 큐는 넣지 않는다(탭 범위를 좁혀 버튼 조작을 막을 수 있음).
+     */
+    private val DRAW_PHRASE_CUES = listOf(
+        "동그라미 쳐", "동그라미쳐", "원 쳐", "원쳐", "밑줄 쳐", "밑줄쳐", "줄 쳐", "선 쳐",
+        "네모 쳐", "박스 쳐", "별표 쳐", "체크 쳐", "화살표 그", "화살표로", "그림 그"
+    )
+
+    private val DRAW_CUES = listOf(
+        "그려", "그리기", "그어", "그리라", "그릴", "그리면", "스케치", "낙서", "도형", "화살표", "밑줄", "동그라미",
+        "draw", "sketch", "doodle", "arrow", "underline", "circle"
+    )
+
+    /** 타이핑·검색을 확실히 뜻하는 입력 큐 — 이 단어가 있으면 "쳐줘" 를 그리기보다 입력으로 본다. */
+    private val STRICT_INPUT_CUES = listOf(
+        "입력", "적어", "써줘", "써 줘", "타이핑", "검색", "찾아", "type", "write", "search", "find"
+    )
 
     /** 실행 동사(관찰 전용 판정에서 "실행 요청"으로 보는 문구). */
     private val ACTION_CUES = listOf(
@@ -192,6 +211,7 @@ object ActionScopeGuard {
         "보내", "전송", "발송", "send", "submit", "게시", "등록", "제출", "답장", "댓글",
         "지워", "삭제", "제거", "delete", "remove", "저장", "save", "켜", "꺼",
         "뒤로", "홈", "home", "back", "닫아", "close", "취소", "cancel", "그려", "draw",
+        "그리기", "그어", "스케치", "낙서", "화살표", "밑줄", "동그라미", "circle", "arrow", "sketch", "doodle",
         "나가", "나와", "이전", "이전화면", "돌아가", "바탕화면", "종료", "꺼줘", "메인", "처음",
         "좋아요", "리포스트", "공유", "팔로우", "구독", "결제", "구매", "주문", "전화", "신고", "차단"
     )
@@ -434,11 +454,13 @@ object ActionScopeGuard {
         val tapCue = hasAny(norm, TAP_CUES)
         val openCue = hasAny(norm, OPEN_CUES)
         val scrollCue = hasAny(norm, SCROLL_CUES)
-        val inputCue = hasAny(norm, INPUT_CUES)
         val backCue = hasAny(norm, BACK_CUES)
         val homeCue = hasAny(norm, HOME_CUES)
         val closeCue = hasAny(norm, CLOSE_CUES)
-        val drawCue = hasAny(norm, DRAW_CUES)
+        // v1.2.8-test (code 62): 그리기 큐를 먼저 판정한다 — "동그라미 쳐줘" 의 "쳐줘" 는 타자가 아니라 그리기다.
+        val drawPhraseCue = hasAny(norm, DRAW_PHRASE_CUES)
+        val drawCue = drawPhraseCue || hasAny(norm, DRAW_CUES)
+        val inputCue = hasAny(norm, INPUT_CUES) && !(drawCue && !hasAny(norm, STRICT_INPUT_CUES))
 
         val kindTapOpen = tapCue || openCue
         val kindNav = backCue || homeCue || closeCue

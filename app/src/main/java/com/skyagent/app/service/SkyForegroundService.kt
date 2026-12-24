@@ -62,6 +62,7 @@ import com.skyagent.app.overlay.ConnectionBadgePolicy
 import com.skyagent.app.overlay.ConnectionBadgeState
 import com.skyagent.app.overlay.ConnectionIssue
 import com.skyagent.app.overlay.ConnectionNoticePolicy
+import com.skyagent.app.overlay.InkStrokeSpec
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
@@ -3271,6 +3272,15 @@ class SkyForegroundService : Service() {
     /** v1.2.2: draw_path/draw_shape 실행 중 커서가 실제 곡선(Path)을 따라 이동하는 이펙트. */
     fun showPathTrace(path: Path, durationMs: Long) {
         overlay.playPathTrace(path, durationMs)
+    }
+
+    /**
+     * v1.2.8-test (code 62): draw_path/draw_shape 오버레이 잉크 — 정규화 0~1000 좌표 스펙 그룹을 화면 위에 그린다.
+     * (아래 앱 터치는 통과, draw-in → hold → fade 는 InkOverlayView 가 처리)
+     */
+    fun showInk(specs: List<InkStrokeSpec>): Boolean {
+        if (!running) return false
+        return overlay.drawInk(specs)
     }
 
     /**

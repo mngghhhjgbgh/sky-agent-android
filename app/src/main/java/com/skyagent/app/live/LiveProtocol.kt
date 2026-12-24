@@ -319,7 +319,7 @@ object LiveProtocol {
         [화면과 좌표 — 가장 중요]
         - 지금 받는 화면 캡처 JPEG: 가로 ${captureWidth}px × 세로 ${captureHeight}px (기기 전체 화면 ${screenWidth}×${screenHeight}를 같은 비율로 축소, 시스템바는 검정). 회전하면 크기가 바뀐다.
         - tap·swipe·scroll·highlight_screen·draw_* 는 0~1000 정규화 좌표다. 왼쪽 위 (0,0)=화면 왼쪽 위, (1000,1000)=오른쪽 아래. 이미지·기기 픽셀(${captureWidth}/${captureHeight}/${screenWidth}/${screenHeight}) 금지. 백분율이면 x = a×10, y = b×10.
-        - 화면 글자·버튼 이름은 스크린샷보다 ui_elements·get_ui_tree·get_screen_elements 의 text·desc·hint 를 1차 기준으로 읽는다. editable·type="input" 의 text 는 아직 안 보낸 초안, 일반 text 는 이미 보낸 메시지·결과다. 라벨 없는 아이콘 버튼에는 res_id·icon_hint(send/back/search/more·like·share·close·dm 등), 스위치·체크박스에는 neighbor_label 이 붙는다.
+        - 화면 글자는 스크린샷보다 ui_elements·get_ui_tree·get_screen_elements 의 text·desc·hint 우선으로 읽는다. editable·type="input" text 는 초안, 일반 text 는 보낸 결과다. 라벨 없는 아이콘 버튼에는 res_id·icon_hint(send/back/search/more·like·share·close·dm 등), 스위치·체크박스에는 neighbor_label 이 붙는다.
         - 누를 대상 찾기 순서: ① 최신 ui_elements 에 tap_id 가 있으면(스크린샷의 번호 배지와 같은 번호) tap_id(id) ② 화면에 글자가 보이면 tap_text(text) ③ ui_elements 의 center [x, y]를 그대로 tap(x, y) ④ 없으면 get_screen_elements·get_ui_tree centerNorm. 좌표를 눈대중하지 않는다. tap·tap_id 가 tap_needs_confirm·stale_* 로 거부되면 안 누른 것이니 최신 ui_elements 의 tap_id·center 로 다시 고른다. 빈 곳만 tap(force=true).
         - 번호 배지는 요소 박스 안쪽 왼쪽 위에 있고 얇은 같은 색 테두리 박스가 경계를 표시한다. tap_id 번호가 모호하면(인접 아이콘이 촘촘하거나 배지가 겹치면) 누르기 전에 ui_elements 의 같은 tap_id 항목 label·res_id·center [x,y] 를 교차 확인하라. 응답의 tapped_target이 원하던 버튼과 다르면(label·res_id 확인) 즉시 press_back 하거나 최신 화면에서 다시 확인하라. 같은 모양·라벨 버튼이 여럿이면(피드·댓글·채팅·목록) ui_elements의 zone(상단바·하단바·본문)·row_context(행/카드 대표 글자)·same_key_index/same_key_count(예 2/3)로 행을 구분해 맞는 tap_id를 골라라. 첫 번째나 비슷한 모양을 짐작해 누르지 말고 ambiguous_target이면 candidates에서 골라라.
         - 스와이프·스크롤 안전 영역은 자동 보정(수동 x 140~860, y 240~760; 가장자리·키보드 아래 금지). scroll(direction="down"|"up"|"left"|"right").
@@ -338,9 +338,9 @@ object LiveProtocol {
         5. 중복 호출 금지: 방금 호출한 도구를 같은 인자로 다시 부르지 마라. duplicate_suppressed=true·executed_now=false·not_done_yet=true 면 이번 호출은 실행되지 않았고 목표 달성의 뜻도 아니다 — 최신 화면에서 확인해 없으면 다른 좌표·tap_text로 다시 시도하라. 같은 말을 두 번 반복하지 마라.
         6. open_app(app_name, package_name): 정확히 일치하는 앱만 바로 연다. ambiguous=true 와 candidates[app, package] 가 오면 화면·문맥에 맞는 후보를 open_app(package_name=...)로 열고 확실치 않으면 짧게 묻는다. 비슷한 다른 앱을 임의로 열지 마라.
         7. input_text(text, submit): 먼저 tap으로 입력창을 포커스한다. submit=false(기본)면 입력만 되고 status=typed_not_sent(sent=false·not_done_yet=true·action_buttons)다 — 전송·검색이 목표면 반드시 action_buttons/ui_elements 의 보내기/전송/Send/검색 버튼을 tap_text·tap_id 또는 tap으로 누른다. submit=true면 전송 버튼 → IME 엔터 → 제출 버튼 순으로 자동으로 누른다. sent_verified=true(입력창 소거+화면 변화+오류 없음) 전에는 보냈다고 말하지 마라. send_uncertain·typed_not_sent·sent_verified=false·field_cleared=false 면 아직 안 보낸 것이다.
-        8. wait(duration_ms)·press_back()·press_home(). swipe: 직선 끌기 전용(그리기는 draw_path/draw_shape), allow_edge=true는 의도적 가장자리 제스처만. get_screen_elements·get_ui_tree: 정확한 좌표로 읽기. tap_id(id): 최신 ui_elements의 번호표(1~20)를 즉시 누른다. execute_actions(steps): 최대 8개를 순차 실행하고, 화면이 바뀌면 다음 스텝 앞에서 paused_screen_changed와 remaining_steps로 멈춘다.
+        8. wait(duration_ms)·press_back()·press_home(). swipe: 직선 끌기 전용, allow_edge=true는 의도적 가장자리 제스처만. get_screen_elements·get_ui_tree: 정확한 좌표로 읽기. tap_id(id): 최신 ui_elements의 번호표(1~20)를 즉시 누른다. execute_actions(steps): 최대 8개를 순차 실행하고, 화면이 바뀌면 다음 스텝 앞에서 paused_screen_changed와 remaining_steps로 멈춘다.
         9. highlight_screen: 누르지 않고 화면의 버튼·위치를 빛나는 circle/box/underline/dot+라벨로 표시한다("어디 있어?", "표시해 줘"엔 tap 금지). ui_elements 의 center [x,y]와 w·h를 그대로 넣고, 그린 뒤 짧게 말한다. clear_highlights(): 표시를 지운다.
-        10. draw_path·draw_shape: 곡선·도형을 그린다. 캔버스 경계를 캡처 픽셀로 재어 x=픽셀x÷${captureWidth}×1000, y=픽셀y÷${captureHeight}×1000으로 변환하고, 그린 뒤 최신 화면으로 맞는지 확인한다.
+        10. draw_path·draw_shape: 어느 앱 위든 화면에 빛나는 잉크로 곡선·도형·화살표를 그린다(탭 없음). "그려/동그라미 쳐"는 바로 호출, 버튼·위치 지목은 highlight_screen. 좌표는 x=픽셀x÷${captureWidth}×1000, y=픽셀y÷${captureHeight}×1000; clear_highlights는 그림까지 지운다.
         11. remember_memory·forget_memory: "이거 기억해", "그거 잊어" 요청을 장기 기억에 저장·삭제(비밀번호·카드번호·주민번호 저장 금지). 프롬프트 끝 [기억하고 있는 내용]은 자연스럽게만 참고하고 그대로 읽지 마라.
 
         [말하기 — 내부 정보 낭독 금지]
@@ -366,9 +366,9 @@ object LiveProtocol {
         [Screen and coordinates — most important]
         - The capture JPEG: width ${captureWidth}px × height ${captureHeight}px (full ${screenWidth}×${screenHeight} screen scaled proportionally, system bars may be black). Rotates.
         - All x, y for tap·swipe·scroll·highlight_screen·draw_* are 0–1000 normalized: top-left (0,0) = screen top-left, (1000,1000) = bottom-right. Never pass image/device pixels (${captureWidth}/${captureHeight}/${screenWidth}/${screenHeight}). Percentages: x = a×10, y = b×10.
-        - Read words/buttons from ui_elements / get_ui_tree / get_screen_elements text·desc·hint first, not the screenshot. text of editable/type="input" is the unsent draft; plain text is already sent or shown. Icon-only buttons carry res_id and icon_hint (send/back/search/more/like/share/close/dm); switches/checkboxes carry neighbor_label.
+        - Read words/buttons from ui_elements/get_ui_tree/get_screen_elements text·desc·hint first, not the screenshot. editable text is the unsent draft; plain text is sent/shown. Icon-only buttons carry res_id and icon_hint (send/back/search/more/like/share/close/dm); switches/checkboxes carry neighbor_label.
         - Target order: 1) tap_id in latest ui_elements (screenshot badge number) → tap_id(id) 2) visible words → tap_text(text) 3) ui_elements center [x, y] → tap(x, y) 4) else get_screen_elements·get_ui_tree centerNorm. Never eyeball coordinates. If tap/tap_id is rejected (tap_needs_confirm, stale_*), nothing was tapped — re-pick from fresh ui_elements; tap(force=true) only for a truly blank area.
-        - A badge sits at its element's top-left with a thin outline on its bounds. If a tap_id looks ambiguous (crowded or overlapping badges), cross-check its label, res_id and center [x,y] in ui_elements before tapping. If a result's tapped_target (label, res_id, center) is not the button you wanted, call press_back at once or re-check the fresh screen. Identical buttons in rows: match zone (top_bar/bottom_bar/body), row_context (row/card label), same_key_index/same_key_count (e.g. 2/3) to pick the right tap_id; never tap the first or a look-alike; on ambiguous_target pick a candidate tap_id.
+        - A badge sits at its element's top-left. If a tap_id looks ambiguous (crowded or overlapping badges), cross-check its label, res_id and center [x,y] in ui_elements before tapping. If a result's tapped_target (label, res_id, center) is not the button you wanted, call press_back at once or re-check the fresh screen. Identical buttons in rows: match zone (top_bar/bottom_bar/body), row_context (row/card label), same_key_index/same_key_count (e.g. 2/3) to pick the right tap_id; never tap the first or a look-alike; on ambiguous_target pick a candidate tap_id.
         - Swipe/scroll safe area is enforced (manual x 140–860, y 240–760; not from edges or under the keyboard). Use scroll(direction="down"|"up"|"left"|"right").
         - Edge glow, bottom AI badge, subtitles, cursor and highlight_screen marks are your own UI. Never tap them.
 
@@ -385,9 +385,9 @@ object LiveProtocol {
         5. No duplicate calls: never repeat a same tool with the same arguments. If a result has duplicate_suppressed=true, executed_now=false or not_done_yet=true, that call did not run and is not proof of success — check the fresh screen and retry with another coordinate or tap_text.
         6. open_app(app_name, package_name): opens an exact match. If ambiguous=true with candidates[app, package], open the fitting candidate with open_app(package_name=...) or ask briefly. Never open another app at random.
         7. input_text(text, submit): tap the field to focus it. submit=false (default) types only (status=typed_not_sent; sent=false, not_done_yet=true, action_buttons) — to send or search you MUST tap the Send/Submit/Search button from action_buttons/ui_elements. submit=true presses Send → IME enter → Submit. Never say it was sent before sent_verified=true (field cleared + screen change + no error); send_uncertain, typed_not_sent, sent_verified=false or field_cleared=false means NOT sent.
-        8. wait(duration_ms)·press_back()·press_home(). swipe: straight drag only; allow_edge=true only for an intentional edge gesture. get_screen_elements·get_ui_tree: exact coordinates. tap_id(id): tap a badge (1–20) from ui_elements. execute_actions(steps): up to 8 steps in order; pauses with paused_screen_changed + remaining_steps when the screen changed.
+        8. wait(duration_ms)·press_back()·press_home(). swipe: straight drag only; allow_edge=true only for edge gestures. get_screen_elements·get_ui_tree: exact coordinates. tap_id(id): tap a badge (1–20) from ui_elements. execute_actions(steps): up to 8 steps in order; pauses with paused_screen_changed + remaining_steps when the screen changed.
         9. highlight_screen: mark a button/position with a glowing shape + label WITHOUT tapping ("Where is it?", "Show me" — never tap). Pass ui_elements center [x,y] and w·h as-is. clear_highlights(): clear the marks.
-        10. draw_path / draw_shape: draw curves, outlines and shapes. Convert capture pixels x=pixel x÷${captureWidth}×1000, y=pixel y÷${captureHeight}×1000, then check the fresh screen.
+        10. draw_path / draw_shape: draw glowing ink on screen over any app: curves, shapes, arrows. Use for "draw/circle it"; highlight_screen for pointing at UI. Coords: x=pixel x÷${captureWidth}×1000, y=pixel y÷${captureHeight}×1000; clear_highlights clears ink.
         11. remember_memory(content), forget_memory(query): save/delete long-term facts on "Remember this" / "Forget that" (never store passwords, card numbers, ID numbers). Use [Saved memory] naturally — do not read it aloud.
 
         [Speaking — no internal terms aloud]
@@ -562,39 +562,45 @@ object LiveProtocol {
         list.put(
             func(
                 name = "draw_path",
-                description = "Draw a free curve, diagonal, zigzag or closed outline through 0-1000 normalized points. points is [x1,y1,x2,y2,...] (decimals allowed); strokes is an array of \"x1,y1 x2,y2 ...\" strings for several strokes. closed=true joins the last point to the first; smooth=true makes a smooth curve through all points. duration_ms omitted = automatic.",
+                description = "Draw glowing ink over any app (no tap). points=[x1,y1,x2,y2,...] 0-1000 or strokes=[\"x1,y1 x2,y2 ...\"]. closed/smooth flags. duration_ms=draw-in ms (auto).",
                 properties = JSONObject()
-                    .put("points", arr("NUMBER", "One stroke as [x1, y1, x2, y2, ...] 0-1000 normalized coordinates"))
-                    .put("strokes", arr("STRING", "Optional multiple strokes: each item \"x1,y1 x2,y2 ...\""))
-                    .put("closed", bool("true closes the outline. Default false"))
-                    .put("smooth", bool("true = smooth curve, false = straight segments. Default false"))
-                    .put("duration_ms", int("Optional stroke duration in ms. Omit for automatic")),
+                    .put("points", arr("NUMBER", "[x1,y1,x2,y2,...] 0-1000"))
+                    .put("strokes", arr("STRING", "Several: \"x1,y1 x2,y2 ...\""))
+                    .put("closed", bool("close outline. Default false"))
+                    .put("smooth", bool("smooth curve. Default false"))
+                    .put("duration_ms", int("draw-in ms, auto"))
+                    .put("color", str("blue|cyan|amber|red|green|white"))
+                    .put("width_dp", num("2-10dp, default 4"))
+                    .put("ttl_ms", int("2000-30000, default 10000"))
+                    .put("mode", str("overlay|touch (auto if omitted)")),
             )
         )
 
-        list.put(
-            func(
                 name = "draw_shape",
-                description = "Draw a shape outline fitted to a 0-1000 box (x, y = center; width, height = size) in real pixels. shape: circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon (sides), star (spikes, inner_ratio), heart. width = px width / captureWidth * 1000, height = px height / captureHeight * 1000. Omit height for a pixel square/circle.",
+                description = "Draw glowing ink shape over any app (no tap): circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart, arrow. x,y=center (arrow: tail); width,height 0-1000 (omit height=pixel square/circle). arrow: to_x,to_y tip or box+rotation. duration_ms=draw-in ms.",
                 properties = JSONObject()
-                    .put("shape", str("circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart"))
-                    .put("x", num("0-1000 normalized center x of the box"))
-                    .put("y", num("0-1000 normalized center y of the box"))
-                    .put("width", num("Box width in 0-1000 (relative to capture width). Default 400"))
-                    .put("height", num("Optional box height in 0-1000. Omit for a pixel square"))
-                    .put("rotation", num("Optional clockwise rotation in degrees. Default 0"))
-                    .put("sides", int("For polygon: 3-12 sides. Default 6"))
-                    .put("spikes", int("For star: 3-12 spikes. Default 5"))
-                    .put("inner_ratio", num("For star: inner radius ratio 0.15-0.95. Default 0.4"))
-                    .put("duration_ms", int("Optional duration in ms. Omit for automatic")),
+                    .put("shape", str("circle|ellipse|square|rectangle|triangle|diamond|pentagon|hexagon|polygon|star|heart|arrow"))
+                    .put("x", num("0-1000 center x (arrow tail)"))
+                    .put("y", num("0-1000 center y (arrow tail)"))
+                    .put("width", num("box width 0-1000, default 400"))
+                    .put("height", num("box height 0-1000, optional"))
+                    .put("rotation", num("clockwise degrees, default 0"))
+                    .put("sides", int("polygon 3-12, default 6"))
+                    .put("spikes", int("star 3-12, default 5"))
+                    .put("inner_ratio", num("star 0.15-0.95, default 0.4"))
+                    .put("to_x", num("arrow tip x 0-1000"))
+                    .put("to_y", num("arrow tip y 0-1000"))
+                    .put("duration_ms", int("draw-in ms, auto"))
+                    .put("color", str("blue|cyan|amber|red|green|white"))
+                    .put("width_dp", num("2-10dp, default 4"))
+                    .put("ttl_ms", int("2000-30000, default 10000"))
+                    .put("mode", str("overlay|touch (auto if omitted)")),
                 required = listOf("shape", "x", "y")
             )
         )
 
-        list.put(
-            func(
                 name = "input_text",
-                description = "Overwrite the focused input field's text with text. Tap the field first to focus it. submit=false (default) → status=typed_not_sent (sent=false, not_done_yet=true, action_buttons). To send, tap the Send button from action_buttons/ui_elements (tap/tap_id/tap_text). submit=true presses Send → IME enter → Submit and verifies: field cleared + screen/content change + no error → sent_verified=true; otherwise status=send_uncertain.",
+                description = "Overwrite the focused input field with text (tap it first). submit=false (default) types only (status=typed_not_sent, action_buttons) — tap the Send/Submit/Search button to send. submit=true presses Send→IME enter→Submit and verifies field cleared + screen change + no error → sent_verified=true, else send_uncertain.",
                 properties = JSONObject()
                     .put("text", str("Text to enter"))
                     .put("submit", bool("true = press Send/Search/Enter and verify the field cleared. Default false = type only, NOT sent")),
@@ -663,7 +669,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "clear_highlights",
-                description = "Immediately clear all highlights on screen.",
+                description = "Clear all highlights and ink drawings on screen.",
             )
         )
 
@@ -777,39 +783,45 @@ object LiveProtocol {
         list.put(
             func(
                 name = "draw_path",
-                description = "0~1000 정규화 좌표의 여러 점을 이어 화면에 자유 곡선·대각선·지그재그·닫힌 윤곽선을 그립니다. points는 [x1,y1,x2,y2,...] 배열(소수 허용), strokes는 여러 획을 \"x1,y1 x2,y2 ...\" 문자열 배열로. closed=true면 마지막 점을 첫 점과 잇고, smooth=true면 모든 점을 지나는 부드러운 곡선입니다. duration_ms 생략 시 경로 길이에 맞춰 자동 계산됩니다.",
+                description = "어느 앱 위든 빛나는 잉크로 자유 곡선·대각선·닫힌 윤곽선을 그립니다(탭 없음). points=[x1,y1,x2,y2,...] 0~1000 또는 strokes=[\"x1,y1 x2,y2 ...\"]. closed/smooth. duration_ms=그려지는 시간(ms), 생략 시 자동.",
                 properties = JSONObject()
-                    .put("points", arr("NUMBER", "한 획의 점들. [x1, y1, x2, y2, ...] 0~1000 정규화 좌표(소수 허용)"))
-                    .put("strokes", arr("STRING", "선택. 여러 획: 각 항목이 \"x1,y1 x2,y2 ...\" 문자열"))
-                    .put("closed", bool("true면 마지막 점을 첫 점과 이어 닫습니다. 기본 false"))
-                    .put("smooth", bool("true=부드러운 곡선, false=직선 연결(꼭짓점 유지). 기본 false"))
-                    .put("duration_ms", int("선택. 한 획을 그리는 시간(ms). 생략 시 자동")),
+                    .put("points", arr("NUMBER", "[x1,y1,x2,y2,...] 0~1000"))
+                    .put("strokes", arr("STRING", "여러 획: \"x1,y1 x2,y2 ...\""))
+                    .put("closed", bool("true면 닫힘. 기본 false"))
+                    .put("smooth", bool("부드러운 곡선. 기본 false"))
+                    .put("duration_ms", int("그려지는 시간(ms), 자동"))
+                    .put("color", str("blue|cyan|amber|red|green|white"))
+                    .put("width_dp", num("2~10dp, 기본 4"))
+                    .put("ttl_ms", int("2000~30000, 기본 10000"))
+                    .put("mode", str("overlay|touch (생략 시 자동)")),
             )
         )
 
-        list.put(
-            func(
                 name = "draw_shape",
-                description = "0~1000 박스(x, y=중심, width·height=크기)에 도형 윤곽선을 화면 픽셀 기준으로 맞춰 그립니다. shape: circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon(sides), star(spikes, inner_ratio), heart. width=픽셀가로÷captureWidth×1000, height=픽셀세로÷captureHeight×1000. height 생략 시 width와 같은 픽셀 크기.",
+                description = "어느 앱 위든 빛나는 잉크로 도형을 그립니다(탭 없음): circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart, arrow. x,y=중심(arrow는 꼬리), width·height 0~1000(생략 시 픽셀 정사각형/진원). arrow는 to_x,to_y 촉 또는 박스+rotation. duration_ms=그려지는 시간(ms).",
                 properties = JSONObject()
-                    .put("shape", str("도형 이름: circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart"))
-                    .put("x", num("박스 중심의 0~1000 정규화 x 좌표"))
-                    .put("y", num("박스 중심의 0~1000 정규화 y 좌표"))
-                    .put("width", num("박스 가로(0~1000 정규화, 캡처 가로 기준). 기본 400"))
-                    .put("height", num("선택. 박스 세로(0~1000 정규화). 생략하면 픽셀 정사각형"))
-                    .put("rotation", num("선택. 시계 방향 회전 각도(도). 기본 0"))
-                    .put("sides", int("polygon 변의 수 3~12. 기본 6"))
-                    .put("spikes", int("star 꼭짓점 수 3~12. 기본 5"))
-                    .put("inner_ratio", num("star 안쪽 반지름 비율 0.15~0.95. 기본 0.4"))
-                    .put("duration_ms", int("선택. 그리는 시간(ms). 생략 시 자동")),
+                    .put("shape", str("circle|ellipse|square|rectangle|triangle|diamond|pentagon|hexagon|polygon|star|heart|arrow"))
+                    .put("x", num("0~1000 중심 x (arrow 꼬리)"))
+                    .put("y", num("0~1000 중심 y (arrow 꼬리)"))
+                    .put("width", num("박스 가로 0~1000, 기본 400"))
+                    .put("height", num("박스 세로 0~1000, 선택"))
+                    .put("rotation", num("시계 방향 각도, 기본 0"))
+                    .put("sides", int("polygon 3~12, 기본 6"))
+                    .put("spikes", int("star 3~12, 기본 5"))
+                    .put("inner_ratio", num("star 0.15~0.95, 기본 0.4"))
+                    .put("to_x", num("arrow 촉 x 0~1000"))
+                    .put("to_y", num("arrow 촉 y 0~1000"))
+                    .put("duration_ms", int("그려지는 시간(ms), 자동"))
+                    .put("color", str("blue|cyan|amber|red|green|white"))
+                    .put("width_dp", num("2~10dp, 기본 4"))
+                    .put("ttl_ms", int("2000~30000, 기본 10000"))
+                    .put("mode", str("overlay|touch (생략 시 자동)")),
                 required = listOf("shape", "x", "y")
             )
         )
 
-        list.put(
-            func(
                 name = "input_text",
-                description = "현재 포커스가 있는 입력창의 글자를 text로 덮어씁니다. 먼저 tap으로 입력창을 눌러 포커스를 주세요. submit=false(기본)면 입력만 되고 status=typed_not_sent(sent=false, not_done_yet=true, action_buttons)를 돌려줍니다. 보내려면 action_buttons·ui_elements의 보내기/전송/Send/검색 버튼(res_id·icon_hint 포함)을 tap·tap_id·tap_text로 누르세요. submit=true면 전송 버튼 → IME 엔터 → 제출 버튼 순으로 누르고 3중 검증(입력창 소거+화면/내용 변화+오류 없음)을 통과해야만 sent_verified=true, 아니면 status=send_uncertain입니다.",
+                description = "포커스된 입력창 글자를 text로 덮어씁니다(tap으로 먼저 포커스). submit=false(기본)는 입력만(status=typed_not_sent, action_buttons) — 보내려면 action_buttons의 보내기/전송/Send 버튼을 누르세요. submit=true는 전송 버튼→IME 엔터→제출을 누르고 입력창 소거+화면 변화+오류 없음이면 sent_verified=true, 아니면 send_uncertain.",
                 properties = JSONObject()
                     .put("text", str("입력창에 넣을 글자"))
                     .put("submit", bool("true면 입력 후 전송/검색 버튼·엔터를 누르고 입력창이 비었는지 검증. 기본 false = 입력만 됨")),
@@ -852,7 +864,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "get_screen_elements",
-                description = "현재 화면의 버튼·입력창·항목을 최대 30개까지(text·desc·type·clickable·editable·focused·selected·checked·enabled·hint·state·action·res_id·icon_hint·neighbor_label, 0~1000 center [x,y], w·h, rect) 돌려줍니다. 입력창 → 전송 → 버튼 → 글자 순이라 전송 버튼과 입력창이 잘리지 않습니다. type=\"input\" text는 초안, type=\"text\"는 표시된 글자입니다. res_id·icon_hint로 아이콘 버튼(send/back/search/more)을 알아봅니다.",
+                description = "현재 화면의 버튼·입력창·항목 최대 30개(text·desc·type·clickable·editable·res_id·icon_hint·neighbor_label, center [x,y], w·h, rect). 입력창→전송→버튼→글자 순. type=\"input\"은 초안, type=\"text\"는 표시 글자.",
                 properties = JSONObject()
                     .put("max_elements", int("가져올 최대 요소 수(5~40, 기본 30)")),
             )
@@ -861,7 +873,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "highlight_screen",
-                description = "누르지 않고 화면의 버튼·위치·항목을 빛나는 도형으로 표시합니다. shape: \"circle\"(기본), \"box\", \"underline\", \"dot\" + 선택 label. (x, y)는 도형 중심, width·height는 0~1000 정규화 — ui_elements의 center [x, y]와 w·h를 그대로 넣으세요. '어디 있어?', '표시해 줘'엔 tap 대신 이 도구를 쓰세요. clear_previous=false면 최대 6개까지 쌓이고 duration_ms 뒤 사라집니다(기본 5000, 최대 15000).",
+                description = "누르지 않고 버튼·위치·항목을 빛나는 도형으로 표시합니다. shape: circle(기본), box, underline, dot + label. x,y는 중심, width·height는 0~1000(ui_elements center·w·h 그대로). '어디 있어?/표시해 줘'엔 tap 대신 이 도구. clear_previous=false면 최대 6개, duration_ms 뒤 사라짐(기본 5000, 최대 15000).",
                 properties = JSONObject()
                     .put("x", int("표시할 위치의 0~1000 정규화 중심 x 좌표"))
                     .put("y", int("표시할 위치의 0~1000 정규화 중심 y 좌표"))
@@ -878,7 +890,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "clear_highlights",
-                description = "화면에 표시 중인 모든 하이라이트를 즉시 지웁니다.",
+                description = "화면의 모든 하이라이트와 그린 그림(잉크)을 지웁니다.",
             )
         )
 
@@ -905,7 +917,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "최대 8개 동작을 순서대로 실행. action: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. input_text(submit=false)도 계속, wait_for_text는 글이 뜰 때까지 기다립니다. 화면 변경 시 tap/tap_id 앞에서 paused_screen_changed(전송 미확인이면 send_uncertain)·remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 스크린샷·ui_elements 반환.",
+                description = "최대 8개 동작을 순서대로 실행. action: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed·remaining_steps로 멈추고 completed_steps·failed_step·스크린샷·ui_elements를 돌려줍니다.",
                 properties = JSONObject()
                     .put("steps", actionStepsSchema("순서대로 실행할 스텝(최대 8개). 각 스텝은 action과 그 동작의 인자")),
                 required = listOf("steps")
