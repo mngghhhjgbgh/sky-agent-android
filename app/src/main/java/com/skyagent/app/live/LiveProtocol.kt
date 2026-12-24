@@ -472,7 +472,7 @@ object LiveProtocol {
             .put("submit", bool("input_text: true = press Send/Submit and verify, default false"))
             .put("direction", str("scroll: \"down\" | \"up\" | \"left\" | \"right\""))
             .put("duration_ms", int("scroll / swipe / wait duration in ms"))
-            .put("timeout_ms", int("wait_for_text: max wait in ms, 100-5000, default 1500"))
+            .put("timeout_ms", int("wait_for_text: wait ms, 100-5000, default 1500"))
             .put("app_name", str("open_app: app name"))
             .put("package_name", str("open_app: package name"))
         val step = JSONObject()
@@ -690,7 +690,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "Run up to 8 actions in one call, in order. Allowed action values: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. Continues after input_text(submit=false). wait_for_text(text, timeout_ms) polls locally until the text appears. Pauses as paused_screen_changed (or send_uncertain) with remaining_steps when the screen changed before a tap/tap_id or a send is unverified; returns completed_steps, failed_step, failed_result, remaining_steps, plus the fresh screenshot and ui_elements.",
+                description = "Run up to 8 actions in order. Allowed action values: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. Continues after input_text(submit=false). wait_for_text waits until the text shows. Pauses as paused_screen_changed (or send_uncertain) with remaining_steps when the screen changed before a tap/tap_id or a send is unverified; returns completed_steps, failed_step, failed_result, remaining_steps, plus the fresh screenshot and ui_elements.",
                 properties = JSONObject()
                     .put("steps", actionStepsSchema("Ordered steps (max 8). Each step has action plus that action's arguments")),
                 required = listOf("steps")
@@ -905,7 +905,7 @@ object LiveProtocol {
         list.put(
             func(
                 name = "execute_actions",
-                description = "앱 안에서 최대 8개 동작을 순서대로 실행합니다. action 허용값: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. input_text(submit=false) 뒤에도 계속 진행하고, wait_for_text(text, timeout_ms)는 화면에 그 글자가 나타날 때까지 로컬에서 기다립니다. 화면이 바뀌면 tap/tap_id 앞에서 paused_screen_changed(또는 전송 미확인이면 send_uncertain)와 remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 최신 스크린샷·ui_elements를 돌려줍니다.",
+                description = "최대 8개 동작을 순서대로 실행. action: tap, tap_id, tap_text, input_text, swipe, press_back, press_home, scroll, wait, open_app, wait_for_text. input_text(submit=false)도 계속, wait_for_text는 글이 뜰 때까지 기다립니다. 화면 변경 시 tap/tap_id 앞에서 paused_screen_changed(전송 미확인이면 send_uncertain)·remaining_steps로 멈춥니다. completed_steps·failed_step·failed_result와 스크린샷·ui_elements 반환.",
                 properties = JSONObject()
                     .put("steps", actionStepsSchema("순서대로 실행할 스텝(최대 8개). 각 스텝은 action과 그 동작의 인자")),
                 required = listOf("steps")
