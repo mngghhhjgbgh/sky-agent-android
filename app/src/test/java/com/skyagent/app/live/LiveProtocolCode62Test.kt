@@ -31,6 +31,10 @@ class LiveProtocolCode62Test {
     private fun props(o: JSONObject): JSONObject =
         o.getJSONObject("parameters").getJSONObject("properties")
 
+    /** 스키마 프로퍼티는 {"type":..,"description":..} JSONObject → 설명 문자열만 꺼낸다. */
+    private fun propDesc(p: JSONObject, key: String): String =
+        p.getJSONObject(key).optString("description", "")
+
     private val hangul = Regex("[\\uac00-\\ud7a3\\u1100-\\u11ff\\u3130-\\u318f]")
 
     @Test
@@ -40,13 +44,13 @@ class LiveProtocolCode62Test {
         assertTrue(desc.contains("arrow"))
         assertTrue(desc.contains("glowing ink"))
         val p = props(shape)
-        assertTrue(p.getString("shape").contains("arrow"))
+        assertTrue(propDesc(p, "shape").contains("arrow"))
         for (key in listOf("to_x", "to_y", "color", "width_dp", "ttl_ms", "mode", "x", "y", "width", "height", "rotation")) {
             assertTrue("draw_shape missing $key", p.has(key))
         }
-        assertTrue(p.getString("color").contains("cyan"))
-        assertTrue(p.getString("mode").contains("overlay"))
-        assertTrue(p.getString("mode").contains("touch"))
+        assertTrue(propDesc(p, "color").contains("cyan"))
+        assertTrue(propDesc(p, "mode").contains("overlay"))
+        assertTrue(propDesc(p, "mode").contains("touch"))
     }
 
     @Test

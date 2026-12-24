@@ -31,8 +31,10 @@ class InkStyleTest {
         assertEquals(0xFFF43F5E.toInt(), InkStyle.resolveColor("red"))
         assertEquals(0xFF10B981.toInt(), InkStyle.resolveColor("green"))
         assertEquals(0xFFF4F4F5.toInt(), InkStyle.resolveColor("white"))
-        // 파랑·청록은 어두운 화면에서 밝은 색, 림(#09090B)은 어두운 색
-        assertTrue(InkStyle.isLight(InkStyle.resolveColor("blue")))
+        // 청록·흰색은 밝은 색, 림(#09090B)은 어두운 색 (파랑 #3B82F6 은 중간 톤)
+        assertTrue(InkStyle.isLight(InkStyle.resolveColor("cyan")))
+        assertTrue(InkStyle.isLight(InkStyle.resolveColor("white")))
+        assertFalse(InkStyle.isLight(InkStyle.resolveColor("blue")))
         assertFalse(InkStyle.isLight(InkStyle.RIM_COLOR))
     }
 
@@ -130,12 +132,13 @@ class InkStyleTest {
         val d = 3f
         val minPx = InkStyle.ARROW_HEAD_MIN_DP * d // 42
         val maxPx = InkStyle.ARROW_HEAD_MAX_DP * d // 84
+        // 가장자리 클램프를 피하려고 화면 중앙 부근에 배치
         // 아주 짧은 몸통(100px*0.22=22 < 42) → 최소 42
-        val short = InkStyle.arrowFromPoints(DrawingEngine.Pt(0f, 0f), DrawingEngine.Pt(100f, 0f), 500f, 500f, minPx, maxPx)
+        val short = InkStyle.arrowFromPoints(DrawingEngine.Pt(100f, 250f), DrawingEngine.Pt(200f, 250f), 500f, 500f, minPx, maxPx)
         val shortLen = hypot((short.wing1.x - short.tip.x).toDouble(), (short.wing1.y - short.tip.y).toDouble())
         assertEquals(minPx, shortLen.toFloat(), 0.05f)
         // 긴 몸통(2000px*0.22=440 > 84) → 최대 84
-        val long = InkStyle.arrowFromPoints(DrawingEngine.Pt(0f, 0f), DrawingEngine.Pt(2000f, 0f), 3000f, 3000f, minPx, maxPx)
+        val long = InkStyle.arrowFromPoints(DrawingEngine.Pt(100f, 1500f), DrawingEngine.Pt(2100f, 1500f), 3000f, 3000f, minPx, maxPx)
         val longLen = hypot((long.wing1.x - long.tip.x).toDouble(), (long.wing1.y - long.tip.y).toDouble())
         assertEquals(maxPx, longLen.toFloat(), 0.05f)
     }
