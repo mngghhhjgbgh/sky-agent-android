@@ -264,16 +264,17 @@ class FullDuplexAudioRouterTest {
             h.router.onAudioChunkFromMic(pcm(0))
             h.now += 20L
         }
-        // 모든 프레임(발화+무음 140개)이 변형 없이 그대로 전달된다 —
+        // 모든 프레임(발화 10 + 무음 120 = 130개)이 변형 없이 그대로 전달된다 —
         // HybridVadController 를 호출하던 시절에도 전송은 그대로였고, 이제 streamEnd 신호도 없다.
-        assertEquals(140, h.sent.size)
+        val total = HybridVadController.MIN_SPEECH_FRAMES + 120
+        assertEquals(total, h.sent.size)
         assertTrue(h.sent[0].any { it != 0.toByte() })
-        assertTrue(isSilence(h.sent[139]))
+        assertTrue(isSilence(h.sent[total - 1]))
         // 라우터에는 audioStreamEnd 콜백 자체가 없다(컴파일 타임 보장) — 재연결·인터럽트·모델턴 호출은 no-op 이어야 한다.
         h.router.onModelTurn()
         h.router.onToolCall()
         h.router.onTurnComplete()
         h.router.onInterrupted()
-        assertEquals(140, h.sent.size)
+        assertEquals(total, h.sent.size)
     }
 }
