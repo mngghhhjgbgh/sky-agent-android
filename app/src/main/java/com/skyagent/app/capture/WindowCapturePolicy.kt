@@ -256,13 +256,14 @@ object WindowCapturePolicy {
         ownPackage: String,
         cooldownUntilMs: Long,
         nowMs: Long,
-        imeVisible: Boolean = false,
-        systemOnTop: Boolean = false
+        imeVisible: Boolean = false
     ): Choice {
         if (!supportsWindowCapture(apiLevel)) return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_API)
         if (!accessibilityAvailable) return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_NO_ACCESSIBILITY)
         if (imeVisible) return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_IME_VISIBLE)
-        if (systemOnTop) return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_SYSTEM_ON_TOP)
+        if (systemWindowOnTop(windows, ownPackage)) {
+            return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_SYSTEM_ON_TOP)
+        }
         if (nowMs < cooldownUntilMs) return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_COOLDOWN)
         val top = topOtherAppWindow(windows, ownPackage)
             ?: return Choice(SOURCE_MEDIA_PROJECTION, null, REASON_NO_APP_WINDOW)

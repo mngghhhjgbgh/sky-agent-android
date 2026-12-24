@@ -215,11 +215,6 @@ class WindowScreenshotCapturer(
         } catch (_: Throwable) {
             false
         }
-        val systemOnTop = try {
-            WindowCapturePolicy.systemWindowOnTop(windows, ownPackage)
-        } catch (_: Throwable) {
-            false
-        }
         val choice = WindowCapturePolicy.chooseSource(
             apiLevel = apiLevel,
             accessibilityAvailable = available,
@@ -229,8 +224,7 @@ class WindowScreenshotCapturer(
             ownPackage = ownPackage,
             cooldownUntilMs = cooldownUntilMs,
             nowMs = now,
-            imeVisible = imeVisible,
-            systemOnTop = systemOnTop
+            imeVisible = imeVisible
         )
         val target = choice.target
         if (choice.source != WindowCapturePolicy.SOURCE_WINDOW || target == null) {
