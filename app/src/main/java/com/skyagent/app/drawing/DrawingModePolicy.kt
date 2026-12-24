@@ -33,16 +33,26 @@ object DrawingModePolicy {
         else -> ""
     }
 
-    /** 최종 모드 결정. 잘못된 패키지(빈 문자열)면 안전하게 OVERLAY. */
-    fun resolve(requestedMode: String, foregroundPackage: String): Mode =
+    /**
+     * 최종 모드 결정. 잘못된 패키지(빈 문자열)면 안전하게 OVERLAY.
+     * [editorHint] 는 현재 창이 실제 편집 캔버스 상태인가(예: 삼성 노트 편집 화면=EditText 존재).
+     *  노트 목록·팝업 같은 비편집 화면에서는 false → OVERLAY 로 그려 "목록을 드래그해 버리는" 오발을 막는다.
+     */
+    fun resolve(requestedMode: String, foregroundPackage: String, editorHint: Boolean = true): Mode =
         when (normalizeMode(requestedMode)) {
             "overlay" -> Mode.OVERLAY
             "touch" -> Mode.TOUCH_CANVAS
             else -> {
                 val pkg = foregroundPackage.trim().lowercase()
-                if (pkg.isNotEmpty() && pkg in CANVAS_PACKAGES) Mode.TOUCH_CANVAS else Mode.OVERLAY
+                if (editorHint && pkg.isNotEmpty() && pkg in CANVAS_PACKAGES) Mode.TOUCH_CANVAS else Mode.OVERLAY
             }
         }
+
+    /** 편집 캔버스 존재 여부를 확인해야 하는(목록 UI 가 있는) 노트 계열 패키지. */
+    fun needsEditorHint(pkg: String): Boolean {
+        val p = pkg.trim().lowercase()
+        return p == "com.samsung.android.app.notes" || p == "com.sec.android.app.penup"
+    }
 
     fun isCanvasPackage(pkg: String): Boolean = pkg.trim().lowercase() in CANVAS_PACKAGES
 }

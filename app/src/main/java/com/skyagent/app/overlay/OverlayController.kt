@@ -268,6 +268,13 @@ class OverlayController(
     private var stopShown: Boolean = false
     private var stopProgress: Float = 0f
     private var hideAnimating: Boolean = false
+    /** 채팅 펼침/접힘 애니메이션 진행 중 — 이 동안 배지 폭 보간은 진행하지 않는다(Round 6 Q6-1). */
+    private var chatTransitioning: Boolean = false
+    /** 배지 루트의 원래 paddingBottom — 등장/퇴장 슬라이드용 임시 여백의 기준값. */
+    private var badgeBasePaddingBottom: Int = 0
+    /** 라벨 아웃 단계 중 새로 들어온 문구 — 아웃이 끝나면 최신값 1회만 인 한다(Round 6 Q6-4). */
+    private var pendingLabel: String? = null
+    private var labelOutPhase: Boolean = false
     private val pressAnimators = HashMap<View, ValueAnimator>()
     /** 접힌 배지의 마지막 실측 크기(px) — 이 크기에서 펼쳐진다 */
     private var collapsedW: Int = 0
@@ -352,6 +359,31 @@ class OverlayController(
                 cachedScreenW = 0
                 cachedScreenH = 0
                 if (!sessionShown) return@postSafe
+                // v1.2.8-test (code 62): 회전 중 진행 중인 폭/등장/채팅 애니메이터 고착 방지(Round 6 Q6-3)
+                try {
+                    badgeShowAnimator?.cancel(); badgeShowAnimator = null
+                    labelWidthAnimator?.cancel(); labelWidthAnimator = null
+                    val root = badgeRoot
+                    val lp = badgeParams
+                    if (root != null && lp != null && !chatExpanded) {
+                        lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                        lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                        hostWm.updateViewLayout(root, lp)
+                        badgePill?.let { pl ->
+                            pl.translationY = 0f
+                            pl.alpha = 1f
+                            pl.scaleX = 1f
+                            pl.scaleY = 1f
+                        }
+                        root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
+                    }
+                    if (chatTransitioning) {
+                        badgeAnimator?.cancel()
+                        chatTransitioning = false
+                        if (chatExpanded) applyExpandFractionLocked(1f) else applyExpandFractionLocked(0f)
+                    }
+                } catch (_: Throwable) {
+                }
                 updateStripLayoutLocked()
                 // v1.2.4: 회전·폴더블 펼침/접힘으로 화면 폭이 바뀌면 자막 버블 폭을 다시 계산한다.
                 applySubtitleWidthLocked()
@@ -518,9 +550,18 @@ class OverlayController(
      */
     private fun setBadgeLabelTextLocked(label: TextView, newText: String) {
         val oldText = badgeLabelText
-        if (newText == oldText && label.text.toString() == newText) return
+        if (newText == oldText && label.text.toString() == newText) {
+            pendingLabel = null
+            return
+        }
+        // Round 6 Q6-4: 아웃 단계 중 새 문구가 계속 와도 아웃을 반복하지 않고, 진행 중인 인에서 최신값만 보여 준다.
+        if (labelAnimator != null && labelOutPhase) {
+            pendingLabel = newText
+            return
+        }
         labelAnimator?.cancel()
         labelAnimator = null
+        pendingLabel = null
         if (oldText.isEmpty() || label.width <= 0 || !animationsEnabled()) {
             // 첫 생성 시점·시스템 모션 끔 — 애니메이션 없이 바로 교체
             label.animate().cancel()
@@ -538,6 +579,8 @@ class OverlayController(
         val total = (outMs + inMs).coerceAtLeast(1L)
         val startOutAlpha = label.alpha.coerceIn(0f, 1f)
         var swapped = false
+        labelOutPhase = true
+        var targetText = newText
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = total
         anim.interpolator = LinearInterpolator()
@@ -552,8 +595,11 @@ class OverlayController(
                 } else {
                     if (!swapped) {
                         swapped = true
-                        label.text = newText
-                        badgeLabelText = newText
+                        labelOutPhase = false
+                        pendingLabel?.let { targetText = it }
+                        pendingLabel = null
+                        label.text = targetText
+                        badgeLabelText = targetText
                         animateBadgeWidthLocked()
                         label.translationY = slide
                     }
@@ -566,12 +612,19 @@ class OverlayController(
             }
         }
         anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: Animator) {
+                if (labelAnimator === animation) labelOutPhase = false
+            }
+
             override fun onAnimationEnd(animation: Animator) {
                 if (labelAnimator !== animation) return
                 labelAnimator = null
+                labelOutPhase = false
                 if (!swapped) {
-                    label.text = newText
-                    badgeLabelText = newText
+                    val latest = pendingLabel ?: newText
+                    pendingLabel = null
+                    label.text = latest
+                    badgeLabelText = latest
                 }
                 label.alpha = 1f
                 label.translationY = 0f
@@ -589,7 +642,7 @@ class OverlayController(
         val root = badgeRoot ?: return
         val pill = badgePill ?: return
         val lp = badgeParams ?: return
-        if (chatExpanded || chatBar?.visibility == View.VISIBLE) return
+        if (chatExpanded || chatTransitioning || chatBar?.visibility == View.VISIBLE) return
         val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         try {
             pill.measure(unspec, unspec)
@@ -711,7 +764,7 @@ class OverlayController(
             divider.alpha = p
             val stopLp = stop.layoutParams as? LinearLayout.LayoutParams
             if (stopLp != null) {
-                stopLp.width = (dp(30) * p).roundToInt().coerceAtLeast(0)
+                stopLp.width = (dp(38) * p).roundToInt().coerceAtLeast(0)
                 stopLp.height = dp(16)
                 stop.layoutParams = stopLp
             }
@@ -771,11 +824,10 @@ class OverlayController(
         a.start()
     }
 
-    /** 배지 등장: 창을 10dp 아래에서 올리며(로 y 감소) 알약이 0.94 → 1.0 스케일 + 페이드 인. */
+    /** 배지 등장: 아래 10dp 에서 올라오며(Round 6 P0-4: 창 y IPC 없이 알약 translationY + 임시 하단 패딩) 0.94 → 1.0 + 페이드 인. */
     private fun animateBadgeEntranceLocked() {
         val root = badgeRoot ?: return
         val pill = badgePill ?: return
-        val lp = badgeParams ?: return
         badgeShowAnimator?.cancel()
         badgeShowAnimator = null
         badgeHideAnimator?.cancel()
@@ -785,17 +837,19 @@ class OverlayController(
         root.scaleX = 1f
         root.scaleY = 1f
         if (!animationsEnabled()) {
+            root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
             pill.alpha = 1f
             pill.translationY = 0f
             pill.scaleX = 1f
             pill.scaleY = 1f
             return
         }
-        val baseY = lp.y
         val slide = dpf(OverlayMotionPolicy.SHOW_SLIDE_DP)
+        root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom + slide.roundToInt())
         pill.alpha = 0f
         pill.scaleX = OverlayMotionPolicy.SHOW_START_SCALE
         pill.scaleY = OverlayMotionPolicy.SHOW_START_SCALE
+        pill.translationY = slide
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = OverlayMotionPolicy.SHOW_MS
         anim.interpolator = easeEmphasized()
@@ -807,11 +861,7 @@ class OverlayController(
                 val sc = OverlayMotionPolicy.SHOW_START_SCALE + (1f - OverlayMotionPolicy.SHOW_START_SCALE) * t
                 pill.scaleX = sc
                 pill.scaleY = sc
-                val wantY = baseY + (slide * (1f - t)).roundToInt()
-                if (badgeParams === lp && lp.y != wantY && !chatExpanded) {
-                    lp.y = wantY
-                    hostWm.updateViewLayout(root, lp)
-                }
+                pill.translationY = slide * (1f - t)
             } catch (_: Throwable) {
             }
         }
@@ -827,10 +877,8 @@ class OverlayController(
                     pill.alpha = 1f
                     pill.scaleX = 1f
                     pill.scaleY = 1f
-                    if (badgeParams === lp && !chatExpanded && lp.y != baseY) {
-                        lp.y = baseY
-                        hostWm.updateViewLayout(root, lp)
-                    }
+                    pill.translationY = 0f
+                    root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
                 } catch (_: Throwable) {
                 }
             }
@@ -877,8 +925,12 @@ class OverlayController(
         }
         badgeHideAnimator?.cancel()
         hideAnimating = true
-        val baseY = lp.y
         val slide = dpf(10f)
+        val pill = badgePill
+        try {
+            root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom + slide.roundToInt())
+        } catch (_: Throwable) {
+        }
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = OverlayMotionPolicy.HIDE_MS
         anim.interpolator = easeAccelExit()
@@ -890,11 +942,7 @@ class OverlayController(
                 val sc = 1f - 0.05f * t
                 root.scaleX = sc
                 root.scaleY = sc
-                val wantY = baseY + (slide * t).roundToInt()
-                if (badgeParams === lp && lp.y != wantY) {
-                    lp.y = wantY
-                    hostWm.updateViewLayout(root, lp)
-                }
+                pill?.translationY = slide * t
             } catch (_: Throwable) {
             }
         }
@@ -1715,9 +1763,10 @@ class OverlayController(
                 stopSquare,
                 FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER)
             )
+            // Round 6 Q6-2: 아이콘(9dp)은 그대로 두고 클릭 폭을 38dp 로 넓혀 ■ 오터치(채팅 열림)를 줄인다.
             pill.addView(
                 stop,
-                LinearLayout.LayoutParams(dp(30), dp(16))
+                LinearLayout.LayoutParams(dp(38), dp(16))
             )
             root.addView(
                 pill,
@@ -1855,6 +1904,7 @@ class OverlayController(
             }
             hostWm.addView(root, lp)
             badgeRoot = root
+            badgeBasePaddingBottom = root.paddingBottom
             badgePill = pill
             badgeLabel = label
             badgeIndicator = indicator
@@ -2087,6 +2137,9 @@ class OverlayController(
         val lp = badgeParams ?: return
         if (badgePill == null || chatBar == null) return
         badgeAnimator?.cancel()
+        chatTransitioning = true
+        labelWidthAnimator?.cancel()
+        labelWidthAnimator = null
         val targetF = if (expand) 1f else 0f
         val curW = lp.width.takeIf { it > 0 } ?: if (expand) collapsedW else expandedBarWidthPx()
         val curH = lp.height.takeIf { it > 0 } ?: if (expand) collapsedH else expandedBarHeightPx()
@@ -2110,9 +2163,11 @@ class OverlayController(
         anim.addListener(object : AnimatorListenerAdapter() {
             override fun onAnimationCancel(animation: Animator) {
                 cancelled = true
+                if (badgeAnimator === animation) chatTransitioning = false
             }
 
             override fun onAnimationEnd(animation: Animator) {
+                chatTransitioning = false
                 if (cancelled) return
                 try {
                     if (badgeAnimator === animation) badgeAnimator = null
@@ -2140,6 +2195,11 @@ class OverlayController(
                         chatBar?.let { b ->
                             b.visibility = View.GONE
                             b.alpha = 0f
+                        }
+                        // 펼침 동안 미뤄 둔 배지 폭을 최종 문구 기준으로 맞춘다.
+                        try {
+                            animateBadgeWidthLocked()
+                        } catch (_: Throwable) {
                         }
                     }
                 } catch (t: Throwable) {
@@ -2628,6 +2688,15 @@ class OverlayController(
         }
         try {
             cursorView?.alpha = if (hidden) 0f else 1f
+        } catch (_: Throwable) {
+        }
+        // v1.2.8-test (code 62): 잉크는 캡처에서 숨기지 않는다 — 모델이 자기가 그린 그림을 보고 후속 지시를 판단하고,
+        //  매 도구마다 70ms 깜빡임도 없다. 단 clear/바지인으로 페이드 중인 잔상만은 가려 "아직 안 지워졌다" 오판을 막는다.
+        try {
+            val ink = inkView
+            if (ink != null) {
+                ink.alpha = if (hidden && ink.hasFadingOrClearingStroke()) 0f else 1f
+            }
         } catch (_: Throwable) {
         }
         applyGlowAlphaLocked()
@@ -3586,6 +3655,28 @@ class OverlayController(
         val v = inkView ?: return
         v.clearAll(immediate)
         if (immediate) shrinkInkWindowLocked()
+    }
+
+    /** v1.2.8-test (code 62): 바지인·■ 정지 — draw-in 중인 획만 150ms 페이드(완성된 그림은 유지). */
+    fun cancelInkDrawIn() {
+        postSafe {
+            try {
+                inkView?.cancelAnimatingGroups()
+            } catch (t: Throwable) {
+                Log.w(TAG, "cancelInkDrawIn failed", t)
+            }
+        }
+    }
+
+    /** v1.2.8-test (code 62): 다른 앱으로 전환 — 잉크를 즉시 지우고 창을 접는다(터치 차단 방지). */
+    fun clearInkOnAppSwitch() {
+        postSafe {
+            try {
+                clearInkLocked(immediate = true)
+            } catch (t: Throwable) {
+                Log.w(TAG, "clearInkOnAppSwitch failed", t)
+            }
+        }
     }
 
     private fun clearHighlightsLocked() {

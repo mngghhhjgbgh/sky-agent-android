@@ -1,6 +1,7 @@
 package com.skyagent.app.accessibility
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -17,6 +18,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.InputMethodManager
 import com.skyagent.app.AgentState
 import com.skyagent.app.capture.CoordinateSpace
 import com.skyagent.app.capture.GestureSafeArea
@@ -194,11 +196,42 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** v1.2.8-test (code 62): 앱 전환 잉크 자동 정리용 — 마지막으로 본 (비시스템) 포그라운드 패키지. */
+    @Volatile
+    private var lastInkForegroundPackage: String? = null
+
+    /** SystemUI·IME·자기 자신 창 전환은 앱 전환으로 치지 않는다. */
+    private fun isInkClearIgnoredPackage(pkg: String): Boolean {
+        if (pkg == packageName) return true
+        if (pkg == "com.android.systemui") return true
+        return try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.enabledInputMethodList?.any { it.packageName == pkg } == true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // v1.2.8 (code 46): 화면 안정화(ScreenSettlePolicy.isSettledByEvents) 판정용으로 마지막 UI 이벤트
         //  시각만 가볍게 기록한다. 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
         val now = SystemClock.uptimeMillis()
         lastUiEventMs.set(now)
+        // v1.2.8-test (code 62): 다른 앱(특히 은행·인증 앱)으로 넘어가면 화면 위 잉크를 즉시 정리한다.
+        //  (남아 있으면 setFilterTouchesWhenObscured 등으로 터치가 막힐 수 있어 오버레이 창까지 1×1 로 접는다)
+        try {
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                val pkg = event.packageName?.toString().orEmpty()
+                if (pkg.isNotEmpty() && !isInkClearIgnoredPackage(pkg)) {
+                    val prev = lastInkForegroundPackage
+                    lastInkForegroundPackage = pkg
+                    if (prev != null && prev != pkg) {
+                        SkyForegroundService.instance?.clearInkOnAppSwitch()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
         // v1.2.8-test (code 59) #6: 40ms 폴링 대신 이벤트가 오면 즉시 대기자를 깨운다(푸시).
         try {
             synchronized(uiEventLock) {
@@ -1288,6 +1321,54 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * Round 6 리뷰(Q5): 화면 가장자리 인셋 — 0/1000 경계 좌표가 엣지/노치에 반쯤 잘리지 않게 12~988 로 클램프.
+     * 테스트를 위해 internal.
+     */
+    internal fun clampDrawNorm(v: Float): Float = if (v.isNaN()) 500f else v.coerceIn(12f, 988f)
+
+    /** 모델이 1점·초단거리(4dp 미만) draw_path 를 보내도 안 보이지 않게 작은 점 원(6dp)으로 바꾼다. */
+    private fun degenerateDotPoints(center: DrawingEngine.Pt, radiusPx: Float, maxX: Float, maxY: Float): List<DrawingEngine.Pt> {
+        val pts = ArrayList<DrawingEngine.Pt>(8)
+        for (i in 0 until 8) {
+            val a = Math.toRadians(i * 45.0)
+            pts.add(
+                DrawingEngine.Pt(
+                    (center.x + radiusPx * kotlin.math.cos(a)).toFloat().coerceIn(0f, maxX),
+                    (center.y + radiusPx * kotlin.math.sin(a)).toFloat().coerceIn(0f, maxY)
+                )
+            )
+        }
+        return pts
+    }
+
+    /** 노트 계열 앱이 실제 편집 화면(EditText 등 편집 가능 노드 존재)인지 간단히 훑는다. */
+    private fun hasEditableInActiveWindow(): Boolean {
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val q = ArrayDeque<AccessibilityNodeInfo>()
+            q.add(root)
+            var visited = 0
+            while (q.isNotEmpty() && visited < 160) {
+                val n = q.removeFirst()
+                visited++
+                if (n.isEditable) return true
+                val cls = n.className?.toString().orEmpty()
+                if (cls.contains("EditText")) return true
+                for (i in 0 until n.childCount) {
+                    n.getChild(i)?.let { q.add(it) }
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** 현재 포그라운드가 편집 캔버스 상태인지 — 노트 목록/팝업에서 TOUCH_CANVAS 로 오발하지 않게. */
+    private fun canvasEditorHintFor(pkg: String): Boolean =
+        if (DrawingModePolicy.needsEditorHint(pkg)) hasEditableInActiveWindow() else true
+
+    /**
      * v1.2.2: draw_path — 0~1000 정규화 좌표의 여러 점을 잇는 자유 곡선·대각선·닫힌 윤곽선을 그린다.
      *  - points: [x1,y1,x2,y2,...] (평평 배열 · [[x,y],...] 중첩 배열 · "x,y x,y" 문자열 모두 허용)
      *  - strokes: ["x1,y1 x2,y2 ...", ...] 또는 [[[x,y],...],...] — 여러 획을 순서대로 하나씩 그린다.
@@ -1339,7 +1420,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 retryable = false
             )
         }
-        if (normStrokes.all { it.size < 2 }) {
+        if (normStrokes.all { it.isEmpty() }) {
             return errorJson(
                 "draw_path의 한 획에는 점이 2개 이상 필요해요. 점 하나만 찍으려면 tap을 쓰세요",
                 retryable = true
@@ -1353,15 +1434,26 @@ class SkyAccessibilityService : AccessibilityService() {
         val maxY = (m.displayH - 1).toFloat().coerceAtLeast(0f)
 
         for (normPts in normStrokes) {
-            if (normPts.size < 2) continue
-            val pxPts = normPts.map {
-                DrawingEngine.Pt(normToPxX(it.x, m), normToPxY(it.y, m))
+            if (normPts.size < 1) continue
+            val safeNorm = if (normPts.size == 1) listOf(normPts[0], normPts[0]) else normPts
+            val pxPts = safeNorm.map {
+                DrawingEngine.Pt(
+                    normToPxX(clampDrawNorm(it.x), m),
+                    normToPxY(clampDrawNorm(it.y), m)
+                )
             }
             val clean = DrawingEngine.cleanPoints(pxPts)
-            val pts = if (clean.size >= 2) clean else listOf(pxPts[0], pxPts[pxPts.lastIndex])
-            val path = buildDrawPath(pts, closed, smooth, maxX, maxY)
-            val len = PathMeasure(path, false).length
+            var pts = if (clean.size >= 2) clean else listOf(pxPts[0], pxPts[pxPts.lastIndex])
+            var strokePath = buildDrawPath(pts, closed, smooth, maxX, maxY)
+            var len = PathMeasure(strokePath, false).length
+            if (len < 4f * density) {
+                // 퇴화 입력(1점·초단거리) → 6dp 점으로 폴백(Round 6 Q5)
+                pts = degenerateDotPoints(pts[0], 3f * density, maxX, maxY)
+                strokePath = buildDrawPath(pts, true, false, maxX, maxY)
+                len = PathMeasure(strokePath, false).length
+            }
             if (len < 0.5f) continue
+            val path = strokePath
             val modeName = DrawingEngine.modeForStroke(pts.size, smooth)
             val dur = requested?.let { DrawingEngine.clampDurationMs(it, api30) }
                 ?: DrawingEngine.autoDurationMs(len, density, modeName, api30)
@@ -1375,7 +1467,8 @@ class SkyAccessibilityService : AccessibilityService() {
                 if (p.y < minY) minY = p.y
                 if (p.y > maxYv) maxYv = p.y
             }
-            val cleanNorm = DrawingEngine.cleanPoints(normPts).let { if (it.size >= 2) it else normPts }
+            val cleanNorm = DrawingEngine.cleanPoints(safeNorm).let { if (it.size >= 2) it else safeNorm }
+                .map { DrawingEngine.Pt(clampDrawNorm(it.x), clampDrawNorm(it.y)) }
             prepared.add(
                 PreparedStroke(
                     path = path,
@@ -1397,7 +1490,10 @@ class SkyAccessibilityService : AccessibilityService() {
             )
         }
 
-        val drawMode = DrawingModePolicy.resolve(args.optString("mode", ""), foregroundPackageName())
+        val fgPkg = foregroundPackageName()
+        val drawMode = DrawingModePolicy.resolve(
+            args.optString("mode", ""), fgPkg, canvasEditorHintFor(fgPkg)
+        )
         val colorKey = InkStyle.canonicalColor(args.optString("color", InkStyle.DEFAULT_COLOR))
         val widthDp = inkWidthDp(args, allowWidthAlias = true)
         val holdMs = inkHoldMs(args)
@@ -1577,7 +1673,7 @@ class SkyAccessibilityService : AccessibilityService() {
                 if (p.y < mnY) mnY = p.y
                 if (p.y > mxY) mxY = p.y
             }
-            val normPts = clean.map { DrawingEngine.Pt(pxToNormX(it.x, m), pxToNormY(it.y, m)) }
+            val normPts = clean.map { DrawingEngine.Pt(pxToNormX(it.x, m).toFloat(), pxToNormY(it.y, m).toFloat()) }
             return PreparedStroke(
                 path = path,
                 durationMs = dur,
@@ -1598,8 +1694,8 @@ class SkyAccessibilityService : AccessibilityService() {
             val geo = if (!toX.isNaN() && !toY.isNaN()) {
                 val tailPx = DrawingEngine.Pt(normToPxX(nx, m), normToPxY(ny, m))
                 val tipPx = DrawingEngine.Pt(
-                    normToPxX(toX.toFloat().coerceIn(0f, 1000f), m),
-                    normToPxY(toY.toFloat().coerceIn(0f, 1000f), m)
+                    normToPxX(clampDrawNorm(toX.toFloat()), m),
+                    normToPxY(clampDrawNorm(toY.toFloat()), m)
                 )
                 InkStyle.arrowFromPoints(tailPx, tipPx, maxX, maxY, capMin, capMax)
             } else {
@@ -1621,7 +1717,10 @@ class SkyAccessibilityService : AccessibilityService() {
             )
         }
 
-        val drawMode = DrawingModePolicy.resolve(args.optString("mode", ""), foregroundPackageName())
+        val fgPkg = foregroundPackageName()
+        val drawMode = DrawingModePolicy.resolve(
+            args.optString("mode", ""), fgPkg, canvasEditorHintFor(fgPkg)
+        )
         val colorKey = InkStyle.canonicalColor(args.optString("color", InkStyle.DEFAULT_COLOR))
         val widthDp = inkWidthDp(args, allowWidthAlias = false)
         val holdMs = inkHoldMs(args)
@@ -1632,8 +1731,9 @@ class SkyAccessibilityService : AccessibilityService() {
                 val shaft = prepared[0]
                 val head = prepared[1]
                 val baseDraw = requestedDraw ?: InkStyle.clampDrawMs(shaft.durationMs)
-                val headDraw = (baseDraw * InkStyle.ARROW_HEAD_DRAW_FRAC).toLong().coerceAtLeast(InkStyle.MIN_DRAW_MS)
                 val headDelay = (baseDraw * InkStyle.ARROW_HEAD_START_FRAC).toLong()
+                // 머리는 샤프트 68% 지점에서 시작해 32% 동안 → 전체 draw-in(100%) 안에 정확히 끝난다.
+                val headDraw = (baseDraw * InkStyle.ARROW_HEAD_DRAW_FRAC).toLong().coerceAtLeast(60L)
                 listOf(
                     InkStrokeSpec(shaft.normFlat, false, false, colorKey, widthDp, baseDraw, holdMs, 0L),
                     InkStrokeSpec(head.normFlat, false, false, colorKey, widthDp, headDraw, holdMs, headDelay)

@@ -141,7 +141,9 @@ class InkOverlayView(context: Context) : View(context) {
                 smooth = spec.smooth,
                 color = InkStyle.resolveColor(InkStyle.canonicalColor(spec.colorKey)),
                 widthPx = InkStyle.clampWidthDp(spec.widthDp) * density,
-                drawMs = InkStyle.clampDrawMs(spec.drawMs),
+                // 화살표 머리처럼 늦게 시작하는 보조 획은 전체 draw-in 안에 들어오도록 짧은 지속도 허용한다.
+                drawMs = if (spec.startDelayMs > 0L) spec.drawMs.coerceIn(40L, InkStyle.MAX_DRAW_MS)
+                else InkStyle.clampDrawMs(spec.drawMs),
                 holdMs = InkStyle.clampHoldMs(spec.holdMs),
                 startDelayMs = spec.startDelayMs.coerceAtLeast(0L),
                 groupId = gid
@@ -160,6 +162,38 @@ class InkOverlayView(context: Context) : View(context) {
     }
 
     fun strokeCount(): Int = strokes.size
+
+    /**
+     * 바지인·■ 정지 시: 아직 draw-in 중이던 획만 150ms 페이드로 정리하고,
+     * 이미 완성(Hold)된 획은 유지한다(완성된 동그라미를 보며 설명만 끊은 경우 맥락 유지).
+     */
+    fun cancelAnimatingGroups(fadeMs: Long = 150L) {
+        val now = SystemClock.uptimeMillis()
+        var touched = false
+        for (s in strokes) {
+            if (now < s.startAt + s.drawMs) {
+                s.forcedFadeAt = min(s.forcedFadeAt, now)
+                s.fadeMs = min(s.fadeMs, fadeMs.coerceAtLeast(40L))
+                touched = true
+            }
+        }
+        if (touched && attached) {
+            invalidate()
+            scheduleNextLocked(now)
+        }
+    }
+
+    /** clear/바지인 페이드 중인 잔상이 있는가 — 이 동안에만 캡처에서 잉크를 가린다. */
+    fun hasFadingOrClearingStroke(): Boolean {
+        val now = SystemClock.uptimeMillis()
+        val anim = animationsEnabled()
+        for (s in strokes) {
+            val drawEnd = s.startAt + (if (anim) s.drawMs else 0L)
+            val holdEnd = min(drawEnd + s.holdMs, s.forcedFadeAt)
+            if (s.forcedFadeAt <= now || now >= holdEnd) return true
+        }
+        return false
+    }
 
     /** 모든 잉크를 지운다. immediate=false 면 180ms 페이드 후 창이 내려간다. */
     fun clearAll(immediate: Boolean = false) {
@@ -212,7 +246,7 @@ class InkOverlayView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (oldw > 0 && oldh > 0 && (w != oldw || h != oldh)) {
+        if (w > 1 && h > 1 && (w != oldw || h != oldh)) {
             // 회전·리사이즈: 정규화 좌표로 Path 를 새 크기에 맞춰 다시 만든다.
             for (s in strokes) {
                 s.built = false

@@ -3283,6 +3283,24 @@ class SkyForegroundService : Service() {
         return overlay.drawInk(specs)
     }
 
+    /** v1.2.8-test (code 62): 바지인·■ 정지 — 아직 draw-in 중인 잉크 획만 빠르게 페이드아웃(완성된 그림은 유지). */
+    fun cancelInkDrawIn() {
+        if (!running) return
+        try {
+            overlay.cancelInkDrawIn()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.8-test (code 62): 다른 앱으로 전환 — 화면 위 잉크를 즉시 지우고 창을 1×1 로 접는다. */
+    fun clearInkOnAppSwitch() {
+        if (!running) return
+        try {
+            overlay.clearInkOnAppSwitch()
+        } catch (_: Throwable) {
+        }
+    }
+
     /**
      * v1.0.8: "화면에 표시해 줘" 요청(highlight_screen 도구) — 화면의 특정 버튼·위치·항목을
      * 누르지 않고 빛나는 도형(circle·box·underline·dot)과 선택적 라벨로 표시한다.

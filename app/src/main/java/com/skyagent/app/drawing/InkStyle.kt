@@ -62,9 +62,12 @@ object InkStyle {
     const val ARROW_HEAD_MIN_DP = 14f
     const val ARROW_HEAD_MAX_DP = 28f
     const val ARROW_WING_DEG = 28f
-    /** 샤프트가 80% 그려지면 머리 날개가 펼쳐지기 시작한다. */
-    const val ARROW_HEAD_START_FRAC = 0.80f
-    const val ARROW_HEAD_DRAW_FRAC = 0.35f
+    /**
+     * 샤프트가 68% 그려지면 머리 날개가 펼쳐지기 시작해 32% 동안 완성된다.
+     * (시작 + 지속 = 1.00 — Round 6 리뷰: 0.80+0.35=1.15 로 머리가 덜 그려진 채 끝나던 P0 수정)
+     */
+    const val ARROW_HEAD_START_FRAC = 0.68f
+    const val ARROW_HEAD_DRAW_FRAC = 0.32f
 
     /** 펜촉 발광 점 지름(dp)과 완료 후 페이드. */
     const val TIP_GLOW_DP = 6f

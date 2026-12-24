@@ -576,6 +576,8 @@ object LiveProtocol {
             )
         )
 
+        list.put(
+            func(
                 name = "draw_shape",
                 description = "Draw glowing ink shape over any app (no tap): circle (default), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart, arrow. x,y=center (arrow: tail); width,height 0-1000 (omit height=pixel square/circle). arrow: to_x,to_y tip or box+rotation. duration_ms=draw-in ms.",
                 properties = JSONObject()
@@ -599,6 +601,8 @@ object LiveProtocol {
             )
         )
 
+        list.put(
+            func(
                 name = "input_text",
                 description = "Overwrite the focused input field with text (tap it first). submit=false (default) types only (status=typed_not_sent, action_buttons) — tap the Send/Submit/Search button to send. submit=true presses Send→IME enter→Submit and verifies field cleared + screen change + no error → sent_verified=true, else send_uncertain.",
                 properties = JSONObject()
@@ -797,6 +801,8 @@ object LiveProtocol {
             )
         )
 
+        list.put(
+            func(
                 name = "draw_shape",
                 description = "어느 앱 위든 빛나는 잉크로 도형을 그립니다(탭 없음): circle(기본), ellipse, square, rectangle, triangle, diamond, pentagon, hexagon, polygon, star, heart, arrow. x,y=중심(arrow는 꼬리), width·height 0~1000(생략 시 픽셀 정사각형/진원). arrow는 to_x,to_y 촉 또는 박스+rotation. duration_ms=그려지는 시간(ms).",
                 properties = JSONObject()
@@ -820,6 +826,8 @@ object LiveProtocol {
             )
         )
 
+        list.put(
+            func(
                 name = "input_text",
                 description = "포커스된 입력창 글자를 text로 덮어씁니다(tap으로 먼저 포커스). submit=false(기본)는 입력만(status=typed_not_sent, action_buttons) — 보내려면 action_buttons의 보내기/전송/Send 버튼을 누르세요. submit=true는 전송 버튼→IME 엔터→제출을 누르고 입력창 소거+화면 변화+오류 없음이면 sent_verified=true, 아니면 send_uncertain.",
                 properties = JSONObject()

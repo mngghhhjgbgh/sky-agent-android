@@ -38,6 +38,27 @@ class DrawingModePolicyTest {
     }
 
     @Test
+    fun noteAppsWithoutEditorCanvasFallBackToOverlay() {
+        // Round 6 P0-5: 삼성 노트 목록/팝업(편집 캔버스 없음, editorHint=false)에서는 드래그 대신 오버레이 잉크
+        assertEquals(
+            DrawingModePolicy.Mode.OVERLAY,
+            DrawingModePolicy.resolve("", "com.samsung.android.app.notes", editorHint = false)
+        )
+        assertEquals(
+            DrawingModePolicy.Mode.TOUCH_CANVAS,
+            DrawingModePolicy.resolve("", "com.samsung.android.app.notes", editorHint = true)
+        )
+        assertTrue(DrawingModePolicy.needsEditorHint("com.samsung.android.app.notes"))
+        assertTrue(DrawingModePolicy.needsEditorHint("com.sec.android.app.penup"))
+        assertFalse(DrawingModePolicy.needsEditorHint("jp.ne.ibis.ibispaintx.app"))
+        // 명시 mode 는 editorHint 보다 우선
+        assertEquals(
+            DrawingModePolicy.Mode.OVERLAY,
+            DrawingModePolicy.resolve("overlay", "com.samsung.android.app.notes", editorHint = true)
+        )
+    }
+
+    @Test
     fun normalizeModeHandlesAliasesAndUnknown() {
         assertEquals("overlay", DrawingModePolicy.normalizeMode(" ink "))
         assertEquals("touch", DrawingModePolicy.normalizeMode("DRAW_APP"))

@@ -164,6 +164,14 @@ class InkStyleTest {
     }
 
     @Test
+    fun arrowHeadTimingFitsInsideTotalDrawIn() {
+        // Round 6 P0: 시작(0.68) + 지속(0.32) = 1.00 — 머리가 덜 그려진 채 끝나지 않는다.
+        assertTrue(InkStyle.ARROW_HEAD_START_FRAC + InkStyle.ARROW_HEAD_DRAW_FRAC <= 1.0001f)
+        assertTrue(InkStyle.ARROW_HEAD_START_FRAC in 0.55f..0.85f)
+        assertTrue(InkStyle.ARROW_HEAD_DRAW_FRAC >= 0.25f)
+    }
+
+    @Test
     fun canonicalShapeRecognizesArrowAliases() {
         assertEquals("arrow", DrawingEngine.canonicalShape("arrow"))
         assertEquals("arrow", DrawingEngine.canonicalShape("화살표"))

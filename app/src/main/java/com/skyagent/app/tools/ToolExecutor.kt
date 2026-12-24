@@ -356,6 +356,11 @@ class ToolExecutor(
      */
     fun onInterrupted(): Boolean {
         var cancelledAny = false
+        // v1.2.8-test (code 62): 바지인/정지 시 draw-in 중이던 잉크 획은 150ms 페이드로 정리(완성된 그림은 유지).
+        try {
+            SkyForegroundService.instance?.cancelInkDrawIn()
+        } catch (_: Throwable) {
+        }
         try {
             rememberCancelled(jobs.keys.toList())
         } catch (_: Throwable) {
