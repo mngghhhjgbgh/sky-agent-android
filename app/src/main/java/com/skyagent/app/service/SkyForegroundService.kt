@@ -172,9 +172,9 @@ class SkyForegroundService : Service() {
     private val suppressTimeoutRunnable = Runnable { suppressServerOutput = false }
 
     /** v1.2.8-test (code 61): 무응답(사일런트 스톨) 단계 타이머 — 마지막 사용자 전사 기준 900/3000/7500ms. */
-    private val thinkingRunnable = Runnable { applyStallActivity(ActivityStatePolicy.THINKING_DELAY_MS) }
-    private val thinkingSlowRunnable = Runnable { applyStallActivity(ActivityStatePolicy.THINKING_SLOW_DELAY_MS) }
-    private val waitingServerRunnable = Runnable { applyStallActivity(ActivityStatePolicy.WAITING_SERVER_DELAY_MS) }
+    private val thinkingRunnable = Runnable { applyStallActivity(AgentActivityState.THINKING) }
+    private val thinkingSlowRunnable = Runnable { applyStallActivity(AgentActivityState.THINKING_SLOW) }
+    private val waitingServerRunnable = Runnable { applyStallActivity(AgentActivityState.WAITING_SERVER) }
 
     /** v1.2.8-test (code 61): 배치 진행 문구 상단 알림 스로틀(최소 1000ms 간격). */
     @Volatile
