@@ -33,6 +33,35 @@ object LiveInteractionsProtocol {
     /** 도구 실행 직후 스크린샷용 별도 stream_id — 1 FPS 제한은 stream_id 별로 적용된다. */
     const val STREAM_ID_TOOL_SHOT = "tool_shot"
 
+    /**
+     * v1.2.8-test (code 58): 공식 문서상 같은 stream_id 로 1 FPS 를 넘겨 보낸 input.video.append 프레임은
+     * 에러 이벤트 없이 조용히 드롭된다. 연속 도구 호출(1초 이내)에서 도구 스크린샷(번호 배지 그림)이
+     * 통째로 사라지지 않도록 tool_shot 스트림 송시 사이에 이 간격을 지킨다.
+     */
+    const val TOOL_SHOT_MIN_INTERVAL_MS = 1_100L
+
+    /** v1.2.8-test (code 58): tool_shot 스트림 최소 간격 계산기(순수 Kotlin — JVM 테스트 대상). */
+    class ToolShotGate(private val minIntervalMs: Long = TOOL_SHOT_MIN_INTERVAL_MS) {
+        private var lastSentAtMs: Long = Long.MIN_VALUE
+
+        /** 지금 보내기 전에 기다려야 할 시간(ms). 한 번도 안 보냈으면 0. */
+        fun delayNeeded(nowMs: Long): Long {
+            val last = lastSentAtMs
+            if (last == Long.MIN_VALUE) return 0L
+            val elapsed = nowMs - last
+            if (elapsed >= minIntervalMs) return 0L
+            return (minIntervalMs - elapsed).coerceIn(0L, minIntervalMs)
+        }
+
+        fun markSent(nowMs: Long) {
+            lastSentAtMs = nowMs
+        }
+
+        fun reset() {
+            lastSentAtMs = Long.MIN_VALUE
+        }
+    }
+
     /** DataChannel SCTP 64KiB 한도에서 base64(+33%)를 빼고 남는 안전한 원본 JPEG 상한. */
     const val MAX_DATACHANNEL_JPEG_BYTES = 48 * 1024
 

@@ -2,6 +2,10 @@ package com.skyagent.app.capture
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Handler
 import android.os.HandlerThread
 import android.hardware.HardwareBuffer
@@ -16,20 +20,24 @@ import java.util.concurrent.Executor
  * **대상 앱 창만** 캡처하는 화면 프레임 소스 — Sky Agent 의 HUD(하단 배지·자막·커서·글로우)가
  * 캡처에 전혀 찍히지 않고, 화면 캡처 깜빡임/전환도 없다.
  *
- *  - [WindowCapturePolicy] 가 고른 최상단 전체 화면 앱 창의 `windowId` 만 캡처한다.
- *  - `ScreenshotResult.getHardwareBuffer()` → `Bitmap.wrapHardwareBuffer(...)` → `copy(ARGB_8888, false)`
- *    → **즉시 `HardwareBuffer.close()`** (메모리 누수 방지) → 기존 긴 변 1280px 리사이즈 + JPEG 80 인코딩
- *    → `onFrame(jpeg, cw, ch)` (서비스의 deliverFrame 파이프라인 그대로).
- *  - 실패(스로틀링·FLAG_SECURE·무효 windowId·권한 없음) · API 34 미만 · 비전체화면 창이면
+ * v1.2.8-test (code 58) — 좌표 정합 합성:
+ *  - takeScreenshotOfWindow 의 HardwareBuffer 는 창 Surface(DecorView) 자체의 크기·원점이다
+ *    (AccessibilityWindowInfo.bounds = 터치영역 외접과 다름). 그래서 **매 프레임 버퍼 크기를 보고**
+ *    [WindowCapturePolicy.compositePlacement] 로 배치를 정한다.
+ *    · 버퍼가 디스플레이 크기와 ±2px 이내(edge-to-edge 전체 화면 Surface) → 원점 (0,0) 그대로.
+ *    · 버퍼가 더 작으면(상태바/내비바 인셋만큼 작은 창) 창 루트에서 구한 Surface 원점에 검은 전체
+ *      디스플레이 캔버스로 합성 → 0~1000 정규화 좌표가 전체 디스플레이와 1:1 유지.
+ *    · 원점을 믿을 수 없으면(placement null) 실패 처리 후 MediaProjection 안전 폴백.
+ *  - 합성 결과(전체 디스플레이 크기)를 긴 변 1280px 리사이즈 + JPEG 80 인코딩 → `onFrame(jpeg, cw, ch)`.
+ *  - 실패(스로틀링·FLAG_SECURE·무효 windowId·원점 불명) · API 34 미만 · 비전체화면 창 · IME/시스템 창 위 →
  *    정책이 MediaProjection(ScreenCapturer) 폴백을 고르고, 이 소스는 `onStateChanged(false, reason)` 만 알린다.
- *  - 1 FPS 가까운 간격([WindowCapturePolicy] / 서비스 VideoFramePacer)으로 시도하고, 실패하면 오류 코드별
- *    쿨다운 뒤 다시 시도한다.
  */
 class WindowScreenshotCapturer(
     private val apiLevel: Int,
     private val ownPackage: String,
     private val windowsProvider: () -> List<WindowCapturePolicy.WindowInfo>,
     private val accessibilityAvailable: () -> Boolean,
+    private val imeVisibleProvider: () -> Boolean = { false },
     private val displaySizeProvider: () -> Pair<Int, Int>,
     private val stateKeyProvider: () -> String,
     private val encodingProvider: () -> Pair<Int, Int>,
@@ -89,6 +97,11 @@ class WindowScreenshotCapturer(
 
     @Volatile
     var encodeErrors: Long = 0L
+        private set
+
+    /** v1.2.8-test (code 58): 마지막 프레임의 합성 방식 진단 문자열(전체화면 Surface / 합성 위치 / 실패 사유). */
+    @Volatile
+    var lastCompositeNote: String = ""
         private set
 
     private val freshCallbacks = CopyOnWriteArrayList<(ByteArray, Int, Int) -> Unit>()
@@ -197,6 +210,16 @@ class WindowScreenshotCapturer(
         } else {
             emptyList()
         }
+        val imeVisible = try {
+            imeVisibleProvider()
+        } catch (_: Throwable) {
+            false
+        }
+        val systemOnTop = try {
+            WindowCapturePolicy.systemWindowOnTop(windows, ownPackage)
+        } catch (_: Throwable) {
+            false
+        }
         val choice = WindowCapturePolicy.chooseSource(
             apiLevel = apiLevel,
             accessibilityAvailable = available,
@@ -205,7 +228,9 @@ class WindowScreenshotCapturer(
             displayH = dh,
             ownPackage = ownPackage,
             cooldownUntilMs = cooldownUntilMs,
-            nowMs = now
+            nowMs = now,
+            imeVisible = imeVisible,
+            systemOnTop = systemOnTop
         )
         val target = choice.target
         if (choice.source != WindowCapturePolicy.SOURCE_WINDOW || target == null) {
@@ -222,9 +247,9 @@ class WindowScreenshotCapturer(
         val callback = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                 try {
-                    handleSuccess(screenshot)
+                    handleSuccess(screenshot, target)
                 } catch (t: Throwable) {
-                    handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+                    handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
                     Log.w(TAG, "window screenshot handle failed: ${t.message}")
                 } finally {
                     inFlight = false
@@ -233,7 +258,7 @@ class WindowScreenshotCapturer(
 
             override fun onFailure(errorCode: Int) {
                 inFlight = false
-                handleFailure(errorCode)
+                handleFailure(errorCode, null)
                 if (fromFreshRequest) deliverFreshFromCacheOrDrop()
             }
         }
@@ -245,22 +270,23 @@ class WindowScreenshotCapturer(
         }
         if (!started) {
             inFlight = false
-            handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+            handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
             if (fromFreshRequest) deliverFreshFromCacheOrDrop()
         }
     }
 
-    private fun handleSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+    private fun handleSuccess(screenshot: AccessibilityService.ScreenshotResult, target: WindowCapturePolicy.WindowInfo) {
         var hb: HardwareBuffer? = null
         var hardwareBitmap: Bitmap? = null
         var soft: Bitmap? = null
+        var composite: Bitmap? = null
         try {
             val buffer = screenshot.hardwareBuffer
             hb = buffer
             val colorSpace = screenshot.colorSpace
             hardwareBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
             val wrapped = hardwareBitmap ?: run {
-                handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+                handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
                 return
             }
             // copy() 로 소프트웨어 비트맵에 복사한 뒤 HardwareBuffer 는 즉시 닫는다(메모리 누수 방지).
@@ -277,23 +303,58 @@ class WindowScreenshotCapturer(
             hb = null
             val src = soft
             if (src == null || src.width <= 0 || src.height <= 0) {
-                handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+                handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
                 return
+            }
+            val (dw, dh) = try {
+                displaySizeProvider()
+            } catch (_: Throwable) {
+                0 to 0
+            }
+            // v1.2.8-test (code 58): 버퍼 크기/원점으로 전체 디스플레이 캔버스 배치를 결정한다.
+            val place = WindowCapturePolicy.compositePlacement(target, dw, dh, src.width, src.height)
+            if (place == null) {
+                Log.w(
+                    TAG,
+                    "window screenshot placement unknown: buf=${src.width}x${src.height} disp=${dw}x${dh} " +
+                        "origin=(${target.originX},${target.originY}) hasOrigin=${target.hasOrigin}"
+                )
+                handleFailure(WindowCapturePolicy.CODE_INTERNAL, WindowCapturePolicy.REASON_ORIGIN_UNKNOWN)
+                return
+            }
+            val displayFrame: Bitmap = if (place.fullDisplay && src.width == place.destWidth && src.height == place.destHeight) {
+                // 이미 전체 디스플레이 크기 Surface — 그대로 사용(원점 0,0).
+                lastCompositeNote = "full ${src.width}x${src.height}"
+                src
+            } else {
+                val canvasBmp = Bitmap.createBitmap(dw, dh, Bitmap.Config.ARGB_8888)
+                composite = canvasBmp
+                val canvas = Canvas(canvasBmp)
+                canvas.drawColor(Color.BLACK)
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                val srcRect = Rect(0, 0, src.width, src.height)
+                val destRect = Rect(
+                    place.destLeft, place.destTop,
+                    place.destLeft + place.destWidth, place.destTop + place.destHeight
+                )
+                canvas.drawBitmap(src, srcRect, destRect, paint)
+                lastCompositeNote = "composite ${src.width}x${src.height} -> $destRect in ${dw}x${dh}"
+                canvasBmp
             }
             val (maxSide, quality) = try {
                 encodingProvider()
             } catch (_: Throwable) {
                 ScreenCapturer.DEFAULT_MAX_LONG_SIDE to ScreenCapturer.DEFAULT_JPEG_QUALITY
             }
-            val (outW, outH) = ScreenCapturer.outputSizeFor(src.width, src.height, maxSide)
-            val scaled = if (src.width != outW || src.height != outH) {
-                Bitmap.createScaledBitmap(src, outW, outH, true)
+            val (outW, outH) = ScreenCapturer.outputSizeFor(displayFrame.width, displayFrame.height, maxSide)
+            val scaled = if (displayFrame.width != outW || displayFrame.height != outH) {
+                Bitmap.createScaledBitmap(displayFrame, outW, outH, true)
             } else {
-                src
+                displayFrame
             }
             val bos = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(20, 95), bos)
-            if (scaled !== src) {
+            if (scaled !== displayFrame && scaled !== src) {
                 try {
                     scaled.recycle()
                 } catch (_: Throwable) {
@@ -302,7 +363,7 @@ class WindowScreenshotCapturer(
             val bytes = bos.toByteArray()
             if (bytes.isEmpty()) {
                 encodeErrors += 1
-                handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+                handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
                 return
             }
             val stateKey = try {
@@ -321,9 +382,13 @@ class WindowScreenshotCapturer(
             deliverFrame(bytes, outW, outH)
         } catch (t: Throwable) {
             encodeErrors += 1
-            handleFailure(WindowCapturePolicy.CODE_INTERNAL)
+            handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
             Log.w(TAG, "window screenshot encode failed: ${t.message}")
         } finally {
+            try {
+                if (composite != null && composite !== soft) composite.recycle()
+            } catch (_: Throwable) {
+            }
             try {
                 soft?.recycle()
             } catch (_: Throwable) {
@@ -374,12 +439,15 @@ class WindowScreenshotCapturer(
         }
     }
 
-    private fun handleFailure(errorCode: Int) {
+    private fun handleFailure(errorCode: Int, reasonOverride: String?) {
         lastErrorCode = errorCode
         val cooldown = WindowCapturePolicy.cooldownAfterFailure(errorCode)
         cooldownUntilMs = nowMs() + cooldown
-        Log.i(TAG, "window screenshot failed code=$errorCode (${WindowCapturePolicy.describeError(errorCode)}) — fallback ${cooldown}ms")
-        setActive(false, "window_failed_${WindowCapturePolicy.describeError(errorCode)}")
+        Log.i(
+            TAG,
+            "window screenshot failed code=$errorCode (${WindowCapturePolicy.describeError(errorCode)}) — fallback ${cooldown}ms"
+        )
+        setActive(false, reasonOverride ?: "window_failed_${WindowCapturePolicy.describeError(errorCode)}")
     }
 
     companion object {

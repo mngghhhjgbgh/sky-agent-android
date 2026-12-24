@@ -19,11 +19,16 @@ class WindowCapturePolicyTest {
         focused: Boolean = true,
         app: Boolean = true,
         own: Boolean = false,
-        overlay: Boolean = false
+        overlay: Boolean = false,
+        rootL: Int = Int.MIN_VALUE, rootT: Int = Int.MIN_VALUE,
+        rootR: Int = Int.MIN_VALUE, rootB: Int = Int.MIN_VALUE,
+        ox: Int = Int.MIN_VALUE, oy: Int = Int.MIN_VALUE
     ) = WindowCapturePolicy.WindowInfo(
         windowId = id, packageName = pkg, isApplication = app, ownPackage = own,
         left = l, top = t, right = r, bottom = b, active = active, focused = focused,
-        layer = layer, overlay = overlay
+        layer = layer, overlay = overlay,
+        rootLeft = rootL, rootTop = rootT, rootRight = rootR, rootBottom = rootB,
+        originX = ox, originY = oy
     )
 
     @Test
@@ -162,5 +167,134 @@ class WindowCapturePolicyTest {
         assertEquals("error_99", WindowCapturePolicy.describeError(99))
         assertEquals("Capture: Window (API 34+, HUD excluded)", WindowCapturePolicy.captureLabel(true))
         assertEquals("Capture: MediaProjection (fallback)", WindowCapturePolicy.captureLabel(false))
+        assertEquals(
+            "Capture: MediaProjection (fallback · ime_visible)",
+            WindowCapturePolicy.captureLabel(false, "ime_visible")
+        )
+        assertEquals(
+            "Capture: Window (API 34+, HUD excluded)",
+            WindowCapturePolicy.captureLabel(true, "window")
+        )
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 58)
+
+    @Test
+    fun coversDisplayUsesRootBoundsNotTouchableBounds() {
+        // One UI 일반 앱: 터치영역 외접(WindowInfo.bounds)은 상태바·내비바가 차감돼 있지만
+        // 루트(DecorView) 화면 bounds 는 전체 디스플레이의 92% → 채택.
+        val insetsApp = win(
+            1, "com.kakao.talk",
+            l = 0, t = 100, r = 1080, b = 2280,
+            rootL = 0, rootT = 100, rootR = 1080, rootB = 2280,
+            ox = 0, oy = 100
+        )
+        assertFalse(WindowCapturePolicy.isFullDisplay(insetsApp, 1080, 2400))
+        assertTrue(WindowCapturePolicy.coversDisplay(insetsApp, 1080, 2400))
+        assertEquals(1, WindowCapturePolicy.selectTarget(listOf(insetsApp), 1080, 2400, "com.skyagent.app")?.windowId)
+
+        // 터치영역 외접이 아니라 루트 bounds 가 작은 다이얼로그면 여전히 제외된다.
+        val dialog = win(
+            2, "com.instagram.android",
+            l = 90, t = 900, r = 990, b = 1500,
+            rootL = 90, rootT = 900, rootR = 990, rootB = 1500,
+            ox = 90, oy = 900
+        )
+        assertFalse(WindowCapturePolicy.coversDisplay(dialog, 1080, 2400))
+        assertNull(WindowCapturePolicy.selectTarget(listOf(dialog), 1080, 2400, "com.skyagent.app"))
+
+        // 분할 화면(50%)도 제외.
+        val split = win(3, "com.android.chrome", 0, 0, 1080, 1200, rootL = 0, rootT = 0, rootR = 1080, rootB = 1200)
+        assertFalse(WindowCapturePolicy.coversDisplay(split, 1080, 2400))
+
+        // 디스플레이 밖으로 넘치는 창은 제외.
+        val over = win(4, "com.x", 0, 0, 1080, 2400, rootL = -50, rootT = 0, rootR = 1030, rootB = 2400)
+        assertFalse(WindowCapturePolicy.coversDisplay(over, 1080, 2400))
+    }
+
+    @Test
+    fun compositePlacementFullDisplayBufferIsUsedAsIs() {
+        val w = win(1, "com.instagram.android", l = 0, t = 100, r = 1080, b = 2280, ox = 0, oy = 100)
+        // edge-to-edge 앱: HardwareBuffer 가 이미 디스플레이 크기(1080×2400) → 원점 (0,0) 그대로.
+        val p = WindowCapturePolicy.compositePlacement(w, 1080, 2400, 1080, 2400)
+        assertNotNull(p)
+        val pp = p!!
+        assertEquals(0, pp.destLeft)
+        assertEquals(0, pp.destTop)
+        assertEquals(1080, pp.destWidth)
+        assertEquals(2400, pp.destHeight)
+        assertTrue(pp.fullDisplay)
+        // ±2px 이내도 허용
+        assertTrue(WindowCapturePolicy.compositePlacement(w, 1080, 2400, 1082, 2399)?.fullDisplay == true)
+    }
+
+    @Test
+    fun compositePlacementSmallerBufferUsesSurfaceOrigin() {
+        val w = win(1, "com.kakao.talk", l = 0, t = 100, r = 1080, b = 2280, ox = 0, oy = 100)
+        // 상태바·내비바 인셋만큼 작은 버퍼(1080×2180)는 (0,100) 에 1:1 합성.
+        val p = WindowCapturePolicy.compositePlacement(w, 1080, 2400, 1080, 2180)
+        assertNotNull(p)
+        val pp = p!!
+        assertEquals(0, pp.destLeft)
+        assertEquals(100, pp.destTop)
+        assertEquals(1080, pp.destWidth)
+        assertEquals(2180, pp.destHeight)
+        assertFalse(pp.fullDisplay)
+        // 버퍼가 더 큰 쪽(오른쪽)에 배치되는 자유 형식 창.
+        val right = win(2, "com.x", l = 100, t = 200, r = 900, b = 2200, ox = 100, oy = 200)
+        val pr = WindowCapturePolicy.compositePlacement(right, 1080, 2400, 800, 2000)
+        assertEquals(100, pr!!.destLeft)
+        assertEquals(200, pr.destTop)
+        assertEquals(800, pr.destWidth)
+        assertEquals(2000, pr.destHeight)
+    }
+
+    @Test
+    fun compositePlacementUnknownOriginFallsBack() {
+        // 원점을 모르면(루트 getBoundsInWindow 실패 등) 합성하지 않는다 → MediaProjection 폴백.
+        val noOrigin = win(1, "com.kakao.talk", l = 0, t = 100, r = 1080, b = 2280)
+        assertNull(WindowCapturePolicy.compositePlacement(noOrigin, 1080, 2400, 1080, 2180))
+        // 원점 + 버퍼가 디스플레이 밖으로 나가면 폐기.
+        val bad = win(2, "com.x", ox = 50, oy = 300)
+        assertNull(WindowCapturePolicy.compositePlacement(bad, 1080, 2400, 1080, 2180))
+        // 디스플레이 크기가 0(측정 실패)이면 null.
+        val ok = win(3, "com.x", ox = 0, oy = 0)
+        assertNull(WindowCapturePolicy.compositePlacement(ok, 0, 0, 1080, 2400))
+    }
+
+    @Test
+    fun imeVisibleAndSystemWindowOnTopForceFallback() {
+        val app = win(1, "com.kakao.talk", rootL = 0, rootT = 100, rootR = 1080, rootB = 2280, ox = 0, oy = 100)
+        val ime = win(2, "com.google.android.inputmethod.latin", app = false, overlay = true, layer = 30, active = false)
+        val c1 = WindowCapturePolicy.chooseSource(
+            35, true, listOf(app, ime), 1080, 2400, "com.skyagent.app", 0L, 1000L,
+            imeVisible = true
+        )
+        assertEquals(WindowCapturePolicy.SOURCE_MEDIA_PROJECTION, c1.source)
+        assertEquals(WindowCapturePolicy.REASON_IME_VISIBLE, c1.reason)
+
+        // 알림창(활성 TYPE_SYSTEM)이 앱 위에 떠 있으면 폴백
+        val shade = win(3, "com.android.systemui", app = false, overlay = true, layer = 60, active = true, focused = true)
+        val c2 = WindowCapturePolicy.chooseSource(
+            35, true, listOf(app, shade), 1080, 2400, "com.skyagent.app", 0L, 1000L
+        )
+        assertEquals(WindowCapturePolicy.SOURCE_MEDIA_PROJECTION, c2.source)
+        assertEquals(WindowCapturePolicy.REASON_SYSTEM_ON_TOP, c2.reason)
+        assertTrue(WindowCapturePolicy.systemWindowOnTop(listOf(app, shade), "com.skyagent.app"))
+        // 평소 비활성 상태바는 시스템 창이 덮은 것으로 보지 않는다.
+        val statusBar = win(4, "com.android.systemui", app = false, overlay = true, layer = 60, active = false)
+        assertFalse(WindowCapturePolicy.systemWindowOnTop(listOf(app, statusBar), "com.skyagent.app"))
+        // 우리 HUD(ownPackage)는 무시 → 창 캡처 유지.
+        val ownHud = win(5, "com.skyagent.app", app = false, overlay = true, layer = 90, active = true, own = true)
+        val c3 = WindowCapturePolicy.chooseSource(
+            35, true, listOf(app, ownHud), 1080, 2400, "com.skyagent.app", 0L, 1000L
+        )
+        assertEquals(WindowCapturePolicy.SOURCE_WINDOW, c3.source)
+        assertEquals(WindowCapturePolicy.REASON_COOLDOWN, WindowCapturePolicy.chooseSource(
+            35, true, listOf(app), 1080, 2400, "com.skyagent.app", 9_000L, 1000L
+        ).reason)
+        assertEquals(WindowCapturePolicy.REASON_NO_APP_WINDOW, WindowCapturePolicy.chooseSource(
+            35, true, emptyList(), 1080, 2400, "com.skyagent.app", 0L, 1000L
+        ).reason)
     }
 }

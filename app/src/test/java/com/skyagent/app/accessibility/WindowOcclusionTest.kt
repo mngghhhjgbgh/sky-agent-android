@@ -118,9 +118,9 @@ class WindowOcclusionTest {
     @Test
     fun occludersAboveCollectsHigherWindowRegionsOnly() {
         val app = win(1, 10, Kind.APP, full)
-        val statusBar = win(2, 20, Kind.SYSTEM, Box(0, 0, dw, 90))
-        val ime = win(3, 20, Kind.IME, Box(0, 1500, dw, dh))
-        val own = win(4, 50, Kind.OTHER, Box(0, 0, 200, 200), own = true)
+        val statusBar = win(2, 20, Kind.SYSTEM, Box(0, 0, dw, 90), region = listOf(Box(0, 0, dw, 90)))
+        val ime = win(3, 20, Kind.IME, Box(0, 1500, dw, dh), region = listOf(Box(0, 1500, dw, dh)))
+        val own = win(4, 50, Kind.OTHER, Box(0, 0, 200, 200), own = true, region = listOf(Box(0, 0, 200, 200)))
         val ordered = WindowOcclusion.order(listOf(app, statusBar, ime, own))
         val occ = WindowOcclusion.occludersAbove(ordered)
         // 앱 창 위에는 상태바·IME 영역이 있고 자기 오버레이는 빠진다.
@@ -133,5 +133,61 @@ class WindowOcclusionTest {
         // 앱 창 밖(상태바 밖·IME 밖)의 사각형은 보인다.
         assertTrue(WindowOcclusion.isBoxVisible(Box(100, 300, 500, 600), appOcc))
         assertFalse(WindowOcclusion.isBoxVisible(Box(100, 1520, 500, 1700), appOcc))
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 58)
+
+    @Test
+    fun accessibilityOverlayNeverOccludesEvenWithoutOwnerInfo() {
+        // 제보: 하단 "제미나이가 사용 중" 배지(TYPE_ACCESSIBILITY_OVERLAY, touchable)는 창 root 가 null 인
+        // 순간이 흔해 ownPackage 판정이 실패했다. 소유자와 무관하게 OVERLAY 는 후보·차폐 양쪽에서 빠져야 한다.
+        val app = win(1, 10, Kind.APP, full, active = true, focused = true)
+        val badgeBox = Box(380, 2180, 700, 2280)
+        val badge = win(
+            5, 50, Kind.OVERLAY, badgeBox,
+            active = true, focused = false, region = listOf(badgeBox), own = false
+        )
+        val windows = listOf(app, badge)
+        // 후보 창에서 배지가 빠진다.
+        assertEquals(listOf(1), WindowOcclusion.eligibleWindowIndexes(windows, dw, dh))
+        // 차폐 목록에도 들어가지 않는다 → 배지 아래 버튼이 보인다.
+        val ordered = WindowOcclusion.order(windows)
+        val occ = WindowOcclusion.occludersAbove(ordered, dw, dh)
+        assertTrue((occ[1] ?: emptyList()).isEmpty())
+        assertTrue(WindowOcclusion.isBoxVisible(Box(400, 2200, 680, 2260), occ[1] ?: emptyList()))
+        assertTrue(WindowOcclusion.isCandidateVisible(Box(400, 2200, 680, 2260), 1, ordered, dw, dh))
+    }
+
+    @Test
+    fun emptyTouchableRegionDoesNotOcclude() {
+        // FLAG_NOT_TOUCHABLE 창·제스처 모드 내비바는 region 이 빈 것이 정상 — bounds 로 대체하면 안 된다.
+        val app = win(1, 10, Kind.APP, full)
+        val untouchable = win(2, 30, Kind.SYSTEM, full, region = emptyList())
+        val ordered = WindowOcclusion.order(listOf(app, untouchable))
+        assertFalse(WindowOcclusion.isPointCovered(500, 1200, 1, ordered))
+        assertEquals(1f, WindowOcclusion.visibleAreaFraction(full, 1, ordered), 0.001f)
+        val occ = WindowOcclusion.occludersAbove(ordered, dw, dh)
+        assertTrue((occ[1] ?: emptyList()).isEmpty())
+    }
+
+    @Test
+    fun inactiveFullscreenSystemContainerIsSkippedButActiveShadeIsKept() {
+        val app = win(1, 10, Kind.APP, full)
+        // 비활성 SYSTEM 창이 화면 전체를 덮음(투명 시스템 컨테이너 의심) → 차폐에서 제외.
+        val ghost = win(2, 40, Kind.SYSTEM, full, active = false, region = listOf(full))
+        val orderedGhost = WindowOcclusion.order(listOf(app, ghost))
+        val occGhost = WindowOcclusion.occludersAbove(orderedGhost, dw, dh)
+        assertTrue((occGhost[1] ?: emptyList()).isEmpty())
+        assertTrue(WindowOcclusion.isCandidateVisible(Box(100, 100, 400, 300), 1, orderedGhost, dw, dh))
+        // 알림창이 실제로 내려와 active 가 되면 그대로 차폐한다.
+        val shade = ghost.copy(active = true)
+        val orderedShade = WindowOcclusion.order(listOf(app, shade))
+        val occShade = WindowOcclusion.occludersAbove(orderedShade, dw, dh)
+        assertTrue(occShade[1]?.contains(full) == true)
+        assertFalse(WindowOcclusion.isCandidateVisible(Box(100, 100, 400, 300), 1, orderedShade, dw, dh))
+        // 작은 비활성 상태바는 그대로 차폐(상단 90px).
+        val status = win(3, 40, Kind.SYSTEM, Box(0, 0, dw, 90), active = false, region = listOf(Box(0, 0, dw, 90)))
+        val occStatus = WindowOcclusion.occludersAbove(WindowOcclusion.order(listOf(app, status)), dw, dh)
+        assertTrue(occStatus[1]?.contains(Box(0, 0, dw, 90)) == true)
     }
 }

@@ -223,4 +223,23 @@ class LiveInteractionsProtocolTest {
         assertEquals("model", tracker.sourceOf("t1"))
         assertNotNull(tracker)
     }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 58)
+
+    @Test
+    fun toolShotGateSpacesConsecutiveToolScreenshotsByOneSecond() {
+        assertEquals(1_100L, LiveInteractionsProtocol.TOOL_SHOT_MIN_INTERVAL_MS)
+        val gate = LiveInteractionsProtocol.ToolShotGate()
+        // 처음에는 기다리지 않는다.
+        assertEquals(0L, gate.delayNeeded(1_000L))
+        gate.markSent(1_000L)
+        // 바로 연속 도구 호출 → 1.1초가 될 때까지 기다린다(조용한 1 FPS 드롭 방지).
+        assertEquals(1_100L, gate.delayNeeded(1_000L))
+        assertEquals(600L, gate.delayNeeded(1_500L))
+        assertEquals(0L, gate.delayNeeded(2_100L))
+        gate.markSent(2_100L)
+        assertEquals(1_000L, gate.delayNeeded(2_200L))
+        gate.reset()
+        assertEquals(0L, gate.delayNeeded(2_200L))
+    }
 }

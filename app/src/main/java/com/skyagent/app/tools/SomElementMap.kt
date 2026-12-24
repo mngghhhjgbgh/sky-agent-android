@@ -5,7 +5,7 @@ package com.skyagent.app.tools
  * 부여하고 `tap_id(id)` 로 즉시 누를 수 있게 한다. 순수 Kotlin(Android 의존성 없음).
  *
  * v1.2.6 (code 47) → v1.2.7-test (code 48) 변경:
- *  - [MAX_BADGES] 24 → 16: 핵심 조작 요소(입력창·전송·내비·주요 버튼)만 깔끔하게 번호를 받는다.
+ *  - [MAX_BADGES] 24 → 16 (code 48) → 20 (code 58): 하단 탭바·CTA 버튼이 16개 밖으로 밀려 배지를 못 받지 않게 20개로 넓힌다.
  *  - [DEDUPE_NORM] 3 → 14(0~1000 정규화) + [DEDUPE_IOU] 0.7: 같은 버튼·겹치는 부모-자식 노드에
  *    배지가 중복으로 찍히지 않게 한다.
  *  - 우선순위 버킷(① 입력창·전송 → ② 상단 → ③ 본문 → ④ 하단)은 **선택**에만 쓰고,
@@ -259,8 +259,35 @@ class SomElementMap(
         /** 번호표 유효 시간(ms) — 이보다 오래된 ui_elements 의 번호는 만료된 것으로 본다. (v1.2.7-test code 49: 20→10초) */
         const val DEFAULT_TTL_MS = 10_000L
 
-        /** 스크린샷에 그리는 번호 배지 최대 개수. (v1.2.7-test code 48: 24 → 16) */
-        const val MAX_BADGES = 16
+        /** 스크린샷에 그리는 번호 배지 최대 개수. (v1.2.7-test code 48: 24 → 16, v1.2.8-test code 58: 16 → 20) */
+        const val MAX_BADGES = 20
+
+        /** v1.2.8-test (code 58): screen_synced=false 일 때 안정 후보만 유지하는 판정의 중심 허용 오차(0~1000). */
+        const val STABLE_TOLERANCE_NORM = 24
+
+        /**
+         * v1.2.8-test (code 58): 번호표 항목이 지금 화면의 라이브 후보와 같은 요소인가.
+         *  - 중심이 [toleranceNorm] 이내이고
+         *  - res_id 가 둘 다 있으면 같아야 하고, 아니면 라벨이 둘 다 있으면 같아야 한다(둘 다 비면 중심만).
+         */
+        fun matchesLive(
+            item: SomItem,
+            liveCenterX: Int,
+            liveCenterY: Int,
+            liveLabel: String = "",
+            liveResId: String = "",
+            toleranceNorm: Int = STABLE_TOLERANCE_NORM
+        ): Boolean {
+            if (kotlin.math.abs(item.centerX - liveCenterX) > toleranceNorm) return false
+            if (kotlin.math.abs(item.centerY - liveCenterY) > toleranceNorm) return false
+            val a = item.resId.trim()
+            val b = liveResId.trim()
+            if (a.isNotEmpty() && b.isNotEmpty()) return a.equals(b, ignoreCase = true)
+            val la = item.label.trim()
+            val lb = liveLabel.trim()
+            if (la.isNotEmpty() && lb.isNotEmpty()) return la.equals(lb, ignoreCase = true)
+            return true
+        }
 
         /** 같은 요소로 볼 중심 거리(0~1000 정규화). (v1.2.7-test code 48: 3 → 14) */
         const val DEDUPE_NORM = 14

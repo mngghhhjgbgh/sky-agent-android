@@ -348,16 +348,30 @@ class LiveInteractionsWebSocketClient(
     ): Boolean {
         if (!isReady()) return false
         if (screenshotJpeg != null && screenshotJpeg.isNotEmpty()) {
-            val b64 = Base64.encodeToString(screenshotJpeg, Base64.NO_WRAP)
-            sendRaw(
-                LiveInteractionsProtocol.videoAppendEvent(
-                    b64,
-                    LiveInteractionsProtocol.STREAM_ID_TOOL_SHOT
-                ).toString()
-            )
+            // v1.2.8-test (code 58): tool_shot 스트림 1 FPS 제한 — 연속 도구 호출에서 조용히 드롭되지 않게 보장.
+            synchronized(toolShotGate) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                val wait = toolShotGate.delayNeeded(now)
+                if (wait > 0L) {
+                    try {
+                        Thread.sleep(wait)
+                    } catch (_: Throwable) {
+                    }
+                }
+                toolShotGate.markSent(android.os.SystemClock.elapsedRealtime())
+                val b64 = Base64.encodeToString(screenshotJpeg, Base64.NO_WRAP)
+                sendRaw(
+                    LiveInteractionsProtocol.videoAppendEvent(
+                        b64,
+                        LiveInteractionsProtocol.STREAM_ID_TOOL_SHOT
+                    ).toString()
+                )
+            }
         }
         return sendRaw(LiveInteractionsProtocol.functionResultEvent(id, name, response, false).toString())
     }
+
+    private val toolShotGate = LiveInteractionsProtocol.ToolShotGate()
 
     override fun sampleBacklogBytes(): Long {
         val wsBacklog = try {

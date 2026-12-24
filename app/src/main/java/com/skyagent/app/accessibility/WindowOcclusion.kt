@@ -9,25 +9,35 @@ package com.skyagent.app.accessibility
  *    그리고 앱 위에 떠 있는 다른 앱의 창이 섞여 들어온다. 그런데 [android.view.accessibility.AccessibilityNodeInfo.isVisibleToUser]
  *    는 **자기 창 안에서의 가시성**만 말한다. 상위 창(대화상자·팝업·알림창)이 아래 앱 창을 덮어도
  *    아래 창의 노드는 여전히 isVisibleToUser == true 이다.
- *  - 그래서 code 49까지는 가려진 뒤 창의 버튼에도 번호 배지(tap_id)가 붙었고, 모델이 그 번호를 고르면
- *    좌표 탭은 위쪽 창(대화상자·배경)에 떨어지고, tap_text 의 ACTION_CLICK 은 **가려진 뒤 노드에 실제로 실행**됐다.
  *
- * 규칙 (Android 공식 문서 기준):
- *  1) Z-order 정렬: Windows with greater layer appear on top of windows with lesser layer.
- *     ([android.view.accessibility.AccessibilityWindowInfo.getLayer], API 21+). 같은 layer 면 active → focused 순.
- *  2) 터치 영역: [android.view.accessibility.AccessibilityWindowInfo.getRegionInScreen] (API 30+; 그 전에는
- *     bounds 로 대체). 상위 창의 터치 영역에 중심이 들어간 하위 창 노드는 탭이 그 상위 창에 먹히므로 후보에서 뺀다.
- *  3) TYPE_SYSTEM 창(상태바·내비바·알림창·볼륨 등)은 **그 창이 active 일 때만** 후보를 낸다.
- *     (평소 상태바 시계·내비바 뒤로 버튼이 ui_elements 를 차지하던 노이즈가 사라진다. 알림창을 내리면 상태바 창이 active 가 된다.)
- *  4) 상위 APP 창이 화면 면적의 [MODAL_COVER_FRACTION] 이상을 덮는 모달(예: 별도 창 대화상자·전체 화면 시트)이면
- *     그 아래 APP 창은 후보를 내지 않는다. (분할 화면 오탐을 막으려 기준을 70% 로 둔다)
- *  5) 노드의 가시 잔여 면적(자기 사각형에서 상위 창 영역을 뺀 면적)이 [MIN_VISIBLE_AREA_FRACTION] 미만이면 뺀다.
+ * v1.2.8-test (code 58) — 실기기(One UI / Android 15)에서 일반 앱 버튼이 대거 탈락하던 원인 수정:
+ *  1) TYPE_ACCESSIBILITY_OVERLAY(값 4) · TYPE_MAGNIFICATION_OVERLAY · TYPE_SPLIT_SCREEN_DIVIDER 는
+ *     **소유자(root 패키지)와 무관하게** 후보·차폐(Occluder) 양쪽에서 제외한다([Kind.OVERLAY]).
+ *     - 접근성 오버레이는 공식 문서상 아래 창의 접근성 탐색을 막지 않는다.
+ *     - Sky Agent 하단 배지(TYPE_ACCESSIBILITY_OVERLAY, touchable)는 창 root 가 null 인 순간이 흔한데,
+ *       root?.packageName 으로만 자기 창을 판별하면 이 배지 창이 "위쪽 차폐 창"으로 편입되어
+ *       **배지 아래 버튼이 ui_elements·tap 후보에서 통째로 빠졌다**(제보: "제미나이가 사용중 아래있는걸 인식 못함").
+ *  2) [Win.region] 은 이제 **터치 가능 영역 그 자체**다(비어 있으면 터치 영역 없음 = 차폐하지 않음).
+ *     - 예전에는 region 이 비면 bounds 로 대체했는데, 터치 불가(FLAG_NOT_TOUCHABLE) 창이나 One UI
+ *       시스템 컨테이너는 region 이 빈 것이 정상이다. 이를 bounds(화면 전체 크기일 수 있음)로 대체하면
+ *       투명/비터치 창이 화면 전체를 막은 것처럼 오탐한다.
+ *     - AOSP AccessibilityWindowInfo.getBoundsInScreen() 은 regionInScreen(터치영역) 의 외접 사각형이므로,
+ *       region 이 비면 bounds 도 빈 사각형이다(읽기 실패 시에만 호출부가 bounds 로 대체해 region 을 채운다).
+ *  3) 비활성 TYPE_SYSTEM 창 중 디스플레이의 [SUSPICIOUS_SYSTEM_COVER_FRACTION] 이상을 덮는 창은
+ *     투명 시스템 컨테이너로 보고 차폐에서 제외한다(알림창·퀵패널은 active 상태일 때만 유지).
+ *
+ * 규칙:
+ *  1) Z-order 정렬: layer 내림차순 → active → focused → index.
+ *  2) 터치 영역: 상위 창의 터치 가능 영역(region)에 중심이 들어간 하위 창 노드는 후보에서 뺀다.
+ *  3) TYPE_SYSTEM 창은 **그 창이 active 일 때만** 후보를 낸다.
+ *  4) 상위 APP 창이 화면 면적의 [MODAL_COVER_FRACTION] 이상을 덮는 모달이면 그 아래 APP 창은 후보를 내지 않는다.
+ *  5) 노드의 가시 잔여 면적이 [MIN_VISIBLE_AREA_FRACTION] 미만이면 뺀다.
  *
  * JVM 단위 테스트(WindowOcclusionTest)로 검증한다.
  */
 object WindowOcclusion {
 
-    enum class Kind { APP, SYSTEM, IME, OTHER }
+    enum class Kind { APP, SYSTEM, IME, OTHER, OVERLAY }
 
     /** 화면 픽셀 사각형 (left/top 포함, right/bottom 제외). */
     data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
@@ -42,7 +52,10 @@ object WindowOcclusion {
             Box(maxOf(left, o.left), maxOf(top, o.top), minOf(right, o.right), minOf(bottom, o.bottom))
     }
 
-    /** 창 하나의 메타데이터. region 은 터치 영역 사각형 목록이다(비어 있으면 bounds 로 대체). */
+    /**
+     * 창 하나의 메타데이터.
+     * @param region 이 창의 **터치 가능 영역** 사각형 목록(비어 있으면 터치 영역이 없는 것으로 본다 — 차폐하지 않음).
+     */
     data class Win(
         val index: Int,
         val layer: Int,
@@ -53,10 +66,9 @@ object WindowOcclusion {
         val region: List<Box> = emptyList(),
         val ownPackage: Boolean = false
     ) {
-        /** 이 창이 (x, y)를 터치로 가리는가. */
+        /** 이 창이 (x, y)를 터치로 가리는가. region 이 비어 있으면 가리지 않는다. */
         fun coversPoint(x: Int, y: Int): Boolean {
-            val rects = if (region.isNotEmpty()) region else listOf(bounds)
-            for (r in rects) if (r.contains(x, y)) return true
+            for (r in region) if (r.contains(x, y)) return true
             return false
         }
 
@@ -65,6 +77,9 @@ object WindowOcclusion {
             if (total <= 0L) return 0f
             return bounds.area.toFloat() / total.toFloat()
         }
+
+        /** v1.2.8-test (code 58): region 사각형들의 합집합 면적(겹침은 단순 합 — 상한으로만 쓴다). */
+        fun regionArea(): Long = region.sumOf { it.area }
     }
 
     /** 모달로 볼 상위 APP 창의 화면 면적 비율(70% — 분할 화면 50% 오탐 방지). */
@@ -72,6 +87,9 @@ object WindowOcclusion {
 
     /** 노드가 후보로 남으려면 상위 창에 가리지 않은 면적이 원래 면적의 이 비율 이상이어야 한다. */
     const val MIN_VISIBLE_AREA_FRACTION = 0.40f
+
+    /** v1.2.8-test (code 58): 비활성 TYPE_SYSTEM 창이 이 비율 이상을 덮으면 투명 시스템 컨테이너로 보고 차폐에서 뺀다. */
+    const val SUSPICIOUS_SYSTEM_COVER_FRACTION = 0.60f
 
     /** 위→아래 Z-order 정렬: layer 내림차순, 같으면 active → focused → index 오름차순. */
     fun order(windows: List<Win>): List<Win> =
@@ -82,10 +100,27 @@ object WindowOcclusion {
                 .thenBy { it.index }
         )
 
+    /** v1.2.8-test (code 58): 이 창이 차폐(occluder)로 쓰이지 않아야 하는 종류인가. */
+    private fun neverOccludes(w: Win): Boolean =
+        w.ownPackage || w.kind == Kind.OVERLAY || w.kind == Kind.OTHER
+
+    /**
+     * v1.2.8-test (code 58): 비활성 TYPE_SYSTEM 창이 화면의 큰 부분을 덮으면 투명 시스템 컨테이너로 본다.
+     * (display 크기를 모르면 판단하지 않는다 — displayW/H <= 0 이면 false)
+     */
+    private fun suspiciousSystemContainer(w: Win, displayW: Int, displayH: Int): Boolean {
+        if (w.kind != Kind.SYSTEM || w.active) return false
+        if (displayW <= 0 || displayH <= 0) return false
+        val screen = displayW.toLong() * displayH.toLong()
+        if (screen <= 0L) return false
+        val covered = maxOf(w.regionArea(), w.bounds.area).toFloat() / screen.toFloat()
+        return covered >= SUSPICIOUS_SYSTEM_COVER_FRACTION
+    }
+
     /**
      * 후보(ui_elements·배지·tap 대상)를 낼 수 있는 창 index 목록 — 위→아래 순서 그대로 돌려준다.
-     *  - 자기 앱 오버레이 창(ownPackage)은 제외.
-     *  - IME·OTHER 창은 후보를 내지 않는다(IME 는 imeTopPx 로 따로 처리한다).
+     *  - 자기 앱 오버레이 창(ownPackage) · OVERLAY(접근성/배율/분할 구분선) · OTHER 는 제외.
+     *  - IME 는 후보를 내지 않는다(IME 는 imeTopPx 로 따로 처리한다).
      *  - TYPE_SYSTEM 은 active 일 때만.
      *  - APP 은 그 위에 모달(면적 ≥ [MODAL_COVER_FRACTION]) APP 창이 있으면 제외.
      */
@@ -97,7 +132,7 @@ object WindowOcclusion {
         for (w in ordered) {
             if (w.ownPackage) continue
             when (w.kind) {
-                Kind.IME, Kind.OTHER -> continue
+                Kind.IME, Kind.OTHER, Kind.OVERLAY -> continue
                 Kind.SYSTEM -> {
                     if (w.active) out.add(w.index)
                 }
@@ -122,11 +157,19 @@ object WindowOcclusion {
 
     /**
      * 점 (x, y)가 selfIndex 창보다 위에 있는 다른 창(터치 영역)에 가려지는가.
-     * 위쪽 창은 자기 앱 오버레이(ownPackage)만 아니면 전부 가림 판정에 쓴다(상태바·IME·시스템 창 포함).
+     * 위쪽 창은 자기 앱 오버레이(ownPackage) · OVERLAY · 비활성 대형 SYSTEM 컨테이너를 빼고 전부 가림 판정에 쓴다.
      */
-    fun isPointCovered(x: Int, y: Int, selfIndex: Int, ordered: List<Win>): Boolean {
+    fun isPointCovered(
+        x: Int,
+        y: Int,
+        selfIndex: Int,
+        ordered: List<Win>,
+        displayW: Int = 0,
+        displayH: Int = 0
+    ): Boolean {
         for (w in windowsAbove(selfIndex, ordered)) {
-            if (w.ownPackage) continue
+            if (neverOccludes(w)) continue
+            if (suspiciousSystemContainer(w, displayW, displayH)) continue
             if (w.coversPoint(x, y)) return true
         }
         return false
@@ -157,9 +200,9 @@ object WindowOcclusion {
         if (total <= 0L) return 0f
         var pieces: List<Box> = listOf(box)
         for (w in windowsAbove(selfIndex, ordered)) {
-            if (w.ownPackage) continue
-            val cuts = if (w.region.isNotEmpty()) w.region else listOf(w.bounds)
-            for (c in cuts) {
+            if (neverOccludes(w)) continue
+            if (suspiciousSystemContainer(w, displayW, displayH)) continue
+            for (c in w.region) {
                 if (c.isEmpty) continue
                 val next = ArrayList<Box>()
                 for (p in pieces) next.addAll(subtract(p, c))
@@ -168,10 +211,6 @@ object WindowOcclusion {
             }
         }
         val remain = pieces.sumOf { it.area }
-        if (displayW > 0 && displayH > 0) {
-            val screenArea = displayW.toLong() * displayH.toLong()
-            if (screenArea > 0L && total > screenArea) return remain.toFloat() / total.toFloat()
-        }
         return remain.toFloat() / total.toFloat()
     }
 
@@ -181,13 +220,15 @@ object WindowOcclusion {
     fun isCandidateVisible(
         candidate: Box,
         selfIndex: Int,
-        ordered: List<Win>
+        ordered: List<Win>,
+        displayW: Int = 0,
+        displayH: Int = 0
     ): Boolean {
         if (candidate.isEmpty) return false
         val cx = (candidate.left + candidate.right) / 2
         val cy = (candidate.top + candidate.bottom) / 2
-        if (isPointCovered(cx, cy, selfIndex, ordered)) return false
-        return visibleAreaFraction(candidate, selfIndex, ordered) >= MIN_VISIBLE_AREA_FRACTION
+        if (isPointCovered(cx, cy, selfIndex, ordered, displayW, displayH)) return false
+        return visibleAreaFraction(candidate, selfIndex, ordered, displayW, displayH) >= MIN_VISIBLE_AREA_FRACTION
     }
 
     /**
@@ -204,19 +245,22 @@ object WindowOcclusion {
     }
 
     /**
-     * 창 index → 그 창보다 **위에 있는** 다른 창들의 터치 영역 사각형 목록(자기 앱 오버레이 제외).
-     * 후보 판정을 빠르게 하려 미리 계산해 둔다.
+     * 창 index → 그 창보다 **위에 있는** 다른 창들의 터치 영역 사각형 목록.
+     * 자기 앱 오버레이(ownPackage) · OVERLAY · OTHER · 비활성 대형 SYSTEM 컨테이너는 넣지 않는다.
      */
-    fun occludersAbove(ordered: List<Win>): Map<Int, List<Box>> {
+    fun occludersAbove(
+        ordered: List<Win>,
+        displayW: Int = 0,
+        displayH: Int = 0
+    ): Map<Int, List<Box>> {
         val out = HashMap<Int, List<Box>>(ordered.size * 2)
         val acc = ArrayList<Box>()
         for (w in ordered) {
             out[w.index] = acc.toList()
-            if (!w.ownPackage) {
-                val rects = if (w.region.isNotEmpty()) w.region else listOf(w.bounds)
-                for (r in rects) {
-                    if (!r.isEmpty) acc.add(r)
-                }
+            if (neverOccludes(w)) continue
+            if (suspiciousSystemContainer(w, displayW, displayH)) continue
+            for (r in w.region) {
+                if (!r.isEmpty) acc.add(r)
             }
         }
         return out

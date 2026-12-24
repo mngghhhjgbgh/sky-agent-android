@@ -2246,9 +2246,13 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** API 30+: AccessibilityWindowInfo.getRegionInScreen(Region) → 사각형 목록. 실패·미지원이면 빈 목록(bounds 로 대체). */
-    private fun readWindowRegion(win: AccessibilityWindowInfo): List<WindowOcclusion.Box> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+    /**
+     * API 30+: AccessibilityWindowInfo.getRegionInScreen(Region) → 터치 가능 영역 사각형 목록.
+     * v1.2.8-test (code 58): null = 읽기 실패(호출부가 bounds 로 임시 대체). 빈 목록 = 터치 영역이
+     * 정말로 없음(FLAG_NOT_TOUCHABLE·제스처 모드 내비바 등) — 이 경우 차폐하지 않는다.
+     */
+    private fun readWindowRegion(win: AccessibilityWindowInfo): List<WindowOcclusion.Box>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return try {
             val region = Region()
             win.getRegionInScreen(region)
@@ -2260,7 +2264,7 @@ class SkyAccessibilityService : AccessibilityService() {
             }
             out
         } catch (_: Throwable) {
-            emptyList()
+            null
         }
     }
 
@@ -2268,6 +2272,10 @@ class SkyAccessibilityService : AccessibilityService() {
      * v1.2.8-test (code 53): 창 단위 캡처(takeScreenshotOfWindow, API 34+)용 창 목록.
      * WindowOcclusion 판정과 같은 getWindows() 메타데이터(bounds·layer·active·focused·type·패키지)를
      * 순수 정책 [WindowCapturePolicy] 가 쓰는 형태로 돌려준다.
+     *
+     * v1.2.8-test (code 58): AccessibilityWindowInfo.bounds 는 터치영역 외접(상태바·내비바·IME 차감)이라
+     * 전체 화면 판정에 쓸 수 없다. 창 루트 노드의 화면 bounds(getBoundsInScreen)와 API 34+ getBoundsInWindow
+     * 차이로 창 Surface 원점을 함께 읽어 넘긴다.
      */
     fun windowCaptureWindows(): List<WindowCapturePolicy.WindowInfo> {
         val out = ArrayList<WindowCapturePolicy.WindowInfo>()
@@ -2292,6 +2300,33 @@ class SkyAccessibilityService : AccessibilityService() {
                             root?.packageName?.toString().orEmpty()
                         } catch (_: Throwable) {
                             ""
+                        }
+                        var rootLeft = Int.MIN_VALUE
+                        var rootTop = Int.MIN_VALUE
+                        var rootRight = Int.MIN_VALUE
+                        var rootBottom = Int.MIN_VALUE
+                        var originX = Int.MIN_VALUE
+                        var originY = Int.MIN_VALUE
+                        if (root != null) {
+                            try {
+                                val rootScreen = Rect()
+                                root.getBoundsInScreen(rootScreen)
+                                if (rootScreen.width() > 0 && rootScreen.height() > 0) {
+                                    rootLeft = rootScreen.left
+                                    rootTop = rootScreen.top
+                                    rootRight = rootScreen.right
+                                    rootBottom = rootScreen.bottom
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                        val rootWindow = Rect()
+                                        root.getBoundsInWindow(rootWindow)
+                                        if (rootWindow.width() > 0 && rootWindow.height() > 0) {
+                                            originX = rootScreen.left - rootWindow.left
+                                            originY = rootScreen.top - rootWindow.top
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
                         }
                         val isApplication = type == AccessibilityWindowInfo.TYPE_APPLICATION
                         val own = pkg == packageName || (root != null && isOwnOverlayWindowRoot(root))
@@ -2324,7 +2359,13 @@ class SkyAccessibilityService : AccessibilityService() {
                                 } catch (_: Throwable) {
                                     0
                                 },
-                                overlay = !isApplication
+                                overlay = !isApplication,
+                                rootLeft = rootLeft,
+                                rootTop = rootTop,
+                                rootRight = rootRight,
+                                rootBottom = rootBottom,
+                                originX = originX,
+                                originY = originY
                             )
                         )
                     } catch (_: Throwable) {
@@ -2334,6 +2375,14 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         return out
+    }
+
+    /** v1.2.8-test (code 58): 키보드(IME)가 실제로 떠 있는가 — 떠 있으면 창 캡처는 키보드를 빼놓으므로 폴백. */
+    fun isImeVisibleForCapture(): Boolean = try {
+        val (_, h) = screenSize()
+        if (h <= 0) false else imeTopPx(h) > 0
+    } catch (_: Throwable) {
+        false
     }
 
     /**
@@ -2400,6 +2449,10 @@ class SkyAccessibilityService : AccessibilityService() {
                             AccessibilityWindowInfo.TYPE_APPLICATION -> WindowOcclusion.Kind.APP
                             AccessibilityWindowInfo.TYPE_INPUT_METHOD -> WindowOcclusion.Kind.IME
                             AccessibilityWindowInfo.TYPE_SYSTEM -> WindowOcclusion.Kind.SYSTEM
+                            // v1.2.8-test (code 58): 접근성/배율/분할구분선 오버레이는 소유자와 무관하게 제외.
+                            AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                            AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
+                            AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowOcclusion.Kind.OVERLAY
                             else -> WindowOcclusion.Kind.OTHER
                         }
                         val rect = Rect()
@@ -2409,7 +2462,14 @@ class SkyAccessibilityService : AccessibilityService() {
                             rect.setEmpty()
                         }
                         val bounds = WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom)
-                        val region = readWindowRegion(win)
+                        val regionOrNull = readWindowRegion(win)
+                        // v1.2.8-test (code 58): 빈 region 은 '터치 영역 없음'으로 그대로 존중하고,
+                        // 읽기 실패(null)일 때만 bounds 로 대체한다.
+                        val region = if (regionOrNull != null) {
+                            regionOrNull
+                        } else {
+                            if (bounds.isEmpty) emptyList() else listOf(bounds)
+                        }
                         val layer = try {
                             win.layer
                         } catch (_: Throwable) {
@@ -2474,7 +2534,7 @@ class SkyAccessibilityService : AccessibilityService() {
             val r = rootByIdx[w.index] ?: continue
             roots.add(w.index to r)
         }
-        val occluders = WindowOcclusion.occludersAbove(ordered)
+        val occluders = WindowOcclusion.occludersAbove(ordered, dw, dh)
         val pkg = try {
             active?.packageName?.toString().orEmpty()
         } catch (_: Throwable) {
@@ -3986,6 +4046,47 @@ class SkyAccessibilityService : AccessibilityService() {
     /** v1.2.8 (code 46): AI 전송용 스크린샷에 그릴 현재 번호표 목록(만료됐으면 빈 목록). */
     fun currentSomBadges(nowMs: Long = SystemClock.uptimeMillis()): List<SomElementMap.SomItem> =
         somMap.activeItems(nowMs)
+
+    /**
+     * v1.2.8-test (code 58): screen_synced=false(캡처 프레임과 ui_elements 스캔 시점 차이)일 때
+     * 번호 배지를 통째로 지우는 대신, **지금 화면에 그대로 남아 있는** 번호표만 골라 돌려준다.
+     * (중심±24 norm + 라벨/res_id 일치 — [SomElementMap.matchesLive])
+     */
+    fun filterStableBadges(
+        items: List<SomElementMap.SomItem>
+    ): List<SomElementMap.SomItem> {
+        if (items.isEmpty()) return emptyList()
+        return try {
+            val scan = scanWindows()
+            if (scan.roots.isEmpty()) return emptyList()
+            val (w, h) = screenSize()
+            if (w <= 0 || h <= 0) return emptyList()
+            val mp = mapping()
+            val cands = collectCandidates(scan, w, h)
+            val live = ArrayList<Triple<Int, Int, Pair<String, String>>>(cands.size)
+            for (nc in cands) {
+                val ui = nc.ui
+                val cx = pxToNormX((ui.left + ui.width / 2f).coerceIn(0f, (w - 1).toFloat()), mp)
+                val cy = pxToNormY((ui.top + ui.height / 2f).coerceIn(0f, (h - 1).toFloat()), mp)
+                live.add(Triple(cx, cy, UiReadPolicy.displayLabel(ui).take(40) to ui.viewId.take(60)))
+            }
+            val out = ArrayList<SomElementMap.SomItem>(items.size)
+            for (it in items) {
+                if (it.id <= 0) continue
+                var ok = false
+                for ((cx, cy, lbl) in live) {
+                    if (SomElementMap.matchesLive(it, cx, cy, lbl.first, lbl.second)) {
+                        ok = true
+                        break
+                    }
+                }
+                if (ok) out.add(it)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
 
     /** v1.2.8 (code 46): 현재 유효한 번호표 개수(진단용). */
     fun somBadgeCount(): Int = somMap.activeItems(SystemClock.uptimeMillis()).size

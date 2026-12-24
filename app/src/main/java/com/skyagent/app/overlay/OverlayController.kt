@@ -261,6 +261,15 @@ class OverlayController(
     @Volatile
     private var aiGesturePassThrough: Boolean = false
 
+    /**
+     * v1.2.8-test (code 58): MediaProjection 폴백에서 도구 결과용 '신선한 화면 1장'을 찍는 아주 짧은 순간
+     * HUD(하단 배지·자막·커서·엣지 글로우)를 투명(alpha 0)으로 숨기기 위한 플래그.
+     *  - 1 FPS 연속 스트림에는 절대 쓰지 않는다(매초 번쩍임 방지).
+     *  - 도구 결과 캡처 직전 ~70ms 만 숨기고 바로 복원하므로 육안에는 거의 느껴지지 않는다.
+     */
+    @Volatile
+    private var captureHidden: Boolean = false
+
     // ---- 화면 하이라이트 표시 (v1.0.8): 여러 개 동시 표시(최대 6개) · 강조 영역 + 글로우 여백 + 라벨 크기만큼의 작은 창
     private class HighlightEntry(
         val view: HighlightOverlayView,
@@ -512,6 +521,7 @@ class OverlayController(
         cornerShapeCacheW = 0
         cornerShapeCacheH = 0
         subtitleVisible = false
+        captureHidden = false
         glowBreathAnimator?.cancel()
         glowBreathAnimator = null
         glowFlashAnimator?.cancel()
@@ -1816,6 +1826,62 @@ class OverlayController(
         }
     }
 
+    /**
+     * v1.2.8-test (code 58): MediaProjection 폴백 캡처 순간 HUD 를 alpha 0 으로 숨기기/복원.
+     * 다른 스레드에서 불려도 메인 스레드에서 즉시 적용하고 짧게 기다린다(최대 150ms).
+     * @return 적용됐으면 true
+     */
+    fun setCaptureHidden(hidden: Boolean): Boolean {
+        var applied = false
+        val action = Runnable {
+            try {
+                if (captureHidden != hidden) {
+                    captureHidden = hidden
+                    applyCaptureHiddenLocked()
+                }
+                applied = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "capture hide update failed", t)
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+            return applied
+        }
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                action.run()
+            } finally {
+                latch.countDown()
+            }
+        }
+        try {
+            latch.await(150, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+        }
+        return applied
+    }
+
+    private fun applyCaptureHiddenLocked() {
+        val hidden = captureHidden
+        try {
+            badgeRoot?.alpha = if (hidden) 0f else 1f
+        } catch (_: Throwable) {
+        }
+        try {
+            subtitleRoot?.let { v ->
+                v.alpha = if (hidden) 0f else if (subtitleVisible) 1f else 0f
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            cursorView?.alpha = if (hidden) 0f else 1f
+        } catch (_: Throwable) {
+        }
+        applyGlowAlphaLocked()
+    }
+
     /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. (연결 중/실패 표시 중에는 상태 문구를 유지) */
     fun updateAiBadge(modelName: String) {
         postSafe {
@@ -2323,7 +2389,8 @@ class OverlayController(
         val active = lastStatusActive
         val lo = if (active) 0.66f else 0.46f
         val hi = if (active) 1.0f else 0.80f
-        val value = (lo + (hi - lo) * glowBreath + glowFlash * 0.22f).coerceIn(0f, 1f)
+        val raw = (lo + (hi - lo) * glowBreath + glowFlash * 0.22f).coerceIn(0f, 1f)
+        val value = if (captureHidden) 0f else raw
         for (v in edgeGlowViews) {
             try {
                 v.setGlowAlpha(value)

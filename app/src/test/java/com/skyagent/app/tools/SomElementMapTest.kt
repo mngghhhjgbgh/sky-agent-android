@@ -10,7 +10,7 @@ import org.junit.Test
 /**
  * v1.2.7-test (code 48): SomElementMap 단위 테스트 (Set-of-Mark 번호표 · tap_id).
  *  - 클릭·입력 가능 요소에 번호 부여, 글자 요소는 제외
- *  - 최대 배지 16개, 중심 거리 14 이내 또는 IoU 0.7 이상 중복 제거, 비활성(disabled)·화면 밖 제외
+ *  - 최대 배지 20개, 중심 거리 14 이내 또는 IoU 0.7 이상 중복 제거, 비활성(disabled)·화면 밖 제외
  *  - 우선순위 버킷(① 입력창·전송 → ② 상단 → ③ 본문 → ④ 하단)**선택** 후, 최종 번호는 위→아래(같은 행은 왼→오른쪽) 읽기 순서
  *  - res_id 가 SomItem 에 보존된다(tap_id 전송 버튼 판정용)
  *  - 화면 상태 키(stateKey)·리비전(som_rev) 추적
@@ -95,8 +95,8 @@ class SomElementMapTest {
     }
 
     @Test
-    fun capsBadgesAt16AndDedupesCloseCenters() {
-        assertEquals(16, SomElementMap.MAX_BADGES)
+    fun capsBadgesAt20AndDedupesCloseCenters() {
+        assertEquals(20, SomElementMap.MAX_BADGES)
         assertEquals(14, SomElementMap.DEDUPE_NORM)
         val map = SomElementMap()
         val inputs = ArrayList<SomElementMap.Input>()
@@ -236,5 +236,37 @@ class SomElementMapTest {
         assertEquals("park", second.rowContext)
         assertEquals("#2 of 2", second.ordinal)
         assertEquals(2, second.sameKeyCount)
+    }
+
+    // ---------------------------------------------------------------- v1.2.8-test (code 58)
+
+    @Test
+    fun matchesLiveKeepsOnlyStableBadges() {
+        val map = SomElementMap()
+        val ids = map.update(
+            listOf(
+                input(0, 500, 900, label = "보내기", resId = "send_btn"),
+                input(1, 200, 300, label = "검색", resId = "search_btn")
+            ),
+            1_000L
+        )
+        val send = map.resolve(ids[0]!!, 1_000L)!!
+        val search = map.resolve(ids[1]!!, 1_000L)!!
+        // 중심 ±24 + 같은 res_id/라벨 → 유지
+        assertTrue(SomElementMap.matchesLive(send, 510, 908, "보내기", "send_btn"))
+        // 24 넘게 움직임 → 버림
+        assertFalse(SomElementMap.matchesLive(send, 540, 900, "보내기", "send_btn"))
+        // 같은 위치지만 다른 res_id → 버림
+        assertFalse(SomElementMap.matchesLive(send, 500, 900, "보내기", "other_btn"))
+        // res_id 가 비어 있으면 라벨로 비교
+        assertTrue(SomElementMap.matchesLive(search, 205, 305, "검색", ""))
+        assertFalse(SomElementMap.matchesLive(search, 205, 305, "설정", ""))
+        // 둘 다 라벨이 비면 중심만으로 판정
+        val noname = SomElementMap.Input(elementIndex = 9, centerX = 800, centerY = 800, rectLeft = 760, rectTop = 780, rectRight = 840, rectBottom = 820, label = "", type = "button", clickable = true)
+        val m2 = SomElementMap()
+        val id2 = m2.update(listOf(noname), 10L)[9]!!
+        val item2 = m2.resolve(id2, 10L)!!
+        assertTrue(SomElementMap.matchesLive(item2, 810, 805, "", ""))
+        assertFalse(SomElementMap.matchesLive(item2, 810, 840, "", ""))
     }
 }

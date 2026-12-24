@@ -507,10 +507,23 @@ class LiveInteractionsWebRtcClient(
             try {
                 val small = fitJpegForDataChannel(screenshotJpeg)
                 if (small != null && small.isNotEmpty()) {
-                    val b64 = Base64.encodeToString(small, Base64.NO_WRAP)
-                    sendDataChannelJson(
-                        LiveInteractionsProtocol.videoAppendEvent(b64, LiveInteractionsProtocol.STREAM_ID_TOOL_SHOT)
-                    )
+                    // v1.2.8-test (code 58): tool_shot 스트림 1 FPS 제한 — 연속 도구 호출에서 조용히
+                    // 드롭되어 번호 배지 그림이 사라지지 않도록 직전 전송으로부터 1.1초를 보장한다.
+                    synchronized(toolShotGate) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val wait = toolShotGate.delayNeeded(now)
+                        if (wait > 0L) {
+                            try {
+                                Thread.sleep(wait)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                        toolShotGate.markSent(android.os.SystemClock.elapsedRealtime())
+                        val b64 = Base64.encodeToString(small, Base64.NO_WRAP)
+                        sendDataChannelJson(
+                            LiveInteractionsProtocol.videoAppendEvent(b64, LiveInteractionsProtocol.STREAM_ID_TOOL_SHOT)
+                        )
+                    }
                 }
             } catch (t: Throwable) {
                 Log.w(TAG, "tool screenshot append failed", t)
@@ -520,6 +533,8 @@ class LiveInteractionsWebRtcClient(
         Log.i(TAG, "function_result sent=$ok id=$id name=$name screenshot=${screenshotJpeg?.size ?: 0}B")
         return ok
     }
+
+    private val toolShotGate = LiveInteractionsProtocol.ToolShotGate()
 
     override fun setMicrophoneEnabled(enabled: Boolean) {
         try {

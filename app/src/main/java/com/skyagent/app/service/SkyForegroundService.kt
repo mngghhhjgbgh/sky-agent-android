@@ -66,6 +66,7 @@ import com.skyagent.app.tools.TextSubmitGate
 import com.skyagent.app.tools.ToolExecutor
 import com.skyagent.app.tools.ToolStatus
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -1029,6 +1030,13 @@ class SkyForegroundService : Service() {
                     }
                 },
                 accessibilityAvailable = { SkyAccessibilityService.instance != null },
+                imeVisibleProvider = {
+                    try {
+                        SkyAccessibilityService.instance?.isImeVisibleForCapture() ?: false
+                    } catch (_: Throwable) {
+                        false
+                    }
+                },
                 displaySizeProvider = { ScreenMetrics.displaySize(this) },
                 stateKeyProvider = {
                     try {
@@ -1054,9 +1062,23 @@ class SkyForegroundService : Service() {
                     }
                 },
                 onStateChanged = { active, reason ->
+                    val wasActive = windowCaptureActive
                     windowCaptureActive = active
                     windowCaptureReason = reason
-                    refreshDiagnostics()
+                    // v1.2.8-test (code 58): 창 캡처 프레임은 전체 디스플레이 캔버스(합성)라 좌표 매핑을
+                    // 전체 화면 기준으로 고정한다. 양방향(창↔MediaProjection) 전환 시 매핑·setup 크기를 갱신.
+                    // (콜백은 캡처 스레드에서 오므로 세션 상태는 메인 스레드에서 바꿉는다)
+                    mainHandler.post {
+                        try {
+                            if (active) {
+                                applyWindowCaptureCoordinateMapping()
+                            } else if (wasActive) {
+                                restoreMediaProjectionMapping()
+                            }
+                            refreshDiagnostics()
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             )
             if (wc.start()) {
@@ -1071,7 +1093,7 @@ class SkyForegroundService : Service() {
         }
     }
 
-    /** v1.2.8-test (code 53): 현재 활성 프레임 소스(창 캡처 우선, 아니면 MediaProjection)에 신선한 프레임을 요청한다. */
+    /** v1.2.8-test (code 58): 현재 활성 프레임 소스(창 캡처 우선, 아니면 MediaProjection)에 신선한 프레임을 요청한다. */
     private fun requestFreshFrameActive(onCaptured: (ByteArray, Int, Int) -> Unit): Boolean {
         val wc = windowCapturer
         if (windowCaptureActive && wc != null) {
@@ -1096,6 +1118,43 @@ class SkyForegroundService : Service() {
         ""
     }
 
+    /**
+     * v1.2.8-test (code 58): 창 캡처(합성 포함) 프레임은 항상 전체 디스플레이 좌표계(검은 캔버스)다.
+     * 따라서 좌표 매핑을 전체 화면 (0,0)-(dw,dh) 로 고정하고, setup 크기도 전체 화면 캡처 크기로 맞춘다.
+     */
+    private fun applyWindowCaptureCoordinateMapping() {
+        val (dw, dh) = ScreenMetrics.displaySize(this)
+        if (dw <= 0 || dh <= 0) return
+        val (capW, capH) = ScreenCapturer.outputSizeFor(dw, dh)
+        CoordinateSpace.update(
+            CoordinateSpace.Mapping(
+                displayW = dw, displayH = dh,
+                originX = 0, originY = 0,
+                regionW = dw, regionH = dh,
+                fullDisplay = true, reliable = true
+            )
+        )
+        if (dw != screenWidth || dh != screenHeight || capW != captureWidth || capH != captureHeight) {
+            screenWidth = dw
+            screenHeight = dh
+            captureWidth = capW
+            captureHeight = capH
+            Log.i(TAG, "Window capture mapping: display=${dw}x${dh} capture=${capW}x${capH}")
+            rebuildSetupMessage()
+        }
+    }
+
+    /** v1.2.8-test (code 58): 창 캡처가 꺼지면 MediaProjection 캡처 영역 기준 매핑으로 되돌린다. */
+    private fun restoreMediaProjectionMapping() {
+        val c = screenCapturer ?: return
+        try {
+            val (rw, rh) = c.contentSize()
+            val (cw, ch) = c.captureSize()
+            if (rw > 0 && rh > 0) handleContentSizeChanged(rw, rh, cw, ch, fromWindowSwitch = true)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun activeLastDeliveredWasCache(): Boolean = try {
         activeFrameSource()?.lastDeliveredWasCache() ?: false
     } catch (_: Throwable) {
@@ -1112,31 +1171,58 @@ class SkyForegroundService : Service() {
         if (screenCapturer == null && windowCapturer == null) return false
         if (liveClient == null) return false
         if (!running) return false
-        val deferred = CompletableDeferred<Boolean>()
-        val accepted = try {
-            requestFreshFrameActive { jpeg, cw, ch ->
+        // v1.2.8-test (code 58): MediaProjection 경로(폴백·API<34·IME 표시 중 등)에서는 HUD(하단 배지·자막·
+        // 커서·글로우)가 캡처에 찍혀 버튼을 가린다. **도구 결과용 신선한 1장**을 찍는 이 순간에만
+        // ~70ms 동언 alpha 0 으로 숨기고 복원한다(1 FPS 연속 프레임에는 적용하지 않아 깜박임 없음).
+        val usingWindowSource = windowCaptureActive && windowCapturer != null
+        var hudHidden = false
+        if (!usingWindowSource) {
+            hudHidden = try {
+                overlay.setCaptureHidden(true)
+            } catch (_: Throwable) {
+                false
+            }
+            if (hudHidden) {
                 try {
-                    // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
-                    pendingToolScreenshotStateKey = activeFrameStateKey()
-                    pendingToolScreenshotFromCache = activeLastDeliveredWasCache()
-                    // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
-                    // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
-                    deliverFrame(jpeg, cw, ch, fresh = true)
-                    if (!deferred.isCompleted) deferred.complete(true)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "fresh frame send failed", t)
-                    if (!deferred.isCompleted) deferred.complete(false)
+                    delay(CAPTURE_HUD_HIDE_SETTLE_MS)
+                } catch (_: Throwable) {
                 }
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "fresh frame request failed", t)
-            false
         }
-        if (!accepted) return false
-        return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } == true
-        } catch (_: Throwable) {
-            false
+        try {
+            val deferred = CompletableDeferred<Boolean>()
+            val accepted = try {
+                requestFreshFrameActive { jpeg, cw, ch ->
+                    try {
+                        // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
+                        pendingToolScreenshotStateKey = activeFrameStateKey()
+                        pendingToolScreenshotFromCache = activeLastDeliveredWasCache()
+                        // fresh=true: 이 프레임을 pendingToolScreenshot 에 보관해 toolResponse.parts 로 원자 첨부한다.
+                        // realtimeInput.video 전송은 VideoFramePacer 가 1 FPS 쿨다운 안에서만 허용한다.
+                        deliverFrame(jpeg, cw, ch, fresh = true)
+                        if (!deferred.isCompleted) deferred.complete(true)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "fresh frame send failed", t)
+                        if (!deferred.isCompleted) deferred.complete(false)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "fresh frame request failed", t)
+                false
+            }
+            if (!accepted) return false
+            return try {
+                withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+            } catch (_: Throwable) {
+                false
+            }
+        } finally {
+            if (hudHidden) {
+                try {
+                    overlay.setCaptureHidden(false)
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -1282,13 +1368,13 @@ class SkyForegroundService : Service() {
                 sb.append(L.t(" · 최근 스킵=", " · last skip=")).append(lastFrameSkipReason)
             }
             // v1.2.8-test (code 53): 캡처 방식(창 캡처 = HUD 제외 / MediaProjection 폴백) 1줄 + 활성 소스 통계.
+            // v1.2.8-test (code 58): 폴백 사유를 항상 같은 줄에 표시한다(예: · ime_visible, · no_fullscreen_app_window).
             val wc = windowCapturer
             val usingWindow = windowCaptureActive && wc != null
-            sb.append("\n").append(WindowCapturePolicy.captureLabel(usingWindow))
-            if (!usingWindow && windowCaptureReason.isNotBlank()) {
-                sb.append(" · ").append(windowCaptureReason)
-            }
+            sb.append("\n").append(WindowCapturePolicy.captureLabel(usingWindow, windowCaptureReason))
             if (usingWindow) {
+                val note = wc?.lastCompositeNote.orEmpty()
+                if (note.isNotBlank()) sb.append(" · ").append(note)
                 sb.append("\n").append(L.t("캡처(창) ", "capture(window) ")).append(wc?.framesCaptured ?: 0L)
                     .append(L.t("장 · 인코딩 실패 ", " · encode errors ")).append(wc?.encodeErrors ?: 0L)
                     .append(L.t(" · 마지막 ", " · last ")).append((wc?.lastFrameSize() ?: 0) / 1024).append("KB")
@@ -1573,14 +1659,27 @@ class SkyForegroundService : Service() {
     private fun renderSomScreenshot(jpeg: ByteArray?, response: JSONObject): ByteArray? {
         if (jpeg == null || !response.has("ui_elements")) return jpeg
         lastUiElementsResponseAt = SystemClock.elapsedRealtime()
-        // v1.2.7-test (code 50): 캡처 프레임과 ui_elements 스캔이 다른 화면(screen_synced=false)이면
-        //  옛 사진 위에 새 번호 배지를 그리지 않는다(모델이 사진과 번호를 잘못 연결하는 것을 막는다).
-        if (!response.optBoolean("screen_synced", true)) {
-            response.put("badges_omitted", true)
-            return jpeg
-        }
+        val svc = SkyAccessibilityService.instance
         return try {
-            val badges = SkyAccessibilityService.instance?.currentSomBadges() ?: emptyList()
+            var badges = svc?.currentSomBadges() ?: emptyList()
+            // v1.2.7-test (code 50): 캡처 프레임과 ui_elements 스캔이 다른 화면(screen_synced=false)이면
+            //  옛 사진 위에 새 번호 배지를 그리지 않는다.
+            // v1.2.8-test (code 58): 대신 **지금 화면에 그대로 남은** 번호표만 골라 그린다 — 배지 전멸로
+            //  모델이 버튼 위치를 전혀 못 찾게 되는 것을 막는다(남은 게 없을 때만 생략).
+            if (!response.optBoolean("screen_synced", true)) {
+                val all = badges
+                badges = try {
+                    svc?.filterStableBadges(all) ?: emptyList()
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                if (badges.isEmpty()) {
+                    response.put("badges_omitted", true)
+                    return jpeg
+                }
+                response.put("badges_stable_only", true)
+                response.put("badges_stable_count", badges.size)
+            }
             if (badges.isEmpty()) jpeg else SomOverlayRenderer.render(jpeg, badges)
         } catch (_: Throwable) {
             jpeg
@@ -1673,8 +1772,17 @@ class SkyForegroundService : Service() {
      *    AccessibilityWindowInfo(TYPE_APPLICATION) 중 캡처 크기와 ±2px 일치하는 창이 정확히 하나일 때만
      *    그 (left, top)을 원점으로 추정한다. 추정 불가면 reliable=false로 두고 모델에 경고를 전달한다.
      */
-    private fun handleContentSizeChanged(regionW: Int, regionH: Int, newCapW: Int, newCapH: Int) {
+    private fun handleContentSizeChanged(
+        regionW: Int,
+        regionH: Int,
+        newCapW: Int,
+        newCapH: Int,
+        fromWindowSwitch: Boolean = false
+    ) {
         if (regionW <= 0 || regionH <= 0) return
+        // v1.2.8-test (code 58): 창 캡처 활성 중에는 합성 프레임이 전체 디스플레이 기준이므로
+        // MediaProjection 의 (단일 앱 공유 등) 영역 변경으로 매핑을 덮어쓰지 않는다.
+        if (windowCaptureActive && !fromWindowSwitch) return
         val (dw, dh) = ScreenMetrics.displaySize(this)
         if (dw <= 0 || dh <= 0) return
         val full = kotlin.math.abs(regionW - dw) <= 2 && kotlin.math.abs(regionH - dh) <= 2
@@ -3184,6 +3292,10 @@ class SkyForegroundService : Service() {
         private const val PENDING_TOOL_TTL_MS = 90_000L
         /** v1.2.7 (code 45): toolResponse 에 첨부하는 도구 직후 스크린샷의 유효 시간. */
         private const val TOOL_SCREENSHOT_TTL_MS = 5_000L
+
+        /** v1.2.8-test (code 58): MediaProjection 폴백에서 HUD 를 숨기고 새 프레임이 합성될 때까지 기다리는 시간(ms).
+         *  120Hz 기준 2~3프레임(~17~25ms) + VirtualDisplay 반영 여유. */
+        private const val CAPTURE_HUD_HIDE_SETTLE_MS = 70L
 
         /** v1.2.7-test (code 48): 배지 toolResponse 직후 배지 없는 정기 프레임을 멀리하는 시간. */
         private const val SOM_TOOL_FRAME_GUARD_MS = 1_500L
