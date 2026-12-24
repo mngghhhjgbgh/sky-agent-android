@@ -48,11 +48,11 @@ object DrawingModePolicy {
             }
         }
 
-    /** 편집 캔버스 존재 여부를 확인해야 하는(목록 UI 가 있는) 노트 계열 패키지. */
-    fun needsEditorHint(pkg: String): Boolean {
-        val p = pkg.trim().lowercase()
-        return p == "com.samsung.android.app.notes" || p == "com.sec.android.app.penup"
-    }
+    /**
+     * 편집 캔버스 존재 여부를 확인해야 하는 패키지 — 삼성 노트만(목록/검색창과 편집 화면이 공존).
+     * 펜업(PENUP)은 여는 순간이 곧 드로잉 캔버스라 일반 캔버스 앱으로 둔다(Round 8 리뷰 P1-1).
+     */
+    fun needsEditorHint(pkg: String): Boolean = pkg.trim().lowercase() == "com.samsung.android.app.notes"
 
     fun isCanvasPackage(pkg: String): Boolean = pkg.trim().lowercase() in CANVAS_PACKAGES
 }

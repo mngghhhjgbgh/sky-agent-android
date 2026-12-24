@@ -1341,19 +1341,30 @@ class SkyAccessibilityService : AccessibilityService() {
         return pts
     }
 
-    /** 노트 계열 앱이 실제 편집 화면(EditText 등 편집 가능 노드 존재)인지 간단히 훑는다. */
-    private fun hasEditableInActiveWindow(): Boolean {
+    /** 삼성 노트 편집 화면 판별용 편집 툴바 cue(펜·지우개·실행 취소 등). 검색창 EditText 로는 판별하지 않는다. */
+    private val noteEditorToolbarCues = listOf(
+        "펜", "지우개", "실행 취소", "다시 실행", "형광펜", "필기", "undo", "redo", "eraser", "highlighter", "pen"
+    )
+
+    /**
+     * Round 8 P1-1: 삼성 노트가 실제 편집 화면인지 편집 툴바 노드(펜·지우개·실행 취소 등)로 판별한다.
+     *  - 순수 펜 모드/캔버스에는 EditText 가 없어 거짓 음성이, 목록 검색창에는 EditText 가 있어 거짓 양성이 났다.
+     */
+    private fun hasNoteEditorToolbarInActiveWindow(): Boolean {
         return try {
             val root = rootInActiveWindow ?: return false
             val q = ArrayDeque<AccessibilityNodeInfo>()
             q.add(root)
             var visited = 0
-            while (q.isNotEmpty() && visited < 160) {
+            while (q.isNotEmpty() && visited < 200) {
                 val n = q.removeFirst()
                 visited++
-                if (n.isEditable) return true
-                val cls = n.className?.toString().orEmpty()
-                if (cls.contains("EditText")) return true
+                val label = ((n.contentDescription?.toString().orEmpty()) + " " + (n.text?.toString().orEmpty())).lowercase()
+                if (label.isNotBlank()) {
+                    for (cue in noteEditorToolbarCues) {
+                        if (label.contains(cue)) return true
+                    }
+                }
                 for (i in 0 until n.childCount) {
                     n.getChild(i)?.let { q.add(it) }
                 }
@@ -1364,9 +1375,9 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 현재 포그라운드가 편집 캔버스 상태인지 — 노트 목록/팝업에서 TOUCH_CANVAS 로 오발하지 않게. */
+    /** 현재 포그라운드가 편집 캔버스 상태인지 — 삼성 노트 목록/검색창에서 TOUCH_CANVAS 로 오발하지 않게. */
     private fun canvasEditorHintFor(pkg: String): Boolean =
-        if (DrawingModePolicy.needsEditorHint(pkg)) hasEditableInActiveWindow() else true
+        if (DrawingModePolicy.needsEditorHint(pkg)) hasNoteEditorToolbarInActiveWindow() else true
 
     /**
      * v1.2.2: draw_path — 0~1000 정규화 좌표의 여러 점을 잇는 자유 곡선·대각선·닫힌 윤곽선을 그린다.

@@ -375,7 +375,6 @@ class OverlayController(
                             pl.scaleX = 1f
                             pl.scaleY = 1f
                         }
-                        root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
                     }
                     if (chatTransitioning) {
                         badgeAnimator?.cancel()
@@ -837,19 +836,18 @@ class OverlayController(
         root.scaleX = 1f
         root.scaleY = 1f
         if (!animationsEnabled()) {
-            root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
             pill.alpha = 1f
             pill.translationY = 0f
             pill.scaleX = 1f
             pill.scaleY = 1f
             return
         }
+        // Round 8 P1-2: 창 높이/위치 relayout 없이(점프 0px) 알약 transform 만으로 10dp 슬라이드.
         val slide = dpf(OverlayMotionPolicy.SHOW_SLIDE_DP)
-        root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom + slide.roundToInt())
         pill.alpha = 0f
         pill.scaleX = OverlayMotionPolicy.SHOW_START_SCALE
         pill.scaleY = OverlayMotionPolicy.SHOW_START_SCALE
-        pill.translationY = slide
+        pill.translationY = -slide
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = OverlayMotionPolicy.SHOW_MS
         anim.interpolator = easeEmphasized()
@@ -861,7 +859,7 @@ class OverlayController(
                 val sc = OverlayMotionPolicy.SHOW_START_SCALE + (1f - OverlayMotionPolicy.SHOW_START_SCALE) * t
                 pill.scaleX = sc
                 pill.scaleY = sc
-                pill.translationY = slide * (1f - t)
+                pill.translationY = -slide * (1f - t)
             } catch (_: Throwable) {
             }
         }
@@ -878,7 +876,6 @@ class OverlayController(
                     pill.scaleX = 1f
                     pill.scaleY = 1f
                     pill.translationY = 0f
-                    root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom)
                 } catch (_: Throwable) {
                 }
             }
@@ -927,10 +924,6 @@ class OverlayController(
         hideAnimating = true
         val slide = dpf(10f)
         val pill = badgePill
-        try {
-            root.setPadding(root.paddingLeft, root.paddingTop, root.paddingRight, badgeBasePaddingBottom + slide.roundToInt())
-        } catch (_: Throwable) {
-        }
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = OverlayMotionPolicy.HIDE_MS
         anim.interpolator = easeAccelExit()
