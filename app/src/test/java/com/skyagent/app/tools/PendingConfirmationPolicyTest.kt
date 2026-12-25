@@ -8,6 +8,7 @@ import org.junit.Test
 
 /**
  * v1.2.9-test (code 64): PendingConfirmationPolicy — 부작용 확인 교착 해소 정책 단위 테스트.
+ * v1.2.9-test (code 67): 1단계 단회 확인 · TTL 45초 · 30자 긍정 · 고위험 4종도 짧은 긍정 1회로 CONFIRMED.
  */
 class PendingConfirmationPolicyTest {
 
@@ -15,8 +16,9 @@ class PendingConfirmationPolicyTest {
         PendingConfirmationPolicy.Pending(category = effect, targetLabel = "보내기", createdAtMs = at, turnId = 1L)
 
     @Test
-    fun ttlIs20Seconds() {
-        assertEquals(20_000L, PendingConfirmationPolicy.TTL_MS)
+    fun ttlIs45Seconds() {
+        assertEquals(45_000L, PendingConfirmationPolicy.TTL_MS)
+        assertEquals(30, PendingConfirmationPolicy.MAX_REPLY_CHARS)
     }
 
     @Test
@@ -30,26 +32,28 @@ class PendingConfirmationPolicyTest {
 
     @Test
     fun generalSendConfirmedByPressOrYesWords() {
-        for (u in listOf("응", "네", "눌러", "눌러라", "해", "진행해", "보내", "그래", "맞아", "어 눌러")) {
+        for (u in listOf("응", "네", "눌러", "눌러라", "해", "진행해", "보내", "그래", "맞아", "어 눌러", "그거", "그걸로", "아 그거", "ㅇㅋ", "ㅇㅇ", "좋아", "오케이")) {
             val d = PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.SEND), u, 2_000L)
             assertEquals("[$u] should confirm SEND", PendingConfirmationPolicy.Outcome.CONFIRMED, d.outcome)
         }
     }
 
     @Test
-    fun highRiskPurchaseIsNotOpenedByBareOneSyllableAck() {
+    fun highRiskPurchaseIsConfirmedBySingleShortAck() {
+        // code 67: 고위험 4종도 1단계 단회 확인 — 짧은 긍정 1회면 즉시 CONFIRMED.
         val p = pending(ActionScopeGuard.SideEffect.PURCHASE)
-        for (u in listOf("어", "응", "네", "그래", "맞아", "해")) {
+        for (u in listOf("어", "응", "네", "그래", "맞아", "해", "눌러", "ㅇㅋ", "그걸로", "아 그거", "응 해", "진행해")) {
             val d = PendingConfirmationPolicy.evaluate(p, u, 2_000L)
-            assertEquals("[$u] must keep pending for PURCHASE", PendingConfirmationPolicy.Outcome.KEPT_PENDING, d.outcome)
-            assertNull(d.grantedEffect)
+            assertEquals("[$u] should confirm PURCHASE", PendingConfirmationPolicy.Outcome.CONFIRMED, d.outcome)
+            assertEquals(ActionScopeGuard.SideEffect.PURCHASE, d.grantedEffect)
+            assertNull(d.remaining)
         }
     }
 
     @Test
-    fun highRiskPurchaseOpenedOnlyByNamedActionOrTargetPlusVerb() {
+    fun highRiskPurchaseNamedActionStillConfirms() {
         val p = pending(ActionScopeGuard.SideEffect.PURCHASE).copy(targetLabel = "결제하기")
-        for (u in listOf("응 결제해", "결제해", "결제해줘", "결제하기 눌러", "결제하기 눌러줘", "구매할래 결제")) {
+        for (u in listOf("응 결제해", "결제해", "결제해줘", "결제하기 눌러", "결제하기 눌러줘", "구매할래 결제", "응 빨리 결제해서 마무리해줘")) {
             val d = PendingConfirmationPolicy.evaluate(p, u, 2_000L)
             assertEquals("[$u] should confirm PURCHASE", PendingConfirmationPolicy.Outcome.CONFIRMED, d.outcome)
             assertEquals(ActionScopeGuard.SideEffect.PURCHASE, d.grantedEffect)
@@ -57,40 +61,46 @@ class PendingConfirmationPolicyTest {
     }
 
     @Test
-    fun highRiskGenericActionWordsWithoutCategoryOrTargetKeepPending() {
-        // Gemini Round 2: 고위험에서는 범용 실행어 단독("응 해", "눌러", "해줘", "진행해")도 부족하다.
-        val p = pending(ActionScopeGuard.SideEffect.PURCHASE).copy(targetLabel = "결제하기")
-        for (u in listOf("응 해", "그래 해", "눌러", "눌러줘", "해줘", "해", "진행해", "오케이 해")) {
-            val d = PendingConfirmationPolicy.evaluate(p, u, 2_000L)
-            assertEquals("[$u] must keep pending for PURCHASE", PendingConfirmationPolicy.Outcome.KEPT_PENDING, d.outcome)
-            assertNull(d.grantedEffect)
-        }
-        // 동작 이름이 아니라 동작 낱말만 있는 "그래 해/진행해" 는 고위험에서 보류 유지.
-        assertEquals(PendingConfirmationPolicy.Outcome.KEPT_PENDING,
-            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.CALL), "그래 해", 2_000L).outcome)
-    }
-
-    @Test
-    fun highRiskDeleteAndBlockAndCallFollowSameTwoTierRule() {
-        assertEquals("delete ack", PendingConfirmationPolicy.Outcome.KEPT_PENDING,
+    fun highRiskDeleteBlockCallFollowSingleStepRule() {
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED,
             PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "응", 2_000L).outcome)
-        assertEquals("delete named", PendingConfirmationPolicy.Outcome.CONFIRMED,
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED,
             PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "삭제해", 2_000L).outcome)
-        assertEquals("delete target+verb", PendingConfirmationPolicy.Outcome.CONFIRMED,
-            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE).copy(targetLabel = "삭제"), "삭제 버튼 눌러", 2_000L).outcome)
-        assertEquals("block ack", PendingConfirmationPolicy.Outcome.KEPT_PENDING,
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED,
             PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.BLOCK_REPORT), "응 눌러", 2_000L).outcome)
-        assertEquals("block named", PendingConfirmationPolicy.Outcome.CONFIRMED,
-            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.BLOCK_REPORT), "차단해", 2_000L).outcome)
-        assertEquals("call ack", PendingConfirmationPolicy.Outcome.KEPT_PENDING,
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED,
             PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.CALL), "응 해", 2_000L).outcome)
-        assertEquals("call named", PendingConfirmationPolicy.Outcome.CONFIRMED,
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED,
             PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.CALL), "전화해", 2_000L).outcome)
         assertTrue(PendingConfirmationPolicy.HIGH_RISK.contains(ActionScopeGuard.SideEffect.PURCHASE))
         assertTrue(PendingConfirmationPolicy.HIGH_RISK.contains(ActionScopeGuard.SideEffect.DELETE))
         assertTrue(PendingConfirmationPolicy.HIGH_RISK.contains(ActionScopeGuard.SideEffect.BLOCK_REPORT))
         assertTrue(PendingConfirmationPolicy.HIGH_RISK.contains(ActionScopeGuard.SideEffect.CALL))
         assertEquals(4, PendingConfirmationPolicy.HIGH_RISK.size)
+    }
+
+    @Test
+    fun passiveBackchannelDoesNotConfirm() {
+        // "아/음/오" 같은 수동적 추임새는 확인 긍정이 아니다.
+        for (u in listOf("아", "음", "오", "아하", "그렇구나")) {
+            val d = PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), u, 2_000L)
+            assertEquals("[$u] must not confirm", PendingConfirmationPolicy.Outcome.NONE, d.outcome)
+            assertNull(d.grantedEffect)
+        }
+    }
+
+    @Test
+    fun longReplyOver30CharsIsNotConfirmation() {
+        val p = pending(ActionScopeGuard.SideEffect.DELETE)
+        // 30자 이하 긍정은 확인.
+        val short = "응 빨리 삭제해서 마무리해줘"
+        assertTrue(short.replace(" ", "").length <= PendingConfirmationPolicy.MAX_REPLY_CHARS)
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED, PendingConfirmationPolicy.evaluate(p, short, 2_000L).outcome)
+        // 31자 이상은 새 요청으로 본다(NONE).
+        val long = "응 빨리 삭제해서 마무리해줘 그리고 나머지 메시지들도 전부 다 확인하고 처리해줘"
+        assertTrue(long.replace(" ", "").length > PendingConfirmationPolicy.MAX_REPLY_CHARS)
+        assertEquals(PendingConfirmationPolicy.Outcome.NONE, PendingConfirmationPolicy.evaluate(p, long, 2_000L).outcome)
+        assertFalse(PendingConfirmationPolicy.isAffirmative(long))
     }
 
     @Test
@@ -106,12 +116,15 @@ class PendingConfirmationPolicyTest {
     @Test
     fun expiredPendingIsNoLongerConfirmed() {
         val p = pending(ActionScopeGuard.SideEffect.SEND, at = 1_000L)
-        val at21s = PendingConfirmationPolicy.evaluate(p, "눌러", 1_000L + 20_001L)
-        assertEquals(PendingConfirmationPolicy.Outcome.NONE, at21s.outcome)
-        assertNull(at21s.grantedEffect)
-        // 경계(정확히 20초)는 아직 유효
-        val at20s = PendingConfirmationPolicy.evaluate(p, "눌러", 1_000L + 20_000L)
-        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED, at20s.outcome)
+        val at46s = PendingConfirmationPolicy.evaluate(p, "눌러", 1_000L + 45_001L)
+        assertEquals(PendingConfirmationPolicy.Outcome.NONE, at46s.outcome)
+        assertNull(at46s.grantedEffect)
+        // 경계(정확히 45초)는 아직 유효
+        val at45s = PendingConfirmationPolicy.evaluate(p, "눌러", 1_000L + 45_000L)
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED, at45s.outcome)
+        // 44.999초도 유효
+        val at44_999 = PendingConfirmationPolicy.evaluate(p, "응", 1_000L + 44_999L)
+        assertEquals(PendingConfirmationPolicy.Outcome.CONFIRMED, at44_999.outcome)
     }
 
     @Test
@@ -125,8 +138,8 @@ class PendingConfirmationPolicyTest {
 
     @Test
     fun requestForDifferentSideEffectIsNewRequestNotConfirmation() {
-        // 좋아요 확인 대기 중 "삭제해" → 좋아요 확인이 아니라 다른 부작용 요청.
-        val d = PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.LIKE), "삭제해", 2_000L)
+        // 삭제 확인 대기 중 "결제해" → 삭제 확인이 아니라 다른 게이트 부작용 요청.
+        val d = PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "결제해", 2_000L)
         assertEquals(PendingConfirmationPolicy.Outcome.NONE, d.outcome)
         assertNull(d.grantedEffect)
     }
@@ -147,9 +160,11 @@ class PendingConfirmationPolicyTest {
         assertFalse(PendingConfirmationPolicy.isAffirmative("인스타 열어"))
         assertFalse(PendingConfirmationPolicy.isAffirmative("유튜브 틀어줘"))
         assertTrue(PendingConfirmationPolicy.isAffirmative("응 해"))
+        assertTrue(PendingConfirmationPolicy.isAffirmative("그걸로"))
+        assertTrue(PendingConfirmationPolicy.isAffirmative("아 그거"))
+        assertFalse(PendingConfirmationPolicy.isAffirmative("아"))
         assertTrue(PendingConfirmationPolicy.isExplicitAcceptance(pending(ActionScopeGuard.SideEffect.DELETE), "응 삭제해"))
         assertFalse(PendingConfirmationPolicy.isExplicitAcceptance(pending(ActionScopeGuard.SideEffect.DELETE), "응"))
-        assertFalse(PendingConfirmationPolicy.isExplicitAcceptance(pending(ActionScopeGuard.SideEffect.DELETE), "응 해"))
         assertNull(PendingConfirmationPolicy.evaluate(null, "눌러", 2_000L).grantedEffect)
     }
 }

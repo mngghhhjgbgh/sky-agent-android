@@ -25,23 +25,25 @@ object ToolResultPolicy {
 
     /**
      * v1.2.8-test (code 57): 부작용 버튼이 차단됐을 때 쓰는 자연스러운 확인 문구.
-     *  - 실기기 제보: 공유를 시켰는데도 "명시적으로 요청하지 않아서" 같은 기계적·사용자 탓 문구가 나왔다.
-     *    이제는 누르지 않은 사실만 짧게 알리고 한 번만 다정하게 묻는다.
+     * v1.2.9-test (code 67): Action-First — "진행할까요?" 한 마디로 1회만 묻고, 짧은 긍정 1회로 끝낸다.
      */
-    const val SIDE_EFFECT_CONFIRM_QUESTION_KO = "정말 누를까요? 한 번만 말해 주세요."
+    const val SIDE_EFFECT_CONFIRM_QUESTION_KO = "진행할까요?"
 
-    /** 부작용 버튼 차단 뒤 모델에게 주는 다음 단계 힌트(영문) — 사용자 탓·기계적 문구 금지. */
+    /** 잠금·예산 힌트(질문 유도 없음) — 다른 방법 1회 시도 후 1줄 보고. */
+    const val HINT_STALL_OR_BUDGET =
+        "Action limit or repeated no-change reached. Try one different approach if possible; otherwise report the current state in one concise sentence without asking follow-up questions."
+
+    /** 부작용 버튼 차단 뒤 모델에게 주는 다음 단계 힌트(영문) — 한 번만 묻고 긍정 1회에 바로 실행. */
     fun sideEffectConfirmHint(actionName: String, categoryId: String): String =
-        "This tap did NOT run: '$actionName' is a state-changing action ($categoryId) that needs the user's go-ahead. " +
-            "Do not retry it, do not tap other buttons, and do not swipe. Ask the user just once in a short, friendly question " +
-            "(Korean: \"$SIDE_EFFECT_CONFIRM_QUESTION_KO\" / English: \"Should I tap $actionName? Please just say once.\"). " +
+        "This tap did NOT run: '$actionName' needs confirmation ($categoryId). Do not retry it or tap alternatives in this turn. " +
+            "Ask the user once briefly (Korean: \"$SIDE_EFFECT_CONFIRM_QUESTION_KO\" / English: \"Should I proceed?\"). " +
+            "On any short affirmative (\"응/어/해/눌러/그래/그걸로\"), call this exact tap again right away — the confirmation unlocks it once. " +
             "Never say the user \"did not explicitly request\" it or any robotic blame." +
             NO_INTERNAL_TERMS_SPEECH_RULE
 
     /** 부작용 버튼 차단 안내 문구(한국어) — 모델이 쉽게 바꿔 말할 수 있는 자연스러운 한 문장. */
     fun sideEffectConfirmMessage(actionName: String, categoryId: String): String =
-        "'$actionName'은(는) 화면에 바로 반영되는 동작($categoryId)이에요. 누르지 않았으니 " +
-            "\"$SIDE_EFFECT_CONFIRM_QUESTION_KO\"처럼 짧고 다정하게 한 번만 확인하세요. 다른 버튼이나 스와이프로 우회하지 마세요."
+        "'$actionName'은(는) 확인이 필요한 동작($categoryId)이에요. 누르지 않았어요. \"$SIDE_EFFECT_CONFIRM_QUESTION_KO\"처럼 짧게 한 번만 확인하세요. 다른 버튼이나 스와이프로 우회하지 마세요."
     const val STATUS_ERROR = "error"
     const val STATUS_SKIPPED = "skipped"
 

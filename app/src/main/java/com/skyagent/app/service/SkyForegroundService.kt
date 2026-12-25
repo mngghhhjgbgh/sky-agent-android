@@ -4,7 +4,10 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Path
@@ -78,6 +81,7 @@ import com.skyagent.app.tools.ToolStatus
 import com.skyagent.app.tools.ToolStatusLabelPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -532,6 +536,16 @@ class SkyForegroundService : Service() {
         )
         // v1.2.8-test (code 61): 배지 우측 정지 버튼(■) → 진행 중인 묶음 작업·발화를 즉시 중단.
         overlay.onStopRequested = { manualBargeIn() }
+        // v1.2.9-test (code 67): 화면 꺼짐/켜짐에 따라 오버레이 모션 프레임 루프를 중지/재개한다.
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            registerReceiver(screenStateReceiver, filter)
+            screenReceiverRegistered = true
+        } catch (_: Throwable) {
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -595,7 +609,27 @@ class SkyForegroundService : Service() {
 
     override fun onDestroy() {
         if (running) stopAgent()
+        try {
+            if (screenReceiverRegistered) {
+                unregisterReceiver(screenStateReceiver)
+                screenReceiverRegistered = false
+            }
+        } catch (_: Throwable) {
+        }
         super.onDestroy()
+    }
+
+    private var screenReceiverRegistered: Boolean = false
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            try {
+                when (intent?.action) {
+                    Intent.ACTION_SCREEN_OFF -> overlay.setScreenInteractive(false)
+                    Intent.ACTION_SCREEN_ON -> overlay.setScreenInteractive(true)
+                }
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     /** 세션이 실행 중인지 */
@@ -1433,20 +1467,20 @@ class SkyForegroundService : Service() {
         // ~70ms 동언 alpha 0 으로 숨기고 복원한다(1 FPS 연속 프레임에는 적용하지 않아 깜박임 없음).
         val usingWindowSource = windowCaptureActive && windowCapturer != null
         var hudHidden = false
-        if (!usingWindowSource) {
-            hudHidden = try {
-                overlay.setCaptureHidden(true)
-            } catch (_: Throwable) {
-                false
-            }
-            if (hudHidden) {
-                try {
-                    delay(CAPTURE_HUD_HIDE_SETTLE_MS)
-                } catch (_: Throwable) {
+        try {
+            if (!usingWindowSource) {
+                // v1.2.9-test (code 67): 참조 카운트 기반 HUD 숨김 — 8개 글로우 창은 숨기지 않는다(캡처 깜빡임 제거).
+                //  begin 이 메인 핸들러 적용 완료를 콜백으로 알려 주면 합성 여유(40ms)만 비동기 코루틴 대기한다.
+                hudHidden = beginCaptureHudHideAndAwait()
+                if (hudHidden) {
+                    try {
+                        delay(CAPTURE_HUD_HIDE_SETTLE_MS)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                    }
                 }
             }
-        }
-        try {
             val deferred = CompletableDeferred<Boolean>()
             val accepted = try {
                 // v1.2.8-test (code 59) #1·#3: 도구 직후 화면은 Bitmap 으로 받아 배지를 그린 뒤 JPEG 1회만
@@ -1481,9 +1515,26 @@ class SkyForegroundService : Service() {
         } finally {
             if (hudHidden) {
                 try {
-                    overlay.setCaptureHidden(false)
+                    overlay.endCaptureHudHide()
                 } catch (_: Throwable) {
                 }
+            }
+        }
+    }
+
+    /** v1.2.9-test (code 67): HUD 숨김 시작 + 메인 스레드 적용 완료를 코루틴으로 비블로킹 대기한다. */
+    private suspend fun beginCaptureHudHideAndAwait(): Boolean = suspendCancellableCoroutine { cont ->
+        try {
+            overlay.beginCaptureHudHide { owned ->
+                try {
+                    if (cont.isActive) cont.resumeWith(Result.success(owned))
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+            try {
+                if (cont.isActive) cont.resumeWith(Result.success(false))
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1798,6 +1849,16 @@ class SkyForegroundService : Service() {
             val toggleChanged = ver?.optBoolean("toggle_changed", false) ?: false
             val tt = response.optJSONObject("tapped_target")
             val label = tt?.optString("label", "").orEmpty().ifBlank { tt?.optString("res_id", "").orEmpty() }
+            val ev = ver?.optJSONArray("evidence")
+            var fgChanged = false
+            if (ev != null) {
+                for (i in 0 until ev.length()) {
+                    if (ev.optString(i, "").startsWith("foreground_changed=")) {
+                        fgChanged = true
+                        break
+                    }
+                }
+            }
             val signal = CompletionClaimGuard.ToolSignal(
                 tool = CommandDeduplicator.canonicalToolName(name),
                 verificationResult = verResult,
@@ -1807,7 +1868,9 @@ class SkyForegroundService : Service() {
                 sentVerified = sentVerified,
                 sendChecked = sendChecked,
                 toggleChanged = toggleChanged,
-                targetLabel = label
+                targetLabel = label,
+                screenChanged = response.optBoolean("screen_changed", false),
+                foregroundChanged = fgChanged
             )
             completionClaimGuard.onToolSignal(signal, SystemClock.uptimeMillis())
         } catch (_: Throwable) {
@@ -4385,7 +4448,7 @@ class SkyForegroundService : Service() {
 
         /** v1.2.8-test (code 58): MediaProjection 폴백에서 HUD 를 숨기고 새 프레임이 합성될 때까지 기다리는 시간(ms).
          *  120Hz 기준 2~3프레임(~17~25ms) + VirtualDisplay 반영 여유. */
-        private const val CAPTURE_HUD_HIDE_SETTLE_MS = 70L
+        private const val CAPTURE_HUD_HIDE_SETTLE_MS = 40L
 
         /** v1.2.7-test (code 48): 배지 toolResponse 직후 배지 없는 정기 프레임을 멀리하는 시간. */
         private const val SOM_TOOL_FRAME_GUARD_MS = 1_500L

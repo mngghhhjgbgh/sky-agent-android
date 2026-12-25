@@ -313,4 +313,51 @@ class CompletionClaimGuardTest {
         assertFalse(g.inspect(" 그리고", 1_300L, ko = true).unverifiedClaim)
         assertNotNull(out.correctionText)
     }
+
+    // ------------------------------------------------------------ v1.2.9-test (code 67): 오탐 정정 완화
+
+    @Test
+    fun earlierUnverifiedTapAfterLaterVerifiedStepDoesNotTriggerCorrection() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(signal(tool = "tap_text", result = "unverified"), 1_000L)
+        g.onToolSignal(signal(tool = "input_text", result = "verified", textVerified = true), 1_100L)
+        // 앞선 중간 tap unverified 는 뒤이은 verified 로 목표가 달성된 것으로 보고 정정하지 않는다.
+        val out = g.inspect("눌렀어요", 1_200L, ko = true)
+        assertFalse(out.unverifiedClaim)
+        assertNull(out.correctionText)
+    }
+
+    @Test
+    fun laterUnverifiedActionIsStillFlaggedEvenAfterVerifiedStep() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(signal(tool = "open_app", result = "verified"), 1_000L)
+        g.onToolSignal(signal(tool = "tap_text", result = "unverified"), 1_100L)
+        val out = g.inspect("눌렀어요", 1_200L, ko = true)
+        assertTrue(out.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.TAP, out.kind)
+        assertNotNull(out.correctionText)
+    }
+
+    @Test
+    fun unverifiedSendIsStillCorrectedEvenAfterEarlierVerifiedStep() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(signal(tool = "input_text", result = "verified", textVerified = true), 1_000L)
+        g.onToolSignal(signal(tool = "tap_text", result = "unverified", sendChecked = true, sentVerified = false), 1_100L)
+        val out = g.inspect("보냈어요", 1_200L, ko = true)
+        assertTrue(out.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.SEND, out.kind)
+        assertNotNull(out.correctionText)
+    }
+
+    @Test
+    fun screenChangedSoftUnverifiedTapWarnsWithoutVoiceCorrection() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(
+            CompletionClaimGuard.ToolSignal(tool = "tap_text", verificationResult = "unverified", status = "ok", screenChanged = true),
+            1_000L
+        )
+        val out = g.inspect("눌렀어요", 1_200L, ko = true)
+        assertTrue(out.unverifiedClaim)
+        assertNull("중간 탐색 tap 은 음성 정정 대신 경고만", out.correctionText)
+    }
 }

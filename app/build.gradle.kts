@@ -12,7 +12,7 @@ android {
         applicationId = "com.skyagent.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 66
+        versionCode = 67
         versionName = "1.2.9-test"
     }
 

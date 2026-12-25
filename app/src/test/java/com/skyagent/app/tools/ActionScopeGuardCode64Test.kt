@@ -9,6 +9,10 @@ import org.junit.Test
 
 /**
  * v1.2.9-test (code 64): 확인 교착 해소(추적기) · 관찰/실행 경계 · 구어체 정정 통합 단위 테스트.
+ * v1.2.9-test (code 67): Action-First 전환에 맞춰 갱신 —
+ *  - 1단계 단회 확인(고위험 4종도 "어/응/눌러/그걸로" 1회로 즉시 허용), TTL 45초.
+ *  - 요청형 의문문·부작용 동사가 있는 의문문은 EXECUTE.
+ *  - SYSTEM_NAV 세분류 폐지 — 뒤로/취소 발화도 EXECUTE 로 넓게 허용.
  */
 class ActionScopeGuardCode64Test {
 
@@ -18,34 +22,34 @@ class ActionScopeGuardCode64Test {
     private val likeTarget = ActionScopeGuard.Target(label = "좋아요 12", resId = "like_button", iconHint = "like")
     private val settingsTarget = ActionScopeGuard.Target(label = "설정", resId = "settings_button")
 
-    // ------------------------------------------------------------ B1: 확인 교착 해소
+    // ------------------------------------------------------------ B1: 확인 교착 해소 (1단계 단회 확인)
 
     @Test
     fun blockedSendIsConfirmedByShortAckAndRunsOnce() {
         var now = 10_000L
         val t = ActionScopeTracker(clock = { now })
         t.onNewTurn("인스타에서 디엠 눌러")
-        assertEquals(ActionScopeGuard.Intent.TAP_TARGET, t.currentProfile().intent)
-        // 서비스가 보내기 버튼을 부작용으로 차단
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, t.currentProfile().intent)
+        // 서비스가 보내기 버튼을 부작용(비구술 전송)으로 차단
         assertNotNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "send", "보내기")
-        assertTrue(t.isLocked())
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        assertFalse("게이트 차단은 턴을 잠그지 않는다", t.isLocked())
         assertEquals(ActionScopeGuard.SideEffect.SEND, t.pendingConfirmationValue()?.category)
 
         // 사용자가 "어"라고 답한다 → 그 카테고리 1회 허용 + 잠금 해제
         t.onNewTurn("어")
         now += 2_000L
-        assertFalse("confirmation unlocks the turn lock", t.isLocked())
+        assertFalse(t.isLocked())
         assertTrue(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
         assertNull("pending slot is consumed", t.pendingConfirmationValue())
         // 이제 보내기 탭은 통과
         assertNull(ActionScopeGuard.violationForTool(t.currentProfile(), "tap_text", null))
         assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
 
-        // 다른 부작용(좋아요)은 여전히 막힌다 — 허용은 그 카테고리만.
+        // 다른 게이트(삭제)는 여전히 막힌다 — 허용은 그 카테고리만.
         assertEquals(
             ActionScopeGuard.REASON_SIDE_EFFECT,
-            ActionScopeGuard.evaluateTargetTap(t.currentProfile(), likeTarget)?.reasonCode
+            ActionScopeGuard.evaluateTargetTap(t.currentProfile(), deleteTarget)?.reasonCode
         )
 
         // 다음 새 턴에서는 허용이 사라진다(1회 한정).
@@ -54,31 +58,33 @@ class ActionScopeGuardCode64Test {
     }
 
     @Test
-    fun blockedSendConfirmedByPressWord() {
+    fun blockedSendConfirmedByPressWordAndNaturalPhrases() {
+        for (u in listOf("눌러", "해줘", "그거", "그걸로", "응 해", "아 그거", "ㅇㅋ", "그래")) {
+            val t = ActionScopeTracker(clock = { 1_000L })
+            t.onNewTurn("인스타에서 디엠 눌러")
+            t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+            t.onNewTurn(u)
+            assertFalse("[$u] unlock", t.isLocked())
+            assertTrue("[$u] SEND allowed", t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
+        }
         val t = ActionScopeTracker(clock = { 1_000L })
         t.onNewTurn("인스타에서 디엠 눌러")
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "send", "보내기")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
         t.onNewTurn("눌러")
-        assertFalse(t.isLocked())
-        assertTrue(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
         assertEquals("눌러", t.currentUtterance())
     }
 
     @Test
-    fun highRiskPurchaseNeedsExplicitAcceptance() {
+    fun highRiskPurchaseConfirmedBySingleShortAck() {
         val t = ActionScopeTracker(clock = { 1_000L })
         t.onNewTurn("이거 눌러")
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "purchase", "결제하기")
-        // 1음절 맞장구로는 열리지 않는다 — 잠금·대기 유지
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "purchase", targetLabel = "결제하기")
+        // code 67: 고위험 4종도 짧은 긍정 1회로 즉시 허용(2단계 재질문 폐지).
         t.onNewTurn("어")
-        assertTrue(t.isLocked())
-        assertNotNull(t.pendingConfirmationValue())
-        assertFalse(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.PURCHASE))
-        // 명시 수락
-        t.onNewTurn("응 결제해")
         assertFalse(t.isLocked())
         assertTrue(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.PURCHASE))
         assertNull(t.pendingConfirmationValue())
+        assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), payTarget))
     }
 
     @Test
@@ -86,8 +92,8 @@ class ActionScopeGuardCode64Test {
         var now = 1_000L
         val t = ActionScopeTracker(clock = { now })
         t.onNewTurn("인스타에서 디엠 눌러")
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "send", "보내기")
-        now += 21_000L
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        now += 46_000L
         t.onNewTurn("눌러")
         assertFalse(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
         assertNull(t.pendingConfirmationValue())
@@ -98,12 +104,14 @@ class ActionScopeGuardCode64Test {
     fun denialCancelsPendingAndKeepsOldRules() {
         val t = ActionScopeTracker(clock = { 1_000L })
         t.onNewTurn("이거 삭제 눌러")
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "delete", "삭제")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "delete", targetLabel = "삭제")
         t.onNewTurn("아니 취소")
         assertNull(t.pendingConfirmationValue())
         assertFalse(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.DELETE))
-        // "아니 취소" 는 기존대로 뒤로가기(SYSTEM_NAV)로 분류된다.
-        assertEquals(ActionScopeGuard.Intent.SYSTEM_NAV, t.currentProfile().intent)
+        // code 67: 취소/뒤로 발화도 EXECUTE 로 넓게 허용한다.
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, t.currentProfile().intent)
+        assertFalse(t.currentProfile().observeOnly)
+        // 사용자가 방금 "삭제 눌러"라고 했던 문맥의 허용은 남지 않는다(새 발화 "아니 취소").
         assertNotNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), deleteTarget))
     }
 
@@ -111,24 +119,56 @@ class ActionScopeGuardCode64Test {
     fun unrelatedNewRequestClearsPendingAndFollowsNormalScope() {
         val t = ActionScopeTracker(clock = { 1_000L })
         t.onNewTurn("인스타에서 디엠 눌러")
-        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, true, "send", "보내기")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
         t.onNewTurn("설정 열어")
         assertNull(t.pendingConfirmationValue())
         assertFalse(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
         assertTrue(t.currentProfile().allowsOpenApp)
     }
 
-    // ------------------------------------------------------------ B5: 관찰/실행 경계
+    @Test
+    fun inputTextContextUnlocksSendWithinSameOrNextTurnOnly() {
+        val t = ActionScopeTracker(clock = { 1_000L })
+        t.onNewTurn("인스타에서 첫 번째 사람한테 인사해") // 실제로는 메시지 전송을 말하지 않은 턴
+        assertNotNull("no context yet", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
+        t.recordInputText("com.instagram.android")
+        assertNull("same turn after input_text", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
+        // 다른 패키지로 이동한 직후의 전송 버튼은 전송 맥락이 아니다.
+        val otherPkg = ActionScopeTracker(clock = { 1_000L })
+        otherPkg.onNewTurn("인스타에서 첫 번째 사람한테 인사해")
+        otherPkg.recordInputText("com.instagram.android")
+        otherPkg.onNewTurn("카톡 열어")
+        // 새 일반 턴은 프로파일을 새로 만들므로 SEND 맥락이 사라진다.
+        assertNotNull(ActionScopeGuard.evaluateTargetTap(otherPkg.currentProfile(), sendTarget))
+        // 같은 턴의 "어" 이어가기에서는 직전 input_text 맥락이 유지된다.
+        val next = ActionScopeTracker(clock = { 1_000L })
+        next.onNewTurn("인스타에서 첫 번째 사람한테 인사해")
+        next.recordInputText("com.instagram.android")
+        next.onNewTurn("어")
+        assertNull("next-turn ack keeps send context", ActionScopeGuard.evaluateTargetTap(next.currentProfile(), sendTarget))
+    }
+
+    // ------------------------------------------------------------ B5: 관찰/실행 경계 (code 67)
 
     @Test
-    fun questionsWithSideEffectNounsStayObserveOnlyAndNeverOpenPermissions() {
-        for (u in listOf("여기 결제 버튼 있어?", "삭제 메뉴 보여?", "이거 삭제해도 돼?", "좋아요 버튼 어디 있어?", "신고 버튼 있어", "공유 버튼 보여?")) {
+    fun pureQuestionsStayObserveOnlyAndNeverOpenPermissions() {
+        for (u in listOf("여기 결제 버튼 있어?", "삭제 메뉴 보여?", "좋아요 버튼 어디 있어?", "신고 버튼 있어", "공유 버튼 보여?")) {
             val p = ActionScopeGuard.analyze(u)
             assertEquals("[$u] OBSERVE_ONLY", ActionScopeGuard.Intent.OBSERVE_ONLY, p.intent)
             assertTrue("[$u] observeOnly", p.observeOnly)
             assertTrue("[$u] side effects sealed", p.allowedSideEffects.isEmpty())
             assertEquals("[$u] tap blocked", ActionScopeGuard.REASON_OBSERVE_ONLY,
                 ActionScopeGuard.evaluateTargetTap(p, payTarget)?.reasonCode)
+        }
+    }
+
+    @Test
+    fun requestFormQuestionsWithSideEffectVerbsAreExecute() {
+        // code 67: "이거 삭제해도 돼?" 는 관찰 질문이 아니라 삭제 요청(확인형 의문문)이다.
+        for (u in listOf("이거 삭제해도 돼?", "삭제해줄 수 있어?", "여기 결제해도 돼?", "이거 전화해줄래?")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertEquals("[$u] EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
+            assertFalse("[$u] observeOnly", p.observeOnly)
         }
     }
 
@@ -153,21 +193,20 @@ class ActionScopeGuardCode64Test {
     }
 
     @Test
-    fun correctionPhraseWithTapVerbIsTapTarget() {
+    fun correctionPhraseWithTapVerbIsExecute() {
         val p = ActionScopeGuard.analyze("아니 그거 말고 두 번째 눌러")
         assertFalse(p.observeOnly)
-        assertEquals(ActionScopeGuard.Intent.TAP_TARGET, p.intent)
-        assertTrue(p.allowedSideEffects.isEmpty())
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, p.intent)
         val replace = ActionScopeGuard.analyze("그게 아니라 카톡으로")
         assertFalse(replace.observeOnly)
         assertTrue(replace.allowsOpenApp || replace.allowsTap)
     }
 
     @Test
-    fun cancelAndStopWordsAreBackCues() {
+    fun cancelAndStopWordsAreExecuteAndDoNotObserve() {
         for (u in listOf("됐어", "그만해", "스탑", "중지", "하지마")) {
             val p = ActionScopeGuard.analyze(u)
-            assertTrue("[$u] SYSTEM_NAV", p.intent == ActionScopeGuard.Intent.SYSTEM_NAV)
+            assertEquals("[$u] EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
             assertTrue("[$u] allowsBack", p.allowsBack)
             assertFalse("[$u] observeOnly", p.observeOnly)
         }

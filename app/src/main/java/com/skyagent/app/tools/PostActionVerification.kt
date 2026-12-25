@@ -24,19 +24,19 @@ object PostActionVerification {
     const val FAILED = "failed"
     const val NOT_APPLICABLE = "not_applicable"
 
-    /** 모델에게 붙이는 동적 경고( next_step_hint 끝에 한 번만 붙인다 ). */
+    /** 모델에게 붙이는 동적 경고( next_step_hint 끝에 한 번만 붙인다 ). (code 67: 반복 질문 유도 문구 순화) */
     const val WARNING_OPEN_UNVERIFIED =
-        " WARNING: verification.result=unverified — the app switch is NOT confirmed on the fresh screen. " +
-            "Do NOT say it opened; check foreground_app, wait and re-check, or call open_app again."
+        " WARNING: verification.result=unverified — the app switch is not confirmed yet on the fresh screen. " +
+            "Do NOT say it opened yet; check foreground_app, wait and re-check, or call open_app again."
     const val WARNING_SCROLL_UNCHANGED =
         " WARNING: verification.result=unverified — the visible content did not move. Do NOT say you scrolled or found it; " +
-            "this may be the end of the list — tell the user honestly or try another direction."
+            "this may be the end of the list — try another direction or report one line."
     const val WARNING_ACTION_UNVERIFIED =
-        " WARNING: verification.result=unverified — the effect is not confirmed on the fresh screen. " +
-            "Do NOT claim it is done; check the latest screen/ui_elements and continue or tell the user honestly."
+        " WARNING: verification.result=unverified — the effect is not confirmed yet. " +
+            "Do NOT claim completion yet; inspect the latest screen/ui_elements and continue."
     const val WARNING_ACTION_FAILED =
         " WARNING: verification.result=failed — this action did NOT achieve its result. " +
-            "Do NOT report success; check the fresh screen and retry with a corrected target or tell the user honestly."
+            "Do NOT report success; check the fresh screen and retry with a corrected target or report one line."
 
     const val WARNING_TARGET_MISMATCH =
         " WARNING: verification.result=failed, target_match=MISMATCH — the element that was actually tapped does not match " +
@@ -48,20 +48,20 @@ object PostActionVerification {
             "otherwise tell the user honestly it has not been sent yet."
 
     const val HINT_OPEN_UNVERIFIED =
-        "The requested app is not confirmed in the foreground (verification.result=unverified). Do NOT say it opened. " +
+        "The requested app is not confirmed in the foreground yet (verification.result=unverified). Do NOT say it opened yet. " +
             "Check foreground_app/screen: wait and re-check, or call open_app again."
     const val HINT_TAP_UNCHANGED =
-        "No visible UI change was observed after this tap (verification.result=unverified). Do NOT claim the goal is done. " +
-            "Check the fresh screen/ui_elements: try the correct element or tell the user it did not take effect yet."
+        "No visible UI change was observed after this tap (verification.result=unverified). Do NOT claim completion yet. " +
+            "Check the fresh screen/ui_elements and continue with the right element if the goal is not reached."
     const val HINT_TAP_MISMATCH =
         "The tapped element does not match what the user asked for (verification.result=failed, target_match=MISMATCH). " +
             "Do NOT report success. Undo it (press_back) or tap the right element."
     const val HINT_TAP_ERROR =
         "An error appeared after this action (verification.result=failed). Do NOT claim success. " +
-            "Read the error on the fresh screen, explain it briefly, and try a different target or stop."
+            "Read the error on the fresh screen, then try a different target or stop."
     const val HINT_TAP_SNAPSHOT_UNREADABLE =
-        "The screen after this tap could not be read (verification.result=unverified). Do NOT claim the goal is done. " +
-            "Call get_screen_elements / wait and check the fresh screen before saying anything."
+        "The screen after this tap could not be read (verification.result=unverified). Do NOT claim completion yet. " +
+            "Call get_screen_elements / wait to check the fresh screen, then continue."
     const val HINT_TEXT_UNVERIFIED =
         "The typed text is not confirmed in the input field (verification.result=unverified). " +
             "Check the focused input on the fresh screen and retype if needed."
@@ -70,17 +70,16 @@ object PostActionVerification {
             "Check the focused input or tap the field again."
     const val HINT_SEND_UNVERIFIED =
         "The send/submit is NOT verified (verification.result=unverified, sent_verified=false). Do NOT say it was sent. " +
-            "Check the fresh screen: if the text is still in the input field, tap the Send/Submit button; " +
-            "otherwise tell the user honestly it is not sent yet."
+            "Check the fresh screen: if the text is still in the input field, tap the Send/Submit button; otherwise retry the send."
     const val HINT_SEND_FAILED =
         "The send/submit FAILED (verification.result=failed). Do NOT say it was sent. " +
-            "Tell the user what failed and what is needed."
+            "Report what failed in one short line and what is needed."
     const val HINT_SCROLL_UNCHANGED =
         "The visible content did not move (verification.result=unverified). Do NOT say you scrolled or found something. " +
-            "Check the fresh screen; try another direction or tell the user honestly."
+            "Check the fresh screen; try another direction or report one line at the end."
     const val HINT_SCROLL_AT_EDGE =
         "The content still did not move — this is likely the end of the list (verification.result=unverified). " +
-            "Do NOT keep scrolling or claim more was found; tell the user honestly there is nothing more in that direction."
+            "Do NOT keep scrolling or claim more was found; report one line that there is nothing more in that direction."
     const val HINT_BACK_UNCHANGED =
         "No visible screen change after going back (verification.result=unverified). It may already be the root screen. " +
             "Check the fresh screen before saying anything."
@@ -89,7 +88,7 @@ object PostActionVerification {
             "Check foreground_app/screen before claiming it."
     const val HINT_WAIT_TEXT_FAILED =
         "The text did not appear on screen in time (verification.result=failed). Do NOT say it is there. " +
-            "Check the fresh screen or tell the user honestly."
+            "Check the fresh screen or report one line."
     const val HINT_NOT_EXECUTED =
         "This action did NOT run (verification.result=failed). Do NOT claim it is done. " +
             "Check the fresh screen and follow the tool's next_step_hint."
@@ -193,6 +192,8 @@ object PostActionVerification {
         val foregroundChanged: Boolean = false,
         val elementsChanged: Boolean = false,
         val focusedInputChanged: Boolean = false,
+        /** v1.2.9-test (code 67): 포커스된 요소가 바뀜(빈 입력창을 눌러 포커스만 옮겨간 경우). */
+        val focusChanged: Boolean = false,
         val toggleChanged: Boolean = false,
         val selectedChanged: Boolean = false,
         val stateDescChanged: Boolean = false,
@@ -258,6 +259,11 @@ object PostActionVerification {
         return out
     }
 
+    private fun focusKey(e: Element?): String {
+        if (e == null) return ""
+        return norm(e.resId) + "|" + norm(e.text) + "|" + norm(e.desc) + "|" + norm(e.zone)
+    }
+
     /** 동작 전/후 스냅샷의 구조적 차이. 한쪽이 비었으면 known=false. */
     fun diff(before: Snapshot?, after: Snapshot?): Diff {
         if (before == null || after == null || !before.hasContent() || !after.hasContent()) {
@@ -268,6 +274,9 @@ object PostActionVerification {
         val fgChanged = bp.isNotEmpty() && ap.isNotEmpty() && !bp.equals(ap, ignoreCase = true)
         val elementsChanged = elementSignature(before) != elementSignature(after)
         val focusedChanged = norm(before.focusedInputText) != norm(after.focusedInputText)
+        val bf = before.elements.firstOrNull { it.focused }
+        val af = after.elements.firstOrNull { it.focused }
+        val focusChanged = (bf != null || af != null) && focusKey(bf) != focusKey(af)
         val bs = stateMap(before)
         val asMap = stateMap(after)
         var toggleChanged = false
@@ -287,12 +296,13 @@ object PostActionVerification {
                 stateDetail = b.label + " state " + b.state + "→" + a.state
             }
         }
-        val any = fgChanged || elementsChanged || focusedChanged || toggleChanged || selectedChanged || stateDescChanged
+        val any = fgChanged || elementsChanged || focusedChanged || focusChanged || toggleChanged || selectedChanged || stateDescChanged
         return Diff(
             known = true,
             foregroundChanged = fgChanged,
             elementsChanged = elementsChanged,
             focusedInputChanged = focusedChanged,
+            focusChanged = focusChanged,
             toggleChanged = toggleChanged,
             selectedChanged = selectedChanged,
             stateDescChanged = stateDescChanged,
@@ -363,6 +373,7 @@ object PostActionVerification {
         if (d.foregroundChanged) evidence.add("foreground_changed=" + after?.foregroundPackage.orEmpty().take(40))
         if (d.elementsChanged) evidence.add("ui_elements_changed")
         if (d.focusedInputChanged) evidence.add("focused_input_changed")
+        if (d.focusChanged) evidence.add("focus_changed")
         if (d.toggleChanged) evidence.add("toggle_changed:" + d.toggleDetail.take(48))
         if (d.selectedChanged) evidence.add("selection_changed")
         if (d.stateDescChanged) evidence.add("state_desc_changed:" + d.stateDescDetail.take(48))

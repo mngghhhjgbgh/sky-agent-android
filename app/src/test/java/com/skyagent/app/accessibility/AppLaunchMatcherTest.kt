@@ -124,11 +124,38 @@ class AppLaunchMatcherTest {
     }
 
     @Test
-    fun shortTypoIsNotAutoOpenedOnlySuggested() {
+    fun shortUniqueTypoWithinDistanceOneOpensImmediatelyAfterCode67() {
+        // v1.2.9-test (code 67): 길이 3자 이상·편집거리 1 이하가 전체에서 유일하면 즉시 실행.
         val r = AppLaunchMatcher.findBest("유루브", apps)
-        assertNull("짧은 오타(3자)는 자동 실행하지 않는다", r.best)
+        assertNotNull("3자 오타가 유일하면 바로 연다", r.best)
+        assertEquals("com.google.android.youtube", r.best!!.packageName)
+        assertTrue(r.kind == AppLaunchMatcher.MatchKind.UNIQUE_FUZZY || r.kind == AppLaunchMatcher.MatchKind.PARTIAL)
+        assertFalse(r.ambiguous)
+    }
+
+    @Test
+    fun shortAliasesAndSlangOpenImmediately() {
+        for ((q, pkg) in listOf(
+            "유튭" to "com.google.android.youtube",
+            "유튜브" to "com.google.android.youtube",
+            "유투브" to "com.google.android.youtube",
+            "인스타" to "com.instagram.android",
+            "카톡" to "com.kakao.talk",
+            "배민" to "me.eatfood.app"
+        )) {
+            val r = AppLaunchMatcher.findBest(q, apps)
+            assertNotNull("[$q] should match", r.best)
+            assertEquals("[$q]", pkg, r.best!!.packageName)
+            assertFalse("[$q] not ambiguous", r.ambiguous)
+        }
+    }
+
+    @Test
+    fun threeCharTypoMatchingMultipleAppsStaysAmbiguous() {
+        // "카카오"는 카카오톡·카카오맵·카카오T 와 편집거리 1 로 동률 → 임의로 열지 않는다.
+        val r = AppLaunchMatcher.findBest("카카오", apps)
+        assertNull(r.best)
         assertTrue(r.ambiguous)
-        assertTrue(r.candidates.any { it.packageName == "com.google.android.youtube" })
     }
 
     @Test

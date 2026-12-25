@@ -172,6 +172,18 @@ class EdgeGlowView(context: Context, val edge: Edge) : View(context) {
         alpha = value.coerceIn(0f, 1f)
     }
 
+    /**
+     * v1.2.9-test (code 67): 한 프레임에 알파·유체 위상을 함께 반영한다(단일 지연 호출, 할당 0).
+     * 셰이더는 그대로 두고 onDraw 에서 로컬 행렬만 이동한다.
+     */
+    fun renderFrame(alphaValue: Float, flowPhase: Float) {
+        val a = alphaValue.coerceIn(0f, 1f)
+        if (alpha != a) alpha = a
+        val p = ((flowPhase % 1f) + 1f) % 1f
+        if (phase != p) phase = p
+        invalidate()
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         drawBroken = false

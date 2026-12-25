@@ -3,6 +3,7 @@ package com.skyagent.app.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -14,25 +15,14 @@ import kotlin.math.min
 /**
  * 화면 모서리의 실제 곡률을 따라 물 흐르듯 이어지는 코너 유체 글로우 뷰 (v1.0.13).
  *
- * v1.0.8 은 API 31+ `Display.getRoundedCorner(position)` 의 반지름만 받아 코너 원의 중심을 항상
- * (radius, radius) 로 가정하고, 글로우의 바깥 경계를 화면 물리 경계에 그대로 붙여 그렸다.
- * 그래서 기기에 따라
- *  - 코너 원의 실제 중심(API 의 `RoundedCorner.getCenter()`)이 다르거나,
- *  - 베젤·디스플레이 라운드 마스크가 글로우 바깥 선을 먹어 모서리가 잘리거나,
- *  - 반지름이 아주 작거나 0 인 각진 모서리에서 90° 호와 직각 꺾임이 어긋났다.
- *
- * v1.0.13 은
- *  - **각 레이어 스트로크 두께를 실제로 지정한다.** v1.0.8~v1.0.12 는 `paint.strokeWidth` 를 한 번도
- *    지정하지 않아 기본값 0(1px 헤어라인)으로 그려졌다. 그래서 모서리만 두께 없이 가느다란 선으로 보이고
- *    스트립의 두꺼운 글로우 띠와 이어지지 않아 "모서리가 잘려 있다"처럼 보였다.
- *  - 모서리 원의 중심을 [setGeometry] 로 함께 받아 그 중심·반지름 그대로 호를 그린다.
- *  - 글로우 바깥 경계를 화면 물리 경계에서 [insetPx] 만큼 안쪽으로 인셋한다. (호의 바깥 경계 반지름 =
- *    `max(0, cornerRadius - insetPx)`) → 물리 라운드 경계 안쪽에 딱 붙어 돌아가며 잘리지 않는다.
- *    직선 스트립([EdgeGlowView])도 같은 [insetPx] 만큼 안쪽에서 시작하므로 두께·깊이가 1px 도 어긋나지 않는다.
- *  - 반지름이 인셋 두께보다 작아 호가 성립하지 않으면 인셋한 위치의 깔끔한 직각(L자) 꺾임으로 잇는다.
- *    (반지름 0 인 각진 모서리도 동일)
- *  - API 34+ 에서 시스템이 실제 디스플레이 모양 경로(`WindowInsets.getDisplayShape()`)를 제공하면
- *    [setDisplayShapePath] 로 받아, 원 근사 대신 그 곡선을 그대로 따라 안쪽으로만 그린다.
+ * v1.2.9-test (code 67): **매 프레임 셰이더 재할당 제거 + Edge 와 동일한 주기 팔레트 연속성**.
+ *  - code 66 까지는 [setFlowPhase] 마다 코너마다 새 3색 LinearGradient 를 할당(4개 코너 × ~22fps ≈ 88 alloc/s)
+ *    하고 CLAMP 그라디언트라 양 끝 색이 가장 가까운 앵커로 고정돼 인접 스트립과 색이 튀었다.
+ *  - 지금은 [rebuildGeometry] 에서 EdgeGlowView 와 **완전히 같은** 주기 팔레트
+ *    LinearGradient(0..cycleLenPx, REPEAT) 를 한 번만 캐시하고, [renderFrame] 에서는 미리 할당한 Matrix 만
+ *    갱신한다(setLocalMatrix). 셰이더 공간 x = 테두리 둘레 좌표(px) 가 되도록 선형 사상하므로
+ *    경로 시작·끝의 색이 인접 스트립의 colorAt(pStart/pEnd) 와 정확히 같다(이음매 색 오차 0, 할당 0).
+ *  - v1.0.13 의 기하(모서리 원 중심·반지름·인셋·L자 폴백·API 34 DisplayShape 경로)는 그대로 유지한다.
  */
 class CornerGlowView(context: Context, val corner: Corner) : View(context) {
 
@@ -47,6 +37,8 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
     }
     private val pathRect = RectF()
     private val paths = Array(GlowPalette.LAYER_FRACS.size) { Path() }
+    private val shaderMatrix = Matrix()
+    private val shaderValues = FloatArray(9)
 
     /** 실제 화면 모서리 반지름(px). 0 이면 각진 모서리. */
     private var radiusPx = 0f
@@ -63,11 +55,21 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
     private var pStartPx = 0f
     private var pMidPx = 0f
     private var pEndPx = 0f
+    /** 시작 → 끝 둘레 좌표 변화량(px, 부호 있음 · TOP_LEFT 는 둘레 0 랩을 지나므로 음수). */
+    private var pDeltaPx = 0f
     /** 유체 흐름 위상(0..1). */
     private var phase = 0f
 
-    private var shader: Shader? = null
-    private var solidColor = GlowPalette.BLUE
+    /** 캐시된 주기 그라디언트(색 공간 x = 테두리 둘레 px). 기하가 바뀔 때만 다시 만든다. */
+    private var shader: LinearGradient? = null
+    /** 시작·끝 접점(레이어 중심선 기준)과 현 벡터. */
+    private var startX = 0f
+    private var startY = 0f
+    private var endX = 0f
+    private var endY = 0f
+    private var chordX = 0f
+    private var chordY = 0f
+    private var chordLen = 0f
     private var cachedW = -1
     private var cachedH = -1
     private var cachedRadius = -1f
@@ -75,11 +77,11 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
     private var cachedInset = -1f
     private var cachedCenterX = Float.NaN
     private var cachedCenterY = Float.NaN
-    private var cachedPhase = Float.NaN
     private var cachedCycle = -1f
     private var cachedPStart = Float.NaN
     private var cachedPMid = Float.NaN
     private var cachedPEnd = Float.NaN
+    private var cachedPDelta = Float.NaN
     private var drawBroken = false
 
     /** API 34+ DisplayShape 경로(뷰 로컬 좌표). 검증된 경우에만 설정된다. */
@@ -99,6 +101,7 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
      *  - insetPx: 글로우 바깥 경계를 화면 물리 경계에서 안쪽으로 띄우는 여유(px)
      *  - cycleLenPx: 색 한 주기 길이(px)
      *  - pStartPx / pMidPx / pEndPx: 이 모서리 경로의 시작·중앙·끝 접점의 테두리 둘레 좌표(px)
+     *  - pDeltaPx: 시작→끝 둘레 좌표 변화량(px, 부호 있음). 생략 시 pEndPx - pStartPx.
      */
     fun setGeometry(
         radiusPx: Float,
@@ -109,7 +112,8 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         cycleLenPx: Float,
         pStartPx: Float,
         pMidPx: Float,
-        pEndPx: Float
+        pEndPx: Float,
+        pDeltaPx: Float = pEndPx - pStartPx
     ) {
         val r = radiusPx.coerceAtLeast(0f)
         val t = thicknessPx.coerceAtLeast(1f)
@@ -117,7 +121,8 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         val cycle = cycleLenPx.coerceAtLeast(1f)
         if (this.radiusPx == r && this.centerXPx == centerXPx && this.centerYPx == centerYPx &&
             this.thicknessPx == t && this.insetPx == inset && this.cycleLenPx == cycle &&
-            this.pStartPx == pStartPx && this.pMidPx == pMidPx && this.pEndPx == pEndPx
+            this.pStartPx == pStartPx && this.pMidPx == pMidPx && this.pEndPx == pEndPx &&
+            this.pDeltaPx == pDeltaPx && shader != null
         ) return
         this.radiusPx = r
         this.centerXPx = centerXPx
@@ -128,8 +133,10 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         this.pStartPx = pStartPx
         this.pMidPx = pMidPx
         this.pEndPx = pEndPx
+        this.pDeltaPx = if (abs(pDeltaPx) < 0.5f) 0.5f else pDeltaPx
         rebuildGeometry()
         rebuildShader()
+        updateShaderMatrix()
         invalidate()
     }
 
@@ -154,18 +161,28 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         invalidate()
     }
 
-    /** 유체 흐름 위상(0..1)을 반영한다. */
+    /** 구 API 호환 — 위상만 반영한다. */
     fun setFlowPhase(value: Float) {
-        val p = ((value % 1f) + 1f) % 1f
-        if (p == phase) return
-        phase = p
-        rebuildShader()
-        invalidate()
+        renderFrame(alpha, value)
     }
 
-    /** 컨트롤러가 계산한 숨쉬기 알파를 그대로 반영한다. (하드웨어 View.alpha 속성만 갱신) */
+    /** 구 API 호환 — 알파만 반영한다. */
     fun setGlowAlpha(value: Float) {
         alpha = value.coerceIn(0f, 1f)
+    }
+
+    /**
+     * v1.2.9-test (code 67): 한 프레임에 알파와 유체 위상을 함께 반영한다(할당 0).
+     * 셰이더는 캐시된 주기 그라디언트 그대로 두고 로컬 Matrix 의 이동값만 갱신한다.
+     */
+    fun renderFrame(alphaValue: Float, flowPhase: Float) {
+        val a = alphaValue.coerceIn(0f, 1f)
+        if (alpha != a) alpha = a
+        val p = ((flowPhase % 1f) + 1f) % 1f
+        if (p == phase) return
+        phase = p
+        updateShaderMatrix()
+        invalidate()
     }
 
     override fun onAttachedToWindow() {
@@ -173,6 +190,7 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         drawBroken = false
         rebuildGeometry()
         rebuildShader()
+        updateShaderMatrix()
         invalidate()
     }
 
@@ -186,6 +204,7 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         }
         rebuildGeometry()
         rebuildShader()
+        updateShaderMatrix()
         invalidate()
     }
 
@@ -275,7 +294,10 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         }
     }
 
-    /** 경로 시작·중앙·끝 접점의 둘레 색으로 3색 그라디언트를 다시 만든다. */
+    /**
+     * v1.2.9-test (code 67): 주기 팔레트 LinearGradient 를 한 번만 생성해 캐시한다(색 공간 x = 둘레 px).
+     * 시작·끝 접점(레이어 중심선)도 여기서 계산한다.
+     */
     private fun rebuildShader() {
         val w = width
         val h = height
@@ -283,77 +305,98 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         val c = min(w, h).toFloat()
         // 가장 바깥 레이어(두께 전체)의 중심선 깊이
         val d0 = insetPx + thicknessPx * 0.5f
-        val cStart = GlowPalette.colorAt(pStartPx, cycleLenPx, phase)
-        val cMid = GlowPalette.colorAt(pMidPx, cycleLenPx, phase)
-        val cEnd = GlowPalette.colorAt(pEndPx, cycleLenPx, phase)
-        solidColor = cMid
-
         val r = radiusPx
         val R0 = r - d0
-        var x0 = 0f
-        var y0 = 0f
-        var x1 = 0f
-        var y1 = 0f
         if (R0 > 0.5f) {
-            // 호의 시작 접점(둘레 pStart) → 호의 끝 접점(둘레 pEnd) 을 잇는 현(chord)
+            // 호의 시작 접점(둘레 pStart) → 호의 끝 접점(둘레 pEnd)
             when (corner) {
                 Corner.TOP_LEFT -> {
-                    x0 = centerXPx; y0 = centerYPx - R0
-                    x1 = centerXPx - R0; y1 = centerYPx
+                    startX = centerXPx; startY = centerYPx - R0
+                    endX = centerXPx - R0; endY = centerYPx
                 }
                 Corner.TOP_RIGHT -> {
-                    x0 = centerXPx; y0 = centerYPx - R0
-                    x1 = centerXPx + R0; y1 = centerYPx
+                    startX = centerXPx; startY = centerYPx - R0
+                    endX = centerXPx + R0; endY = centerYPx
                 }
                 Corner.BOTTOM_RIGHT -> {
-                    x0 = centerXPx + R0; y0 = centerYPx
-                    x1 = centerXPx; y1 = centerYPx + R0
+                    startX = centerXPx + R0; startY = centerYPx
+                    endX = centerXPx; endY = centerYPx + R0
                 }
                 Corner.BOTTOM_LEFT -> {
-                    x0 = centerXPx; y0 = centerYPx + R0
-                    x1 = centerXPx - R0; y1 = centerYPx
+                    startX = centerXPx; startY = centerYPx + R0
+                    endX = centerXPx - R0; endY = centerYPx
                 }
             }
         } else {
             // 각진 모서리(L자): 경로 시작 → 끝을 잇는 대각선
             when (corner) {
                 Corner.TOP_LEFT -> {
-                    x0 = c; y0 = d0
-                    x1 = d0; y1 = c
+                    startX = c; startY = d0
+                    endX = d0; endY = c
                 }
                 Corner.TOP_RIGHT -> {
-                    x0 = 0f; y0 = d0
-                    x1 = c - d0; y1 = c
+                    startX = 0f; startY = d0
+                    endX = c - d0; endY = c
                 }
                 Corner.BOTTOM_RIGHT -> {
-                    x0 = c - d0; y0 = 0f
-                    x1 = 0f; y1 = c - d0
+                    startX = c - d0; startY = 0f
+                    endX = 0f; endY = c - d0
                 }
                 Corner.BOTTOM_LEFT -> {
-                    x0 = c; y0 = c - d0
-                    x1 = d0; y1 = 0f
+                    startX = c; startY = c - d0
+                    endX = d0; endY = 0f
                 }
             }
         }
+        chordX = endX - startX
+        chordY = endY - startY
+        chordLen = kotlin.math.hypot(chordX.toDouble(), chordY.toDouble()).toFloat()
         try {
-            shader = if (abs(x1 - x0) + abs(y1 - y0) < 1.5f) {
+            shader = if (chordLen < 1.5f) {
                 null
             } else {
                 LinearGradient(
-                    x0, y0, x1, y1,
-                    intArrayOf(cStart, cMid, cEnd),
-                    floatArrayOf(0f, 0.5f, 1f),
-                    Shader.TileMode.CLAMP
+                    0f, 0f, cycleLenPx.coerceAtLeast(1f), 0f,
+                    GlowPalette.PERIOD_COLORS,
+                    GlowPalette.PERIOD_POSITIONS,
+                    Shader.TileMode.REPEAT
                 )
             }
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             shader = null
         }
-        cachedPhase = phase
+        cachedW = w
+        cachedH = h
         cachedCycle = cycleLenPx
         cachedPStart = pStartPx
         cachedPMid = pMidPx
         cachedPEnd = pEndPx
+        cachedPDelta = pDeltaPx
+    }
+
+    /**
+     * 셰이더 로컬 행렬: 셰이더 좌표 u(둘레 px) → 뷰 좌표 P.
+     *  u(f) = pStart + pDelta·f - phase·cycleLen (f = 0..1),  P(f) = start + chord·f
+     *  ⇒ P(u) = start + chord·(u - pStart + phase·cycleLen) / pDelta
+     * 경로 시작(f=0)은 colorAt(pStart), 끝(f=1)은 colorAt(pStart+pDelta=pEnd) 색이 되어
+     * 인접 스트립(EdgeGlowView)과 이음매 없이 이어진다.
+     */
+    private fun updateShaderMatrix() {
+        val sh = shader ?: return
+        if (chordLen < 1.5f || abs(pDeltaPx) < 0.0001f) return
+        val inv = 1f / pDeltaPx
+        val offset = phase * cycleLenPx - pStartPx
+        shaderValues[0] = chordX * inv
+        shaderValues[1] = 0f
+        shaderValues[2] = startX + chordX * offset * inv
+        shaderValues[3] = chordY * inv
+        shaderValues[4] = 0f
+        shaderValues[5] = startY + chordY * offset * inv
+        shaderValues[6] = 0f
+        shaderValues[7] = 0f
+        shaderValues[8] = 1f
+        shaderMatrix.setValues(shaderValues)
+        sh.setLocalMatrix(shaderMatrix)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -377,17 +420,20 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         ) {
             rebuildGeometry()
         }
-        if (cachedPhase != phase || cachedCycle != cycleLenPx ||
-            cachedPStart != pStartPx || cachedPMid != pMidPx || cachedPEnd != pEndPx
+        if (cachedCycle != cycleLenPx || cachedPStart != pStartPx || cachedPMid != pMidPx ||
+            cachedPEnd != pEndPx || cachedPDelta != pDeltaPx || shader == null
         ) {
             rebuildShader()
+            updateShaderMatrix()
         }
         val sh = shader
         if (sh != null) {
             paint.shader = sh
         } else {
             paint.shader = null
-            paint.color = solidColor
+            paint.color = GlowPalette.colorAt(
+                pStartPx + (pEndPx - pStartPx) * 0.5f, cycleLenPx, phase
+            )
         }
         val sp = shapePath
         if (sp != null && !sp.isEmpty) {
@@ -396,8 +442,6 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         }
         for (i in GlowPalette.LAYER_FRACS.indices) {
             // v1.0.13: 레이어 두께를 실제로 스트로크에 반영한다.
-            // (v1.0.8~v1.0.12 는 strokeWidth 를 지정하지 않아 기본값 0 = 1px 헤어라인으로 그려져,
-            //  모서리만 두께 없이 가느다란 선으로 보이고 스트립과 이어지지 않았다)
             paint.strokeWidth = (thicknessPx * GlowPalette.LAYER_FRACS[i]).coerceAtLeast(1f)
             paint.alpha = (255f * GlowPalette.LAYER_ALPHAS[i]).toInt().coerceIn(0, 255)
             canvas.drawPath(paths[i], paint)
@@ -407,8 +451,6 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
     /**
      * v1.0.13: 실제 디스플레이 모양 경로(DisplayShape)를 따라 글로우를 그린다.
      * 모양 안쪽으로만 자르고(clipPath), 모양 경계를 중심으로 스트로크를 그려 안쪽 절반만 보이게 한다.
-     * 스트로크 폭 2 * (inset + 레이어 두께) → 안쪽 깊이 [0, inset + 레이어 두께] 가 칠해져
-     * 직선 스트립의 안쪽 경계(깊이 inset + 레이어 두께)와 정확히 맞물린다.
      */
     private fun drawAlongDisplayShape(canvas: Canvas, sp: Path) {
         canvas.save()

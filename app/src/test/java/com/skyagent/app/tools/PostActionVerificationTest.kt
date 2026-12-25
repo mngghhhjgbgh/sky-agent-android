@@ -680,4 +680,49 @@ class PostActionVerificationTest {
         assertEquals("", PostActionVerification.recoveryAction(PostActionVerification.Verdict(PostActionVerification.VERIFIED, "tap")))
         assertEquals("", PostActionVerification.recoveryAction(PostActionVerification.Verdict(PostActionVerification.NOT_APPLICABLE, "wait")))
     }
+
+    // ------------------------------------------------------------ v1.2.9-test (code 67): focus_changed 델타
+
+    @Test
+    fun focusOnlyChangeCountsAsVerifiedTapAndCarriesFocusEvidence() {
+        val before = snap(elements = listOf(el("검색"), el("", resId = "search_input", editable = true, focused = false)))
+        val after = snap(elements = listOf(el("검색"), el("", resId = "search_input", editable = true, focused = true)))
+        val d = PostActionVerification.diff(before, after)
+        assertTrue(d.known)
+        assertTrue(d.focusChanged)
+        assertTrue(d.elementsChanged.not())
+        assertTrue(d.anyChange)
+        val v = PostActionVerification.evaluate(
+            PostActionVerification.Inputs(
+                tool = "tap",
+                ok = true,
+                before = before,
+                after = after,
+                screenChanged = false,
+                uiFingerprintChanged = null,
+                tappedFound = true,
+                tappedLabel = "검색창",
+                tappedResId = "search_input"
+            )
+        )
+        assertEquals(PostActionVerification.VERIFIED, v.result)
+        assertTrue(v.evidence.any { it == "focus_changed" })
+    }
+
+    @Test
+    fun sameFocusedFieldStaysUnverifiedWhenNothingElseChanged() {
+        val before = snap(elements = listOf(el("검색"), el("", resId = "search_input", editable = true, focused = true)))
+        val after = snap(elements = listOf(el("검색"), el("", resId = "search_input", editable = true, focused = true)))
+        val d = PostActionVerification.diff(before, after)
+        assertTrue(d.known)
+        assertTrue(d.focusChanged.not())
+        assertTrue(d.anyChange.not())
+        val v = PostActionVerification.evaluate(
+            PostActionVerification.Inputs(
+                tool = "tap", ok = true, before = before, after = after,
+                screenChanged = false, tappedFound = true, tappedLabel = "검색창", tappedResId = "search_input"
+            )
+        )
+        assertEquals(PostActionVerification.UNVERIFIED, v.result)
+    }
 }

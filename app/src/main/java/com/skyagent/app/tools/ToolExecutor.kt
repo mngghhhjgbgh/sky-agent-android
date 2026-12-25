@@ -741,7 +741,11 @@ class ToolExecutor(
             .put("next_action", b.nextAction)
             .put("message", b.message)
             .put("next_step_hint", b.nextStepHint)
-            .put("hint", "잠시 멈추고 사용자에게 현재 상태를 짧고 다정하게 말하세요. 부작용 버튼이면 \"정말 누를까요? 한 번만 말해 주세요.\"처럼 한 번만 확인하세요.")
+            .put("hint", if (b.reasonCode == ActionScopeGuard.REASON_SIDE_EFFECT) {
+                "부작용 확인이 필요해 막았어요. 짧게 한 번만 \"진행할까요?\"라고 묻고, 사용자가 긍정하면 같은 도구를 바로 다시 실행하세요. 다른 버튼이나 스와이프로 우회하지 마세요."
+            } else {
+                "멈추고 최신 화면 기준으로 요청한 일만 이어서 하거나, 안 되면 한 줄로 짧게 보고하세요. 되묻지 마세요."
+            })
         if (b.blockedTarget.isNotBlank()) o.put("blocked_target", b.blockedTarget.take(60))
         if (b.category.isNotBlank()) o.put("category", b.category)
         return o
@@ -1346,6 +1350,13 @@ class ToolExecutor(
         toolStartAtElapsed: Long
     ) {
         val tool = CommandDeduplicator.canonicalToolName(name)
+        if (tool == "input_text" && response.optBoolean("ok", false)) {
+            // v1.2.9-test (code 67): 같은/직전 턴 같은 앱에서 입력 직후의 전송 버튼은 전송 맥락으로 즉시 허용.
+            try {
+                scopeGuard.recordInputText(response.optString("foreground_package", ""))
+            } catch (_: Throwable) {
+            }
+        }
         val jsElements = snapshot?.elements
         val elements = ArrayList<CorrectionReferenceResolver.Candidate>()
         val fpElements = ArrayList<ActionVerificationReport.Element>()
@@ -2114,6 +2125,12 @@ class ToolExecutor(
                 error("스텝 실행 중 오류: ${t.message ?: t.javaClass.simpleName}", retryable = true)
             }
             // v1.2.7-test (code 51): 서비스(대상 검사)가 차단한 스텝이면 트래커에도 기록한다.
+            if (stepName == "input_text" && res.optBoolean("ok", false)) {
+                try {
+                    scopeGuard.recordInputText(res.optString("foreground_package", ""))
+                } catch (_: Throwable) {
+                }
+            }
             if (res.optBoolean("scope_blocked", false)) {
                 try {
                     scopeGuard.noteBlocked(

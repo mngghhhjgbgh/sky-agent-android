@@ -22,7 +22,7 @@ class ActionScopeGuardCode65Test {
         val p = ActionScopeGuard.analyze("인스타")
         assertFalse("chat '인스타' must not be observe-only", p.observeOnly)
         assertTrue("chat '인스타' allows open_app", p.allowsOpenApp)
-        assertEquals(ActionScopeGuard.Intent.BROAD_EXECUTION, p.intent)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, p.intent)
         val args = ActionScopeGuard.ToolIntentArgs(appName = "인스타그램", packageName = "com.instagram.android")
         assertNull(ActionScopeGuard.violationForTool(p, "open_app", args))
     }
@@ -30,8 +30,8 @@ class ActionScopeGuardCode65Test {
     @Test
     fun englishOpenAppArgsMatchKoreanUtteranceViaAliasGroup() {
         val profile = ActionScopeGuard.analyze("인스타 디엠 눌러")
-        assertEquals(ActionScopeGuard.Intent.TAP_TARGET, profile.intent)
-        assertFalse(profile.allowsOpenApp)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, profile.intent)
+        assertTrue("code 67 EXECUTE allows open_app", profile.allowsOpenApp)
         val englishArgs = ActionScopeGuard.ToolIntentArgs(appName = "Instagram", packageName = "com.instagram.android")
         assertTrue("'인스타' utterance must match Instagram arg", ActionScopeGuard.mentionsApp(profile.normalized, englishArgs))
         assertNull("open_app(Instagram) must not be blocked for '인스타 디엠 눌러'",
@@ -72,14 +72,18 @@ class ActionScopeGuardCode65Test {
     }
 
     @Test
-    fun unrelatedAppIsStillBlockedForTapTargetTurn() {
+    fun unrelatedAppIsNoLongerScopeBlockedInExecuteTurn() {
+        // code 67: EXECUTE 턴은 모든 동작 도구를 허용한다(대상 선택은 prormpt 규칙으로 통제).
         val profile = ActionScopeGuard.analyze("인스타 디엠 눌러")
         val youtube = ActionScopeGuard.ToolIntentArgs(appName = "YouTube", packageName = "com.google.android.youtube")
         assertFalse(ActionScopeGuard.mentionsApp(profile.normalized, youtube))
-        assertNotNull(
-            "open_app(YouTube) must stay blocked for '인스타 디엠 눌러'",
+        assertNull(
+            "open_app is allowed at scope level in EXECUTE",
             ActionScopeGuard.violationForTool(profile, "open_app", youtube)
         )
+        // DRAW 턴에서는 여전히 open_app 이 막힌다.
+        val draw = ActionScopeGuard.analyze("동그라미 그려줘")
+        assertNotNull(ActionScopeGuard.violationForTool(draw, "open_app", youtube))
     }
 
     @Test
@@ -92,7 +96,7 @@ class ActionScopeGuardCode65Test {
     @Test
     fun scopeBlockedResponseCarriesRetryAllowedFlag() {
         val blocked = ActionScopeGuard.violationForTool(
-            ActionScopeGuard.analyze("인스타 디엠 눌러"),
+            ActionScopeGuard.analyze("동그라미 그려줘"),
             "open_app",
             ActionScopeGuard.ToolIntentArgs(appName = "YouTube", packageName = "com.google.android.youtube")
         )

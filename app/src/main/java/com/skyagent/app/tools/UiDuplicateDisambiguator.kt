@@ -44,8 +44,11 @@ object UiDuplicateDisambiguator {
     const val ZONE_BODY = "body"
     const val ZONE_SHEET = "sheet_or_dialog"
 
-    /** tap_text 모호 판정: 1·2위 점수 차이가 이 값 미만이면 명확한 승자가 없다고 본다. */
-    const val AMBIGUITY_SCORE_MARGIN = 5
+    /**
+     * v1.2.9-test (code 67): tap_text 모호 판정 — 1·2위 점수 차가 이 값 이하이고 **정규화 라벨이 같을 때만** ambiguous.
+     * (code 52 의 "점수차 < 5" 기준은 다른 라벨끼리도 막아 불필요한 되묻기를 만들었다.)
+     */
+    const val AMBIGUITY_SCORE_MARGIN = 1
 
     /** 같은 버튼(래퍼·내부 텍스트 등 겹치는 노드)으로 묶는 박스 IoU 하한. */
     const val SAME_TARGET_IOU = 0.5f
@@ -239,15 +242,16 @@ object UiDuplicateDisambiguator {
     }
 
     /**
-     * tap_text 모호성 판정 — 서로 다른 버튼이 2개 이상이고 1·2위 점수 차이가
-     * [AMBIGUITY_SCORE_MARGIN] 미만이면 ambiguous=true(첫 번째를 누르지 않는다).
+     * tap_text 모호성 판정 — 서로 다른 버튼이 2개 이상이고, 1·2위 점수 차가 [scoreMargin] 이하이면서
+     * 정규화 라벨까지 같을 때만 ambiguous=true(첫 번째를 누르지 않는다). 그 밖에는 1위를 바로 실행한다.
      */
     fun ambiguity(matches: List<TextMatch>, scoreMargin: Int = AMBIGUITY_SCORE_MARGIN): Ambiguity {
         val d = distinctMatches(matches)
         if (d.isEmpty()) return Ambiguity(false, 0, 0, 0, emptyList())
         val top = d[0].score
         val second = if (d.size >= 2) d[1].score else Int.MIN_VALUE
-        val ambiguous = d.size >= 2 && (top - second) < scoreMargin
+        val sameLabel = d.size >= 2 && norm(d[0].label) == norm(d[1].label)
+        val ambiguous = d.size >= 2 && sameLabel && (top - second) <= scoreMargin
         return Ambiguity(ambiguous, d.size, top, if (d.size >= 2) second else 0, d)
     }
 

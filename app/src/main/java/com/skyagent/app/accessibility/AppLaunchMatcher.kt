@@ -69,34 +69,34 @@ object AppLaunchMatcher {
     private const val SCORE_PARTIAL_SEGMENT_PART = 45
     private const val SCORE_PARTIAL_FUZZY = 42
 
-    /** 엄격한 오타 자동 실행에 필요한 최소 정규화 길이. */
-    private const val STRICT_FUZZY_MIN_LEN = 5
+    /** v1.2.9-test (code 67): 엄격한 오타 자동 실행 최소 정규화 길이(5 → 3). 전체에서 유일할 때만. */
+    private const val STRICT_FUZZY_MIN_LEN = 3
 
     /** 한국어/영어 대표 앱 별칭 — 같은 묶음의 이름은 서로 같은 앱으로 본다. (정규화된 소문자·공백 없음) */
     private val ALIAS_GROUPS: List<List<String>> = listOf(
         listOf("카카오톡", "카톡", "kakaotalk"),
-        listOf("유튜브", "youtube"),
-        listOf("유튜브뮤직", "youtubemusic"),
+        listOf("유튜브", "유튭", "youtube"),
+        listOf("유튜브뮤직", "유튜브 뮤직", "유튭뮤직", "youtubemusic"),
         listOf("인스타그램", "인스타", "instagram", "insta"),
         listOf("네이버", "naver"),
-        listOf("네이버지도", "navermap"),
+        listOf("네이버지도", "네이버 지도", "네맵", "navermap"),
         listOf("네이버웹툰", "naverwebtoon"),
         listOf("네이버페이", "naverpay"),
-        listOf("디스코드", "discord"),
+        listOf("디스코드", "디코", "discord"),
         listOf("크롬", "chrome"),
         listOf("구글", "google"),
         listOf("구글지도", "googlemaps", "지도", "maps"),
         listOf("지메일", "gmail"),
-        listOf("카카오맵", "kakaomap"),
+        listOf("카카오맵", "카맵", "kakaomap"),
         listOf("카카오내비", "카카오네비", "kakaonavi"),
         listOf("카카오페이", "kakaopay"),
         listOf("카카오티", "카카오t", "kakaot"),
         listOf("배달의민족", "배민", "baemin"),
         listOf("쿠팡", "coupang"),
         listOf("멜론", "melon"),
-        listOf("넷플릭스", "netflix"),
+        listOf("넷플릭스", "넷플", "netflix"),
         listOf("스포티파이", "spotify"),
-        listOf("페이스북", "facebook"),
+        listOf("페이스북", "페북", "facebook"),
         listOf("텔레그램", "telegram"),
         listOf("왓츠앱", "whatsapp"),
         listOf("슬랙", "slack"),
@@ -151,7 +151,8 @@ object AppLaunchMatcher {
         listOf("밀리의서재", "millie"),
         listOf("예스24", "yes24"),
         listOf("알라딘", "aladin"),
-        listOf("교보문고", "kyobobook")
+        listOf("교보문고", "kyobobook"),
+        listOf("쿠팡플레이", "쿠플", "coupangplay")
     )
 
     private data class ScoredApp(
@@ -313,7 +314,8 @@ object AppLaunchMatcher {
             return MatchResult(null, topExactScore, orderedApps, true, MatchKind.AMBIGUOUS)
         }
 
-        // 2) 엄격한 오타 허용: 정규화 길이 5자 이상 · 편집거리 1 이하가 전체에서 유일할 때만 실행.
+        // 2) 엄격한 오타 허용(code 67): 정규화 길이 3자 이상·편집거리 1 이하가 전체에서 유일할 때만 실행.
+        //    (2자 이하·다수 동률은 기존처럼 ambiguous — 예: "카카오"는 카카오톡/맵/T 가 동률)
         val fuzzyHits = sorted.filter { it.strictFuzzy }
         if (fuzzyHits.size == 1) {
             return MatchResult(fuzzyHits[0].app, fuzzyHits[0].score, orderedApps, false, MatchKind.UNIQUE_FUZZY)

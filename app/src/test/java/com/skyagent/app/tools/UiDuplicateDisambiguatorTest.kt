@@ -289,4 +289,39 @@ class UiDuplicateDisambiguatorTest {
             )[1].top
         )
     }
+
+    // ------------------------------------------------------------ v1.2.9-test (code 67): 완전 동률만 모호
+
+    @Test
+    fun differentLabelsWithSmallScoreGapPickTopOneDirectly() {
+        // 점수 차 2~4여도 라벨이 다르면 1위를 바로 실행한다(불필요한 되묻기 제거).
+        val matches = listOf(
+            tm(0, "보내기", 100, 880, 900, 980, 980, resId = "composer_send"),
+            tm(1, "메시지 보내기", 98, 100, 950, 700, 990, resId = "row_send", clickable = false)
+        )
+        val amb = UiDuplicateDisambiguator.ambiguity(matches)
+        assertFalse(amb.ambiguous)
+        assertEquals(0, amb.distinct[0].index)
+    }
+
+    @Test
+    fun sameLabelWithScoreGapTwoPicksTopOneDirectly() {
+        val matches = listOf(
+            tm(0, "삭제", 100, 820, 250, 960, 310, resId = "row_delete"),
+            tm(1, "삭제", 98, 820, 550, 960, 610, resId = "row_delete")
+        )
+        val amb = UiDuplicateDisambiguator.ambiguity(matches)
+        assertFalse("차이 2 + 같은 라벨 = 1위 실행", amb.ambiguous)
+    }
+
+    @Test
+    fun sameLabelExactTieWithinOnePointIsAmbiguous() {
+        val matches = listOf(
+            tm(0, "삭제", 100, 820, 250, 960, 310, resId = "row_delete"),
+            tm(1, "삭제", 99, 820, 550, 960, 610, resId = "row_delete")
+        )
+        val amb = UiDuplicateDisambiguator.ambiguity(matches)
+        assertTrue("동일 라벨 + 점수차 ≤ 1 = ambiguous", amb.ambiguous)
+        assertEquals(1, UiDuplicateDisambiguator.AMBIGUITY_SCORE_MARGIN)
+    }
 }

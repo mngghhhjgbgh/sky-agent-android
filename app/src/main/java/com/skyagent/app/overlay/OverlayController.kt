@@ -34,6 +34,7 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.Log
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -62,8 +63,7 @@ import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.i18n.L
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -190,17 +190,19 @@ class OverlayController(
         }
     }
 
-    // ---- 엣지 글로우 알파 애니메이션: 8개 뷰가 함께 숨쉬도록 컨트롤러의 단일 ValueAnimator 가 구동 (v1.0.7)
-    private var glowBreath: Float = 0.5f
-    private var glowFlash: Float = 0f
-    private var glowBreathAnimator: ValueAnimator? = null
-    private var glowFlashAnimator: ValueAnimator? = null
-    private var glowAnimatorActive: Boolean = false
-
-    // ---- 엣지 글로우 유체 흐름 애니메이션 (v1.0.8): 단일 위상 애니메이터가 ~22fps 로 8개 뷰의 색 위상을 흘린다
-    private var glowFlowAnimator: ValueAnimator? = null
-    private var glowFlowPhase: Float = 0f
-    private var glowFlowLastTick: Long = 0L
+    // ---- 엣지 글로우 모션 (v1.2.9-test code 67): 개별 ValueAnimator 3개 → 단일 Choreographer 프레임 루프
+    //      + ContinuousOverlayMotionEngine(연속 위상 적분). active 전환·펄스에도 위상을 0으로 리셋하지 않는다.
+    @Volatile
+    private var targetActive: Boolean = false
+    @Volatile
+    private var targetIndicatorPeriodMs: Float = ActivityIndicatorView.periodMsOf(IndicatorMode.LISTENING)
+    private val pendingPulseBits = AtomicInteger(0)
+    private val captureHidePolicy = CaptureOverlayHidePolicy()
+    private val motionEngine = ContinuousOverlayMotionEngine()
+    private var choreographer: Choreographer? = null
+    private var frameLoopRunning: Boolean = false
+    private var lastRenderedMs: Long = Long.MIN_VALUE
+    private var screenInteractive: Boolean = true
 
     // ---- 커서: 64dp × 64dp 소형 창
     private var cursorView: ClickCursorView? = null
@@ -319,9 +321,10 @@ class OverlayController(
 
     /**
      * v1.2.8-test (code 58): MediaProjection 폴백에서 도구 결과용 '신선한 화면 1장'을 찍는 아주 짧은 순간
-     * HUD(하단 배지·자막·커서·엣지 글로우)를 투명(alpha 0)으로 숨기기 위한 플래그.
+     * HUD(하단 배지·자막·커서·페이딩 잉크)를 투명(alpha 0)으로 숨긴다.
+     * v1.2.9-test (code 67): **8개 글로우 창은 캡처 때도 숨기지 않는다**(깜빡임의 주원인).
+     *  - 숨김 상태는 Boolean 이 아니라 [captureHidePolicy] 참조 카운트로 관리한다.
      *  - 1 FPS 연속 스트림에는 절대 쓰지 않는다(매초 번쩍임 방지).
-     *  - 도구 결과 캡처 직전 ~70ms 만 숨기고 바로 복원하므로 육안에는 거의 느껴지지 않는다.
      */
     @Volatile
     private var captureHidden: Boolean = false
@@ -515,7 +518,9 @@ class OverlayController(
             if (connectionBadgeState == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
         )
         try {
-            badgeIndicator?.setMode(ActivityStatePolicy.indicatorMode(connectionBadgeState, activityState))
+            val mode = ActivityStatePolicy.indicatorMode(connectionBadgeState, activityState)
+            badgeIndicator?.setMode(mode)
+            targetIndicatorPeriodMs = ActivityIndicatorView.periodMsOf(mode)
         } catch (_: Throwable) {
         }
         val showStop = ActivityStatePolicy.showsStopButton(connectionBadgeState, activityState)
@@ -902,6 +907,7 @@ class OverlayController(
         val root = badgeRoot
         val lp = badgeParams
         sessionShown = false
+        stopFrameLoopLocked()
         pendingShow = false
         connectionBadgeState = ConnectionBadgeState.CONNECTING
         activityState = AgentActivityState.LISTENING
@@ -1123,12 +1129,10 @@ class OverlayController(
         // v1.2.8-test (code 62): 잉크 레이어를 가장 먼저 붙여 HUD(글로우·커서·자막·배지) 아래에 깔리게 한다.
         addInkOverlayLocked()
         addEdgeGlowLocked()
-        ensureGlowAnimatorLocked()
-        ensureGlowFlowAnimatorLocked()
-        applyGlowAlphaLocked()
         addCursorOverlayLocked()
         addSubtitleWindowLocked()
         addAiBadgeLocked()
+        ensureFrameLoopStateOnMain()
     }
 
     private fun removeAllOverlaysLocked() {
@@ -1155,17 +1159,10 @@ class OverlayController(
         cornerShapeCacheH = 0
         subtitleVisible = false
         captureHidden = false
-        glowBreathAnimator?.cancel()
-        glowBreathAnimator = null
-        glowFlashAnimator?.cancel()
-        glowFlashAnimator = null
-        glowAnimatorActive = false
-        glowFlash = 0f
-        glowBreath = 0.5f
-        glowFlowAnimator?.cancel()
-        glowFlowAnimator = null
-        glowFlowPhase = 0f
-        glowFlowLastTick = 0L
+        stopFrameLoopLocked()
+        captureHidePolicy.reset()
+        pendingPulseBits.set(0)
+        motionEngine.resetClock()
         for (v in edgeGlowViews) {
             try {
                 hostWm.removeView(v)
@@ -2632,43 +2629,71 @@ class OverlayController(
 
     /**
      * v1.2.8-test (code 58): MediaProjection 폴백 캡처 순간 HUD 를 alpha 0 으로 숨기기/복원.
-     * 다른 스레드에서 불려도 메인 스레드에서 즉시 적용하고 짧게 기다린다(최대 150ms).
-     * @return 적용됐으면 true
+     * v1.2.9-test (code 67): 참조 카운트 기반 비블로킹 API 로 교체.
+     *  - [beginCaptureHudHide] 가 true 를 돌려줬을 때만 이 호출이 숨김을 소유하며, finally 에서 [endCaptureHudHide] 를 부른다.
+     *  - 호출 스레드와 무관하게 메인 핸들러의 최앞줄에 적용을 올린다(CountDownLatch 150ms 대기 제거).
+     *  - 8개 글로우 창은 건드리지 않는다(캡처 깜빡임 방지).
      */
-    fun setCaptureHidden(hidden: Boolean): Boolean {
-        var applied = false
-        val action = Runnable {
-            try {
-                if (captureHidden != hidden) {
-                    captureHidden = hidden
+    fun beginCaptureHudHide(onApplied: ((Boolean) -> Unit)? = null): Boolean {
+        val transition = try {
+            captureHidePolicy.beginHudHide()
+        } catch (_: Throwable) {
+            false
+        }
+        if (transition) {
+            val action = Runnable {
+                try {
                     applyCaptureHiddenLocked()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "capture hide update failed", t)
+                } finally {
+                    try {
+                        onApplied?.invoke(true)
+                    } catch (_: Throwable) {
+                    }
                 }
-                applied = true
-            } catch (t: Throwable) {
-                Log.w(TAG, "capture hide update failed", t)
             }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            action.run()
-            return applied
-        }
-        val latch = CountDownLatch(1)
-        mainHandler.post {
+            if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.postAtFrontOfQueue(action)
+        } else {
+            // 이미 다른 캡처가 숨김을 소유 중 — 이 호출은 end 책임이 없다.
             try {
-                action.run()
-            } finally {
-                latch.countDown()
+                onApplied?.invoke(false)
+            } catch (_: Throwable) {
             }
         }
-        try {
-            latch.await(150, TimeUnit.MILLISECONDS)
-        } catch (_: InterruptedException) {
+        return transition
+    }
+
+    /** 참조 카운트 감소. 마지막 호출(1→0)일 때만 HUD 를 복원한다. */
+    fun endCaptureHudHide() {
+        val restore = try {
+            captureHidePolicy.endHudHide()
+        } catch (_: Throwable) {
+            false
         }
-        return applied
+        if (restore) {
+            val action = Runnable {
+                try {
+                    applyCaptureHiddenLocked()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "capture hide restore failed", t)
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
+        }
+    }
+
+    /** 구 API 호환 — true 면 begin, false 면 end. */
+    fun setCaptureHidden(hidden: Boolean): Boolean {
+        return if (hidden) beginCaptureHudHide() else {
+            endCaptureHudHide()
+            true
+        }
     }
 
     private fun applyCaptureHiddenLocked() {
-        val hidden = captureHidden
+        val hidden = captureHidePolicy.isHudHidden()
+        captureHidden = hidden
         try {
             badgeRoot?.alpha = if (hidden) 0f else 1f
         } catch (_: Throwable) {
@@ -2692,7 +2717,7 @@ class OverlayController(
             }
         } catch (_: Throwable) {
         }
-        applyGlowAlphaLocked()
+        // 8개 글로우 창은 캡처 숨김 대상에서 제외한다(CaptureOverlayHidePolicy.isGlowHidden() == false).
     }
 
     /** 모델이 바뀌었을 때 배지 문구를 즉시 갱신한다. (연결 중/실패 표시 중에는 상태 문구를 유지) */
@@ -2959,19 +2984,26 @@ class OverlayController(
                 val pStart: Float
                 val pMid: Float
                 val pEnd: Float
+                // v1.2.9-test (code 67): 시작→끝 둘레 변화량(부호 있음). TOP_LEFT 는 둘레 0 을 지나는 반대 방향(-),
+                //  BOTTOM_LEFT 는 code 66 의 pEnd 오기(perimeter - cBL → 실제 접점은 2w + h + cBL)를 바로잡는다.
+                val pDelta: Float
                 when (v.corner) {
                     CornerGlowView.Corner.TOP_LEFT -> {
                         pStart = cTL.toFloat(); pMid = perimeter; pEnd = perimeter - cTL
+                        pDelta = -2f * cTL
                     }
                     CornerGlowView.Corner.TOP_RIGHT -> {
                         pStart = (w - cTR).toFloat(); pMid = w.toFloat(); pEnd = (w + cTR).toFloat()
+                        pDelta = 2f * cTR
                     }
                     CornerGlowView.Corner.BOTTOM_RIGHT -> {
                         pStart = (w + h - cBR).toFloat(); pMid = (w + h).toFloat(); pEnd = (w + h + cBR).toFloat()
+                        pDelta = 2f * cBR
                     }
                     CornerGlowView.Corner.BOTTOM_LEFT -> {
-                        // 왼쪽 변 접점 (0, cBL) 의 둘레 = 2w + 2h - cBL (= perimeter - cBL)
-                        pStart = (2 * w + h - cBL).toFloat(); pMid = (2 * w + h).toFloat(); pEnd = perimeter - cBL
+                        // 아래 변 접점 (cBL, h) 의 둘레 = 2w + h - cBL, 왼쪽 변 접점 (0, h - cBL) 의 둘레 = 2w + h + cBL
+                        pStart = (2 * w + h - cBL).toFloat(); pMid = (2 * w + h).toFloat(); pEnd = (2 * w + h + cBL).toFloat()
+                        pDelta = 2f * cBL
                     }
                 }
                 lp.x = winX; lp.y = winY; lp.width = size; lp.height = size
@@ -2983,7 +3015,8 @@ class OverlayController(
                     t.toFloat(),
                     inset.toFloat(),
                     cycleLen,
-                    pStart, pMid, pEnd
+                    pStart, pMid, pEnd,
+                    pDelta
                 )
                 cornerTargetX[i] = winX
                 cornerTargetY[i] = winY
@@ -3174,106 +3207,132 @@ class OverlayController(
         }
     }
 
-    // ---------------------------------------------------------------- 글로우 알파 애니메이션 (8개 뷰 동기화)
+    // ---------------------------------------------------------------- v1.2.9-test (code 67): 단일 Choreographer 연속 모션
 
     /**
-     * 숨쉬기: IDLE 3.6초 / ACTIVE 1.05초 주기. 컨트롤러의 ValueAnimator 하나가 0..1 값을 만들고
-     * [applyGlowAlphaLocked] 가 스트립 4개 + 코너 4개 뷰의 View.alpha 에 같은 값을 동시에 쓴다.
+     * 프레임 루프 상태 갱신(메인 전용): 표시 중 + 화면 켜짐 + 글로우/배지 창이 있을 때만 등록한다.
+     * 화면이 꺼지거나 오버레이가 숨겨지면 즉시 콜백을 해제해 배터리 소모를 막는다.
      */
-    private fun ensureGlowAnimatorLocked() {
-        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
-        val active = lastStatusActive
-        if (glowBreathAnimator != null && glowAnimatorActive == active) return
-        glowBreathAnimator?.cancel()
-        val a = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = if (active) ACTIVE_PERIOD_MS else IDLE_PERIOD_MS
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.REVERSE
-            interpolator = AccelerateDecelerateInterpolator()
-            addUpdateListener {
-                glowBreath = it.animatedValue as Float
-                applyGlowAlphaLocked()
-            }
-        }
-        glowAnimatorActive = active
-        glowBreathAnimator = a
-        a.start()
-    }
-
-    private fun applyGlowAlphaLocked() {
-        val active = lastStatusActive
-        val lo = if (active) 0.66f else 0.46f
-        val hi = if (active) 1.0f else 0.80f
-        val raw = (lo + (hi - lo) * glowBreath + glowFlash * 0.22f).coerceIn(0f, 1f)
-        val value = if (captureHidden) 0f else raw
-        for (v in edgeGlowViews) {
-            try {
-                v.setGlowAlpha(value)
+    private fun ensureFrameLoopStateOnMain() {
+        val shouldRun = sessionShown && screenInteractive &&
+            (edgeGlowViews.isNotEmpty() || cornerGlowViews.isNotEmpty() || badgeIndicator != null)
+        if (shouldRun && !frameLoopRunning) {
+            val ch = try {
+                Choreographer.getInstance()
             } catch (_: Throwable) {
-            }
-        }
-        for (v in cornerGlowViews) {
+                null
+            } ?: return
+            choreographer = ch
+            motionEngine.resetClock()
+            lastRenderedMs = Long.MIN_VALUE
+            frameLoopRunning = true
             try {
-                v.setGlowAlpha(value)
+                ch.postFrameCallback(frameCallback)
             } catch (_: Throwable) {
+                frameLoopRunning = false
             }
+        } else if (!shouldRun && frameLoopRunning) {
+            stopFrameLoopLocked()
         }
     }
 
-    /** 툴 실행·클릭·스와이프 순간 8개 글로우 뷰가 함께 짧게 더 밝게 번쩍인다. (View.alpha 속성만 갱신) */
+    private fun stopFrameLoopLocked() {
+        if (!frameLoopRunning) return
+        frameLoopRunning = false
+        try {
+            choreographer?.removeFrameCallback(frameCallback)
+        } catch (_: Throwable) {
+        }
+        choreographer = null
+        lastRenderedMs = Long.MIN_VALUE
+        motionEngine.resetClock()
+    }
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!frameLoopRunning) return
+            try {
+                val nowMs = frameTimeNanos / 1_000_000L
+                val active = targetActive
+                val idle = !active && motionEngine.isFlashIdle() && motionEngine.activeBlendValue() < 0.02f
+                val minInterval = if (idle) {
+                    OverlayMotionPolicy.FRAME_MIN_INTERVAL_IDLE_MS
+                } else {
+                    OverlayMotionPolicy.FRAME_MIN_INTERVAL_ACTIVE_MS
+                }
+                if (lastRenderedMs == Long.MIN_VALUE || nowMs - lastRenderedMs >= minInterval) {
+                    val dt = if (lastRenderedMs == Long.MIN_VALUE) 16f else (nowMs - lastRenderedMs).coerceIn(1L, 100L).toFloat()
+                    lastRenderedMs = nowMs
+                    val pulseBits = pendingPulseBits.getAndSet(0)
+                    if (pulseBits != 0) {
+                        try {
+                            motionEngine.triggerPulse(Float.fromBits(pulseBits))
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    val frame = motionEngine.step(nowMs, active, targetIndicatorPeriodMs)
+                    val glowDim = if (captureHidePolicy.isHudHidden()) OverlayMotionPolicy.CAPTURE_GLOW_DIM_FACTOR else 1f
+                    val alpha = (frame.alpha * glowDim).coerceIn(0f, 1f)
+                    for (i in edgeGlowViews.indices) {
+                        try {
+                            edgeGlowViews[i].renderFrame(alpha, frame.flowPhase)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    for (i in cornerGlowViews.indices) {
+                        try {
+                            cornerGlowViews[i].renderFrame(alpha, frame.flowPhase)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    try {
+                        badgeIndicator?.renderExternalFrame(frame.indicatorPhase, dt)
+                    } catch (_: Throwable) {
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "overlay frame tick failed", t)
+            }
+            if (frameLoopRunning) {
+                try {
+                    choreographer?.postFrameCallback(this)
+                } catch (_: Throwable) {
+                    frameLoopRunning = false
+                }
+            }
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 67): 화면 켜짐/꺼짐 상태를 반영한다(SkyForegroundService 의 SCREEN_ON/OFF 수신).
+     */
+    fun setScreenInteractive(interactive: Boolean) {
+        screenInteractive = interactive
+        val action = Runnable {
+            try {
+                ensureFrameLoopStateOnMain()
+            } catch (_: Throwable) {
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe(action)
+    }
+
+    /**
+     * 툴 실행·클릭·스와이프 순간 8개 글로우 뷰가 함께 짧게 더 밝게 번쩍이게 한다.
+     * v1.2.9-test (code 67): ValueAnimator 재시작 취소(reset) 없이 다음 VSync 프레임에 최댓값으로 합치고
+     * 지수 감쇠(flashTauMs)로 사그라든다. 어느 스레드에서 불려도 안전하다.
+     */
     private fun pulseGlowLocked(strength: Float) {
         if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
-        glowFlashAnimator?.cancel()
-        val start = max(glowFlash, strength.coerceIn(0f, 1f))
-        val a = ValueAnimator.ofFloat(start, 0f).apply {
-            duration = PULSE_MS
-            interpolator = DecelerateInterpolator(1.4f)
-            addUpdateListener {
-                glowFlash = it.animatedValue as Float
-                applyGlowAlphaLocked()
-            }
+        val s = strength.coerceIn(0f, 1f)
+        if (s <= 0f) return
+        val bits = java.lang.Float.floatToRawIntBits(s)
+        while (true) {
+            val cur = pendingPulseBits.get()
+            val curF = if (cur == 0) 0f else Float.fromBits(cur)
+            if (curF >= s) return
+            if (pendingPulseBits.compareAndSet(cur, bits)) return
         }
-        glowFlashAnimator = a
-        a.start()
-    }
-
-    /**
-     * 유체 흐름 애니메이션 (v1.0.8): 단일 ValueAnimator 하나가 0..1 위상을 무한 반복하며
-     * ~22fps([FLOW_FRAME_MS] = 45ms 간격)로 8개 글로우 뷰의 [setFlowPhase] 를 갱신한다.
-     *  - 색 무늬(스카이블루 → 시안 → 라벤더 블루)가 테두리를 따라 시계 방향으로 천천히 흐른다.
-     *  - 스트립은 셰이더 로컬 행렬 이동만, 코너는 작은 3색 그라디언트 갱신만 하므로 부하가 가볍다.
-     */
-    private fun ensureGlowFlowAnimatorLocked() {
-        if (glowFlowAnimator != null) return
-        if (edgeGlowViews.isEmpty() && cornerGlowViews.isEmpty()) return
-        glowFlowLastTick = 0L
-        val a = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = FLOW_PERIOD_MS
-            repeatCount = ValueAnimator.INFINITE
-            repeatMode = ValueAnimator.RESTART
-            interpolator = LinearInterpolator()
-            addUpdateListener {
-                val now = SystemClock.uptimeMillis()
-                if (now - glowFlowLastTick < FLOW_FRAME_MS) return@addUpdateListener
-                glowFlowLastTick = now
-                val p = ((it.animatedValue as Float) % 1f + 1f) % 1f
-                glowFlowPhase = p
-                for (v in edgeGlowViews) {
-                    try {
-                        v.setFlowPhase(p)
-                    } catch (_: Throwable) {
-                    }
-                }
-                for (v in cornerGlowViews) {
-                    try {
-                        v.setFlowPhase(p)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
-        glowFlowAnimator = a
-        a.start()
     }
 
     // ---------------------------------------------------------------- 화면 하이라이트 표시 (v1.0.10: 정밀 위치·크기)
@@ -3850,22 +3909,18 @@ class OverlayController(
      * active 가 바뀌면 단일 ValueAnimator 의 주기를 바꾸고, 8개 글로우 뷰에 같은 알파를 다시 적용한다.
      */
     fun updateStatus(text: String, colorHex: String) {
+        // v1.2.9-test (code 67): active 전환은 목표값만 갱신한다. 프레임 루프가 매 VSync 에 연속 보간하므로
+        //  애니메이터 취소·위상 0 리셋·메인 큐 적체가 없다.
         val active = isActiveStatus(text)
         lastStatusActive = active
-        postSafe {
-            ensureGlowAnimatorLocked()
-            applyGlowAlphaLocked()
-        }
+        targetActive = active
     }
 
     private fun isActiveStatus(text: String): Boolean = L.isActiveStatus(text)
 
     fun setGlowActive(active: Boolean) {
         lastStatusActive = active
-        postSafe {
-            ensureGlowAnimatorLocked()
-            applyGlowAlphaLocked()
-        }
+        targetActive = active
     }
 
     fun setMuted(value: Boolean) {
@@ -3919,15 +3974,6 @@ class OverlayController(
 
         /** 화면 둘레를 나누는 색 주기 수 — 둘레 전체에 이만큼의 색 물결이 흐른다. */
         private const val FLOW_CYCLES = 2f
-
-        /** 유체 흐름 한 주기 시간(ms)과 프레임 간격(ms, 약 22fps). */
-        private const val FLOW_PERIOD_MS = 8000L
-        private const val FLOW_FRAME_MS = 45L
-
-        /** 글로우 숨쉬기 주기: 대기/듣는 중 / AI 말하기·도구 실행 중 */
-        private const val IDLE_PERIOD_MS = 3600L
-        private const val ACTIVE_PERIOD_MS = 1050L
-        private const val PULSE_MS = 680L
 
         /** highlight_screen 기본 크기(dp): 원 지름 / 점 지름 / 박스 가로·세로 / 밑줄 길이 (v1.0.10 — 작게 밀착) */
         private const val DEFAULT_CIRCLE_DIAMETER_DP = 40f

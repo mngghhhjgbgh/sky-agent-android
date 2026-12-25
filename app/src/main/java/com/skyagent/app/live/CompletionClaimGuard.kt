@@ -36,7 +36,10 @@ class CompletionClaimGuard(
         val sentVerified: Boolean? = null,
         val sendChecked: Boolean = false,
         val toggleChanged: Boolean = false,
-        val targetLabel: String = ""
+        val targetLabel: String = "",
+        /** v1.2.9-test (code 67): 중간 탐색 tap/scroll 이 unverified 여도 화면·전경 변화가 관찰됐다. */
+        val screenChanged: Boolean = false,
+        val foregroundChanged: Boolean = false
     )
 
     data class Outcome(
@@ -58,6 +61,15 @@ class CompletionClaimGuard(
 
     /** v1.2.9-test (code 66.2): 정정 주입 직후의 모델 응답 1턴은 가드를 음소거한다(자기 정정 재발화 루프 방지). */
     private var inCorrectionTurn: Boolean = false
+
+    /**
+     * v1.2.9-test (code 67): 이번 턴에 마지막으로 verified 근거가 들어온 시각(ms).
+     * 그보다 **먼저** 들어온 중간 tap·toggle 등의 unverified 는 뒤이은 verified 로 목표가 달성된 것으로 보고 오탐 정정하지 않는다.
+     */
+    private var latestVerifiedAtMs: Long = Long.MIN_VALUE
+
+    /** v1.2.9-test (code 67): 화면·전경 변화가 관찰된 중간 tap/scroll 의 unverified — 음성 정정 대신 경고만. */
+    private val softUnverified: HashSet<ClaimKind> = HashSet()
 
     /** 현재 종류별 증거 상태(테스트·진단용). */
     @Synchronized
@@ -84,6 +96,11 @@ class CompletionClaimGuard(
             "open_app" -> if (state != null) put(ClaimKind.OPEN, state, nowMs)
             "tap", "tap_text", "tap_id" -> if (state != null) {
                 put(ClaimKind.TAP, state, nowMs)
+                if (state == EvidenceState.UNVERIFIED && (signal.screenChanged || signal.foregroundChanged)) {
+                    softUnverified.add(ClaimKind.TAP)
+                } else {
+                    softUnverified.remove(ClaimKind.TAP)
+                }
                 if (state == EvidenceState.VERIFIED) {
                     if (signal.toggleChanged) {
                         put(ClaimKind.TOGGLE, EvidenceState.VERIFIED, nowMs)
@@ -103,7 +120,14 @@ class CompletionClaimGuard(
                 }
                 put(ClaimKind.SEND, EvidenceState.DRAFT_READY, nowMs)
             }
-            "scroll", "swipe" -> if (state != null) put(ClaimKind.SCROLL, state, nowMs)
+            "scroll", "swipe" -> if (state != null) {
+                put(ClaimKind.SCROLL, state, nowMs)
+                if (state == EvidenceState.UNVERIFIED && (signal.screenChanged || signal.foregroundChanged)) {
+                    softUnverified.add(ClaimKind.SCROLL)
+                } else {
+                    softUnverified.remove(ClaimKind.SCROLL)
+                }
+            }
             "press_back" -> if (state != null) put(ClaimKind.BACK, state, nowMs)
             "press_home" -> if (state != null) put(ClaimKind.HOME, state, nowMs)
         }
@@ -122,6 +146,9 @@ class CompletionClaimGuard(
                 else -> put(ClaimKind.SEND, EvidenceState.UNVERIFIED, nowMs)
             }
         }
+        if (state == EvidenceState.VERIFIED || signal.sentVerified == true || signal.textVerified == true) {
+            if (nowMs > latestVerifiedAtMs) latestVerifiedAtMs = nowMs
+        }
     }
 
     @Synchronized
@@ -130,13 +157,15 @@ class CompletionClaimGuard(
         inCorrectionTurn = false
     }
 
-    /** 새 사용자 턴: 누적 자막·경고/정정 횟수만 초기화한다. 증거 원장은 TTL 로만 만료되고, 쿨다운은 턴을 넘어 유지한다. */
+    /** 새 사용자 턴: 누적 자막·경고/정정 횟수·턴 한정 보조 상태만 초기화한다. 증거 원장은 TTL 로만 만료되고, 쿨다운은 턴을 넘어 유지한다. */
     @Synchronized
     fun onNewUserTurn() {
         accumulated.setLength(0)
         warnedThisTurn = false
         correctedThisTurn = false
         inCorrectionTurn = false
+        latestVerifiedAtMs = Long.MIN_VALUE
+        softUnverified.clear()
     }
 
     /** v1.2.9-test (code 66.2): 정정 주입 직후 호출 — 다음 모델 응답 1턴은 검사하지 않는다. */
@@ -210,8 +239,11 @@ class CompletionClaimGuard(
         val shouldWarn = !warnedThisTurn
         if (shouldWarn) warnedThisTurn = true
         var correction: String? = null
+        // v1.2.9-test (code 67): 화면·전경 변화가 관찰된 중간 탐색 tap/scroll 은 음성 정정을 끼워 넣지 않고 경고 배지만.
+        val soft = state == EvidenceState.UNVERIFIED && kind in softUnverified &&
+            latestVerifiedAtMs <= (records[kind]?.atMs ?: Long.MAX_VALUE)
         val cooldownOk = lastCorrectionAtMs == Long.MIN_VALUE || nowMs - lastCorrectionAtMs >= correctionCooldownMs
-        if (!correctedThisTurn && cooldownOk) {
+        if (!soft && !correctedThisTurn && cooldownOk) {
             correctedThisTurn = true
             lastCorrectionAtMs = nowMs
             correction = correctionText(kind, matched, state, ko)
@@ -240,7 +272,15 @@ class CompletionClaimGuard(
 
     private fun isSatisfied(kind: ClaimKind, nowMs: Long): Boolean {
         if (kind == ClaimKind.DONE) return doneSatisfied()
-        return records[kind]?.state == EvidenceState.VERIFIED
+        val state = records[kind]?.state ?: return false
+        if (state == EvidenceState.VERIFIED) return true
+        // v1.2.9-test (code 67): 이 unverified 보다 **나중에** 같은 턴의 verified 근거가 있으면 목표 달성으로 본다.
+        //  (verified → unverified 순서는 그대로 잡는다 — 뒤늦은 미확인 동작을 앞선 성공이 덮지 않는다.)
+        val rec = records[kind]
+        if (state == EvidenceState.UNVERIFIED && kind in RELAXABLE_WHEN_TURN_VERIFIED &&
+            rec != null && rec.atMs <= latestVerifiedAtMs
+        ) return true
+        return false
     }
 
     private fun doneSatisfied(): Boolean {
@@ -250,7 +290,11 @@ class CompletionClaimGuard(
             if (kind == ClaimKind.DONE) continue
             when (rec.state) {
                 EvidenceState.VERIFIED -> hasVerified = true
-                EvidenceState.UNVERIFIED, EvidenceState.FAILED, EvidenceState.DRAFT_READY -> hasBad = true
+                EvidenceState.UNVERIFIED -> {
+                    if (kind in RELAXABLE_WHEN_TURN_VERIFIED && rec.atMs <= latestVerifiedAtMs) continue
+                    hasBad = true
+                }
+                EvidenceState.FAILED, EvidenceState.DRAFT_READY -> hasBad = true
                 EvidenceState.NONE -> {}
             }
         }
@@ -283,6 +327,12 @@ class CompletionClaimGuard(
 
         /** 증거 원장 유효 시간(ms). */
         const val STATE_TTL_MS = 180_000L
+
+        /** 같은 턴의 다른 verified 근거가 있으면 unverified 오탐을 통과시키는 종류(전송·앱 열기는 제외). */
+        private val RELAXABLE_WHEN_TURN_VERIFIED: Set<ClaimKind> = setOf(
+            ClaimKind.TAP, ClaimKind.TOGGLE, ClaimKind.CHANGE, ClaimKind.BACK,
+            ClaimKind.HOME, ClaimKind.SCROLL, ClaimKind.SEARCH, ClaimKind.TYPE
+        )
 
         private val CLAIM_ORDER: List<ClaimKind> = listOf(
             ClaimKind.SEND, ClaimKind.SEARCH, ClaimKind.TYPE, ClaimKind.OPEN, ClaimKind.TAP,

@@ -68,4 +68,148 @@ object OverlayMotionPolicy {
         if (oldText == newText) return false
         return oldText.replace(DIGITS, "#") == newText.replace(DIGITS, "#")
     }
+
+    // ---------------------------------------------------------------- v1.2.9-test (code 67): 연속 오버레이 모션
+
+    /** 대기(듣는 중) 호흡 주기(ms) — 기존 glowBreathAnimator 값 유지. */
+    const val IDLE_PERIOD_MS = 3600f
+    /** 활동(생각·실행·말하기) 호흡 주기(ms) — 기존 값 유지. */
+    const val ACTIVE_PERIOD_MS = 1050f
+    /** 유체 색 흐름 한 바퀴 주기(ms). */
+    const val FLOW_PERIOD_MS = 8000f
+    /** active 불리언 전환을 알파 범위로 부드럽게 보간하는 지수 평활 시상수(ms). */
+    const val BLEND_TAU_MS = 280f
+    /** 탭 펄스(flash) 감쇠 시상수(ms). */
+    const val FLASH_TAU_MS = 260f
+    /** 대기 상태 알파 범위(lo..hi). */
+    const val ALPHA_IDLE_LO = 0.46f
+    const val ALPHA_IDLE_HI = 0.80f
+    /** 활동 상태 알파 범위(lo..hi). */
+    const val ALPHA_ACTIVE_LO = 0.66f
+    const val ALPHA_ACTIVE_HI = 1.00f
+    /** 펄스 1.0 일 때 추가 알파. */
+    const val FLASH_ADD = 0.16f
+    /** Choreographer 프레임 최소 간격 — 활동 시 60fps, 대기 시 30fps 자동 강등. */
+    const val FRAME_MIN_INTERVAL_ACTIVE_MS = 15L
+    const val FRAME_MIN_INTERVAL_IDLE_MS = 32L
+    /** ActivityIndicatorView 모드 전환 크로스페이드(ms). */
+    const val INDICATOR_MODE_CROSSFADE_MS = 150f
+    /** API 33 캡처 시 HUD(배지·자막·커서) 숨김 후 합성 여유 대기(ms). (code 66: 70ms 고정 → 40ms) */
+    const val CAPTURE_HUD_HIDE_SETTLE_MS = 40L
+    /** 캡처 중 글로우 감쇠 배율(1.0 = 끄지 않음; 실기기에서 간섭이 보일 때만 낮춘다). */
+    const val CAPTURE_GLOW_DIM_FACTOR = 1.0f
+}
+
+/** v1.2.9-test (code 67): 한 프레임에 8개 글로우 창과 배지 인디케이터에 뿌리는 값. */
+data class OverlayMotionFrame(
+    val alpha: Float,
+    val flowPhase: Float,
+    val activeBlend: Float,
+    val indicatorPhase: Float
+)
+
+/**
+ * v1.2.9-test (code 67): 단조 시계 기반 연속 위상 적분 엔진(순수 Kotlin, Android 의존 0).
+ *
+ * 기존의 glowBreathAnimator·glowFlashAnimator·glowFlowAnimator 는 active 상태가 바뀔 때마다
+ * cancel() 후 0f 부터 다시 시작해서 글로우 알파가 급강하·급상승(깜빡임)했다.
+ * 이 엔진은:
+ *  - active 전환을 취소 없이 EMA(activeBlend)로 보간하고,
+ *  - 호흡 주기(idle 3600ms ↔ active 1050ms)를 보간한 뒤 위상을 연속 적분(절대 0으로 리셋하지 않음),
+ *  - 탭 펄스는 flashLevel = max(flash, strength) 후 지수 감쇠(취소 없음),
+ *  - 유체 흐름·인디케이터 위상도 같은 dt 로 적분해 8개 창과 배지가 같은 프레임에 동기화된다.
+ */
+class ContinuousOverlayMotionEngine(
+    private val idlePeriodMs: Float = OverlayMotionPolicy.IDLE_PERIOD_MS,
+    private val activePeriodMs: Float = OverlayMotionPolicy.ACTIVE_PERIOD_MS,
+    private val flowPeriodMs: Float = OverlayMotionPolicy.FLOW_PERIOD_MS,
+    private val blendTauMs: Float = OverlayMotionPolicy.BLEND_TAU_MS,
+    private val flashTauMs: Float = OverlayMotionPolicy.FLASH_TAU_MS
+) {
+    private var lastNowMs: Long = Long.MIN_VALUE
+    private var activeBlend: Float = 0f
+    private var breathRad: Float = 0f
+    private var flowPhase: Float = 0f
+    private var indicatorPhase: Float = 0f
+    private var flashLevel: Float = 0f
+
+    /** 프레임 루프가 멈췄다 다시 시작할 때 dt 가 점프하지 않게 시계만 초기화한다(위상은 유지). */
+    fun resetClock() {
+        lastNowMs = Long.MIN_VALUE
+    }
+
+    /** 탭/커서 펄스 — 기존 flash 를 끊지 않고 최댓값으로 합친다. */
+    fun triggerPulse(strength: Float) {
+        flashLevel = maxOf(flashLevel, strength.coerceIn(0f, 1f))
+    }
+
+    fun flashLevel(): Float = flashLevel
+
+    fun activeBlendValue(): Float = activeBlend
+
+    fun isFlashIdle(): Boolean = flashLevel <= 0.001f
+
+    /**
+     * 한 프레임 진행. [nowMs] 는 단조 증가(Choreographer frameTimeNanos/1_000_000)여야 한다.
+     * dt 는 0..100ms 로 제한해 앱 전환·화면 꺼짐 복귀에서 위상이 튀지 않게 한다.
+     */
+    fun step(nowMs: Long, active: Boolean, indicatorPeriodMs: Float): OverlayMotionFrame {
+        val dtMs = if (lastNowMs == Long.MIN_VALUE) 0f else (nowMs - lastNowMs).coerceIn(0L, 100L).toFloat()
+        lastNowMs = nowMs
+        if (dtMs > 0f) {
+            val targetBlend = if (active) 1f else 0f
+            val k = 1f - kotlin.math.exp(-dtMs / blendTauMs)
+            activeBlend += (targetBlend - activeBlend) * k
+            val curPeriod = (idlePeriodMs + (activePeriodMs - idlePeriodMs) * activeBlend).coerceAtLeast(200f)
+            breathRad = (breathRad + (dtMs / curPeriod) * TWO_PI) % TWO_PI
+            flowPhase = (flowPhase + dtMs / flowPeriodMs) % 1f
+            indicatorPhase = (indicatorPhase + dtMs / indicatorPeriodMs.coerceAtLeast(300f)) % 1f
+            flashLevel *= kotlin.math.exp(-dtMs / flashTauMs)
+            if (flashLevel < 0.002f) flashLevel = 0f
+        }
+        val breath01 = 0.5f - 0.5f * kotlin.math.cos(breathRad)
+        val lo = OverlayMotionPolicy.ALPHA_IDLE_LO + (OverlayMotionPolicy.ALPHA_ACTIVE_LO - OverlayMotionPolicy.ALPHA_IDLE_LO) * activeBlend
+        val hi = OverlayMotionPolicy.ALPHA_IDLE_HI + (OverlayMotionPolicy.ALPHA_ACTIVE_HI - OverlayMotionPolicy.ALPHA_IDLE_HI) * activeBlend
+        val alpha = (lo + (hi - lo) * breath01 + flashLevel * OverlayMotionPolicy.FLASH_ADD).coerceIn(0f, 1f)
+        return OverlayMotionFrame(alpha, flowPhase, activeBlend, indicatorPhase)
+    }
+
+    companion object {
+        private const val TWO_PI = 6.2831855f
+    }
+}
+
+/**
+ * v1.2.9-test (code 67): API 33 MediaProjection 캡처 숨김 정책(순수 Kotlin).
+ *
+ *  - 캡처를 가리는 HUD 계층(배지·자막·커서·페이딩 잉크)만 숨긴다. **8개 글로우 창은 숨기지 않는다**
+ *    (16dp 반투명 테두리는 화면 인식에 영향이 거의 없고, 숨겼다 켰다 하면 도구 호출마다 테두리가
+ *    스트로브처럼 깜빡여 사용자가 "주변 파티클 깜빡임"으로 느꼈다).
+ *  - 중첩 캡처(도구 캡처 + 재확인 캡처)는 참조 카운트로 관리해 먼저 끝난 호출이 HUD 를 조기에 복원하거나
+ *    예외로 숨김 상태가 고착되지 않게 한다.
+ */
+class CaptureOverlayHidePolicy {
+    private val depth = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /** 숨김 시작. 이 호출이 0→1 전이(실제 숨김 필요)를 일으킨 경우에만 true — 그 호출이 endHudHide() 책임을 진다. */
+    fun beginHudHide(): Boolean = depth.getAndIncrement() == 0
+
+    /** 숨김 해제. 이 호출이 마지막(1→0 전이)인 경우에만 true — 그때 HUD 를 복원한다. 과호출은 false. */
+    fun endHudHide(): Boolean {
+        while (true) {
+            val cur = depth.get()
+            if (cur <= 0) return false
+            val next = cur - 1
+            if (depth.compareAndSet(cur, next)) return next == 0
+        }
+    }
+
+    fun isHudHidden(): Boolean = depth.get() > 0
+
+    /** 글로우 창은 캡처 때도절대 숨기지 않는다. */
+    fun isGlowHidden(): Boolean = false
+
+    fun reset() {
+        depth.set(0)
+    }
 }

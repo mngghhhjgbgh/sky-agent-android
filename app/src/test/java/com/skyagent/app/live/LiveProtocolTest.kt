@@ -131,28 +131,40 @@ class LiveProtocolTest {
 
     @Test
     fun earlierActionFirstAndScopeGuidanceIsKept() {
-        // code 54 Action-First
+        // code 67 Action-First + 최소 확인
+        assertTrue(ko.contains("행동 우선"))
         assertTrue(ko.contains("되묻지 말고 즉시 실행"))
-        assertTrue(ko.contains("누를까요?/들어가도 될까요?/해도 될까요?"))
+        assertTrue(ko.contains("순수 화면 읽기"))
+        assertTrue(ko.contains("최소 확인"))
+        assertTrue(ko.contains("진행할까요?"))
+        assertTrue(ko.contains("SIDE_EFFECT_NOT_REQUESTED"))
         assertTrue(ko.contains("종이비행기"))
         assertTrue(ko.contains("Direct·Messages·Inbox·Chat"))
         assertTrue(ko.contains("정상 경로 스크롤·뒤로 1회까지 허용"))
+        assertTrue(en.contains("Action-first"))
         assertTrue(en.contains("never ask \"Shall I...? / May I...?\""))
+        assertTrue(en.contains("Minimal confirmation"))
+        assertTrue(en.contains("Should I proceed?"))
         assertTrue(en.contains("paper plane"))
         assertTrue(en.contains("Direct, Messages, Inbox, Chat"))
         assertTrue(en.contains("one normal scroll/back for the requested view is allowed"))
-        // code 51~54 범위 경계·부작용 버튼·완료 보고 검증
-        assertTrue(ko.contains("좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 같은 부작용 버튼은 사용자가 그 동작을 명시했을 때만 누른다"))
-        assertTrue(en.contains("Side-effect buttons (like, repost, share, follow, delete, save, pay, send, report, block) only when the user explicitly asked"))
+        // 시키지 않은 소셜 동작 금지·완료 보고 검증
+        assertTrue(ko.contains("요청한 목표와 무관한 좋아요·리포스트·팔로우·공유·삭제 버튼은 추측으로 누르지 마라"))
+        assertTrue(en.contains("Never guess-tap like/repost/follow/share/delete buttons unrelated to the requested goal"))
         assertTrue(ko.contains("허위 완료 보고 금지"))
         assertTrue(ko.contains("sent_verified=true"))
         assertTrue(en.contains("Verify before claiming done"))
         assertTrue(en.contains("sent_verified=true"))
+        // 완료 보고 문구는 이제 '완료 주장 금지 + 화면 확인 후 계속'으로 순화됐다(질문 유도 없음)
+        assertTrue(ko.contains("verification.result=unverified 면 완료라고 말하지 말고 최신 화면·ui_elements를 확인해 이어서 처리한다"))
+        assertTrue(en.contains("If verification.result=unverified, do NOT claim completion; inspect the latest screen/ui_elements and continue without re-asking"))
         // 낭독 금지 규칙이 완료 보고 섹션보다 먼저 온다
         assertTrue(ko.indexOf("[말하기 — 내부 정보 낭독 금지]") < ko.indexOf("[완료 보고 — 증거 없이 말하지 마라]"))
         assertTrue(en.indexOf("[Speaking — no internal terms aloud]") < en.indexOf("[Completion report — never claim without proof]"))
         // 예전의 즉시 중단 지침이 되살아나지 않았다
         assertFalse(ko.contains("추측으로 스와이프·스크롤·주변 버튼·뒤로·홈·앱 전환을 하지 마라"))
         assertFalse(en.contains("do NOT guess by swiping, scrolling, tapping nearby buttons, Back/Home"))
+        // code 67: 홈·실행형 "보여줘/알려"를 관찰전용으로 묶던 문구가 사라졌다
+        assertFalse(ko.contains("질문·관찰(\"어디 있어?\", \"뭐야?\", \"알려줘\", \"보여줘\")"))
     }
 }

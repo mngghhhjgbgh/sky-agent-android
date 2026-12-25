@@ -116,16 +116,19 @@ class ToolResultPolicyTest {
     }
 
     @Test
-    fun sideEffectConfirmGuidanceIsNaturalAndNeverBlamesTheUser() {
-        // v1.2.8-test (code 57): 기계적·사용자 탓 문구 대신 한 번만 다정하게 묻는 자연스러운 확인.
+    fun sideEffectConfirmGuidanceIsNaturalAndAsksOnce() {
+        // v1.2.9-test (code 67): "진행할까요?" 한 마디로 1회만 묻고, 짧은 긍정 1회로 끝낸다.
         val ko = ToolResultPolicy.sideEffectConfirmMessage("공유", "share")
-        assertTrue(ko.contains("정말 누를까요? 한 번만 말해 주세요."))
+        assertTrue(ko.contains("진행할까요?"))
         assertFalse(ko.contains("명시적으로"))
-        assertTrue(ToolResultPolicy.SIDE_EFFECT_CONFIRM_QUESTION_KO == "정말 누를까요? 한 번만 말해 주세요.")
+        assertFalse(ko.contains("정말 누를까요?"))
+        assertEquals("진행할까요?", ToolResultPolicy.SIDE_EFFECT_CONFIRM_QUESTION_KO)
         val hint = ToolResultPolicy.sideEffectConfirmHint("공유", "share")
-        assertTrue(hint.contains("Please just say once"))
+        assertTrue(hint.contains("Ask the user once briefly"))
+        assertTrue(hint.contains("call this exact tap again right away"))
         assertTrue(hint.contains("Never say the user"))
         assertFalse(hint.contains("never asked for"))
         assertTrue(hint.endsWith(ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE))
+        assertTrue(ToolResultPolicy.HINT_STALL_OR_BUDGET.contains("without asking follow-up questions"))
     }
 }

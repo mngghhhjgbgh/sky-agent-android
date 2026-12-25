@@ -5198,8 +5198,8 @@ class SkyAccessibilityService : AccessibilityService() {
             if (exact != null) return launchApp(pm, exact, AppLaunchMatcher.MatchKind.EXACT_PACKAGE)
         }
 
-        // 2) 앱 이름으로 찾는다. v1.2.3: 정확 일치(라벨·패키지·대표 별칭) 또는
-        //    길이 5자 이상 편집거리 1 이하의 유일한 오타만 즉시 실행한다.
+        // 2) 앱 이름으로 찾는다. v1.2.9-test (code 67): 정확 일치(라벨·패키지·대표 별칭) 또는
+        //    길이 3자 이상 편집거리 1 이하가 전체에서 유일한 오타만 즉시 실행한다.
         val query = appArg.ifBlank { pkgArg }
         if (query.isEmpty()) {
             return errorJson("열 앱 이름(app_name)이나 패키지명(package_name)이 필요해요", retryable = false)
@@ -5239,7 +5239,7 @@ class SkyAccessibilityService : AccessibilityService() {
             .put("candidates", candidatesJson)
             .put(
                 "hint",
-                "candidates의 package 값을 open_app(package_name=...)에 넣으면 바로 열 수 있어요. 사용자의 말과 지금 화면 맥락에서 맞는 앱을 고르세요. 확실하지 않으면 후보를 짧게 물어보고, 이름만 비슷한 다른 앱을 임의로 열지 마세요."
+                "candidates의 package 값을 open_app(package_name=...)에 넣으면 바로 열 수 있어요. 사용자의 말과 지금 화면 맥락에서 가장 유력한 후보를 바로 고르세요. 완전히 동률이거나 맥락이 없을 때만 후보를 짧게 한 번 묻고, 이름만 비슷한 다른 앱을 임의로 열지 마세요."
             )
     }
 

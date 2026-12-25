@@ -1,13 +1,11 @@
 package com.skyagent.app.overlay
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.View
-import android.view.animation.LinearInterpolator
 import kotlin.math.roundToInt
 
 /**
@@ -20,6 +18,11 @@ import kotlin.math.roundToInt
  *  - THINKING    : 미니 3-dot 순차 alpha(120ms 시차, 900ms 주기)
  *  - EXECUTING   : 블루 점 + 바깥 링이 옅어지며 퍼짐(950ms)
  *  - SPEAKING    : 미니 3-bar 높이 엇박자(550ms)
+ *
+ * v1.2.9-test (code 67): **내부 ValueAnimator 제거 + 외부 위상 주입**.
+ *  - code 66 까지는 setMode() 마다 animator 를 cancel() 하고 phase=0 부터 다시 시작해 점이 순간 꺼졌다 켜졌다.
+ *  - 이제 [OverlayController] 의 단일 Choreographer 프레임 루프가 [renderExternalFrame] 으로 연속 위상을 주입하고,
+ *    모드 전환은 phase 리셋 없이 150ms 크로스페이드로 그린다(어느 모드든 위상이 이어진다).
  */
 class ActivityIndicatorView(context: Context) : View(context) {
 
@@ -30,64 +33,36 @@ class ActivityIndicatorView(context: Context) : View(context) {
     private val ringRect = RectF()
 
     private var mode: IndicatorMode = IndicatorMode.LISTENING
-    private var animator: ValueAnimator? = null
+    private var prevMode: IndicatorMode = IndicatorMode.LISTENING
+    /** 0..1 — 모드 전환 크로스페이드 진행도(1 = 전환 완료). */
+    private var crossfade: Float = 1f
     private var phase: Float = 0f
-    private var attached = false
 
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
     }
 
-    /** 표시 모드 변경. 같은 모드면 아무 일도 하지 않는다. */
+    /** 표시 모드 변경. 같은 모드면 아무 일도 하지 않는다 — phase 는 절대 리셋하지 않는다. */
     fun setMode(newMode: IndicatorMode) {
         if (mode == newMode) return
+        prevMode = mode
         mode = newMode
-        updateAnimator()
+        crossfade = 0f
         invalidate()
     }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        attached = true
-        updateAnimator()
-    }
-
-    override fun onDetachedFromWindow() {
-        attached = false
-        animator?.cancel()
-        animator = null
-        super.onDetachedFromWindow()
-    }
-
-    private fun isAnimated(m: IndicatorMode): Boolean = m != IndicatorMode.FAILED
-
-    private fun periodMs(): Long = when (mode) {
-        IndicatorMode.CONNECTING -> 1000L
-        IndicatorMode.LISTENING -> 1600L
-        IndicatorMode.THINKING -> 900L
-        IndicatorMode.EXECUTING -> 950L
-        IndicatorMode.SPEAKING -> 550L
-        IndicatorMode.FAILED -> 0L
-    }
-
-    private fun updateAnimator() {
-        animator?.cancel()
-        animator = null
-        if (!attached || !isAnimated(mode)) {
-            phase = 0f
-            return
+    /**
+     * v1.2.9-test (code 67): 컨트롤러 프레임 루프가 주입하는 외부 위상(0..1)과 프레임 간격(ms).
+     * 값이 없으면 그리지 않고, FAILED(정적)면 invalidate 하지 않는다.
+     */
+    fun renderExternalFrame(externalPhase: Float, dtMs: Float) {
+        val p = ((externalPhase % 1f) + 1f) % 1f
+        if (crossfade < 1f) {
+            crossfade = (crossfade + dtMs.coerceAtLeast(0f) / OverlayMotionPolicy.INDICATOR_MODE_CROSSFADE_MS).coerceAtMost(1f)
         }
-        val a = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = periodMs()
-            repeatCount = ValueAnimator.INFINITE
-            interpolator = LinearInterpolator()
-            addUpdateListener {
-                phase = it.animatedValue as Float
-                invalidate()
-            }
-        }
-        animator = a
-        a.start()
+        if (mode == IndicatorMode.FAILED && prevMode == mode) return
+        phase = p
+        invalidate()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -98,13 +73,24 @@ class ActivityIndicatorView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
-        when (mode) {
-            IndicatorMode.CONNECTING -> drawDot(canvas, cx, cy, COLOR_AMBER, 0.40f + 0.60f * breath(phase))
-            IndicatorMode.FAILED -> drawDot(canvas, cx, cy, COLOR_RED, 1f)
-            IndicatorMode.LISTENING -> drawDot(canvas, cx, cy, COLOR_BLUE, 0.50f + 0.50f * breath(phase))
-            IndicatorMode.THINKING -> drawThreeDots(canvas, cx, cy)
-            IndicatorMode.EXECUTING -> drawExecuting(canvas, cx, cy)
-            IndicatorMode.SPEAKING -> drawThreeBars(canvas, cx, cy)
+        if (crossfade < 1f && prevMode != mode) {
+            drawMode(canvas, prevMode, cx, cy, 1f - crossfade)
+            drawMode(canvas, mode, cx, cy, crossfade)
+        } else {
+            drawMode(canvas, mode, cx, cy, 1f)
+        }
+    }
+
+    private fun drawMode(canvas: Canvas, m: IndicatorMode, cx: Float, cy: Float, factor: Float) {
+        val f = factor.coerceIn(0f, 1f)
+        if (f <= 0f) return
+        when (m) {
+            IndicatorMode.CONNECTING -> drawDot(canvas, cx, cy, COLOR_AMBER, (0.40f + 0.60f * breath(phase)) * f)
+            IndicatorMode.FAILED -> drawDot(canvas, cx, cy, COLOR_RED, f)
+            IndicatorMode.LISTENING -> drawDot(canvas, cx, cy, COLOR_BLUE, (0.50f + 0.50f * breath(phase)) * f)
+            IndicatorMode.THINKING -> drawThreeDots(canvas, cx, cy, f)
+            IndicatorMode.EXECUTING -> drawExecuting(canvas, cx, cy, f)
+            IndicatorMode.SPEAKING -> drawThreeBars(canvas, cx, cy, f)
         }
     }
 
@@ -116,22 +102,22 @@ class ActivityIndicatorView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, dp(3f), paint)
     }
 
-    private fun drawThreeDots(canvas: Canvas, cx: Float, cy: Float) {
+    private fun drawThreeDots(canvas: Canvas, cx: Float, cy: Float, factor: Float) {
         val dotR = dp(1.5f)
         val gap = dp(5.5f)
         for (i in 0..2) {
             val x = cx + (i - 1) * gap
             // 각 점이 120ms(주기의 약 0.133)씩 늦게 호흡한다.
             val shifted = (phase - i * 0.133f + 1f) % 1f
-            val a = 0.30f + 0.65f * breath(shifted)
-            paint.color = Color.argb((a * 255f).roundToInt(), Color.red(COLOR_GRAY), Color.green(COLOR_GRAY), Color.blue(COLOR_GRAY))
+            val a = (0.30f + 0.65f * breath(shifted)) * factor
+            paint.color = Color.argb((a.coerceIn(0f, 1f) * 255f).roundToInt(), Color.red(COLOR_GRAY), Color.green(COLOR_GRAY), Color.blue(COLOR_GRAY))
             canvas.drawCircle(x, cy, dotR, paint)
         }
     }
 
-    private fun drawExecuting(canvas: Canvas, cx: Float, cy: Float) {
+    private fun drawExecuting(canvas: Canvas, cx: Float, cy: Float, factor: Float) {
         // 바깥 링: 0.35 → 0 으로 옅어지며 퍼진다.
-        val ringAlpha = 0.35f * (1f - phase)
+        val ringAlpha = 0.35f * (1f - phase) * factor
         val ringR = dp(5f + 4f * phase)
         paint.color = Color.argb((ringAlpha.coerceIn(0f, 1f) * 255f).roundToInt(), Color.red(COLOR_BLUE_LIGHT), Color.green(COLOR_BLUE_LIGHT), Color.blue(COLOR_BLUE_LIGHT))
         paint.style = Paint.Style.STROKE
@@ -139,22 +125,24 @@ class ActivityIndicatorView(context: Context) : View(context) {
         ringRect.set(cx - ringR, cy - ringR, cx + ringR, cy + ringR)
         canvas.drawOval(ringRect, paint)
         paint.style = Paint.Style.FILL
-        drawDot(canvas, cx, cy, COLOR_BLUE_LIGHT, 1f)
+        drawDot(canvas, cx, cy, COLOR_BLUE_LIGHT, factor)
     }
 
-    private fun drawThreeBars(canvas: Canvas, cx: Float, cy: Float) {
+    private fun drawThreeBars(canvas: Canvas, cx: Float, cy: Float, factor: Float) {
         val barW = dp(2.5f)
         val gap = dp(2f)
         val totalW = barW * 3 + gap * 2
         val startX = cx - totalW / 2f
         val minH = dp(4f)
         val maxH = dp(11f)
+        val baseAlpha = Color.alpha(COLOR_TEXT)
+        val a = (baseAlpha * factor).roundToInt().coerceIn(0, 255)
+        paint.color = Color.argb(a, Color.red(COLOR_TEXT), Color.green(COLOR_TEXT), Color.blue(COLOR_TEXT))
         for (i in 0..2) {
             val shifted = (phase + i * 0.22f) % 1f
             val wave = 0.5f - 0.5f * kotlin.math.cos(2.0 * Math.PI * shifted).toFloat()
             val h = minH + (maxH - minH) * wave
             val x = startX + i * (barW + gap)
-            paint.color = COLOR_TEXT
             ringRect.set(x, cy - h / 2f, x + barW, cy + h / 2f)
             canvas.drawRoundRect(ringRect, barW / 2f, barW / 2f, paint)
         }
@@ -167,5 +155,15 @@ class ActivityIndicatorView(context: Context) : View(context) {
         private val COLOR_AMBER = Color.parseColor("#F59E0B")
         private val COLOR_RED = Color.parseColor("#EF4444")
         private val COLOR_TEXT = Color.parseColor("#F4F4F5")
+
+        /** v1.2.9-test (code 67): 모드별 호흡 주기(ms) — 컨트롤러 indicatorPhase 적분에 쓴다. */
+        fun periodMsOf(m: IndicatorMode): Float = when (m) {
+            IndicatorMode.CONNECTING -> 1000f
+            IndicatorMode.LISTENING -> 1600f
+            IndicatorMode.THINKING -> 900f
+            IndicatorMode.EXECUTING -> 950f
+            IndicatorMode.SPEAKING -> 550f
+            IndicatorMode.FAILED -> 1600f
+        }
     }
 }

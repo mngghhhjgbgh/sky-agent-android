@@ -46,34 +46,30 @@ class ActionScopeGuardDrawCueTest {
     }
 
     @Test
-    fun typingWordsWithTypeVerbStillClassifyAsInputText() {
+    fun typingWordsWithTypeVerbClassifyAsExecuteWithDrawAllowed() {
+        // code 67: 타이핑/검색 요청도 EXECUTE 로 넓게 허용한다(모든 allows*=true).
         for (u in listOf("화면에 글자 쳐줘", "검색어를 입력해줘", "여기에 이름 써줘", "type hello")) {
             val p = ActionScopeGuard.analyze(u)
-            assertEquals("[$u] intent INPUT_TEXT", ActionScopeGuard.Intent.INPUT_TEXT, p.intent)
+            assertEquals("[$u] intent EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
             assertTrue("[$u] allowsInput", p.allowsInput)
-            assertFalse("[$u] allowsDraw", p.allowsDraw)
-            assertNotNull(
-                "[$u] draw blocked in typing turn",
-                ActionScopeGuard.violationForTool(p, "draw_path", null)
-            )
+            assertNull("[$u] input_text allowed", ActionScopeGuard.violationForTool(p, "input_text", ActionScopeGuard.ToolIntentArgs(submit = false)))
         }
     }
 
     @Test
-    fun mixedDrawAndTypeRequestStaysBroadExecution() {
+    fun mixedDrawAndTypeRequestStaysExecute() {
         val p = ActionScopeGuard.analyze("화살표 그리고 글자도 써줘")
-        assertEquals(ActionScopeGuard.Intent.BROAD_EXECUTION, p.intent)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, p.intent)
         assertTrue(p.allowsDraw)
         assertTrue(p.allowsInput)
     }
 
     @Test
-    fun existingTapAndScrollIntentTestsAreNotRegressedByDrawCues() {
+    fun existingTapAndScrollRequestsAreExecuteAfterCode67() {
         val tap = ActionScopeGuard.analyze("인스타에서 디엠 눌러")
-        assertEquals(ActionScopeGuard.Intent.TAP_TARGET, tap.intent)
-        assertFalse(tap.allowsDraw)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, tap.intent)
         val scroll = ActionScopeGuard.analyze("아래로 내려줘")
-        assertEquals(ActionScopeGuard.Intent.NAVIGATE_SCROLL, scroll.intent)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, scroll.intent)
         val obs = ActionScopeGuard.analyze("이거 뭐야?")
         assertEquals(ActionScopeGuard.Intent.OBSERVE_ONLY, obs.intent)
         assertFalse(obs.allowsDraw)
@@ -81,7 +77,6 @@ class ActionScopeGuardDrawCueTest {
         val andQuestion = ActionScopeGuard.analyze("이거 뭐야? 그리고 저거는?")
         assertEquals(ActionScopeGuard.Intent.OBSERVE_ONLY, andQuestion.intent)
         val andTap = ActionScopeGuard.analyze("그리고 디엠 눌러")
-        assertEquals(ActionScopeGuard.Intent.TAP_TARGET, andTap.intent)
-        assertFalse(andTap.allowsDraw)
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, andTap.intent)
     }
 }
