@@ -5451,14 +5451,31 @@ class SkyAccessibilityService : AccessibilityService() {
         app: AppLaunchMatcher.AppEntry,
         kind: AppLaunchMatcher.MatchKind? = null
     ): JSONObject {
+        // v1.2.9-test (code 69): 앱이 이미 화면에 떠 있으면 다시 띄우지 않는다.
+        //  - CLEAR_TASK 로 새로 시작하면 보고 있던 채팅방·작성 중 화면이 사라지므로, 이미 열려 있는 화면은 그대로 둔다.
+        val fgPkg = try {
+            foregroundAppInfo()?.first.orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        if (fgPkg == app.packageName) {
+            val out = okJson("'${app.label}' 앱은 이미 화면에 열려 있어요")
+                .put("package", app.packageName)
+                .put("app", app.label)
+                .put("already_foreground", true)
+            if (kind != null) out.put("match", kind.name.lowercase())
+            return out
+        }
         val launch = AppLaunchMatcher.buildLaunchIntent(pm, app)
             ?: return errorJson("'${app.label}' 앱의 실행 화면을 찾지 못했어요", retryable = false)
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        // v1.2.9-test (code 69): 이전에 보던 화면(특정 채팅방 등)이 그대로 복원되지 않도록 항상 앱의 시작 화면으로 새로 연다.
+        launch.addFlags(AppLaunchMatcher.freshLaunchFlags())
         return try {
             startActivity(launch)
             val out = okJson("'${app.label}' 앱을 열었어요")
                 .put("package", app.packageName)
                 .put("app", app.label)
+                .put("fresh_start", true)
             if (kind != null) out.put("match", kind.name.lowercase())
             out
         } catch (t: Throwable) {

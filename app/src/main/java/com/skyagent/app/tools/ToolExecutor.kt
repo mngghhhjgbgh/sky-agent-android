@@ -171,9 +171,20 @@ class ToolExecutor(
         Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$allowRepeat, checklistReset=$reset)")
     }
 
-    /** v1.2.8-test (code 57): 재연결(새 세션) 때 setup 컨텍스트에 다시 붙일 진행 중 목표(마지막 실제 사용자 요청). */
+    /**
+     * v1.2.8-test (code 57): 재연결(새 세션) 때 setup 컨텍스트에 다시 붙일 목표.
+     * v1.2.9-test (code 69): 이제 **실제로 진행 중인 작업(activeGoal)** 일 때만 돌려준다 — 완료·중단·취소·TTL 만료된
+     * 이전 요청은 "" 이라 재연결 때 옛 목표(예: 이전 DM 상대)가 새 요청에 흘러들지 않는다.
+     */
     fun currentGoalForContext(): String = try {
         scopeGuard.currentGoal()
+    } catch (_: Throwable) {
+        ""
+    }
+
+    /** v1.2.9-test (code 69): 진행 중 작업 상태 이름(EXECUTING/AWAITING_CLARIFY/AWAITING_CONFIRM). 없으면 "". */
+    fun currentGoalStatusForContext(): String = try {
+        scopeGuard.currentGoalStatus()
     } catch (_: Throwable) {
         ""
     }
@@ -183,6 +194,30 @@ class ToolExecutor(
         checklist.currentStepLabel()
     } catch (_: Throwable) {
         ""
+    }
+
+    /**
+     * v1.2.9-test (code 69): 모델 턴이 정상 종료(turnComplete)되면 호출 — 진행 중 작업 수명주기를 닫는다.
+     * 확인 질문·부작용 승인 대기 또는 배치 잔여 단계가 있으면 "진행 중"을 유지한다.
+     */
+    fun onModelTurnComplete() {
+        val pendingChecklist = try {
+            !checklist.isEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+        try {
+            scopeGuard.onTurnCompleted(keepForPendingWork = pendingChecklist)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.9-test (code 69): 사용자 바지인으로 모델 응답이 중단됐을 때 호출 — 진행 중 작업을 INTERRUPTED 로 둔다(재연결 비주입). */
+    fun onModelInterrupted() {
+        try {
+            scopeGuard.onInterrupted()
+        } catch (_: Throwable) {
+        }
     }
 
     fun handleToolCall(id: String, name: String, args: JSONObject) {

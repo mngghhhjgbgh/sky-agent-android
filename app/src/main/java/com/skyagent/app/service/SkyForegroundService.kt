@@ -487,6 +487,12 @@ class SkyForegroundService : Service() {
     /** 핸들이 거부·만료되어 새 세션으로 폴백했을 때 setupComplete 뒤에 보여 줄 안내 */
     @Volatile
     private var pendingFreshSessionNotice: Boolean = false
+    /**
+     * v1.2.9-test (code 69): 마지막 새 사용자 턴 시각(elapsedRealtime).
+     * 장시간 유휴 뒤 재연결에서는 이전 대화 컨텍스트(오래된 대상·도구 흔적)를 끊고 새 세션으로 시작한다.
+     */
+    @Volatile
+    private var lastUserTurnAtElapsed: Long = 0L
     /** goAway 를 받아 미리 재연결을 예약했는지 */
     @Volatile
     private var goAwayHandoffScheduled: Boolean = false
@@ -707,6 +713,8 @@ class SkyForegroundService : Service() {
         reconnectNoticeShown = false
         // v1.2.0: 세션 재개 상태 초기화
         resumptionHandle = ""
+        // v1.2.9-test (code 69): 유휴 판정 기준 초기화
+        lastUserTurnAtElapsed = 0L
         contextCompressionEnabled = true
         compressionFallbackTried = false
         resumptionFallbackTried = false
@@ -2457,7 +2465,21 @@ class SkyForegroundService : Service() {
         lastOutputDeltaAt = 0L
         synchronized(memoryLock) { resetMemoryTurnLocked() }
 
-        // v1.1.4: 재연결 때마다 최신 기억([기억하고 있는 내용])을 setup 시스템 프롬프트에 다시 싣는다.
+        // v1.2.9-test (code 69): 장시간 유휴 뒤 재연결이면 이전 세션 컨텍스트를 끊는다.
+        //  - 1시간 넘게 이어진 세션은 contextWindowCompression 으로 압축돼도 옛 작업 대상·도구 흔적이 문맥에 남는다.
+        //  - 진행 중 작업이 없고 마지막 사용자 발화로부터 IDLE_SESSION_ROTATE_MS 이상 지났으면 재개 핸들을 버리고
+        //    새 세션으로 시작한다(장기 기억 facts 는 systemInstruction 으로 그대로 이어진다).
+        if (resumptionHandle.isNotBlank() && shouldRotateIdleSession()) {
+            resumptionHandle = ""
+            pendingFreshSessionNotice = true
+            Log.i(TAG, "idle session rotation — starting a fresh session without resumption handle")
+            try {
+                AgentState.addToolLog(L.t("오래 쉬었던 대화라 새 세션으로 시작합니다", "Started a fresh session after a long idle"))
+            } catch (_: Throwable) {
+            }
+        }
+
+        // v1.1.4: 재연결 때마다 최신 기억([장기 기억])을 setup 시스템 프롬프트에 다시 싣는다.
         // v1.2.0: 저장된 재개 핸들(sessionResumption.handle)과 컨텍스트 압축 설정도 함께 반영한다.
         rebuildSetupMessage()
 
@@ -2589,6 +2611,8 @@ class SkyForegroundService : Service() {
                 setActivity(AgentActivityState.LISTENING)
                 // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
                 recordMemoryTurn(prefixOverride = L.t("중단됨", "Interrupted"))
+                // v1.2.9-test (code 69): 바지인으로 모델 응답이 끊겼다 — 진행 중 목표를 INTERRUPTED 로(재연결 비주입).
+                toolExecutor?.onModelInterrupted()
                 synchronized(memoryLock) { memoryAwaitingUser = true }
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
@@ -2648,6 +2672,8 @@ class SkyForegroundService : Service() {
                 }
                 // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
                 val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
+                // v1.2.9-test (code 69): 새 사용자 턴 시각 — 유휴 세션 회전 판정용.
+                if (turnEvent.newTurn) lastUserTurnAtElapsed = SystemClock.elapsedRealtime()
                 // v1.2.8-test (code 61): 새 사용자 턴이면 응답 플래그 초기화. WS 경로에서만 모델 응답 전까지
                 //  잠정 스타일(기울임)로 보여 준다. 단 모델 응답이 이미 시작된 뒤 늦게 도착한 확정 조각은 되돌리지 않는다.
                 if (turnEvent.newTurn) modelRespondedInTurn = false
@@ -3036,8 +3062,10 @@ class SkyForegroundService : Service() {
         }
         // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
         completionClaimGuard.onModelTurnComplete()
-        // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
+        // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 활동 로그(ActivityLogEntry)에 자동 저장한다.
         recordMemoryTurn()
+        // v1.2.9-test (code 69): 턴이 정상 종료됐다 — 진행 중 작업 수명주기를 닫는다(확인·승인 대기·배치 잔여는 유지).
+        toolExecutor?.onModelTurnComplete()
         synchronized(memoryLock) { memoryAwaitingUser = true }
         // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
         // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
@@ -3161,6 +3189,8 @@ class SkyForegroundService : Service() {
             audioRouter?.onInterrupted()
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
+            // v1.2.9-test (code 69): 남은 응답을 끝냈으니 진행 중 작업은 중단 상태로 닫는다.
+            toolExecutor?.onModelInterrupted()
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false
@@ -3600,8 +3630,11 @@ class SkyForegroundService : Service() {
 
     /**
      * v1.2.8-test (code 57): 재연결(새 세션) 때도 진행 중이던 목표 1줄을 setup 컨텍스트에 다시 붙인다.
-     *  - ToolExecutor(scopeGuard·checklist)는 재연결에서 리셋하지 않으므로 마지막 실제 요청과 남은 단계가 남아 있다.
-     *  - 프롬프트 예산을 지키기 위해 발화는 120자, 남은 단계는 80자로 줄이고 한 줄로만 적는다.
+     * v1.2.9-test (code 69): **지금 실제로 진행 중인 작업(activeGoal)일 때만** 붙인다.
+     *  - v1.2.8 은 마지막 발화를 완료 후에도 무기한 `[진행 중인 요청]` 으로 주입해, 끝난 작업(예: "아니몬한테 디엠 보내줘")이
+     *    다음 새 요청의 목표로 이어졌다. 이제 `ToolExecutor.currentGoalForContext()` 는 완료·중단·취소·TTL 만료 시 "" 다.
+     *  - 확인 질문(clarify)·부작용 승인 대기 중에는 "대기" 전용 문구만 넣어 모델이 사용자 답을 기다리게 한다.
+     *  - 프롬프트 예산을 지키기 위해 발화는 120자, 남은 단계는 80자로 줄인다.
      *  - 앱 표시 언어에 맞춰 한/영 중 하나만 넣는다(영문 모드에는 한글 문구 없음).
      */
     private fun ongoingGoalSection(): String {
@@ -3610,24 +3643,80 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
             ""
         }
-        if (goal.isEmpty()) return ""
-        val safeGoal = goal.replace(Regex("\\s+"), " ").take(120)
         val step = try {
             toolExecutor?.currentStepForContext()?.trim().orEmpty()
         } catch (_: Throwable) {
             ""
         }
+        if (goal.isEmpty() && step.isEmpty()) return ""
+        val safeGoal = goal.replace(Regex("\\s+"), " ").take(120)
         val safeStep = step.replace(Regex("\\s+"), " ").take(80)
-        return L.t(
-            "[진행 중인 요청]\n" +
-                "- 마지막으로 요청한 일: \"$safeGoal\"\n" +
-                (if (safeStep.isNotEmpty()) "- 남은 단계: $safeStep\n" else "") +
-                "- 연결이 끊겼다가 다시 이어졌어도 이 요청을 같은 목표로 이어서 처리하라. 사용자가 \"계속해\", \"하던 거 다시 해\", \"다시말해봐\"라고 하면 이 요청을 그대로 이어가라.",
-            "[Ongoing request]\n" +
-                "- The user's last request: \"$safeGoal\"\n" +
-                (if (safeStep.isNotEmpty()) "- Remaining step: $safeStep\n" else "") +
-                "- Even after a reconnect, keep handling this request as the same goal. When the user says \"continue\", \"do it again\" or \"again\", resume this request."
-        )
+        if (goal.isEmpty()) {
+            return L.t(
+                "[진행 중인 작업]\n" +
+                    "- 남은 단계: $safeStep\n" +
+                    "- 연결이 끊겼다가 다시 이어진 것뿐이니 이 작업만 이어서 마무리하라.",
+                "[Work in progress]\n" +
+                    "- Remaining step: $safeStep\n" +
+                    "- The connection only dropped and resumed — finish only this work."
+            )
+        }
+        val status = try {
+            toolExecutor?.currentGoalStatusForContext().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        return when (status) {
+            "AWAITING_CLARIFY" -> L.t(
+                "[사용자 답변 대기 중]\n" +
+                    "- 확인 질문을 하고 사용자의 답을 기다리는 중이다: \"$safeGoal\"\n" +
+                    "- 사용자가 답하기 전에는 어떤 도구도 실행하지 마라. 답이 오면 원래 요청을 그대로 이어서 처리하라.",
+                "[Waiting for the user's answer]\n" +
+                    "- You asked a clarifying question and are waiting for the user's answer: \"$safeGoal\"\n" +
+                    "- Do not call any tool before the user answers. When they reply, continue the original request."
+            )
+            "AWAITING_CONFIRM" -> L.t(
+                "[사용자 승인 대기 중]\n" +
+                    "- 부작용이 있는 동작 전에 \"진행할까요?\"라고 묻고 사용자의 승인을 기다리는 중이다: \"$safeGoal\"\n" +
+                    "- 사용자가 승인하기 전에는 그 동작을 실행하지 마라. 승인하면 바로 이어서 실행하라.",
+                "[Waiting for the user's approval]\n" +
+                    "- You asked \"Should I proceed?\" before a side-effect action and are waiting for approval: \"$safeGoal\"\n" +
+                    "- Do not run that action before the user approves. On approval, execute it right away."
+            )
+            else -> L.t(
+                "[진행 중인 작업]\n" +
+                    "- 지금 처리하던 요청: \"$safeGoal\"\n" +
+                    (if (safeStep.isNotEmpty()) "- 남은 단계: $safeStep\n" else "") +
+                    "- 연결이 끊겼다가 다시 이어진 것뿐이니 이 작업만 이어서 마무리하라. 사용자가 \"계속해\", \"하던 거 다시 해\"라고 하면 이 요청을 그대로 이어가라. 다른 새 요청이 오면 그 요청만 처리하라.",
+                "[Work in progress]\n" +
+                    "- Request being handled right now: \"$safeGoal\"\n" +
+                    (if (safeStep.isNotEmpty()) "- Remaining step: $safeStep\n" else "") +
+                    "- The connection only dropped and resumed — finish only this work. If the user says \"continue\" or \"do it again\", continue this request. If they make a different new request, handle only that."
+            )
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 69): 오래 유휴한 뒤의 재연결이면 이전 세션 컨텍스트를 버린다.
+     *  - 마지막 사용자 발화로부터 IDLE_SESSION_ROTATE_MS 이상 지났고 진행 중 작업·남은 단계가 없을 때만 true.
+     *  - 진행 중 작업이 있으면 재개 핸들을 유지해 작업을 이어 간다.
+     */
+    private fun shouldRotateIdleSession(): Boolean {
+        val last = lastUserTurnAtElapsed
+        if (last <= 0L) return false
+        if (SystemClock.elapsedRealtime() - last < IDLE_SESSION_ROTATE_MS) return false
+        val activeGoal = try {
+            toolExecutor?.currentGoalForContext()?.isNotEmpty() == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (activeGoal) return false
+        val step = try {
+            toolExecutor?.currentStepForContext()?.isNotEmpty() == true
+        } catch (_: Throwable) {
+            false
+        }
+        return !step
     }
 
     private fun resetMemoryTurnLocked() {
@@ -3699,7 +3788,7 @@ class SkyForegroundService : Service() {
     }
 
     /**
-     * 지금까지 쌓인 사용자 요청 + 도구 실행 흐름 + 응답을 TaskMemory에 저장한다.
+     * 지금까지 쌓인 사용자 요청 + 도구 실행 흐름 + 응답을 활동 로그(ActivityLogEntry, UI 전용)에 저장한다.
      * 도구가 하나도 실행되지 않은 잡담 턴은 저장하지 않는다.
      */
     private fun recordMemoryTurn(prefixOverride: String? = null) {
@@ -3723,7 +3812,7 @@ class SkyForegroundService : Service() {
             }
         }
         try {
-            AgentMemoryStore.get(this).recordTask(request, result, success = success)
+            AgentMemoryStore.get(this).recordActivity(request, result, success = success)
         } catch (_: Throwable) {
         }
     }
@@ -3889,6 +3978,8 @@ class SkyForegroundService : Service() {
                 chatSubmitGate.record(t, now)
                 // v1.2.6: 채팅 명령도 새 사용자 턴으로 기록한다(반복 표현이면 동일 명령 재실행 허용).
                 val turnEvent = userTurnTracker.onChatText(t, now)
+                // v1.2.9-test (code 69): 새 사용자 턴 시각 — 유휴 세션 회전 판정용.
+                lastUserTurnAtElapsed = SystemClock.elapsedRealtime()
                 // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                 completionClaimGuard.onNewUserTurn()
                 // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
@@ -4118,6 +4209,8 @@ class SkyForegroundService : Service() {
             audioRouter?.onInterrupted()
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
+            // v1.2.9-test (code 69): 사용자가 멈춘 작업 — 진행 중 목표를 INTERRUPTED 로(재연결 비주입).
+            toolExecutor?.onModelInterrupted()
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false
@@ -4461,6 +4554,8 @@ class SkyForegroundService : Service() {
         private const val DEFAULT_GOAWAY_MS = 30_000L
         private const val GOAWAY_SAFETY_MARGIN_MS = 5_000L
         private const val GOAWAY_CHECK_INTERVAL_MS = 500L
+        /** v1.2.9-test (code 69): 이 시간 이상 유휴 뒤 재연결이면 이전 대화 컨텍스트를 끊고 새 세션으로 시작한다. */
+        private const val IDLE_SESSION_ROTATE_MS = 15L * 60L * 1000L
         /** v1.2.6: 같은 outputTranscription 조각이 이 시간 안에 연속 반복되면 한 번만 표시. */
         private const val OUTPUT_DUP_WINDOW_MS = 2_500L
         private const val REQ_MUTE = 11

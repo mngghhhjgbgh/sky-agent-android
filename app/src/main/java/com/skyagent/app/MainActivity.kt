@@ -1565,21 +1565,21 @@ private fun MemoryDialog(
                     }
                 }
 
-                if (snapshot.tasks.isNotEmpty()) {
+                if (snapshot.activityLog.isNotEmpty()) {
                     Text(
-                        L.t("최근 시킨 일 (${snapshot.tasks.size})", "Recent requests (${snapshot.tasks.size})"),
+                        L.t("최근 시킨 일 (${snapshot.activityLog.size})", "Recent requests (${snapshot.activityLog.size})"),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TextSecondary
                     )
-                    for (task in snapshot.tasks) {
-                        val stamp = SimpleDateFormat("MM/dd HH:mm", Locale.KOREA).format(Date(task.timestamp))
+                    for (entry in snapshot.activityLog) {
+                        val stamp = SimpleDateFormat("MM/dd HH:mm", Locale.KOREA).format(Date(entry.timestamp))
                         MemoryItemRow(
-                            text = task.request,
-                            subText = "$stamp · ${task.result}",
-                            error = !task.success,
+                            text = entry.request,
+                            subText = "$stamp · ${entry.result}",
+                            error = !entry.success,
                             onDelete = {
-                                store.deleteTask(task.id)
+                                store.deleteActivity(entry.id)
                                 snapshot = store.snapshot()
                                 confirmClear = false
                             }

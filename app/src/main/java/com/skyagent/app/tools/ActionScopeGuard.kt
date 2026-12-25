@@ -588,6 +588,20 @@ object ActionScopeGuard {
     /** 취소·중지·뒤로 같은 멈춤 발화인가. */
     fun isCancelOrStopRequest(normalized: String): Boolean = hasAny(normalized, BACK_CUES)
 
+    /**
+     * v1.2.9-test (code 69): "그만/취소/하지마"처럼 작업 자체를 끝내는 순수 취소 발화.
+     * 진행 중 목표(activeGoal)를 닫아 재연결 컨텍스트에 남지 않게 한다(뒤로/이전 같은 화면 이동 명령과 구분).
+     */
+    fun isHardCancelRequest(text: String): Boolean {
+        val c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        if (c.isEmpty()) return false
+        val cues = listOf(
+            "취소", "취소해", "취소해줘", "그만", "그만해", "그만해줘", "그만둬", "하지마", "하지마요", "하지마세요",
+            "중지", "중지해", "중단", "멈춰", "멈춰줘", "됐어", "됐어요", "됐다", "스탑", "stop", "cancel"
+        )
+        return c in cues
+    }
+
     /** 조작을 막는 관찰 전용 프로파일(거부 뒤 멈춤 등). */
     fun observeOnlyProfile(raw: String): Profile {
         val norm = normalize(raw)
@@ -851,8 +865,18 @@ class ActionScopeTracker(
     private var blockedStreak: Int = 0
     private var locked: Boolean = false
     private var inheritedProfile: Boolean = false
-    /** 이어가기·맞장구로도 유지되는 마지막 실제 사용자 목표(재연결 컨텍스트용). */
+    /**
+     * v1.2.9-test (code 69): 진행 중 작업(activeGoal)의 수명주기.
+     *  - v1.2.8(code 57)은 마지막 발화를 `lastGoal` 에 무기한 보관해, 완료된 작업("아니몬한테 디엠 보내줘")이
+     *    재연결(GoAway/폴백)마다 setup 프롬프트의 `[진행 중인 요청]` 으로 다시 주입됐다 → 다음 새 요청이 옛 목표를 이어받음.
+     *  - 이제 `lastGoal` 텍스트는 로컬 이어가기("계속해") 해석용으로만 두고, 프롬프트/재연결 컨텍스트에는
+     *    `goalStatus` 가 EXECUTING·AWAITING_CLARIFY·AWAITING_CONFIRM 인 동안만 노출한다(activeGoal).
+     *    정상 턴 완료(onTurnCompleted)·바지인(onInterrupted)·취소·TTL 만료되면 IDLE 이 되어 주입되지 않는다.
+     */
     private var lastGoal: String = ""
+    private var goalStatus: GoalStatus = GoalStatus.IDLE
+    private var goalTurnId: Long = -1L
+    private var goalUpdatedAtMs: Long = 0L
     /** 새 턴의 첫 조각이 맞장구였는지 — 다음 조각에서 진짜 요청이 이어지면 새 턴으로 초기화한다. */
     private var ackInherited: Boolean = false
     /** 부작용 차단 뒤 대기 중인 확인 요청(단일 슬롯, TTL 45초). */
@@ -879,12 +903,80 @@ class ActionScopeTracker(
         val turnId: Long
     )
 
+    /** v1.2.9-test (code 69): 진행 중 작업의 상태 — 재연결 컨텍스트 주입 문구를 가른다. */
+    enum class GoalStatus { IDLE, EXECUTING, AWAITING_CLARIFY, AWAITING_CONFIRM, INTERRUPTED }
+
+    /** v1.2.9-test (code 69): 재연결 setup 에 조건부로만 주입되는 진행 중 작업. */
+    data class ActiveGoal(
+        val text: String,
+        val status: GoalStatus,
+        val turnId: Long,
+        val updatedAtMs: Long
+    )
+
+    private fun setGoalExecutingLocked(text: String) {
+        val t = text.trim()
+        if (t.isEmpty()) return
+        lastGoal = t.take(240)
+        goalStatus = GoalStatus.EXECUTING
+        goalTurnId = turnCounter
+        goalUpdatedAtMs = clock()
+    }
+
+    private fun refreshGoalLocked() {
+        val st = goalStatus
+        if (st == GoalStatus.EXECUTING || st == GoalStatus.AWAITING_CLARIFY || st == GoalStatus.AWAITING_CONFIRM) {
+            goalUpdatedAtMs = clock()
+        }
+    }
+
+    /** 이어가기("계속해/다시") 발화 — 최근 작업(RESUME_GOAL_WINDOW_MS 이내)이면 다시 EXECUTING 으로 연다. */
+    private fun resumeGoalLocked() {
+        if (lastGoal.isBlank()) return
+        if (goalUpdatedAtMs > 0L && clock() - goalUpdatedAtMs > RESUME_GOAL_WINDOW_MS) {
+            clearGoalLocked()
+            return
+        }
+        goalStatus = GoalStatus.EXECUTING
+        goalTurnId = turnCounter
+        goalUpdatedAtMs = clock()
+    }
+
+    private fun clearGoalLocked() {
+        lastGoal = ""
+        goalStatus = GoalStatus.IDLE
+        goalTurnId = -1L
+        goalUpdatedAtMs = 0L
+    }
+
+    private fun activeGoalLocked(nowMs: Long): ActiveGoal? {
+        val st = goalStatus
+        if (st == GoalStatus.IDLE || lastGoal.isBlank()) return null
+        val ttl = when (st) {
+            GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM -> AWAITING_GOAL_TTL_MS
+            GoalStatus.INTERRUPTED -> INTERRUPTED_GOAL_TTL_MS
+            else -> ACTIVE_GOAL_TTL_MS
+        }
+        if (goalUpdatedAtMs > 0L && nowMs - goalUpdatedAtMs > ttl) {
+            clearGoalLocked()
+            return null
+        }
+        // 바지인 직후에는 재연결 컨텍스트로 주입하지 않는다(사용자가 중단/수정하려는 상황).
+        if (st == GoalStatus.INTERRUPTED) return null
+        return ActiveGoal(lastGoal, st, goalTurnId, goalUpdatedAtMs)
+    }
+
     /** v1.2.9-test (code 68): 발화가 불명확해 모델이 확인 질문을 하도록 막을 때 호출 — 대기 슬롯을 연다. */
     @Synchronized
     fun requestSendClarify(text: String, nowMs: Long) {
         clarifyPending = ClarifyRequest(text = text.trim().take(80), createdAtMs = nowMs, turnId = turnCounter)
         clarifyConfirmedText = ""
         clarifyConfirmedTurnId = -1L
+        // v1.2.9-test (code 69): 확인 질문을 한 턴은 "사용자 답변 대기" 상태다(대기 전용 문구만 주입).
+        if (lastGoal.isNotBlank()) {
+            goalStatus = GoalStatus.AWAITING_CLARIFY
+            goalUpdatedAtMs = nowMs
+        }
     }
 
     /** v1.2.9-test (code 68): 이 문구로의 전송 호출이 이미 확인 질문으로 허락됐는가(대기 중이면 false). */
@@ -921,6 +1013,12 @@ class ActionScopeTracker(
         )
         inheritedProfile = true
         ackInherited = false
+        // v1.2.9-test (code 69): 확인 후 실행 단계로 복귀.
+        if (lastGoal.isNotBlank()) {
+            goalStatus = GoalStatus.EXECUTING
+            goalTurnId = turnCounter
+            goalUpdatedAtMs = clock()
+        }
     }
 
     private fun sendContextNow(): Boolean = (turnCounter - lastInputTurnId) in 0L..1L
@@ -934,6 +1032,8 @@ class ActionScopeTracker(
         // v1.2.9-test (code 68): 확인 문구 1회 허용은 한 번 쓰면 소모된다.
         clarifyConfirmedText = ""
         clarifyPending = null
+        // v1.2.9-test (code 69): 다단계 작업 중 도구가 진행됐으니 진행 중 목표의 TTL 을 갱신한다.
+        refreshGoalLocked()
     }
 
     @Synchronized
@@ -995,7 +1095,8 @@ class ActionScopeTracker(
                         profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
                         inheritedProfile = false
                         ackInherited = false
-                        lastGoal = t
+                        // v1.2.9-test (code 69): 거부된 작업은 진행 중 목표가 아니다.
+                        clearGoalLocked()
                         return
                     }
                     // "아니 그거 말고 두 번째 눌러" 처럼 새 실행 동사가 있으면 아래 일반 분류로 진행.
@@ -1045,7 +1146,8 @@ class ActionScopeTracker(
                         profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
                         inheritedProfile = false
                         ackInherited = false
-                        lastGoal = t
+                        // v1.2.9-test (code 69): 확인 질문을 거부한 작업은 닫는다.
+                        clearGoalLocked()
                         return
                     }
                 }
@@ -1077,6 +1179,8 @@ class ActionScopeTracker(
             )
             inheritedProfile = true
             ackInherited = true
+            // v1.2.9-test (code 69): "응/계속해"는 직전 작업의 이어가기 — 진행 중 상태로 되열되면 재연결에도 이어간다.
+            resumeGoalLocked()
             return
         }
         // 4) 일반 새 요청.
@@ -1099,7 +1203,13 @@ class ActionScopeTracker(
         }.copy(sendContextUnlocked = sendContextNow() || clarifyCorrection)
         if (clarifyCorrection || ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
         inheritedProfile = keepEffects || clarifyCorrection
-        if (!keepEffects && !clarifyCorrection) lastGoal = t
+        // v1.2.9-test (code 69): 새 독립 요청은 지금 진행 중인 작업으로 등록(이전 작업은 대체).
+        //  - 반복 요청(keepEffects)은 직전 목표 텍스트를 유지하고 TTL 만 갱신.
+        //  - 순수 취소("그만/취소/하지마")는 진행 중 작업을 닫는다.
+        when {
+            clarifyCorrection || !keepEffects -> if (ActionScopeGuard.isHardCancelRequest(t)) clearGoalLocked() else setGoalExecutingLocked(t)
+            else -> refreshGoalLocked()
+        }
     }
 
     /** 확인(CONFIRMED) 결과를 한 턴 상태에 반영한다(onNewTurn·onUtterance 공용). */
@@ -1120,6 +1230,12 @@ class ActionScopeTracker(
         )
         inheritedProfile = true
         ackInherited = false
+        // v1.2.9-test (code 69): 승인됨 — 진행 중 작업으로 복귀.
+        if (lastGoal.isNotBlank()) {
+            goalStatus = GoalStatus.EXECUTING
+            goalTurnId = turnCounter
+            goalUpdatedAtMs = clock()
+        }
     }
 
     /** 같은 턴의 자막이 누적될 때마다 전체 발화로 프로파일을 갱신한다(카운터·잠금은 유지). */
@@ -1153,12 +1269,14 @@ class ActionScopeTracker(
                         sendRequestTurnId = turnCounter
                         inheritedProfile = true
                         ackInherited = false
+                        setGoalExecutingLocked(t)
                         return
                     }
                     utterance = t
                     profile = ActionScopeGuard.observeOnlyProfile(t)
                     inheritedProfile = false
                     ackInherited = false
+                    clearGoalLocked()
                     return
                 }
             }
@@ -1177,6 +1295,7 @@ class ActionScopeTracker(
                 PendingConfirmationPolicy.Outcome.DENIED -> {
                     pendingConfirmation = null
                     confirmedGrant = null
+                    clearGoalLocked()
                 }
                 PendingConfirmationPolicy.Outcome.NONE -> {
                     // 아직 추임새·미완성 조각이면 대기 유지, 내용이 있는 무관한 발화면 새 요청으로 넘긴다.
@@ -1194,6 +1313,7 @@ class ActionScopeTracker(
                     profile = profile.copy(allowedSideEffects = profile.allowedSideEffects + g)
                 }
             }
+            resumeGoalLocked()
             return
         }
         if (ackInherited) {
@@ -1217,11 +1337,54 @@ class ActionScopeTracker(
             analyzed.copy(sendContextUnlocked = hadSendCtx)
         }
         inheritedProfile = false
-        lastGoal = t
+        // v1.2.9-test (code 69): 같은 턴 안의 누적 발화가 확정되면 그 문장을 진행 중 요청으로 반영.
+        if (ActionScopeGuard.isHardCancelRequest(t)) clearGoalLocked() else setGoalExecutingLocked(t)
     }
 
     @Synchronized fun currentUtterance(): String = utterance
-    @Synchronized fun currentGoal(): String = lastGoal
+
+    /**
+     * v1.2.9-test (code 69): 재연결 setup 컨텍스트에 넣을 수 있는 **지금 진행 중인 작업의 텍스트**.
+     * 완료·중단·취소·TTL 만료된 작업은 "" — 이전 요청이 새 요청의 목표로 재주입되지 않는다.
+     */
+    @Synchronized fun currentGoal(nowMs: Long = clock()): String = activeGoalLocked(nowMs)?.text.orEmpty()
+
+    /** v1.2.9-test (code 69): 진행 중 작업의 상태 이름(EXECUTING/AWAITING_CLARIFY/AWAITING_CONFIRM). 없으면 "". */
+    @Synchronized fun currentGoalStatus(nowMs: Long = clock()): String = activeGoalLocked(nowMs)?.status?.name.orEmpty()
+
+    /** 현재 진행 중인(재연결 컨텍스트로 주입할 수 있는) 작업. 없으면 null. */
+    @Synchronized fun activeGoalValue(nowMs: Long = clock()): ActiveGoal? = activeGoalLocked(nowMs)
+
+    /**
+     * v1.2.9-test (code 69): 모델 턴이 정상 종료(turnComplete)됐을 때 호출.
+     *  - 확인 질문(clarifyPending)·부작용 승인(pendingConfirmation) 대기 중이거나 배치 체크리스트에 남은 단계가 있으면
+     *    "진행 중"을 유지한다(사용자 답을 기다리는 상태).
+     *  - 그 밖에는 작업이 끝난 것이므로 IDLE — 재연결 때 이전 작업이 다시 주입되지 않는다.
+     */
+    @Synchronized
+    fun onTurnCompleted(keepForPendingWork: Boolean = false) {
+        if (goalStatus == GoalStatus.IDLE) return
+        val awaiting = clarifyPending != null || pendingConfirmation != null
+        if (awaiting || keepForPendingWork) {
+            if (goalStatus == GoalStatus.EXECUTING) {
+                goalStatus = if (pendingConfirmation != null) GoalStatus.AWAITING_CONFIRM
+                else if (clarifyPending != null) GoalStatus.AWAITING_CLARIFY
+                else GoalStatus.EXECUTING
+            }
+            goalUpdatedAtMs = clock()
+            return
+        }
+        goalStatus = GoalStatus.IDLE
+    }
+
+    /** v1.2.9-test (code 69): 사용자가 말로 끼어들어 모델 응답이 중단(onInterrupted)됐을 때 호출. */
+    @Synchronized
+    fun onInterrupted() {
+        if (goalStatus == GoalStatus.IDLE) return
+        goalStatus = GoalStatus.INTERRUPTED
+        goalUpdatedAtMs = clock()
+    }
+
     @Synchronized fun currentProfile(): ActionScopeGuard.Profile = profile
     @Synchronized fun isLocked(): Boolean = locked
     @Synchronized fun actionsUsed(): Int = actionsUsed
@@ -1240,6 +1403,9 @@ class ActionScopeTracker(
         inheritedProfile = false
         ackInherited = false
         lastGoal = ""
+        goalStatus = GoalStatus.IDLE
+        goalTurnId = -1L
+        goalUpdatedAtMs = 0L
         pendingConfirmation = null
         confirmedGrant = null
         lastInputTurnId = -1L
@@ -1270,6 +1436,8 @@ class ActionScopeTracker(
         val violation = ActionScopeGuard.violationForTool(profile, name, args)
         if (violation != null) return registerBlocked(violation)
         if (name != "execute_actions") actionsUsed++
+        // v1.2.9-test (code 69): 다단계 작업 중 도구 호출이 이어지면 진행 중 목표의 TTL 을 갱신한다.
+        refreshGoalLocked()
         return null
     }
 
@@ -1286,6 +1454,11 @@ class ActionScopeTracker(
                     createdAtMs = clock(),
                     turnId = turnCounter
                 )
+                // v1.2.9-test (code 69): 부작용 승인 대기 — 승인 전까지 "대기" 상태로만 주입한다.
+                if (lastGoal.isNotBlank()) {
+                    goalStatus = GoalStatus.AWAITING_CONFIRM
+                    goalUpdatedAtMs = clock()
+                }
             }
         }
         if (stopTurn) {
@@ -1327,6 +1500,11 @@ class ActionScopeTracker(
                     createdAtMs = clock(),
                     turnId = turnCounter
                 )
+                // v1.2.9-test (code 69): 부작용 승인 대기 — 승인 전까지 "대기" 상태로만 주입한다.
+                if (lastGoal.isNotBlank()) {
+                    goalStatus = GoalStatus.AWAITING_CONFIRM
+                    goalUpdatedAtMs = clock()
+                }
             }
         }
         if (b.stopTurn) {
@@ -1338,5 +1516,19 @@ class ActionScopeTracker(
             return ActionScopeGuard.repeatedBlockedBlock(b.message)
         }
         return b
+    }
+
+    companion object {
+        /** v1.2.9-test (code 69): 진행 중 작업 컨텍스트 TTL — 마지막 사용자 발화·도구 활동으로부터 120초. */
+        const val ACTIVE_GOAL_TTL_MS = 120_000L
+
+        /** 확인 질문(clarify)·부작용 승인 대기 TTL — ClarificationPolicy.CONFIRM_TTL_MS / PendingConfirmationPolicy.TTL_MS 와 동일. */
+        const val AWAITING_GOAL_TTL_MS = 45_000L
+
+        /** 바지인 직후 이어가기("계속해")를 받아 줄 수 있는 보존 시간. */
+        const val INTERRUPTED_GOAL_TTL_MS = 40_000L
+
+        /** 완료 후에도 로컬 lastGoal 을 "계속해/다시" 로 복원할 수 있는 최대 시간. */
+        const val RESUME_GOAL_WINDOW_MS = 180_000L
     }
 }
