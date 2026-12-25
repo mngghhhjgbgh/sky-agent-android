@@ -1286,9 +1286,9 @@ class OverlayController(
             y = 0
             alpha = OVERLAY_WINDOW_ALPHA
             title = winTitle
-            // v1.2.9-test (code 68.5): AccessibilityWindowInfo.getTitle() 은 lp.accessibilityTitle 을 우선한다(API 33).
-            //  root 가 null 인 자사 오버레이(자막·배지 등)를 scanWindows 가 window title 로 식별하게 한다.
-            accessibilityTitle = winTitle
+            // v1.2.9-test (code 68.5.2): lp.title(setTitle)를 설정한다. AccessibilityWindowInfo.getTitle() 은 AOSP
+            //  WindowState.getTitle() 을 따르며(system private 인 accessibilityTitle 이 비어 있으면 lp.title 사용).
+            //  공개 SDK 에서는 accessibilityTitle 필드에 접근할 수 없어 title 로 식별한다.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 // v1.0.13: 오버레이 창은 시스템 바 fit 인셋을 받지 않고 디스플레이 전체 (0,0)-(w,h) 를
                 // 좌표 기준으로 쓴다. (기본값 fitInsetsTypes = systemBars() 때문에 부모 프레임이
