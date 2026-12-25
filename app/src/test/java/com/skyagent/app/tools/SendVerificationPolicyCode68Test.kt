@@ -114,6 +114,10 @@ class SendVerificationPolicyCode68Test {
         val newTexts = listOf("시험 실패했어", "오전 9:41")
         assertTrue(SendVerificationPolicy.containsErrorSign(newTexts)) // 원래 함수는 오류로 본다
         assertFalse(SendVerificationPolicy.containsErrorSignExcept(newTexts, "시험 실패했어"))
+        // 전송 실패 말풍선의 재시도 안내(contentDescription 포함)도 오류로 잡는다.
+        assertTrue(SendVerificationPolicy.containsErrorSign(listOf("다시 시도")))
+        assertTrue(SendVerificationPolicy.containsErrorSign(listOf("Not delivered")))
+        assertTrue(SendVerificationPolicy.containsErrorSign(listOf("Message failed to send. Retry")))
         // 진짜 오류 토스트는 여전히 오류로 잡는다.
         assertTrue(SendVerificationPolicy.containsErrorSignExcept(listOf("시험 실패했어", "전송 실패 — 다시 시도"), "시험 실패했어"))
     }

@@ -145,8 +145,10 @@ object SendVerificationPolicy {
     }
 
     private val ERROR_MARKERS: List<String> = listOf(
-        "전송 실패", "보내지 못", "전송하지 못", "보낼 수 없", "오류가 발생", "오류 발생", "실패했",
-        "error", "failed to send", "couldn't send", "could not send", "unable to send", "message not sent", "network error"
+        "전송 실패", "전송 오류", "메시지 전송 실패", "보내지 못", "전송하지 못", "보낼 수 없", "오류가 발생", "오류 발생", "실패했",
+        "다시 시도", "재전송",
+        "error", "failed to send", "couldn't send", "could not send", "unable to send", "message not sent", "network error",
+        "not delivered", "retry", "try again"
     )
 
     /** 새로 뜬 짧은 글(토스트·다이얼로그)에 오류 표시가 있는지. 긴 대화 본문은 오류로 보지 않는다. */

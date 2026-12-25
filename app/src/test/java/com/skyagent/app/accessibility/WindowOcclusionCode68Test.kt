@@ -88,6 +88,34 @@ class WindowOcclusionCode68Test {
     }
 
     @Test
+    fun inactiveSystemEdgePanelAndStatusBarDoNotOccludeTheRightActionBar() {
+        // Deep Research: AOSP 는 다른 앱의 TYPE_APPLICATION_OVERLAY 를 TYPE_SYSTEM 으로 보고한다.
+        //  삼성 엣지 패널·원핸드 핸들(비활성 TYPE_SYSTEM, 우측 엣지 폭 120px)이 상시 상주한다.
+        val app = win(1, 10, Kind.APP, full, active = true, focused = true)
+        val rightHeart = Box(900, 400, 1044, 544) // 144x144, 중심 (972, 472)
+        val edgePanel = win(
+            2, 30, Kind.SYSTEM, Box(960, 350, dw, 850),
+            active = false, focused = false, region = listOf(Box(960, 350, dw, 850))
+        )
+        val statusBar = win(3, 35, Kind.SYSTEM, Box(0, 0, dw, 121), active = false, region = listOf(Box(0, 0, dw, 121)))
+        val navBar = win(4, 35, Kind.SYSTEM, Box(0, 2273, dw, dh), active = false, region = listOf(Box(0, 2273, dw, dh)))
+        val ordered = WindowOcclusion.order(listOf(app, edgePanel, statusBar, navBar))
+        val occ = WindowOcclusion.occludersAbove(ordered, dw, dh)
+        assertTrue("edge panel must be skipped: ${occ[1]}", (occ[1] ?: emptyList()).isEmpty())
+        assertTrue(WindowOcclusion.isCandidateVisible(rightHeart, 1, ordered, dw, dh))
+        assertTrue(WindowOcclusion.isCandidateVisible(Box(100, 40, 300, 100), 1, ordered, dw, dh))
+        assertTrue(WindowOcclusion.isCandidateVisible(Box(400, 2280, 600, 2360), 1, ordered, dw, dh))
+        // 사용자가 엣지 서랍을 실제로 연 경우(active + 폭 400px)는 정상 차폐한다.
+        val openDrawer = win(5, 30, Kind.SYSTEM, Box(680, 200, dw, 2200), active = true, region = listOf(Box(680, 200, dw, 2200)))
+        val ordered2 = WindowOcclusion.order(listOf(app, openDrawer))
+        assertFalse(WindowOcclusion.isCandidateVisible(Box(900, 400, 1044, 544), 1, ordered2, dw, dh))
+        // 반투명 대형 컨테이너(55% ≥ 50%)도 비활성이면 차폐 제외
+        val bigGhost = win(6, 30, Kind.SYSTEM, Box(0, 540, dw, 1860), active = false, region = listOf(Box(0, 540, dw, 1860)))
+        val occ3 = WindowOcclusion.occludersAbove(WindowOcclusion.order(listOf(app, bigGhost)), dw, dh)
+        assertTrue((occ3[1] ?: emptyList()).isEmpty())
+    }
+
+    @Test
     fun visibleAreaFractionBoundaryAtFortyPercent() {
         // 하트 박스의 약 64%를 덮으면 가림(잔여 <40%), 55%를 덮으면 보임
         val app = win(1, 10, Kind.APP, full, active = true)

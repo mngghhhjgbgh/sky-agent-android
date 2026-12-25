@@ -192,9 +192,13 @@ class WindowOcclusionTest {
         val occShade = WindowOcclusion.occludersAbove(orderedShade, dw, dh)
         assertTrue(occShade[1]?.contains(full) == true)
         assertFalse(WindowOcclusion.isCandidateVisible(Box(100, 100, 400, 300), 1, orderedShade, dw, dh))
-        // 작은 비활성 상태바는 그대로 차폐(상단 90px).
+        // v1.2.9-test (code 68.3): 비활성 상태바(상단 크롬)도 이제 차폐에서 제외된다(Deep Research: 상시 상주 TYPE_SYSTEM 엣지·크롬).
         val status = win(3, 40, Kind.SYSTEM, Box(0, 0, dw, 90), active = false, region = listOf(Box(0, 0, dw, 90)))
         val occStatus = WindowOcclusion.occludersAbove(WindowOcclusion.order(listOf(app, status)), dw, dh)
-        assertTrue(occStatus[1]?.contains(Box(0, 0, dw, 90)) == true)
+        assertTrue((occStatus[1] ?: emptyList()).isEmpty())
+        // 반대로 active 가 된 SYSTEM(알림창 등)은 그대로 차폐한다.
+        val statusActive = status.copy(active = true)
+        val occStatusActive = WindowOcclusion.occludersAbove(WindowOcclusion.order(listOf(app, statusActive)), dw, dh)
+        assertTrue(occStatusActive[1]?.contains(Box(0, 0, dw, 90)) == true)
     }
 }

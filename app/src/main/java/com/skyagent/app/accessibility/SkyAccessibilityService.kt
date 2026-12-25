@@ -1107,6 +1107,20 @@ class SkyAccessibilityService : AccessibilityService() {
         for (win in wins) {
             try {
                 if (win.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                // v1.2.9-test (code 68.3): 접힌 유령 IME(터치 영역 비어 있음)를 bounds 로 읽으면 키보드가 없는데도
+                //  imeTop 이 잡혀 하단 버튼이 가려짐으로 오판된다 → region 을 우선한다(빈 region = 미표시).
+                val regionOrNull = readWindowRegion(win)
+                if (regionOrNull != null) {
+                    if (regionOrNull.isEmpty()) continue
+                    val minTop = regionOrNull.minOf { it.top }
+                    val maxBottom = regionOrNull.maxOf { it.bottom }
+                    val minLeft = regionOrNull.minOf { it.left }
+                    val maxRight = regionOrNull.maxOf { it.right }
+                    if (maxRight - minLeft <= 0) continue
+                    if (maxBottom - minTop < (screenH * 0.15f).toInt()) continue
+                    if (minTop in 1 until screenH && (top < 0 || minTop < top)) top = minTop
+                    continue
+                }
                 val rect = Rect()
                 win.getBoundsInScreen(rect)
                 if (rect.width() <= 0) continue
@@ -2981,8 +2995,26 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         // getWindows() 에 없거나 목록을 못 읽은 경우: 활성 루트를 최상단 APP 창으로 보완한다.
+        // v1.2.9-test (code 68.3): 같은 패키지의 APP 창(root)이 이미 창 목록에 있으면 합성 창(layer=max+1, 전체 화면)을
+        //  추가하지 않는다 — 합성 창이 면적 100% 모달로 계산돼 실제 앱 창을 통째로 가려 후보가 사라지는 위험(Deep Research "active root 합성 창")을 막는다.
         try {
-            if (active != null && !isOwnOverlayWindowRoot(active) && rootByIdx.values.none { it == active }) {
+            val activePkg = try {
+                active?.packageName?.toString().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            val samePkgRootExists = activePkg.isNotEmpty() && try {
+                rootByIdx.values.any { r ->
+                    try {
+                        r.packageName?.toString().orEmpty() == activePkg
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (active != null && !isOwnOverlayWindowRoot(active) && rootByIdx.values.none { it == active } && !samePkgRootExists) {
                 val idx = if (activeId >= 0) activeId else 9000
                 if (metas.none { it.index == idx }) {
                     val maxLayer = metas.maxOfOrNull { it.layer } ?: 0
@@ -3439,7 +3471,23 @@ class SkyAccessibilityService : AccessibilityService() {
         }
         if (!alive) return null
         return try {
-            target.text?.toString()
+            // v1.2.9-test (code 68.3): 비워진 EditText 가 node.text 로 플레이스홀더 힌트("메시지 보내기…")를
+            //  돌려주는 경우(isShowingHintText)를 "초안 남음(field_not_cleared)"으로 오독하면 전송 성공을
+            //  실패로 오판하게 된다(Deep Research 1순위 원인). 힌트 표시 중이면 빈 문자열로 본다.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val showingHint = try {
+                    target.isShowingHintText
+                } catch (_: Throwable) {
+                    false
+                }
+                if (showingHint) return ""
+            }
+            val raw = target.text?.toString()
+            if (raw != null && raw.isNotEmpty()) {
+                val hint = hintTextOf(target)
+                if (hint.isNotEmpty() && raw.trim() == hint) return ""
+            }
+            raw
         } catch (_: Throwable) {
             null
         }
@@ -3922,7 +3970,13 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 false
             }
-            val text = if (password) "" else try {
+            // v1.2.9-test (code 68.3): isShowingHintText 가 true 면 node.text 는 플레이스홀더 힌트다 — 초안이 아니다.
+            val showingHint = if (password) false else try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.isShowingHintText else false
+            } catch (_: Throwable) {
+                false
+            }
+            val text = if (password || showingHint) "" else try {
                 node.text?.toString()?.trim().orEmpty()
             } catch (_: Throwable) {
                 ""

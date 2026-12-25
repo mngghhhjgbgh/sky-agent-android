@@ -88,8 +88,8 @@ object WindowOcclusion {
     /** 노드가 후보로 남으려면 상위 창에 가리지 않은 면적이 원래 면적의 이 비율 이상이어야 한다. */
     const val MIN_VISIBLE_AREA_FRACTION = 0.40f
 
-    /** v1.2.8-test (code 58): 비활성 TYPE_SYSTEM 창이 이 비율 이상을 덮으면 투명 시스템 컨테이너로 보고 차폐에서 뺀다. */
-    const val SUSPICIOUS_SYSTEM_COVER_FRACTION = 0.60f
+    /** v1.2.8-test (code 58, code 68.3: 0.60→0.50): 비활성 TYPE_SYSTEM 창이 이 비율 이상을 덮으면 투명 시스템 컨테이너로 보고 차폐에서 뺀다. */
+    const val SUSPICIOUS_SYSTEM_COVER_FRACTION = 0.50f
 
     /** 위→아래 Z-order 정렬: layer 내림차순, 같으면 active → focused → index 오름차순. */
     fun order(windows: List<Win>): List<Win> =
@@ -113,16 +113,40 @@ object WindowOcclusion {
     //     차폐에서 제외(기존 유지).
 
     /**
-     * v1.2.8-test (code 58): 비활성 TYPE_SYSTEM 창이 화면의 큰 부분을 덮으면 투명 시스템 컨테이너로 본다.
+     * v1.2.8-test (code 58) + v1.2.9-test (code 68.3): 비활성 TYPE_SYSTEM 창이 화면의 큰 부분을 덮으면 투명 시스템 컨테이너로 본다.
      * (display 크기를 모르면 판단하지 않는다 — displayW/H <= 0 이면 false)
+     *
+     * code 68.3 — Deep Research 반영: **비활성 TYPE_SYSTEM 엣지·크롬 창은 차폐하지 않는다**.
+     *  AOSP AccessibilityWindowManager 는 다른 앱의 TYPE_APPLICATION_OVERLAY(2038)를 AccessibilityWindowInfo
+     *  에서 TYPE_SYSTEM(3)으로 보고한다. 삼성 엣지 패널·원핸드 핸들·상단 ScreenDecorOverlay·제스처 내비바
+     *  같은 상시 상주 창이 바로 이 비활성 TYPE_SYSTEM 으로 올라와, 우측 액션 바 버튼(좋아요 등)이나 하단 버튼을
+     *  "다른 창에 가려져"로 오판하게 만들었다(제보: 좋아요 374 가 훤히 보임).
+     *  4중 AND(제조사 패키지 하드코딩 없음): kind == SYSTEM && !active && !focused && 기하 조건 중 하나.
+     *  실제 팝업·권한 다이얼로그·열린 엣지 서랍은 active=true 이거나 폭 > dw×0.12 로 정상 차폐가 유지된다.
      */
     private fun suspiciousSystemContainer(w: Win, displayW: Int, displayH: Int): Boolean {
-        if (w.kind != Kind.SYSTEM || w.active) return false
+        if (w.kind != Kind.SYSTEM || w.active || w.focused) return false
         if (displayW <= 0 || displayH <= 0) return false
         val screen = displayW.toLong() * displayH.toLong()
-        if (screen <= 0L) return false
         val covered = maxOf(w.regionArea(), w.bounds.area).toFloat() / screen.toFloat()
-        return covered >= SUSPICIOUS_SYSTEM_COVER_FRACTION
+        if (covered >= SUSPICIOUS_SYSTEM_COVER_FRACTION) return true
+        val b = w.bounds
+        if (b.isEmpty) return true
+        val topStripMax = (displayH * 0.08f).toInt()
+        val bottomStripMax = (displayH * 0.09f).toInt()
+        val edgeMaxW = (displayW * 0.12f).toInt()
+        if (b.top <= 4 && b.bottom <= topStripMax) return true
+        if (b.bottom >= displayH - 4 && b.height <= bottomStripMax) return true
+        if (b.left <= 4 && b.width <= edgeMaxW) return true
+        if (b.right >= displayW - 4 && b.width <= edgeMaxW) return true
+        if (w.region.isNotEmpty() && w.region.all { r ->
+                (r.left <= 4 && r.width <= edgeMaxW) ||
+                    (r.right >= displayW - 4 && r.width <= edgeMaxW) ||
+                    (r.top <= 4 && r.bottom <= topStripMax) ||
+                    (r.bottom >= displayH - 4 && r.height <= bottomStripMax)
+            }
+        ) return true
+        return false
     }
 
     /**
