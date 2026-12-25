@@ -24,23 +24,43 @@ class SendAttemptGuardTest {
 
     @Test
     fun sameTextRetypeAfterClearedSendIsBlockedInSameTurn() {
+        // 검증된 전송: 같은 턴에서만 차단, 새 턴은 허용(사용자가 새로 같은 문구를 요청할 수 있다).
         val g = SendAttemptGuard()
-        g.record(attempt(fieldCleared = true, turnId = 7L, atMs = 1_000L))
-        // 같은 턴·같은 문구 → 재입력 차단
+        g.record(attempt(fieldCleared = true, sentVerified = true, turnId = 7L, atMs = 1_000L))
         val blocked = g.blockerForRetype("사랑해", "com.instagram.android", turnId = 7L, nowMs = 3_000L)
         assertNotNull(blocked)
-        // 띄어쓰기·문장부호 차이만 있어도 같은 문구로 본다
         assertNotNull(g.blockerForRetype(" 사랑해! ", "com.instagram.android", turnId = 7L, nowMs = 3_000L))
-        // 다른 문구 → 허용
         assertNull(g.blockerForRetype("잘 자", "com.instagram.android", turnId = 7L, nowMs = 3_000L))
-        // 새 사용자 턴 → 허용
         assertNull(g.blockerForRetype("사랑해", "com.instagram.android", turnId = 8L, nowMs = 3_000L))
-        // 명시적 반복 요청("한번 더 보내") → 허용
         assertNull(g.blockerForRetype("사랑해", "com.instagram.android", turnId = 7L, nowMs = 3_000L, repeatAllowed = true))
-        // TTL(25s) 경과 → 허용
         assertNull(g.blockerForRetype("사랑해", "com.instagram.android", turnId = 7L, nowMs = 1_000L + 30_000L))
-        // 다른 앱이면 미적용
         assertNull(g.blockerForRetype("사랑해", "com.kakao.talk", turnId = 7L, nowMs = 3_000L))
+
+        // v1.2.9-test (code 68.4): 검증되지 않은 전송(AMBIGUOUS)은 턴이 바뀌어도 12초간 재입력 차단(R2-03).
+        val u = SendAttemptGuard()
+        u.record(attempt(fieldCleared = true, sentVerified = false, turnId = 7L, atMs = 1_000L))
+        assertNotNull(u.blockerForRetype("사랑해", "com.instagram.android", turnId = 8L, nowMs = 5_000L))
+        assertNull(u.blockerForRetype("사랑해", "com.instagram.android", turnId = 8L, nowMs = 5_000L, repeatAllowed = true))
+        assertNull(u.blockerForRetype("사랑해", "com.instagram.android", turnId = 8L, nowMs = 1_000L + 12_500L))
+    }
+
+    @Test
+    fun resendTapGuardBlocksSecondSendTapOnPersistentSendButton() {
+        // 검증된 전송: 같은 턴의 전송 버튼 재탭 차단
+        val g = SendAttemptGuard()
+        g.record(attempt(fieldCleared = true, sentVerified = true, turnId = 7L, atMs = 1_000L))
+        assertNotNull(g.blockerForResendTap(turnId = 7L, nowMs = 3_000L))
+        assertNull(g.blockerForResendTap(turnId = 8L, nowMs = 3_000L))
+        assertNull(g.blockerForResendTap(turnId = 7L, nowMs = 3_000L, repeatAllowed = true))
+        assertNull(g.blockerForResendTap(turnId = 7L, nowMs = 1_000L + 12_500L))
+        // 미확인 전송(AMBIGUOUS): 턴이 바뀌어도 12초간 재탭 차단
+        val u = SendAttemptGuard()
+        u.record(attempt(fieldCleared = true, sentVerified = false, turnId = 7L, atMs = 1_000L))
+        assertNotNull(u.blockerForResendTap(turnId = 8L, nowMs = 5_000L))
+        // 입력창에 초안이 남아 재전송 탭이 정당한 경우(fieldCleared=false)는 막지 않는다
+        val r = SendAttemptGuard()
+        r.record(attempt(fieldCleared = false, resendAllowed = true, sentVerified = false, turnId = 7L, atMs = 1_000L))
+        assertNull(r.blockerForResendTap(turnId = 7L, nowMs = 2_000L))
     }
 
     @Test
@@ -101,15 +121,24 @@ class SendAttemptGuardTest {
 
     @Test
     fun duplicateAndComposerHintsNeverEncourageResending() {
-        val a = attempt(fieldCleared = true)
-        val dupHint = SendAttemptGuard.duplicateSendHint(a)
-        assertTrue(dupHint.contains("Do NOT resend"))
-        assertTrue(dupHint.contains("it WAS sent"))
-        assertFalse(dupHint.contains("retry the send"))
-        val compHint = SendAttemptGuard.composerAfterSendHint(a)
+        // 검증된 전송: "이미 전송됨" 안내
+        val verified = attempt(fieldCleared = true, sentVerified = true)
+        val dupVerified = SendAttemptGuard.duplicateSendHint(verified)
+        assertTrue(dupVerified.contains("Do NOT resend"))
+        assertTrue(dupVerified.contains("already sent and verified"))
+        assertFalse(dupVerified.contains("retry the send"))
+        // 미확인 전송: 완료 단정 금지(R2-03)
+        val unverified = attempt(fieldCleared = null, sentVerified = false)
+        val dupUnverified = SendAttemptGuard.duplicateSendHint(unverified)
+        assertTrue(dupUnverified.contains("NOT confirmed"))
+        assertTrue(dupUnverified.contains("do NOT claim it was sent"))
+        assertFalse(dupUnverified.contains("it WAS sent"))
+        assertTrue(SendAttemptGuard.resendTapHint(unverified).contains("NOT confirmed"))
+        assertTrue(SendAttemptGuard.resendTapHint(verified).contains("just sent and verified"))
+        val compHint = SendAttemptGuard.composerAfterSendHint(verified)
         assertTrue(compHint.contains("Do NOT tap composer buttons"))
         assertTrue(compHint.contains("not Send"))
-        assertEquals("DUPLICATE_SEND_BLOCKED".lowercase(), SendAttemptGuard.REASON_DUPLICATE_SEND)
+        assertEquals("duplicate_send_blocked", SendAttemptGuard.REASON_DUPLICATE_SEND)
         assertEquals("send_just_completed_composer_button", SendAttemptGuard.REASON_COMPOSER_AFTER_SEND)
     }
 }

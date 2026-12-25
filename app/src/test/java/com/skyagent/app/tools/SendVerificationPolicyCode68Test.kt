@@ -15,9 +15,9 @@ import org.junit.Test
 class SendVerificationPolicyCode68Test {
 
     @Test
-    fun fieldClearedAloneAfterSendTapCountsAsSent() {
-        // 말풍선이 접근성 트리에 올라오기 전 샘플링돼도 입력창이 비었다면 전송 성공으로 본다.
-        val v = SendVerificationPolicy.verify(
+    fun fieldClearedNeedsCompanionChangeForVerified() {
+        // v1.2.9-test (code 68.4 — R2-01): 입력창 소거 단독(무변화)은 AMBIGUOUS_HOLD — 성공으로 보지 않고 재전송도 금지한다.
+        val clearedOnly = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(
                 fieldCleared = true,
                 contentChanged = false,
@@ -26,11 +26,24 @@ class SendVerificationPolicyCode68Test {
                 errorShown = false
             )
         )
-        assertTrue(v.sentVerified)
-        assertEquals(ToolStatus.OK, v.status)
-        assertTrue(v.failedChecks.isEmpty())
-        assertFalse(v.resendAllowed)
-        assertTrue(v.nextActionHint.contains("Send verified"))
+        assertFalse(clearedOnly.sentVerified)
+        assertEquals(ToolStatus.SEND_UNCERTAIN, clearedOnly.status)
+        assertTrue(clearedOnly.failedChecks.contains("no_screen_or_content_change"))
+        assertFalse(clearedOnly.resendAllowed)
+        assertTrue(clearedOnly.nextActionHint.contains("Do NOT type or send the same message again"))
+        // 동반 변화(화면 변화·버튼 변화·내용 변화 중 하나)가 있으면 성공으로 본다.
+        for (e in listOf(
+            SendVerificationPolicy.Evidence(fieldCleared = true, screenChanged = true),
+            SendVerificationPolicy.Evidence(fieldCleared = true, sendButtonStateChanged = true),
+            SendVerificationPolicy.Evidence(fieldCleared = true, contentChanged = true)
+        )) {
+            val v = SendVerificationPolicy.verify(e)
+            assertTrue(v.sentVerified)
+            assertEquals(ToolStatus.OK, v.status)
+            assertTrue(v.failedChecks.isEmpty())
+            assertFalse(v.resendAllowed)
+            assertTrue(v.nextActionHint.contains("Send verified"))
+        }
     }
 
     @Test
@@ -59,11 +72,14 @@ class SendVerificationPolicyCode68Test {
 
     @Test
     fun unverifiedWithoutDraftInFieldNeverEncouragesResend() {
-        // 입력창이 비었는데 말풍선이 아직 안 보임 → 미확인. 재입력·재전송을 유도하면 안 된다.
+        // 입력창이 비었는데 말풍선이 아직 안 보이고 동반 변화도 없음 → 미확인(AMBIGUOUS_HOLD). 재입력·재전송 금지.
         val v = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(fieldCleared = true, sentTextAppeared = false, errorShown = false)
         )
-        assertTrue(v.sentVerified) // fieldCleared=true 자체가 성공 신호
+        assertFalse(v.sentVerified)
+        assertEquals(ToolStatus.SEND_UNCERTAIN, v.status)
+        assertFalse(v.resendAllowed)
+        assertTrue(v.nextActionHint.contains("Do NOT type or send the same message again"))
 
         // 입력창을 못 읽었고 말풍선도 안 보임 → 미확인 + 재전송 금지 안내
         val u = SendVerificationPolicy.verify(
@@ -120,6 +136,19 @@ class SendVerificationPolicyCode68Test {
         assertTrue(SendVerificationPolicy.containsErrorSign(listOf("Message failed to send. Retry")))
         // 진짜 오류 토스트는 여전히 오류로 잡는다.
         assertTrue(SendVerificationPolicy.containsErrorSignExcept(listOf("시험 실패했어", "전송 실패 — 다시 시도"), "시험 실패했어"))
+    }
+
+    @Test
+    fun repeatedMessageCountIncreaseIsTheNewBubbleSignal() {
+        // R2-01: 대화방에 이미 있는 문구를 다시 보낸 경우 — 단순 포함이 아니라 출현 횟수 1→2 증가로 판정한다.
+        assertEquals(1, SendVerificationPolicy.sentTextCount(listOf("이전 대화", "사랑해"), "사랑해"))
+        assertEquals(2, SendVerificationPolicy.sentTextCount(listOf("사랑해", "사랑해"), "사랑해"))
+        assertTrue(SendVerificationPolicy.sentTextNewlyAppeared("사랑해", listOf("이전 대화"), listOf("이전 대화", "사랑해")))
+        assertTrue(SendVerificationPolicy.sentTextNewlyAppeared("사랑해", listOf("사랑해"), listOf("사랑해", "사랑해")))
+        assertFalse(SendVerificationPolicy.sentTextNewlyAppeared("사랑해", listOf("사랑해"), listOf("사랑해")))
+        assertFalse(SendVerificationPolicy.sentTextNewlyAppeared("사랑해", listOf("사랑해", "사랑해"), listOf("사랑해")))
+        // "이전 메시지"가 접두사 "사랑해"와 무관하면 세지 않는다
+        assertFalse(SendVerificationPolicy.sentTextNewlyAppeared("사랑해", listOf("이전 메시지"), listOf("이전 메시지")))
     }
 
     @Test

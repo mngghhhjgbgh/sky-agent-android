@@ -64,6 +64,29 @@ class ClarificationPolicyCode68Test {
     }
 
     @Test
+    fun indirectSpeechConjugationsAreNotTreatedAsGarbled() {
+        // R2-04: 정상적인 간접화법 어미 변화는 1회 확인을 걸지 않는다.
+        assertFalse(ClarificationPolicy.evaluateSendText("미안하다고 보내줘", "미안해").needsConfirm)
+        assertFalse(ClarificationPolicy.evaluateSendText("밥 먹었냐고 보내줘", "밥 먹었어").needsConfirm)
+        assertFalse(ClarificationPolicy.evaluateSendText("집에 간다고 보내줘", "집에 가").needsConfirm)
+        // 음운 오인식은 여전히 확인 대상(어미 활용 쌍이 아니다)
+        assertTrue(ClarificationPolicy.evaluateSendText("사랑래라보내줘", "사랑해").needsConfirm)
+    }
+
+    @Test
+    fun unrepairedGarbledQuoteTailAsksOnce() {
+        // R2-04: 모델이 STT 를 복원하지 않고 깨진 구간을 그대로 보내려는 경우도 1회 확인
+        val bareRa = ClarificationPolicy.evaluateSendText("사랑래라보내줘", "사랑래라")
+        assertTrue(bareRa.needsConfirm)
+        assertEquals(ClarificationPolicy.REASON_GARBLED_STT, bareRa.reason)
+        val abbrev = ClarificationPolicy.evaluateSendText("사랑래라보내줘", "사랑래")
+        assertTrue(abbrev.needsConfirm)
+        // 정상 인용(~라고 보내줘)은 통과
+        assertFalse(ClarificationPolicy.evaluateSendText("사랑해라고 보내줘", "사랑해").needsConfirm)
+        assertFalse(ClarificationPolicy.evaluateSendText("사랑해라고 보내줘", "사랑해라고").needsConfirm)
+    }
+
+    @Test
     fun editDistanceHelpers() {
         assertTrue(ClarificationPolicy.editDistanceAtMost("사랑해", "사랑래", 1))
         assertFalse(ClarificationPolicy.editDistanceAtMost("사랑해", "안녕하", 1))

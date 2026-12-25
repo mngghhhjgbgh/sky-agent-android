@@ -501,6 +501,22 @@ object ActionScopeGuard {
     fun sideEffectsMentioned(text: String): Set<SideEffect> =
         allowedSideEffectsOf(normalize(UtteranceNormalizer.normalize(text)))
 
+    /**
+     * v1.2.9-test (code 68.4): 확인 질문 뒤 "아니 <새 문구>" 처럼 **부정어 + 새 내용**이 있는 정정 발화인가.
+     *  부정 단어만 지우고 남는 글자가 2자 이상이면 정정으로 보고 작업을 종료하지 않는다(R2-04).
+     */
+    private val CORRECTION_DENIALS: List<String> = listOf(
+        "그게아니라", "그게아니야", "아니야", "아니고", "아니", "아냐", "말고", "틀려", "그거말고"
+    )
+
+    fun isCorrectionPayload(text: String): Boolean {
+        var c = normalize(UtteranceNormalizer.normalize(text))
+            .replace(Regex("[\\s\\p{Punct}~…]"), "")
+        if (c.isEmpty()) return false
+        for (d in CORRECTION_DENIALS.sortedByDescending { it.length }) c = c.replace(d, "")
+        return c.length >= 2
+    }
+
     // ------------------------------------------------------------------ 의도 분석 (code 67: 3분류)
 
     fun analyze(utterance: String): Profile {
@@ -994,6 +1010,8 @@ class ActionScopeTracker(
             return
         }
         // 1.5) v1.2.9-test (code 68): 못 알아들은 전송 문구에 대한 1회 확인 질문의 답변 처리.
+        //  v1.2.9-test (code 68.4): "아니 <새 내용>" 정정은 종료하지 않고 SEND 맥락을 유지한 새 요청으로 보낸다(R2-04).
+        var clarifyCorrection = false
         val cq = clarifyPending
         if (cq != null) {
             val expired = cq.createdAtMs > 0L && clock() - cq.createdAtMs > ClarificationPolicy.CONFIRM_TTL_MS
@@ -1009,21 +1027,27 @@ class ActionScopeTracker(
                 ) {
                     clarifyPending = null
                     clarifyConfirmedText = ""
-                    utterance = t
-                    actionsUsed = 0
-                    noProgressStreak = 0
-                    blockedStreak = 0
-                    locked = false
-                    profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
-                    inheritedProfile = false
-                    ackInherited = false
-                    lastGoal = t
-                    return
+                    if (ActionScopeGuard.isCorrectionPayload(t)) {
+                        clarifyCorrection = true
+                    } else {
+                        utterance = t
+                        actionsUsed = 0
+                        noProgressStreak = 0
+                        blockedStreak = 0
+                        locked = false
+                        profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
+                        inheritedProfile = false
+                        ackInherited = false
+                        lastGoal = t
+                        return
+                    }
                 }
             }
-            // 만료됐거나 무관한 새 발화 → 대기 슬롯만 해제하고 일반 분류로 진행.
-            clarifyPending = null
-            clarifyConfirmedText = ""
+            if (!clarifyCorrection) {
+                // 만료됐거나 무관한 새 발화 → 대기 슬롯만 해제하고 일반 분류로 진행.
+                clarifyPending = null
+                clarifyConfirmedText = ""
+            }
         }
         // 3) 능동 긍정·이어가기 — 이전 프로파일을 이어받되 observeOnly 는 EXECUTE 로 승격, 고위험 4종은 제거.
         //    SEND 는 전송 맥락(input_text 직후) 또는 SEND 발화 직후 1턴까지만 유지한다(Round 3: 무기한 상속 방지).
@@ -1059,12 +1083,16 @@ class ActionScopeTracker(
         val p = ActionScopeGuard.analyze(t)
         val keepEffects = !prev.empty && repeatAllowed && p.allowedSideEffects.isEmpty() && prev.allowedSideEffects.isNotEmpty()
         profile = when {
+            clarifyCorrection -> p.copy(
+                allowedSideEffects = (p.allowedSideEffects + prev.allowedSideEffects) - ActionScopeGuard.GATED_HIGH_RISK_4,
+                sendContextUnlocked = true
+            )
             keepEffects -> p.copy(allowedSideEffects = prev.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4)
             else -> p
-        }.copy(sendContextUnlocked = sendContextNow())
-        if (ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
-        inheritedProfile = keepEffects
-        if (!keepEffects) lastGoal = t
+        }.copy(sendContextUnlocked = sendContextNow() || clarifyCorrection)
+        if (clarifyCorrection || ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
+        inheritedProfile = keepEffects || clarifyCorrection
+        if (!keepEffects && !clarifyCorrection) lastGoal = t
     }
 
     /** 확인(CONFIRMED) 결과를 한 턴 상태에 반영한다(onNewTurn·onUtterance 공용). */
@@ -1108,6 +1136,20 @@ class ActionScopeTracker(
                 ) {
                     clarifyPending = null
                     clarifyConfirmedText = ""
+                    if (ActionScopeGuard.isCorrectionPayload(t)) {
+                        // 정정 발화: SEND 맥락을 유지한 새 요청으로 반영한다(종료 금지).
+                        utterance = t
+                        val prevEffects = profile.allowedSideEffects
+                        val p = ActionScopeGuard.analyze(t)
+                        profile = p.copy(
+                            allowedSideEffects = (p.allowedSideEffects + prevEffects) - ActionScopeGuard.GATED_HIGH_RISK_4,
+                            sendContextUnlocked = true
+                        )
+                        sendRequestTurnId = turnCounter
+                        inheritedProfile = true
+                        ackInherited = false
+                        return
+                    }
                     utterance = t
                     profile = ActionScopeGuard.observeOnlyProfile(t)
                     inheritedProfile = false

@@ -132,7 +132,7 @@ object WindowOcclusion {
         if (covered >= SUSPICIOUS_SYSTEM_COVER_FRACTION) return true
         val b = w.bounds
         if (b.isEmpty) return true
-        val topStripMax = (displayH * 0.08f).toInt()
+        val topStripMax = (displayH * 0.055f).toInt()
         val bottomStripMax = (displayH * 0.09f).toInt()
         val edgeMaxW = (displayW * 0.12f).toInt()
         if (b.top <= 4 && b.bottom <= topStripMax) return true
@@ -248,8 +248,7 @@ object WindowOcclusion {
     }
 
     /**
-     * 후보 사각형이 보이는가: 가시 잔여 면적 비율이 기준 이상(상위 창 터치영역으로 60% 이상 덮이면 가림).
-     * v1.2.9-test (code 68): 중심 1점 판정 제거 — [isBoxVisible] 과 같은 면적 기준으로 통일.
+     * 후보 사각형이 보이는가. v1.2.9-test (code 68.4): [isBoxVisible]/[safeTapPoint] 와 같은 기준(안전 탭 좌표 존재).
      */
     fun isCandidateVisible(
         candidate: Box,
@@ -259,7 +258,13 @@ object WindowOcclusion {
         displayH: Int = 0
     ): Boolean {
         if (candidate.isEmpty) return false
-        return visibleAreaFraction(candidate, selfIndex, ordered, displayW, displayH) >= MIN_VISIBLE_AREA_FRACTION
+        val occ = ArrayList<Box>()
+        for (w in windowsAbove(selfIndex, ordered)) {
+            if (neverOccludes(w)) continue
+            if (suspiciousSystemContainer(w, displayW, displayH)) continue
+            for (r in w.region) if (!r.isEmpty) occ.add(r)
+        }
+        return isBoxVisible(candidate, occ)
     }
 
     /**
@@ -298,25 +303,50 @@ object WindowOcclusion {
     }
 
     /**
-     * 상위 창 터치 영역 목록(occluders)이 주어졌을 때 사각형 box 가 보이는가:
-     * **가려지지 않고 남은 면적 비율이 [minFraction] 이상**이면 보이는 것으로 본다.
-     *
-     * v1.2.9-test (code 68): 예전에는 "중심이 하나라도 덮이면 즉시 숨김"이었다. 얇은 스트립·모서리 글로우·
-     * 가장자리 시스템 바가 버튼의 중심 1px 에 스치기만 해도(가시 면적이 80% 여도) 가려짐으로 판정돼,
-     * 훤히 보이는 버튼을 누르지 못했다. 이제 면적 비율만으로 판정한다 — 60% 이상 덮였을 때만 가림.
+     * v1.2.9-test (code 68.4): 가시 잔여 영역의 안전 탭 좌표(px) — Deep Research R2-02 반영.
+     *  - 잔여 가시 면적 비율이 [minFraction] 미만이면 null(가림).
+     *  - 박스 중심이 어떤 차폐에도 덮이지 않으면 그대로 중심을 돌려준다.
+     *  - 중심이 덮였더라도 가시 잔여 영역에 가로·세로 모두 [minSpanPx] 이상인 사각형이 있으면
+     *    그 중 가장 큰 사각형의 중심을 돌려준다(실제 모달·팝업 위인 중심을 오탭하지 않게).
+     *    그런 사각형조차 없으면 null(가림).
      */
-    fun isBoxVisible(box: Box, occluders: List<Box>, minFraction: Float = MIN_VISIBLE_AREA_FRACTION): Boolean {
-        if (box.isEmpty) return false
-        if (occluders.isEmpty()) return true
+    data class TapPoint(val x: Int, val y: Int, val fromCenter: Boolean)
+
+    fun safeTapPoint(
+        box: Box,
+        occluders: List<Box>,
+        minFraction: Float = MIN_VISIBLE_AREA_FRACTION,
+        minSpanPx: Int = MIN_TAP_SPAN_PX
+    ): TapPoint? {
+        if (box.isEmpty) return null
         var pieces: List<Box> = listOf(box)
-        for (c in occluders) {
-            if (c.isEmpty) continue
-            val next = ArrayList<Box>(pieces.size + 2)
-            for (p in pieces) next.addAll(subtract(p, c))
-            pieces = next
-            if (pieces.isEmpty()) return false
+        if (occluders.isNotEmpty()) {
+            for (c in occluders) {
+                if (c.isEmpty) continue
+                val next = ArrayList<Box>(pieces.size + 2)
+                for (p in pieces) next.addAll(subtract(p, c))
+                pieces = next
+                if (pieces.isEmpty()) return null
+            }
         }
         val remain = pieces.sumOf { it.area }
-        return remain.toFloat() / box.area.toFloat() >= minFraction
+        if (remain.toFloat() / box.area.toFloat() < minFraction) return null
+        val cx = (box.left + box.right) / 2
+        val cy = (box.top + box.bottom) / 2
+        if (occluders.none { it.contains(cx, cy) }) return TapPoint(cx, cy, fromCenter = true)
+        val best = pieces.filter { it.width >= minSpanPx && it.height >= minSpanPx }.maxByOrNull { it.area } ?: return null
+        return TapPoint((best.left + best.right) / 2, (best.top + best.bottom) / 2, fromCenter = false)
     }
+
+    /**
+     * 상위 창 터치 영역 목록(occluders)이 주어졌을 때 사각형 box 가 보이는가.
+     * v1.2.9-test (code 68.4): [safeTapPoint] 가 존재할 때만 보이는 것으로 본다 —
+     *  중심이 실제 모달·팝업에 덮였는데 잔여 면적만 40%를 넘는다는 이유로 가림 팝업 위를 누르는 오탭을 막는다.
+     *  (얇은 스트립이 중심을 스치는 경우엔 잔여 영역에 24px 이상 사각형이 남아 안전 좌표가 나오므로 여전히 보인다)
+     */
+    fun isBoxVisible(box: Box, occluders: List<Box>, minFraction: Float = MIN_VISIBLE_AREA_FRACTION): Boolean =
+        safeTapPoint(box, occluders, minFraction) != null
+
+    /** v1.2.9-test (code 68.4): 안전 탭 좌표의 최소 가로·세로 폭(px). */
+    const val MIN_TAP_SPAN_PX = 24
 }

@@ -47,26 +47,58 @@ object ClarificationPolicy {
         return u.contains(t)
     }
 
-    /** 같은 길이 부근의 부분문자열 중 편집 거리가 허용치 이하인 것이 있으면 STT 근접 오인식으로 본다. */
+    /**
+     * 같은 길이 부근의 부분문자열 중 편집 거리 1 이하이고 **규칙적 어미 활용이 아닌** 것이 있으면 STT 근접 오인식으로 본다.
+     * v1.2.9-test (code 68.4): Round 2 리뷰 반영 — 간접화법 어미 변화("미안하다고"→"미안해", "밥 먹었냐고"→"밥 먹었어",
+     *  "집에 간다고"→"집에 가")를 오인식으로 오차단하지 않도록 같은 길이 부분문자열만 보고,
+     *  어미 활용 쌍은 예외로 둔다. ("사랑래"↔"사랑해" 는 어미 활용이 아닌 음운 오인식으로 남긴다)
+     */
     fun nearMatchInUtterance(text: String, utterance: String): Boolean {
         val t = compact(text)
         val u = compact(utterance)
         if (t.length < 2 || u.isEmpty()) return false
-        // 어미 변화(생일축하한다고→생일축하해요) 같은 정상적인 말끝 변화를 STT 오인식으로 과잉 판정하지 않도록
-        //  편집 거이는 항상 1 이하로만 본다(한 글자 음절 오인식: 사랑해↔사랑래·안녕↔안녕…).
         val maxDist = 1
-        val lo = maxOf(2, t.length - 1)
-        val hi = minOf(u.length, t.length + 1)
-        if (lo > hi) return false
-        for (len in lo..hi) {
-            var i = 0
-            while (i + len <= u.length) {
-                val sub = u.substring(i, i + len)
-                if (editDistanceAtMost(t, sub, maxDist)) return true
-                i++
-            }
+        val len = t.length
+        if (len > u.length) return false
+        var i = 0
+        while (i + len <= u.length) {
+            val sub = u.substring(i, i + len)
+            if (editDistanceAtMost(t, sub, maxDist) && !isRegularInflection(t, sub)) return true
+            i++
         }
         return false
+    }
+
+    /** 규칙적 활용(간접화법 어미·받침 변화) 쌍 — STT 오인식으로 보지 않는다. */
+    private val INFLECTION_LAST_PAIRS: List<Pair<Char, Char>> = listOf(
+        '하' to '해', '냐' to '어', '냐' to '아', '냐' to '지', '다' to '어', '다' to '아', '다' to '야',
+        '다' to '지', '간' to '가', '온' to '와', '한' to '해', '할' to '해', '든' to '들', '은' to '어', '는' to '어',
+        '는' to '아', '야' to '아', '자' to '자'
+    )
+
+    private fun isRegularInflection(text: String, sub: String): Boolean {
+        if (text.length != sub.length || text.length < 2) return false
+        if (text.dropLast(1) != sub.dropLast(1)) return false
+        val a = text.last()
+        val b = sub.last()
+        return INFLECTION_LAST_PAIRS.any { (x, y) -> (a == x && b == y) || (a == y && b == x) }
+    }
+
+    /**
+     * v1.2.9-test (code 68.4): 모델이 STT 를 복원하지 않고 "사랑래라" 같은 깨진 인용 꼬리를 그대로 보내려는 경우
+     *  — 발화에 그대로 포함돼 있어도 "'고'가 탈락한 축약 인용 꼬리(…라 + 보내/전송)"면 1회 확인한다(R2-04).
+     */
+    fun looksTruncatedQuoteTail(utterance: String, text: String): Boolean {
+        val t = compact(text)
+        val u = compact(utterance)
+        if (t.length < 2 || u.isEmpty()) return false
+        val idx = u.indexOf(t)
+        if (idx < 0) return false
+        val after = u.substring(idx + t.length)
+        // "사랑래" + "라보내줘" 처럼 '고'가 탈락한 축약 인용 꼬리, 또는 t 가 "…라" 로 끝나며 바로 보내 동사가 붙는 형태
+        val abbrevQuoteTail = after.startsWith("라보내") || after.startsWith("라전송")
+        val bareRaTail = t.endsWith("라") && !t.endsWith("라고") && (after.startsWith("보내") || after.startsWith("전송"))
+        return abbrevQuoteTail || bareRaTail
     }
 
     /** 편집 거리가 [max] 이하인가(밴드 계산, 길이 차가 max 를 넘으면 즉시 false). */
@@ -133,7 +165,18 @@ object ClarificationPolicy {
         if (t.isEmpty() || alreadyConfirmed) return SendDecision.ALLOW
         val u = compact(utterance)
         if (u.isEmpty()) return SendDecision.ALLOW
-        if (dictatedExplicitly(utterance, t)) return SendDecision.ALLOW
+        if (dictatedExplicitly(utterance, t)) {
+            // 발화 그대로라도 "…라 + 보내" 축약 인용 꼬리(깨진 STT 무복원)는 1회 확인한다.
+            if (looksTruncatedQuoteTail(utterance, t)) {
+                return SendDecision(
+                    needsConfirm = true,
+                    reason = REASON_GARBLED_STT,
+                    questionKo = "\u201c${t.take(40)}\u201d라고 보내면 될까요?",
+                    questionEn = "Should I send \u201c${t.take(40)}\u201d?"
+                )
+            }
+            return SendDecision.ALLOW
+        }
         if (isContextReference(utterance)) return SendDecision.ALLOW
         if (nearMatchInUtterance(t, utterance)) {
             return SendDecision(

@@ -340,16 +340,32 @@ object PostActionVerification {
     }
 
     /**
-     * v1.2.9-test (code 68): 전/후 스냅샷으로 본 "보낸 문구가 새로 보임" 증거.
-     *  - after 에는 보이고 before 에는 없었으면 true(새 말풍선).
-     *  - before 에도 같은 문구가 있었으면(반복 전송) 필드가 비워진 경우에만 true 로 본다.
+     * v1.2.9-test (code 68.4): 스냅샷의 비입력창 글자(text·desc)에서 [text] 와 일치하는 요소 수(멀티셋 빈도).
      */
+    private fun countTextIn(s: Snapshot?, text: String): Int {
+        if (s == null || text.isBlank()) return 0
+        val t = norm(text)
+        if (t.isEmpty()) return 0
+        val prefix = t.substring(0, minOf(t.length, 12)).trim()
+        var n = 0
+        for (e in s.elements) {
+            if (e.editable) continue
+            val cand = norm(e.text + " " + e.desc).trim()
+            if (cand.isEmpty()) continue
+            if ((prefix.length >= 2 && cand.contains(prefix)) || cand == t) n++
+        }
+        return n
+    }
+
+    /**
+     * v1.2.9-test (code 68.4): 전/후 스냅샷으로 본 "보낸 문구가 새로 보임" 증거 — **멀티셋 빈도 증가**.
+     *  R2-01: 대화방에 이미 있는 문구(예: "사랑해")를 다시 보낼 때는 before 1 → after 2 증가를 새 말풍선으로 본다.
+     *  빈도가 그대로면(전송 실패로 입력창만 빈 경우 포함) false — fieldCleared 만으로 성공을 단언하지 않는다.
+     */
+    @Suppress("UNUSED_PARAMETER")
     fun sentTextSeen(before: Snapshot?, after: Snapshot?, requestedText: String, fieldCleared: Boolean?): Boolean? {
         if (after == null || requestedText.isBlank()) return null
-        val inAfter = snapshotContainsText(after, requestedText)
-        if (!inAfter) return false
-        val inBefore = snapshotContainsText(before, requestedText)
-        return if (!inBefore) true else (fieldCleared == true)
+        return countTextIn(after, requestedText) > countTextIn(before, requestedText)
     }
 
     /** 도구 이름이 검증 대상 동작 도구인지. */

@@ -116,6 +116,25 @@ class WindowOcclusionCode68Test {
     }
 
     @Test
+    fun centerCoveredByRealModalReturnsSafeTapPointOrBlocks() {
+        // R2-02: 중심이 실제 모달에 55% 덮였더라도 남은 영역에 24px 이상 사각형이 있으면 안전 탭 좌표를 돌려준다.
+        val button = Box(100, 100, 300, 300) // 200x200 중심 (200,200)
+        val partial = listOf(Box(100, 190, 300, 300))
+        assertTrue(WindowOcclusion.isBoxVisible(button, partial))
+        val point = WindowOcclusion.safeTapPoint(button, partial)
+        assertTrue(point != null)
+        assertTrue(point!!.fromCenter.not())
+        assertTrue(point.x in 100 until 300 && point.y in 100 until 190)
+        // 남은 영역이 얇은 조각(높이 10px < 24px)으로만 남으면 가림 — 중심(모달 위)을 오탭하지 않는다.
+        val sliver = listOf(Box(100, 110, 300, 290))
+        assertFalse(WindowOcclusion.isBoxVisible(button, sliver))
+        assertTrue(WindowOcclusion.safeTapPoint(button, sliver) == null)
+        // 차폐가 없으면 중심 그대로
+        val center = WindowOcclusion.safeTapPoint(button, emptyList())
+        assertTrue(center != null && center.fromCenter && center.x == 200 && center.y == 200)
+    }
+
+    @Test
     fun visibleAreaFractionBoundaryAtFortyPercent() {
         // 하트 박스의 약 64%를 덮으면 가림(잔여 <40%), 55%를 덮으면 보임
         val app = win(1, 10, Kind.APP, full, active = true)

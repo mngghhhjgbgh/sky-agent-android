@@ -327,7 +327,21 @@ class ToolExecutor(
                 }
                 return null
             }
-            "tap", "tap_id", "tap_text" -> return composerMisclickBlock(tool, args, turnId, nowMs)
+            "tap", "tap_id", "tap_text" -> {
+                // v1.2.9-test (code 68.4): 전송 버튼 재탭이면 재전송 가드, 아니면 컴포저 보조 버튼 오클릭 가드(R2-03).
+                val info = resolveTapTargetInfo(tool, args) ?: return null
+                val actionKind = info.optString("action_kind", "")
+                val label = info.optString("label", "")
+                val desc = info.optString("desc", "")
+                val resId = info.optString("res_id", "")
+                val iconHint = info.optString("icon_hint", "")
+                val isSendTarget = actionKind == "send" || iconHint == "send" || UiReadPolicy.sendScore(label, desc) > 0
+                if (isSendTarget) {
+                    val prior = sendGuard.blockerForResendTap(turnId, nowMs, lastRepeatAllowed)
+                    return if (prior != null) resendTapBlockedResponse(prior) else null
+                }
+                return composerMisclickBlock(tool, args, turnId, nowMs, info)
+            }
             else -> return null
         }
     }
@@ -342,11 +356,29 @@ class ToolExecutor(
         .put("retryable", false)
         .put("duplicate_suppressed", true)
         .put("duplicate_send_blocked", true)
-        .put("already_sent_state", attempt.sentVerified || attempt.fieldCleared != false)
+        .put("prior_verified", attempt.sentVerified)
         .put("reason_code", "DUPLICATE_SEND_BLOCKED")
         .put("reason", SendAttemptGuard.REASON_DUPLICATE_SEND)
         .put("message", SendAttemptGuard.duplicateSendMessage(attempt))
         .put("next_step_hint", SendAttemptGuard.duplicateSendHint(attempt))
+
+    /** v1.2.9-test (code 68.4): 전송 직후 같은 메시지의 전송 버튼을 다시 누르려는 탭 차단 응답. */
+    private fun resendTapBlockedResponse(attempt: SendAttemptGuard.Attempt): JSONObject = JSONObject()
+        .put("status", ToolStatus.SKIPPED)
+        .put("ok", false)
+        .put("action_performed", false)
+        .put("executed_now", false)
+        .put("completed_action", false)
+        .put("not_done_yet", true)
+        .put("retryable", false)
+        .put("duplicate_suppressed", true)
+        .put("duplicate_send_blocked", true)
+        .put("resend_tap_blocked", true)
+        .put("prior_verified", attempt.sentVerified)
+        .put("reason_code", "DUPLICATE_SEND_BLOCKED")
+        .put("reason", SendAttemptGuard.REASON_DUPLICATE_SEND)
+        .put("message", SendAttemptGuard.resendTapMessage(attempt))
+        .put("next_step_hint", SendAttemptGuard.resendTapHint(attempt))
 
     private fun clarifyNeededResponse(decision: ClarificationPolicy.SendDecision, text: String): JSONObject = JSONObject()
         .put("status", ToolStatus.SKIPPED)
@@ -369,43 +401,47 @@ class ToolExecutor(
         .put("next_step_hint", ClarificationPolicy.clarifyNextStepHint(decision))
         .put("next_action_hint", decision.questionKo)
 
+    /** tap·tap_id·tap_text 의 대상 라벨·res_id·icon_hint·action_kind 를 서비스에서 읽어 온다(오클릭 가드용). */
+    private fun resolveTapTargetInfo(tool: String, args: JSONObject): JSONObject? = when (tool) {
+        "tap_text" -> {
+            val q = args.optString("text", "").trim()
+            if (q.isEmpty()) null
+            else JSONObject().put("label", q).put("desc", "").put("res_id", "").put("icon_hint", "").put("action_kind", "")
+        }
+        "tap_id" -> {
+            val raw = args.opt("id") ?: args.opt("tap_id")
+            val id = when (raw) {
+                is Number -> raw.toInt()
+                is String -> raw.trim().toIntOrNull() ?: -1
+                else -> -1
+            }
+            if (id <= 0) null else SkyAccessibilityService.instance?.somTargetInfo(id)
+        }
+        "tap" -> {
+            val nx = args.optDouble("x", Double.NaN)
+            val ny = args.optDouble("y", Double.NaN)
+            if (nx.isNaN() || ny.isNaN()) null
+            else SkyAccessibilityService.instance?.targetInfoAtNormalized(nx.toFloat(), ny.toFloat())
+        }
+        else -> null
+    }
+
     /**
      * v1.2.9-test (code 68): 방금 전송으로 입력창이 접힌 뒤(같은 사용자 턴) 전송 버튼이 사라진 자리의
      * 첨부·카메라·마이크·스티커·`+` 같은 컴포저 보조 버튼을 누르려는지 판정한다.
      */
-    private fun composerMisclickBlock(tool: String, args: JSONObject, turnId: Long, nowMs: Long): JSONObject? {
+    private fun composerMisclickBlock(
+        tool: String,
+        args: JSONObject,
+        turnId: Long,
+        nowMs: Long,
+        info: JSONObject
+    ): JSONObject? {
         val attempt = sendGuard.lastClearedAttemptSameTurn(turnId, nowMs) ?: return null
-        val info = when (tool) {
-            "tap_text" -> {
-                val q = args.optString("text", "").trim()
-                if (q.isEmpty()) null
-                else JSONObject().put("label", q).put("desc", "").put("res_id", "").put("icon_hint", "").put("action_kind", "")
-            }
-            "tap_id" -> {
-                val raw = args.opt("id") ?: args.opt("tap_id")
-                val id = when (raw) {
-                    is Number -> raw.toInt()
-                    is String -> raw.trim().toIntOrNull() ?: -1
-                    else -> -1
-                }
-                if (id <= 0) null else SkyAccessibilityService.instance?.somTargetInfo(id)
-            }
-            "tap" -> {
-                val nx = args.optDouble("x", Double.NaN)
-                val ny = args.optDouble("y", Double.NaN)
-                if (nx.isNaN() || ny.isNaN()) null
-                else SkyAccessibilityService.instance?.targetInfoAtNormalized(nx.toFloat(), ny.toFloat())
-            }
-            else -> null
-        } ?: return null
-        val actionKind = info.optString("action_kind", "")
         val label = info.optString("label", "")
         val desc = info.optString("desc", "")
         val resId = info.optString("res_id", "")
         val iconHint = info.optString("icon_hint", "")
-        // 전송 버튼이거나 전송 라벨이면 차단하지 않는다(정상 재탭 경로).
-        if (actionKind == "send" || iconHint == "send") return null
-        if (UiReadPolicy.sendScore(label, desc) > 0) return null
         if (!SendAttemptGuard.isComposerExtra(label, desc, resId, iconHint)) return null
         return JSONObject()
             .put("status", ToolStatus.SKIPPED)

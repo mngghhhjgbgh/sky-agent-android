@@ -67,12 +67,15 @@ class PostActionVerificationCode68Test {
     }
 
     @Test
-    fun repeatedSameTextBeforeAndAfterNeedsClearedField() {
+    fun repeatedSameTextNeedsCountIncreaseNotJustPresence() {
         val before = snap(listOf(el("사랑해", editable = false)))
-        val after = snap(listOf(el("사랑해", editable = false), el("사랑해", editable = false)))
-        // before 에도 같은 문구가 있으면 필드가 비워졌을 때만 새 전송으로 인정
-        assertEquals(false, PostActionVerification.sentTextSeen(before, after, "사랑해", fieldCleared = null))
-        assertEquals(true, PostActionVerification.sentTextSeen(before, after, "사랑해", fieldCleared = true))
+        // 1 → 2 로 늘어난 경우만 새 말풍선(새 전송)으로 본다.
+        val twice = snap(listOf(el("사랑해", editable = false), el("사랑해", editable = false)))
+        assertEquals(true, PostActionVerification.sentTextSeen(before, twice, "사랑해", fieldCleared = null))
+        // 빈도 변화가 없으면 fieldCleared 여부와 무관하게 false — 이미 있던 말풍선을 새 전송으로 오인하지 않는다(R2-01).
+        val same = snap(listOf(el("사랑해", editable = false)))
+        assertEquals(false, PostActionVerification.sentTextSeen(before, same, "사랑해", fieldCleared = true))
+        assertEquals(false, PostActionVerification.sentTextSeen(before, same, "사랑해", fieldCleared = null))
     }
 
     @Test

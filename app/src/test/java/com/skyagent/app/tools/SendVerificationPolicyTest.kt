@@ -50,12 +50,15 @@ class SendVerificationPolicyTest {
         assertFalse(unreadable.resendAllowed)
         assertTrue(unreadable.nextActionHint.contains("Do NOT type or send the same message again"))
 
-        // v1.2.9-test (code 68): 입력창이 비었다(fieldCleared=true) → 다른 신호가 아직 없어도 전송 성공으로 본다
-        //  (code 47 의 엄격한 AND 가 말풍선 지연을 실패로 오판해 중복 발송을 만들었다)
+        // v1.2.9-test (code 68.4): 입력창이 비어도 동반 변화(content/screen/button)가 전혀 없으면 성공으로 보지 않는다
+        //  (X 오탑·포커스 이동 오독 False Positive 방지 — Round 2 R2-01). 재전송도 유도하지 않는다.
         val clearedOnly = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(fieldCleared = true, contentChanged = false, screenChanged = false, sendButtonStateChanged = false)
         )
-        assertTrue(clearedOnly.sentVerified)
+        assertFalse(clearedOnly.sentVerified)
+        assertTrue(clearedOnly.failedChecks.contains("no_screen_or_content_change"))
+        assertFalse(clearedOnly.resendAllowed)
+        assertTrue(clearedOnly.nextActionHint.contains("Do NOT type or send the same message again"))
 
         // ③ 오류 표시
         val errored = SendVerificationPolicy.verify(

@@ -74,6 +74,22 @@ class ActionScopeGuardCode68ClarifyTest {
     }
 
     @Test
+    fun negativeReplyWithNewPayloadIsCorrectionNotStop() {
+        // R2-04: "아니 보고 싶어" 처럼 부정어 뒤에 새 내용이 있으면 작업 종료가 아니라 SEND 맥락을 유지한 정정으로 처리한다.
+        val t = ActionScopeTracker(clock = { 1_000L })
+        t.onNewTurn("사랑래라보내줘")
+        t.requestSendClarify("사랑해", 1_000L)
+        t.onNewTurn("아니 보고 싶어")
+        assertNull(t.pendingClarifyValue())
+        assertFalse(t.isSendTextConfirmed("사랑해"))
+        assertFalse(t.currentProfile().observeOnly)
+        assertTrue(t.currentProfile().sendContextUnlocked)
+        assertTrue(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.SEND))
+        assertTrue(ActionScopeGuard.isCorrectionPayload("아니 보고 싶어"))
+        assertFalse(ActionScopeGuard.isCorrectionPayload("아니"))
+    }
+
+    @Test
     fun unrelatedOtherSideEffectRequestIsNotConfirmReply() {
         // 대기 중 다른 부작용 동작("좋아요 눌러")을 말하면 확인 답이 아니라 새 요청으로 본다.
         val t = ActionScopeTracker(clock = { 1_000L })

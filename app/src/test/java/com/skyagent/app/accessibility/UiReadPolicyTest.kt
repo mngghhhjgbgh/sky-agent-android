@@ -226,8 +226,7 @@ class UiReadPolicyTest {
         assertTrue(stuck.nextStepHint.contains("NOT verified"))
         assertTrue(stuck.nextStepHint.contains("sent=false"))
 
-        // v1.2.9-test (code 68): 입력창만 비고 다른 변화 신호가 아직 없어도 — 전송 버튼을 누른 뒤 초안이 비었다면
-        //  전송 성공으로 인정한다(말풍선 트리 반영 지연을 실패로 오판하던 False Negative 수정).
+        // v1.2.9-test (code 68.4): 입력창만 비고 등반 변화가 없으면 성공 단정 금지(미확인·재전송 금지) — R2-01.
         val clearedOnly = UiReadPolicy.planInputText(
             submit = true,
             requested = "안녕",
@@ -238,8 +237,23 @@ class UiReadPolicyTest {
                 fieldCleared = true, screenChanged = false, contentChanged = false, errorShown = false
             )
         )
-        assertTrue(clearedOnly.sentVerified)
-        assertEquals(ToolStatus.OK, clearedOnly.status)
+        assertFalse(clearedOnly.sentVerified)
+        assertEquals(ToolStatus.SEND_UNCERTAIN, clearedOnly.status)
+        assertTrue(clearedOnly.failedChecks.contains("no_screen_or_content_change"))
+
+        // 입력창이 비고 말풍선/화면 변화가 동반되면 verified(정상 전송)
+        val clearedWithChange = UiReadPolicy.planInputText(
+            submit = true,
+            requested = "안녕",
+            fieldText = "안녕",
+            submitMethod = "전송 버튼 클릭: 보내기",
+            fieldCleared = true,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = true, screenChanged = true, contentChanged = true, errorShown = false
+            )
+        )
+        assertTrue(clearedWithChange.sentVerified)
+        assertEquals(ToolStatus.OK, clearedWithChange.status)
 
         // 입력창을 다시 읽지 못하고 보낸 글도 안 보임 → 미확인. 이때는 재전송을 유도하지 않는다.
         val unreadable = UiReadPolicy.planInputText(

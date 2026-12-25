@@ -58,9 +58,10 @@ object SendVerificationPolicy {
     )
 
     /**
-     * 다중 신호 판정.
-     *  - 성공: `sentTextAppeared` (3점) 또는 `fieldCleared==true` (2점) 가 있고 오류가 없으면 verified.
-     *    (추가 변화 신호 contentChanged/screenChanged/sendButtonStateChanged 는 근거로만 쓰인다)
+     * 다중 신호 판정 (code 68.4 — Round 2 적대적 리뷰 반영).
+     *  - 성공: `sentTextAppeared`(진짜 새 말풍선 — 서비스가 멀티셋 빈도 증가로 계산) 단독,
+     *    또는 `fieldCleared==true` + **동반 변화**(contentChanged/screenChanged/sendButtonStateChanged) 중 하나.
+     *    → 입력창만 비는 무변화 상태(X 오탑·포커스 이동 오독)의 False Positive를 막는다.
      *  - 거부(veto): 입력창에 글이 그대로 남아 있고 보낸 글이 안 보이면 미전송 → 비검증.
      *  - 그 밖은 미확인(SEND_UNCERTAIN) — 실패로 단정하지 않는다.
      */
@@ -76,14 +77,14 @@ object SendVerificationPolicy {
 
         val failed = ArrayList<String>(3)
         if (!e.draftWasNonEmpty) failed.add("empty_draft")
-        val strongSignal = appeared || fieldCleared
         val veto = fieldHasText && !appeared
         if (!fieldCleared) failed.add(if (e.fieldCleared == null) "field_unreadable" else "field_not_cleared")
         if (!change && !appeared) failed.add("no_screen_or_content_change")
         if (!checkNoError) failed.add("error_shown")
         if (!e.draftWasNonEmpty) failed.add("draft_unknown")
 
-        val verified = e.draftWasNonEmpty && checkNoError && strongSignal && !veto
+        // v1.2.9-test (code 68.4): fieldCleared 단독(무변화)은 AMBIGUOUS_HOLD — 성공으로 보지 않는다.
+        val verified = e.draftWasNonEmpty && checkNoError && !veto && (appeared || (fieldCleared && change))
         val resendAllowed = !verified && e.draftWasNonEmpty && checkNoError && fieldHasText && !appeared
         val hint = when {
             verified ->
@@ -117,6 +118,35 @@ object SendVerificationPolicy {
     }
 
     private fun norm(s: String): String = s.trim().replace(Regex("\\s+"), " ").lowercase()
+
+    private fun normSent(s: String): String =
+        norm(s).replace(Regex("[\\p{Punct}\\u2026]"), " ").replace(Regex("\\s+"), " ").trim()
+
+    /**
+     * v1.2.9-test (code 68.4): 화면 글자 목록에서 보낸 문구가 몇 번 나타나는가(멀티셋 빈도).
+     * 같은 문구를 두 번째 보낼 때 1→2 증가를 "새 말풍선" 신호로 잡기 위해 필요(R2-01).
+     */
+    fun sentTextCount(screenTexts: List<String>, sentText: String): Int {
+        val t = normSent(sentText)
+        if (t.isEmpty()) return 0
+        val prefixLen = minOf(t.length, 12)
+        val prefix = t.substring(0, prefixLen).trim()
+        if (prefix.length < 2) return screenTexts.count { norm(it) == t }
+        return screenTexts.count { raw ->
+            val s = norm(raw)
+            s.isNotEmpty() && (s.contains(prefix) || s.contains(t))
+        }
+    }
+
+    /** v1.2.9-test (code 68.4): 보낸 문구의 출현 횟수가 before → after 로 **증가**했는가. */
+    fun sentTextNewlyAppeared(sentText: String, before: List<String>, after: List<String>): Boolean {
+        val t = normSent(sentText)
+        if (t.isEmpty()) return false
+        val a = sentTextCount(after, sentText)
+        if (a == 0) return false
+        val b = sentTextCount(before, sentText)
+        return a > b
+    }
 
     /**
      * 보낸 문구가 화면 글자 목록(비입력창 텍스트)에 실제로 나타났는지.

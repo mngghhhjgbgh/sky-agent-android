@@ -1041,7 +1041,7 @@ class SkyAccessibilityService : AccessibilityService() {
         try {
             val verdict = pollSendVerdict(pre.draft.text, pre.beforeTexts, pre.beforeButtons) {
                 draftClearedOrNull(pre.draft)
-            }
+            }.verdict
             applySendVerdict(r, pre.draft.text, verdict)
             if (verdict.sentVerified) clearDraftIfCurrent(pre.draft)
         } catch (ce: CancellationException) {
@@ -1052,24 +1052,47 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /**
      * v1.2.9-test (code 68): 전송 직후 다중 성공 신호를 [SEND_VERIFY_MAX_WAIT_MS] 까지 폴링한다.
-     *  - `clearReader()` 는 초안 입력창 글자가 비었는지(true/false/읽지못함=null)를 돌려준다.
-     *  - verified 또는 오류 표시가 보이면 즉시 종료. 아니면 deadline 까지 재샘플(말풍선·화면 반영 대기).
+     * v1.2.9-test (code 68.4): Round 2 리뷰 반영 — 매 70ms 마다 전체 트리 스캔(6000노드×2)을 돌리면
+     *  Binder IPC 과부하·예산 충돌 위험 → 입력창 상태(clearReader, 저렴)만 70ms 간격으로 읽고,
+     *  전체 증거 스캔은 첫 회 → 300ms 간격으로 최대 4회(+마지막 상태 보정 1회)로 제한한다.
      */
+    private data class SendPollOutcome(
+        val verdict: SendVerificationPolicy.Verdict,
+        val evidence: SendVerificationPolicy.Evidence
+    )
+
     private suspend fun pollSendVerdict(
         sentText: String,
         beforeTexts: List<String>,
         beforeButtons: List<Boolean>,
         clearReader: () -> Boolean?
-    ): SendVerificationPolicy.Verdict {
+    ): SendPollOutcome {
         val deadline = SystemClock.uptimeMillis() + SEND_VERIFY_MAX_WAIT_MS
-        var verdict: SendVerificationPolicy.Verdict? = null
+        var lastCleared: Boolean? = null
+        var outcome: SendPollOutcome? = null
+        var scans = 0
+        var nextScanAt = 0L
         while (true) {
-            val cleared = clearReader()
-            val evidence = buildSendEvidence(sentText, cleared, beforeTexts, beforeButtons)
-            val v = SendVerificationPolicy.verify(evidence)
-            verdict = v
-            if (v.sentVerified || evidence.errorShown) break
-            if (SystemClock.uptimeMillis() >= deadline) break
+            lastCleared = clearReader()
+            val now = SystemClock.uptimeMillis()
+            val wantScan = outcome == null || (now >= nextScanAt && scans < SEND_EVIDENCE_MAX_SCANS)
+            if (wantScan) {
+                val evidence = buildSendEvidence(sentText, lastCleared, beforeTexts, beforeButtons)
+                val v = SendVerificationPolicy.verify(evidence)
+                outcome = SendPollOutcome(v, evidence)
+                scans++
+                nextScanAt = SystemClock.uptimeMillis() + SEND_EVIDENCE_INTERVAL_MS
+                if (v.sentVerified || evidence.errorShown) break
+            }
+            if (now >= deadline) {
+                // 입력창 상태가 마지막 스캔 이후 바뀌었으면 한 번 더 반영한다(추가 스캔 1회 한도).
+                val last = outcome
+                if (last != null && last.verdict.fieldCleared != lastCleared && scans <= SEND_EVIDENCE_MAX_SCANS) {
+                    val evidence = buildSendEvidence(sentText, lastCleared, beforeTexts, beforeButtons)
+                    outcome = SendPollOutcome(SendVerificationPolicy.verify(evidence), evidence)
+                }
+                break
+            }
             try {
                 delay(SEND_VERIFY_POLL_MS)
             } catch (ce: CancellationException) {
@@ -1078,7 +1101,10 @@ class SkyAccessibilityService : AccessibilityService() {
                 break
             }
         }
-        return verdict!!
+        return outcome ?: run {
+            val evidence = SendVerificationPolicy.Evidence(fieldCleared = lastCleared, draftWasNonEmpty = sentText.isNotBlank())
+            SendPollOutcome(SendVerificationPolicy.verify(evidence), evidence)
+        }
     }
 
     /** v1.2.4: 스와이프·스크롤이 머물러야 하는 시스템 제스처 안전 영역. (탭·그리기에는 적용하지 않는다) */
@@ -2974,8 +3000,16 @@ class SkyAccessibilityService : AccessibilityService() {
                             null
                         }
                         // 우리 앱의 플로팅 오버레이(비-애플리케이션 창)는 후보에서 뺀다(가림 판정에도 넣지 않는다).
-                        // v1.2.9-test (code 68): 패키지가 우리 앱이면 종류와 무관하게 자기 창(ownPackage)으로 표시한다.
-                        val ownOverlay = pkg == packageName ||
+                        // v1.2.9-test (code 68.4): Round 2 리뷰 반영 — pkg 검사는 원래대로 type != TYPE_APPLICATION
+                        //  일 때만(자사 설정 화면 Activity 는 탐색 대상 유지), root==null 자사 오버레이는 창 title
+                        //  ("SkyAgent…" — OverlayController.baseLp)로 판별한다.
+                        val winTitle = try {
+                            win.title?.toString().orEmpty()
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                        val ownOverlay = (type != AccessibilityWindowInfo.TYPE_APPLICATION && pkg == packageName) ||
+                            winTitle.startsWith("SkyAgent") ||
                             (root != null && isOwnOverlayWindowRoot(root))
                         metas.add(
                             WindowOcclusion.Win(
@@ -3368,23 +3402,14 @@ class SkyAccessibilityService : AccessibilityService() {
         var cleared: Boolean? = null
         var evidence: SendVerificationPolicy.Evidence? = null
         if (method.isNotBlank()) {
-            val deadline = SystemClock.uptimeMillis() + SEND_VERIFY_MAX_WAIT_MS
-            while (true) {
-                after = readFieldText(target)
-                cleared = UiReadPolicy.isFieldCleared(after)
-                val e = buildSendEvidence(text, cleared, beforeTexts, beforeButtons)
-                evidence = e
-                val v = SendVerificationPolicy.verify(e)
-                if (v.sentVerified || e.errorShown) break
-                if (SystemClock.uptimeMillis() >= deadline) break
-                try {
-                    delay(SEND_VERIFY_POLL_MS)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    break
-                }
+            // v1.2.9-test (code 68.4): 동일 폴링 정책(입력창 상태 70ms · 전체 스캔 300ms·최대 4회).
+            val poll = pollSendVerdict(text, beforeTexts, beforeButtons) {
+                val t = readFieldText(target)
+                after = t
+                UiReadPolicy.isFieldCleared(t)
             }
+            cleared = poll.evidence.fieldCleared
+            evidence = poll.evidence
         }
         val plan = UiReadPolicy.planInputText(
             submit = true,
@@ -3677,7 +3702,9 @@ class SkyAccessibilityService : AccessibilityService() {
         val afterTexts = collectScreenTextsSnapshot()
         val afterButtons = sendButtonStateSnapshot()
         val newTexts = SendVerificationPolicy.newScreenTexts(beforeTexts, afterTexts)
-        val appeared = SendVerificationPolicy.sentTextAppears(sentText, afterTexts)
+        // v1.2.9-test (code 68.4): 단순 '포함'이 아니라 **멀티셋 빈도 증가**를 새 말풍선 신호로 쓴다.
+        //  (대화방에 이미 "사랑해"가 있고 이번 전송이 실패해 입력창이 빈 경우와 구분 — R2-01)
+        val appeared = SendVerificationPolicy.sentTextNewlyAppeared(sentText, beforeTexts, afterTexts)
         val contentChanged = appeared || newTexts.isNotEmpty()
         val screenChanged = afterTexts != beforeTexts || afterButtons != beforeButtons
         val buttonChanged = beforeButtons.isNotEmpty() && beforeButtons != afterButtons
@@ -5443,8 +5470,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val MAX_MATCHES = 60
         // v1.2.9-test (code 68): False Occlusion/Missing Element 근본 수정 — 무거운 화면(릴스·쇼츠 등)에서
         //  스캔 한도(2400노드/240후보)에 먼저 걸려 우측 액션 바(좋아요 등)가 후보에서 통째로 빠지던 문제 → 한도 상향.
-        private const val MAX_ELEMENT_SCAN_NODES = 6000
-        private const val MAX_ELEMENT_CANDIDATES = 400
+        private const val MAX_ELEMENT_SCAN_NODES = 3600
+        private const val MAX_ELEMENT_CANDIDATES = 360
 
         /** v1.2.6(code 44): ACTION_SET_TEXT 직후 입력창 글자가 반영될 때까지 기다리는 최대 시간(ms). */
         private const val INPUT_COMMIT_WAIT_MS = 140L
@@ -5476,8 +5503,12 @@ class SkyAccessibilityService : AccessibilityService() {
         /** v1.2.9-test (code 68): 전송 직후 다중 성공 신호(말풍선·화면 반응)를 폴링하는 전체 최대 시간(ms). */
         private const val SEND_VERIFY_MAX_WAIT_MS = 1200L
 
-        /** v1.2.9-test (code 68): 전송 증거 폴링 간격(ms). */
+        /** v1.2.9-test (code 68): 전송 증거 폴링 간격(ms) — 입력창 상태만 읽는다. */
         private const val SEND_VERIFY_POLL_MS = 70L
+
+        /** v1.2.9-test (code 68.4): 전체 트리 증거 스캔 간격(ms)과 최대 횟수(R2-05 IPC 제한). */
+        private const val SEND_EVIDENCE_INTERVAL_MS = 300L
+        private const val SEND_EVIDENCE_MAX_SCANS = 4
 
         /** v1.2.6 (code 47): 화면 지문 계산 시 방문할 최대 노드 수. */
         private const val FINGERPRINT_MAX_NODES = 180

@@ -68,13 +68,41 @@ class SendAttemptGuard(
             val age = nowMs - a.atMs
             if (age < 0 || age > retypeTtlMs) continue
             if (a.key != key) continue
-            if (turnId >= 0L && a.turnId >= 0L && a.turnId != turnId) continue
             if (packageName.isNotBlank() && a.packageName.isNotBlank() &&
                 !a.packageName.equals(packageName, ignoreCase = true)
             ) continue
+            val sameTurn = turnId < 0L || a.turnId < 0L || a.turnId == turnId
+            // v1.2.9-test (code 68.4): 검증된 전송은 같은 턴에서만 재입력 차단(다른 턴의 새 요청은 허용).
+            //  검증되지 않은 전송(AMBIGUOUS)은 턴이 바뀌어도 12초간 차단 — "보내졌어?" 질문 뒤 재시도 루프 방지(R2-03).
+            val ambiguousRecent = !a.sentVerified && a.fieldCleared != false && age <= AMBIGUOUS_CROSS_TURN_TTL_MS
+            if (!sameTurn && !ambiguousRecent) continue
             // 입력창이 비었거나 검증된 전송 → 이미 전송됐을 수 있으므로 재입력 금지.
             // (초안이 그대로 남아 "Send 한 번 더" 가 가능한 경우에는 재입력이 아니라 재탭 안내를 쓴다)
             if (a.sentVerified || a.fieldCleared != false) return a
+        }
+        return null
+    }
+
+    /**
+     * v1.2.9-test (code 68.4): 전송 버튼이 사라지지 않고 유지되는 메신저에서, 전송 시도 직후
+     * (검증됨 또는 모호) **전송 버튼을 다시 누르려는 탭**을 막는다(R2-03).
+     *  - 같은 턴이거나 검증되지 않은 시도면 12초 이내 차단, repeatAllowed 면 해제.
+     */
+    @Synchronized
+    fun blockerForResendTap(
+        turnId: Long,
+        nowMs: Long,
+        repeatAllowed: Boolean = false
+    ): Attempt? {
+        if (repeatAllowed) return null
+        for (i in attempts.indices.reversed()) {
+            val a = attempts[i]
+            val age = nowMs - a.atMs
+            if (age < 0 || age > composerTtlMs) continue
+            if (!(a.sentVerified || a.fieldCleared != false)) continue
+            val sameTurn = turnId < 0L || a.turnId < 0L || a.turnId == turnId
+            if (!sameTurn && a.sentVerified) continue
+            return a
         }
         return null
     }
@@ -101,6 +129,9 @@ class SendAttemptGuard(
 
         /** 전송 직후 컴포저 보조 버튼 오클릭 차단 기간(ms). */
         const val COMPOSER_TTL_MS = 12_000L
+
+        /** v1.2.9-test (code 68.4): 검증되지 않은 전송의 크로스턴 재시도 차단 기간(ms). */
+        const val AMBIGUOUS_CROSS_TURN_TTL_MS = 12_000L
 
         private const val MAX_ATTEMPTS = 16
 
@@ -146,15 +177,38 @@ class SendAttemptGuard(
             return false
         }
 
-        fun duplicateSendMessage(attempt: Attempt): String =
-            "방금 같은 문구를 이미 전송 시도했어요(입력창 비움/검증 상태). 중복 발송을 막기 위해 다시 입력하지 않았어요."
+        fun duplicateSendMessage(attempt: Attempt): String = if (attempt.sentVerified) {
+            "방금 같은 문구를 이미 전송한 것으로 확인했어요. 중복 발송을 막기 위해 다시 입력하지 않았어요."
+        } else {
+            "방금 같은 문구를 이미 전송 시도했어요(전송 여부 미확인). 중복 발송을 막기 위해 다시 입력하지 않았어요."
+        }
 
-        fun duplicateSendHint(attempt: Attempt): String =
-            "DUPLICATE SEND BLOCKED: \"" + attempt.text.take(30) + "\" was already sent/attempted a moment ago, so it was NOT typed again. " +
+        fun duplicateSendHint(attempt: Attempt): String = if (attempt.sentVerified) {
+            "DUPLICATE SEND BLOCKED: \"" + attempt.text.take(30) + "\" was already sent and verified a moment ago, so it was NOT typed again. " +
                 "Do NOT resend it and do NOT tap the composer's extra buttons (+, camera, mic, sticker). " +
-                "Check the latest screen/ui_elements: if the sent text is visible in the conversation, it WAS sent — report it briefly and STOP. " +
-                "If you can see it was NOT sent, tell the user plainly instead of resending automatically. " +
+                "If the sent text is visible in the conversation, report it briefly and STOP." +
                 ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+        } else {
+            // v1.2.9-test (code 68.4): 미확인 상태를 "전송됨"으로 단정하지 않는다(R2-03).
+            "DUPLICATE SEND BLOCKED: \"" + attempt.text.take(30) + "\" was already attempted a moment ago and is NOT confirmed, so it was NOT typed again. " +
+                "Do NOT resend and do NOT tap the composer's extra buttons (+, camera, mic, sticker). " +
+                "Check the latest screen/ui_elements: if the sent text is visible in the conversation, report it briefly and STOP; " +
+                "if it is clearly not sent, do NOT claim it was sent — tell the user plainly or ask once before retrying." +
+                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+        }
+
+        fun resendTapMessage(attempt: Attempt): String =
+            "방금 전송한(또는 전송 시도한) 문구를 중복 발송하지 않도록 전송 버튼을 다시 누르지 않았어요."
+
+        fun resendTapHint(attempt: Attempt): String = if (attempt.sentVerified) {
+            "RESEND BLOCKED: this message was just sent and verified. Do not tap Send again — report it briefly and stop." +
+                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+        } else {
+            "RESEND BLOCKED: a send was just attempted for \"" + attempt.text.take(30) + "\" and is NOT confirmed. " +
+                "Do NOT tap Send again or retype it (avoid a duplicate). Check the latest screen/ui_elements: " +
+                "if the sent text is visible in the conversation, report it briefly and STOP; otherwise tell the user plainly it is unconfirmed." +
+                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+        }
 
         fun composerAfterSendMessage(label: String): String =
             "방금 전송으로 입력창이 접혀 전송 버튼이 사라진 자리예요('${label.take(30)}'은 전송 버튼이 아니라 첨부·카메라 같은 보조 버튼) — 누르지 않았어요."
