@@ -329,21 +329,19 @@ object AppLaunchMatcher {
     }
 
     /**
-     * v1.2.9-test (code 69): 앱을 열 때는 항상 앱의 시작(런처) 화면으로 새로 시작하는 플래그.
-     *  - v1.2.8 까지는 NEW_TASK|RESET_TASK_IF_NEEDED 만 넣어, 백그라운드에 남아 있던 앱의 마지막 화면
-     *    (예: 이전에 보던 특정 사람과의 DM 채팅방)이 그대로 복원됐다 — Sky 가 아무것도 누르지 않았는데
-     *    그 채팅방이 새 요청의 대상인 척 나타나 엉뚱한 사람의 채팅방으로 "들어갔다"고 보고하게 된다.
-     *  - FLAG_ACTIVITY_CLEAR_TASK 를 함께 쓰면 기존 태스크 스택을 비우고 런처 활동을 새 루트로 시작한다.
-     *  - 앱이 이미 화면에 떠 있으면 SkyAccessibilityService.launchApp 이 재실행하지 않고 그 화면을 유지한다
-     *    ("여기에 보내줘"처럼 열려 있는 화면을 그대로 쓰는 요청 보호).
+     * v1.2.9-test (code 69): 앱 열기 인텐트에 붙이는 플래그 — 새 태스크 + 런처 진입(기존 동작 유지).
+     *
+     * 검토했으나 **쓰지 않은 것**: `FLAG_ACTIVITY_CLEAR_TASK`. 직전 태스크 화면(예: 이전에 보던 DM 채팅방)이
+     * 그대로 복원되는 것을 막을 수는 있지만, 앱의 Activity 백스택을 통째로 파괴해 작성 중인 메시지·설정 화면까지
+     * 유실하고, Sky 오버레이·IME로 `foregroundAppInfo()` 가 일시적으로 null 인 순간 이미 열려 있는 앱을 다시 열면
+     * 보고 있던 화면을 잃는다(Gemini Round 2 P0-2). 태스크 복원 화면을 새 요청의 대상으로 착각하지 않는 일은
+     * 프롬프트 원칙(이미 열려 있던 채팅방·화면의 상대를 고르지 말고 목록으로 돌아가 1회 확인)이 담당한다.
      */
     const val FLAG_NEW_TASK_BIT = 0x10000000
     const val FLAG_RESET_TASK_IF_NEEDED_BIT = 0x00200000
-    const val FLAG_CLEAR_TASK_BIT = 0x00008000
 
-    /** 앱 열기 인텐트에 붙이는 플래그(새 태스크 + 기존 스택 비우고 런처 화면으로). */
-    fun freshLaunchFlags(): Int =
-        FLAG_NEW_TASK_BIT or FLAG_RESET_TASK_IF_NEEDED_BIT or FLAG_CLEAR_TASK_BIT
+    /** 앱 열기 인텐트에 붙이는 플래그(새 태스크 + 런처 진입). */
+    fun launchFlags(): Int = FLAG_NEW_TASK_BIT or FLAG_RESET_TASK_IF_NEEDED_BIT
 
     /** 앱 실행 인텐트를 만든다. getLaunchIntentForPackage 가 없으면 런처 활동으로 직접 만든다. */
     fun buildLaunchIntent(pm: PackageManager, entry: AppEntry): Intent? {

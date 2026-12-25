@@ -154,7 +154,42 @@ class ActionScopeGuardCode69GoalTest {
         assertEquals("", t.currentGoal())
         assertTrue(ActionScopeGuard.isHardCancelRequest("하지마"))
         assertTrue(ActionScopeGuard.isHardCancelRequest("취소해"))
+        // v1.2.9-test (code 69.1): 부정 접두·취소 어미도 취소로 판정
+        assertTrue(ActionScopeGuard.isHardCancelRequest("아니 취소"))
+        assertTrue(ActionScopeGuard.isHardCancelRequest("아니야 그만해"))
+        assertTrue(ActionScopeGuard.isHardCancelRequest("아니 보내지 마"))
         assertFalse(ActionScopeGuard.isHardCancelRequest("뒤로 가"))
+        assertFalse(ActionScopeGuard.isHardCancelRequest("디엠 보내줘"))
+    }
+
+    @Test
+    fun simpleAckAfterCompletionDoesNotReviveGoal() {
+        val c = Clock()
+        val t = tracker(c)
+        t.onNewTurn("아니몬한테 인스타 디엠 보내줘")
+        t.onTurnCompleted()
+        // 완료 뒤 단순 호응은 완료된 목표를 되살리지 않는다(Gemini Round 2 P0-1)
+        t.onNewTurn("응")
+        assertEquals("", t.currentGoal())
+        assertNull(t.activeGoalValue())
+        t.onUtterance("응")
+        assertEquals("", t.currentGoal())
+        // "계속해" 같은 명시적 재개 발화만 최근 3분 안에 복원한다
+        c.now += 2_000L
+        t.onNewTurn("계속해")
+        assertEquals("아니몬한테 인스타 디엠 보내줘", t.currentGoal())
+    }
+
+    @Test
+    fun explicitResumeRequestDetection() {
+        assertTrue(ActionScopeGuard.isExplicitResumeRequest("계속해"))
+        assertTrue(ActionScopeGuard.isExplicitResumeRequest("다시 해"))
+        assertTrue(ActionScopeGuard.isExplicitResumeRequest("하던 거 다시 해"))
+        assertTrue(ActionScopeGuard.isExplicitResumeRequest("이어서 해줘"))
+        assertFalse(ActionScopeGuard.isExplicitResumeRequest("응"))
+        assertFalse(ActionScopeGuard.isExplicitResumeRequest("어"))
+        assertFalse(ActionScopeGuard.isExplicitResumeRequest("그래"))
+        assertFalse(ActionScopeGuard.isExplicitResumeRequest("응 해"))
     }
 
     @Test

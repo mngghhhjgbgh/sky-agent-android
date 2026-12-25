@@ -493,6 +493,12 @@ class SkyForegroundService : Service() {
      */
     @Volatile
     private var lastUserTurnAtElapsed: Long = 0L
+    /**
+     * v1.2.9-test (code 69.1 — Gemini Round 2 P0-3): 이번 사용자 발화 이후 유휴 회전을 이미 한 번 했는지.
+     * 이게 없으면 15분 유휴 이후 GoAway 재연결이 올 때마다 매번 빈 세션을 또 회전시키고 안내를 반복한다.
+     */
+    @Volatile
+    private var rotatedSinceLastUserTurn: Boolean = false
     /** goAway 를 받아 미리 재연결을 예약했는지 */
     @Volatile
     private var goAwayHandoffScheduled: Boolean = false
@@ -715,6 +721,7 @@ class SkyForegroundService : Service() {
         resumptionHandle = ""
         // v1.2.9-test (code 69): 유휴 판정 기준 초기화
         lastUserTurnAtElapsed = 0L
+        rotatedSinceLastUserTurn = false
         contextCompressionEnabled = true
         compressionFallbackTried = false
         resumptionFallbackTried = false
@@ -2469,8 +2476,9 @@ class SkyForegroundService : Service() {
         //  - 1시간 넘게 이어진 세션은 contextWindowCompression 으로 압축돼도 옛 작업 대상·도구 흔적이 문맥에 남는다.
         //  - 진행 중 작업이 없고 마지막 사용자 발화로부터 IDLE_SESSION_ROTATE_MS 이상 지났으면 재개 핸들을 버리고
         //    새 세션으로 시작한다(장기 기억 facts 는 systemInstruction 으로 그대로 이어진다).
-        if (resumptionHandle.isNotBlank() && shouldRotateIdleSession()) {
+        if (resumptionHandle.isNotBlank() && !rotatedSinceLastUserTurn && shouldRotateIdleSession()) {
             resumptionHandle = ""
+            rotatedSinceLastUserTurn = true
             pendingFreshSessionNotice = true
             Log.i(TAG, "idle session rotation — starting a fresh session without resumption handle")
             try {
@@ -2673,7 +2681,10 @@ class SkyForegroundService : Service() {
                 // v1.2.6: 새 사용자 발화의 시작이면 도구 중복 차단 턴을 올린다(반복 요청이면 재실행 허용).
                 val turnEvent = userTurnTracker.onInputDelta(clean, nowMs)
                 // v1.2.9-test (code 69): 새 사용자 턴 시각 — 유휴 세션 회전 판정용.
-                if (turnEvent.newTurn) lastUserTurnAtElapsed = SystemClock.elapsedRealtime()
+                if (turnEvent.newTurn) {
+                    lastUserTurnAtElapsed = SystemClock.elapsedRealtime()
+                    rotatedSinceLastUserTurn = false
+                }
                 // v1.2.8-test (code 61): 새 사용자 턴이면 응답 플래그 초기화. WS 경로에서만 모델 응답 전까지
                 //  잠정 스타일(기울임)로 보여 준다. 단 모델 응답이 이미 시작된 뒤 늦게 도착한 확정 조각은 되돌리지 않는다.
                 if (turnEvent.newTurn) modelRespondedInTurn = false
@@ -3980,6 +3991,7 @@ class SkyForegroundService : Service() {
                 val turnEvent = userTurnTracker.onChatText(t, now)
                 // v1.2.9-test (code 69): 새 사용자 턴 시각 — 유휴 세션 회전 판정용.
                 lastUserTurnAtElapsed = SystemClock.elapsedRealtime()
+                rotatedSinceLastUserTurn = false
                 // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                 completionClaimGuard.onNewUserTurn()
                 // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.

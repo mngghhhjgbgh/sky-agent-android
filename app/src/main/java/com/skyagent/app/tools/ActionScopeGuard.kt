@@ -591,15 +591,32 @@ object ActionScopeGuard {
     /**
      * v1.2.9-test (code 69): "그만/취소/하지마"처럼 작업 자체를 끝내는 순수 취소 발화.
      * 진행 중 목표(activeGoal)를 닫아 재연결 컨텍스트에 남지 않게 한다(뒤로/이전 같은 화면 이동 명령과 구분).
+     * v1.2.9-test (code 69.1): "아니 취소", "아니야 그만", "아니 보내지 마" 같은 부정 접두/취소 어미도 포함.
      */
     fun isHardCancelRequest(text: String): Boolean {
-        val c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        var c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        if (c.isEmpty()) return false
+        for (p in listOf("아니야", "아니", "아냐")) {
+            if (c.startsWith(p)) c = c.removePrefix(p)
+        }
         if (c.isEmpty()) return false
         val cues = listOf(
-            "취소", "취소해", "취소해줘", "그만", "그만해", "그만해줘", "그만둬", "하지마", "하지마요", "하지마세요",
-            "중지", "중지해", "중단", "멈춰", "멈춰줘", "됐어", "됐어요", "됐다", "스탑", "stop", "cancel"
+            "취소", "그만", "그만해", "그만해줘", "그만둬", "하지마", "하지마요", "하지마세요", "하지말",
+            "중지", "중지해", "중단", "멈춰", "멈춰줘", "됐어", "됐어요", "됐다", "스탑", "stop", "cancel",
+            "보내지마", "안보낼", "안돼", "안돼요", "놔둬", "관둬"
         )
-        return c in cues
+        return cues.any { cue -> c == cue || c == cue + "해" || c == cue + "해줘" || c == cue + "해주세요" }
+    }
+
+    /**
+     * v1.2.9-test (code 69.1 — Gemini Round 2 P0-1): "계속/다시/이어/하던/마저" 같은 **명시적 재개·재시도** 표현.
+     * 완료(IDLE)된 작업을 되살릴 때는 단순 긍정("응/어/그래")이 아니라 이 표현이 있어야만 한다.
+     */
+    fun isExplicitResumeRequest(text: String): Boolean {
+        val c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        if (c.isEmpty()) return false
+        val cues = listOf("계속", "이어", "다시", "하던", "마저", "한번더", "진행")
+        return cues.any { cue -> cue.isNotEmpty() && c.contains(cue) }
     }
 
     /** 조작을 막는 관찰 전용 프로파일(거부 뒤 멈춤 등). */
@@ -930,16 +947,33 @@ class ActionScopeTracker(
         }
     }
 
-    /** 이어가기("계속해/다시") 발화 — 최근 작업(RESUME_GOAL_WINDOW_MS 이내)이면 다시 EXECUTING 으로 연다. */
-    private fun resumeGoalLocked() {
+    /**
+     * 이어가기 발화 — 최근 작업이면 다시 EXECUTING 으로 연다.
+     *  - INTERRUPTED(바지인 직후)는 INTERRUPTED_GOAL_TTL_MS(40초) 안에서만, 완료(IDLE) 후 복원은 RESUME_GOAL_WINDOW_MS 이내만.
+     */
+     private fun resumeGoalLocked() {
         if (lastGoal.isBlank()) return
-        if (goalUpdatedAtMs > 0L && clock() - goalUpdatedAtMs > RESUME_GOAL_WINDOW_MS) {
+        val window = if (goalStatus == GoalStatus.INTERRUPTED) INTERRUPTED_GOAL_TTL_MS else RESUME_GOAL_WINDOW_MS
+        if (goalUpdatedAtMs > 0L && clock() - goalUpdatedAtMs > window) {
             clearGoalLocked()
             return
         }
         goalStatus = GoalStatus.EXECUTING
         goalTurnId = turnCounter
         goalUpdatedAtMs = clock()
+    }
+
+    /**
+     * v1.2.9-test (code 69.1 — P0-1): 이어가기·긍정 발화에서 목표를 되살릴지 판정.
+     *  - EXECUTING·AWAITING_*·INTERRUPTED: 같은 작업의 연속이므로 되살린다.
+     *  - IDLE(이미 완료): 단순 긍정("응/어/그래")으로는 절대 되살리지 않고, "계속/다시/이어" 같은 명시적 재개 발화만 허용.
+     */
+    private fun maybeResumeGoalLocked(t: String) {
+        when (goalStatus) {
+            GoalStatus.EXECUTING, GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM, GoalStatus.INTERRUPTED ->
+                resumeGoalLocked()
+            GoalStatus.IDLE -> if (ActionScopeGuard.isExplicitResumeRequest(t)) resumeGoalLocked()
+        }
     }
 
     private fun clearGoalLocked() {
@@ -973,8 +1007,12 @@ class ActionScopeTracker(
         clarifyConfirmedText = ""
         clarifyConfirmedTurnId = -1L
         // v1.2.9-test (code 69): 확인 질문을 한 턴은 "사용자 답변 대기" 상태다(대기 전용 문구만 주입).
-        if (lastGoal.isNotBlank()) {
+        // v1.2.9-test (code 69.1 — P0-1): lastGoal 이 비어 있으면 현재 발화(utterance)로 폴백한다.
+        val goalText = lastGoal.ifBlank { utterance }.trim()
+        if (goalText.isNotEmpty()) {
+            if (lastGoal.isBlank()) lastGoal = goalText.take(240)
             goalStatus = GoalStatus.AWAITING_CLARIFY
+            goalTurnId = turnCounter
             goalUpdatedAtMs = nowMs
         }
     }
@@ -1179,8 +1217,9 @@ class ActionScopeTracker(
             )
             inheritedProfile = true
             ackInherited = true
-            // v1.2.9-test (code 69): "응/계속해"는 직전 작업의 이어가기 — 진행 중 상태로 되열되면 재연결에도 이어간다.
-            resumeGoalLocked()
+            // v1.2.9-test (code 69.1 — P0-1): 진행 중·인터럽트된 작업만 이어가기로 되살리고, 완료(IDLE)된 작업은
+            //  "계속/다시/이어" 같은 명시적 재개 발화일 때만 복원한다(단순 "응/어"로 옛 목표 부활 금지).
+            maybeResumeGoalLocked(t)
             return
         }
         // 4) 일반 새 요청.
@@ -1313,7 +1352,7 @@ class ActionScopeTracker(
                     profile = profile.copy(allowedSideEffects = profile.allowedSideEffects + g)
                 }
             }
-            resumeGoalLocked()
+            maybeResumeGoalLocked(t)
             return
         }
         if (ackInherited) {
