@@ -1031,9 +1031,7 @@ class ActionScopeTracker(
                     applyClarifyConfirmed(cq, t)
                     return
                 }
-                if (ClarificationPolicy.isDenyReply(t) &&
-                    !ActionScopeGuard.isExplicitActionRequest(ActionScopeGuard.normalize(t))
-                ) {
+                if (ClarificationPolicy.isClarifyDenyReply(t)) {
                     clarifyPending = null
                     clarifyConfirmedText = ""
                     if (ActionScopeGuard.isCorrectionPayload(t)) {
@@ -1140,9 +1138,7 @@ class ActionScopeTracker(
                     applyClarifyConfirmed(cq, t)
                     return
                 }
-                if (ClarificationPolicy.isDenyReply(t) &&
-                    !ActionScopeGuard.isExplicitActionRequest(ActionScopeGuard.normalize(t))
-                ) {
+                if (ClarificationPolicy.isClarifyDenyReply(t)) {
                     clarifyPending = null
                     clarifyConfirmedText = ""
                     if (ActionScopeGuard.isCorrectionPayload(t)) {

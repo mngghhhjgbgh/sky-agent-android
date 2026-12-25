@@ -213,6 +213,17 @@ object ClarificationPolicy {
     /** 사용자의 답변이 부정인가. */
     fun isDenyReply(text: String): Boolean = PendingConfirmationPolicy.isDenial(text)
 
+    /**
+     * v1.2.9-test (code 68.5.3): 확인 질문에 대한 부정 응답 판정 — "아니 보내지 마"처럼 부정어로 시작하는
+     * 긴 취소·정정 발화까지 포함한다(기존 isDenial 어휘는 짧은 거절만 잡았다).
+     */
+    fun isClarifyDenyReply(text: String): Boolean {
+        if (isDenyReply(text)) return true
+        val c = compact(text)
+        if (c.isEmpty()) return false
+        return listOf("아니", "아냐", "그게아니", "말고", "틀려", "하지마", "됐어").any { c.startsWith(it) }
+    }
+
     /** 확인 대기 슬롯에 저장할 정규화 키. */
     fun normalizedForConfirm(text: String): String = compact(text)
 
