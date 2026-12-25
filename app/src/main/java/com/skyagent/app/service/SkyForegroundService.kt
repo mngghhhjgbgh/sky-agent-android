@@ -215,6 +215,10 @@ class SkyForegroundService : Service() {
     @Volatile
     private var pendingChatText: String = ""
 
+    /** v1.2.9-test (code 65): realtimeInput.text 로 채팅을 보낸 uptimeMillis — 직후 400ms 안의 빈 turnComplete 는 이전 턴 잔여로 본다. */
+    @Volatile
+    private var pendingChatSentAt: Long = 0L
+
     /** v1.2.9-test (code 65): 채팅 텍스트가 3초 안에 응답을 못 받으면 clientContent(turnComplete=true)로 1회 재요청. */
     private val chatFallbackRunnable = Runnable {
         val t = pendingChatText
@@ -227,7 +231,11 @@ class SkyForegroundService : Service() {
         try {
             val ok = liveClient?.sendClientContent(t, turnComplete = true) ?: false
             Log.i(TAG, "chat text got no response in ${CHAT_TEXT_FALLBACK_MS}ms → clientContent fallback sent=$ok")
-            if (ok) AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
+            if (ok) {
+                AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
+                // v1.2.9-test (code 65): 폴백 직후 정기 화면 프레임이 clientContent 와 곧바로 인터리빙되지 않게 일시정지를 연장한다.
+                chatTurnVideoPauseUntil = SystemClock.elapsedRealtime() + CHAT_VIDEO_PAUSE_MS
+            }
         } catch (_: Throwable) {
         }
     }
@@ -2337,7 +2345,9 @@ class SkyForegroundService : Service() {
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
-                // v1.2.9-test (code 65): 새 세션 — 필러 워치독·IN_PROGRESS 보류·채팅 폴백 상태를 초기화한다.
+                // v1.2.9-test (code 65): 새 세션(클린 재연결 포함) — 억제·필러 워치독·IN_PROGRESS 보류·채팅 폴백 상태를 초기화한다.
+                suppressServerOutput = false
+                mainHandler.removeCallbacks(suppressTimeoutRunnable)
                 resetTurnGuardsForNewSession()
                 modelGenerating = false
                 // v1.2.6: 소켓이 없을 때 보관해 둔 toolResponse 가 있으면 재개 세션에 다시 보낸다.
@@ -2827,18 +2837,28 @@ class SkyForegroundService : Service() {
         interactionInProgress = false
         mainHandler.removeCallbacks(interactionInProgressRunnable)
         // v1.2.9-test (code 65): 채팅 텍스트가 빈 턴(내용 0)으로 끝났으면 clientContent 로 1회 폴백한다.
+        //  단, 전송 직후 400ms 안에 온 빈 turnComplete 는 이전 IN_PROGRESS 턴이 늦게 뱉은 IDLE 일 수 있어 폴백하지 않는다.
         if (pendingChatText.isNotEmpty() && !modelRespondedInTurn) {
             val t = pendingChatText
             pendingChatText = ""
             mainHandler.removeCallbacks(chatFallbackRunnable)
-            try {
-                val ok = liveClient?.sendClientContent(t, turnComplete = true) ?: false
-                Log.i(TAG, "empty turn after chat text → clientContent fallback sent=$ok")
-                if (ok) AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
-            } catch (_: Throwable) {
+            val sinceSent = SystemClock.uptimeMillis() - pendingChatSentAt
+            if (pendingChatSentAt > 0L && sinceSent < CHAT_STALE_IDLE_GUARD_MS) {
+                Log.i(TAG, "empty turnComplete ${sinceSent}ms after chat text → treated as stale previous-turn end, no fallback")
+            } else {
+                try {
+                    val ok = liveClient?.sendClientContent(t, turnComplete = true) ?: false
+                    Log.i(TAG, "empty turn after chat text → clientContent fallback sent=$ok")
+                    if (ok) {
+                        AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
+                        chatTurnVideoPauseUntil = SystemClock.elapsedRealtime() + CHAT_VIDEO_PAUSE_MS
+                    }
+                } catch (_: Throwable) {
+                }
             }
         }
         pendingChatText = ""
+        pendingChatSentAt = 0L
         mainHandler.removeCallbacks(chatFallbackRunnable)
         chatTurnVideoPauseUntil = 0L
         try {
@@ -2884,6 +2904,7 @@ class SkyForegroundService : Service() {
         interactionInProgress = false
         mainHandler.removeCallbacks(interactionInProgressRunnable)
         pendingChatText = ""
+        pendingChatSentAt = 0L
         mainHandler.removeCallbacks(chatFallbackRunnable)
         chatTurnVideoPauseUntil = 0L
         mainHandler.removeCallbacks(fillerEscalationRunnable)
@@ -3667,6 +3688,9 @@ class SkyForegroundService : Service() {
     fun sendUserText(text: String): Boolean {
         val t = text.trim()
         if (t.isEmpty() || !running) return false
+        // v1.2.9-test (code 65): 모델이 아직 응답 중이거나 IN_PROGRESS 보류 중이면, 강제 인터럽트가 보장되는
+        //  clientContent(turnComplete=true)로 보낸다. 그 외에는 실시간 스트림(realtimeInput.text)으로 보낸다.
+        val forceClientContent = interactionInProgress || modelGenerating
         // v1.2.5: 같은 텍스트가 1.5초 안에 다시 들어오면(전송 버튼 연타, IME Enter 이중 이벤트,
         // 알림 RemoteInput 중복 전달) 이미 보낸 명령으로 보고 조용히 무시한다 — 한 번의 명령이 두 턴으로 실행되지 않게.
         val now = SystemClock.elapsedRealtime()
@@ -3692,7 +3716,11 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         return try {
-            val ok = liveClient?.sendTextMessage(t) ?: false
+            val ok = if (forceClientContent) {
+                liveClient?.sendClientContent(t, turnComplete = true) ?: false
+            } else {
+                liveClient?.sendTextMessage(t) ?: false
+            }
             // v1.2.5: 실제로 전송에 성공했을 때만 중복 창을 기록한다(연결 대기 중 실패 후 재시도는 허용).
             if (ok) {
                 chatSubmitGate.record(t, now)
@@ -3702,17 +3730,25 @@ class SkyForegroundService : Service() {
                 sendClaimGuard.onNewUserTurn()
                 // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
                 toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true)
-                // v1.2.9-test (code 65): 필러 워치독 새 턴 + 첫 서버 반응까지 화면 프레임 일시정지 +
-                //  3초 무응답/빈 턴이면 clientContent 로 1회 폴백 예약.
+                // v1.2.9-test (code 65): 필러 워치독 새 턴 + 첫 서버 반응까지 화면 프레임 일시정지.
                 val nowUptime = SystemClock.uptimeMillis()
                 try {
                     fillerWatchdog.onUserTurn(nowUptime)
                 } catch (_: Throwable) {
                 }
                 chatTurnVideoPauseUntil = SystemClock.elapsedRealtime() + CHAT_VIDEO_PAUSE_MS
-                pendingChatText = t
-                mainHandler.removeCallbacks(chatFallbackRunnable)
-                mainHandler.postDelayed(chatFallbackRunnable, CHAT_TEXT_FALLBACK_MS)
+                if (forceClientContent) {
+                    // clientContent 는 즉시 생성을 시작하므로 폴백 예약을 걸지 않는다(중복 턴 방지).
+                    pendingChatText = ""
+                    pendingChatSentAt = 0L
+                    mainHandler.removeCallbacks(chatFallbackRunnable)
+                    Log.i(TAG, "chat text sent via clientContent (forced interrupt, modelGenerating/in-progress)")
+                } else {
+                    pendingChatText = t
+                    pendingChatSentAt = nowUptime
+                    mainHandler.removeCallbacks(chatFallbackRunnable)
+                    mainHandler.postDelayed(chatFallbackRunnable, CHAT_TEXT_FALLBACK_MS)
+                }
             }
             if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok
@@ -4190,8 +4226,11 @@ class SkyForegroundService : Service() {
         /** v1.2.8-test (code 61): 수동 정지 뒤 서버 출력 억제 안전 타임아웃(ms). */
         private const val SUPPRESS_OUTPUT_TIMEOUT_MS = 8000L
 
-        /** v1.2.9-test (code 65): 채팅(realtimeInput.text) 무응답 시 clientContent 폴백까지 기다리는 시간. */
-        private const val CHAT_TEXT_FALLBACK_MS = 2800L
+        /** v1.2.9-test (code 65): 채팅(realtimeInput.text) 무응답 시 clientContent 폴백까지 기다리는 시간(3.5초 — 늦은 1차 응답과의 충돌 방지). */
+        private const val CHAT_TEXT_FALLBACK_MS = 3500L
+
+        /** v1.2.9-test (code 65): 채팅 전송 직후 이 시간 안의 빈 turnComplete 는 이전 턴의 잔여 종료로 보고 폴백하지 않는다. */
+        private const val CHAT_STALE_IDLE_GUARD_MS = 400L
 
         /** v1.2.9-test (code 65): 채팅 턴 시작 직후 첫 서버 반응까지 정기 화면 프레임을 멈추는 최대 시간. */
         private const val CHAT_VIDEO_PAUSE_MS = 3000L
