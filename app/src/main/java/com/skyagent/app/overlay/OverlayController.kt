@@ -41,6 +41,7 @@ import android.view.HapticFeedbackConstants
 import android.view.RoundedCorner
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -217,6 +218,12 @@ class OverlayController(
     private var badgeRoot: FrameLayout? = null
     private var badgePill: LinearLayout? = null
     private var badgeLabel: TextView? = null
+    /** v1.2.9-test (code 70): 교차 페이드용 두 번째 라벨(진입 중인 새 문구). 전환 종료 시 badgeLabel 과 교대한다. */
+    private var badgeLabelAlt: TextView? = null
+    /** 두 라벨을 겹쳐 두는 스택(±3dp 슬라이드가 위아래로 잘리지 않게 clipChildren=false). */
+    private var badgeLabelStack: FrameLayout? = null
+    /** 같은 스타일의 미부착 측정 전용 TextView — 라이브 뷰의 measure 캐시를 건드리지 않고 새 문구 폭을 잰다. */
+    private var badgeLabelMeasurer: TextView? = null
     /** v1.2.8-test (code 61): 배지 좌측 미니 활동 인디케이터(점/3-dot/3-bar). */
     private var badgeIndicator: ActivityIndicatorView? = null
     /** v1.2.8-test (code 61): 실행·발화 중에만 배지 우측에 나타나는 정지 버튼(■). */
@@ -266,7 +273,24 @@ class OverlayController(
     private var badgeShowAnimator: ValueAnimator? = null
     private var badgeHideAnimator: ValueAnimator? = null
     private var labelAnimator: ValueAnimator? = null
-    private var labelWidthAnimator: ValueAnimator? = null
+    /** v1.2.9-test (code 70): 진행 중 라벨 전환의 경과(ms). 병합(45ms) 판정·프레임 계산용. */
+    private var currentTransitionElapsedMs: Float = -1f
+    /** v1.2.9-test (code 70): 취소된 애니메이터의 리스너가 상태를 덮어쓰지 않게 하는 세대 토큰. */
+    private var labelAnimGeneration: Long = 0L
+    /** 진행 중 라벨 전환이 도달할 최종 pill 폭(px). 펼침 시작 시 중간 폭 대신 이 값을 접힌 폭으로 쓴다. */
+    private var lastLabelTargetWidthPx: Int = 0
+    /** 45ms 병합 창이 끝나면 최신 문구로 즉시 재타깃하는 러넬(전환이 끝날 때까지 기다리지 않는다). */
+    private val pendingLabelRunnable = Runnable {
+        if (!sessionShown || pendingLabel == null) {
+            pendingLabel = null
+            return@Runnable
+        }
+        pendingLabel = null
+        try {
+            applyBadgeVisualLocked()
+        } catch (_: Throwable) {
+        }
+    }
     private var stopAnimator: ValueAnimator? = null
     private var badgeLabelText: String = ""
     private var stopShown: Boolean = false
@@ -276,9 +300,8 @@ class OverlayController(
     private var chatTransitioning: Boolean = false
     /** 배지 루트의 원래 paddingBottom — 등장/퇴장 슬라이드용 임시 여백의 기준값. */
     private var badgeBasePaddingBottom: Int = 0
-    /** 라벨 아웃 단계 중 새로 들어온 문구 — 아웃이 끝나면 최신값 1회만 인 한다(Round 6 Q6-4). */
+    /** 전환 시작 직후(45ms) 연속 도착한 최신 문구 — 현재 전환이 끝나면 1회만 반영한다. */
     private var pendingLabel: String? = null
-    private var labelOutPhase: Boolean = false
     private val pressAnimators = HashMap<View, ValueAnimator>()
     /** 접힌 배지의 마지막 실측 크기(px) — 이 크기에서 펼쳐진다 */
     private var collapsedW: Int = 0
@@ -367,7 +390,7 @@ class OverlayController(
                 // v1.2.8-test (code 62): 회전 중 진행 중인 폭/등장/채팅 애니메이터 고착 방지(Round 6 Q6-3)
                 try {
                     badgeShowAnimator?.cancel(); badgeShowAnimator = null
-                    labelWidthAnimator?.cancel(); labelWidthAnimator = null
+                    cancelBadgeLabelTransitionLocked()
                     val root = badgeRoot
                     val lp = badgeParams
                     if (root != null && lp != null && !chatExpanded) {
@@ -515,17 +538,17 @@ class OverlayController(
     private fun applyBadgeVisualLocked() {
         val label = badgeLabel ?: return
         val newText = computeBadgeText()
-        setBadgeLabelTextLocked(label, newText)
-        label.setTextColor(
-            if (connectionBadgeState == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
-        )
+        val showStop = ActivityStatePolicy.showsStopButton(connectionBadgeState, activityState)
+        transitionBadgeLabelLocked(newText, showStop)
+        val color = if (connectionBadgeState == ConnectionBadgeState.FAILED) COLOR_BADGE_FAILED else COLOR_TEXT_PRIMARY
+        label.setTextColor(color)
+        badgeLabelAlt?.setTextColor(color)
         try {
             val mode = ActivityStatePolicy.indicatorMode(connectionBadgeState, activityState)
             badgeIndicator?.setMode(mode)
             targetIndicatorPeriodMs = ActivityIndicatorView.periodMsOf(mode)
         } catch (_: Throwable) {
         }
-        val showStop = ActivityStatePolicy.showsStopButton(connectionBadgeState, activityState)
         updateStopButtonLocked(showStop)
     }
 
@@ -550,163 +573,225 @@ class OverlayController(
     private fun easeAccelExit(): PathInterpolator = PathInterpolator(0.4f, 0f, 1f, 1f)
 
     /**
-     * 배지 문구 교체 — 같은 문구면 no-op. 바뀌면 옛 문구 70ms 아웃(위로 4dp) → 새 문구 150ms 인(아래에서 올라 음).
-     * 숫자 스텝(누름는 중 · 2/4 → 3/4)만 바뀔 때는 슬라이드 없이 100ms 크로스페이드만 한다.
-     * 알약 창 폭은 실측 목표 폭으로 190ms 보간해 튐을 없앤다.
+     * v1.2.9-test (code 70): 배지 문구 전환 — 두 TextView 크로스페이드 + 폭 선행 보간.
+     *
+     *  - 옛 글자(active)는 70ms 아웃(alpha→0, 위로 3dp). 새 글자는 다른 TextView(alt)로 옮겨
+     *    [OverlayMotionPolicy.badgeLabelFrame] 타임라인에 따라 페이드 인(아래→제자리)한다.
+     *  - **늘어날 때**: pill 폭이 t=0부터 쿼틱 감속으로 먼저 자라고, 새 글자는 폭이 94% 준비된 뒤에야
+     *    나타난다 → 창 폭보다 긴 글자가 오른쪽에서 잘리던 문제 제거.
+     *  - **줄어들 때**: 옛 글자가 빠져나간 뒤부터 폭이 줄어든다(새 짧은 글자는 항상 들어감).
+     *  - 전환 동안만 pill LayoutParams.width 를 px 로 보간하고, 끝나면 WRAP_CONTENT 로 복원한다.
+     *    창은 WRAP_CONTENT 라 pill 폭을 그대로 따라가므로(터치 영역·자막 추적 동기 유지) 매 프레임
+     *    WindowManager.updateViewLayout 를 직접 호출하지 않는다.
+     *  - 진행 중 새 문구가 오면: 시작 45ms 안이면 마지막 것만 병합, 그 밖에는 현재 보이는 TextView 를
+     *    이어받아(alpha·translation 유지) 세대 토큰으로 이전 애니메이터 리스너를 무효화하고 재시작한다(점프 0).
+     *  - 정지 버튼(■) 최종 상태(showStop)까지 포함한 폭을 목표로 잡아 끝에서 WRAP 전환 시 2차 튐이 없다.
      */
-    private fun setBadgeLabelTextLocked(label: TextView, newText: String) {
-        val oldText = badgeLabelText
-        if (newText == oldText && label.text.toString() == newText) {
-            pendingLabel = null
+    private fun transitionBadgeLabelLocked(newText: String, showStop: Boolean) {
+        val front0 = badgeLabel ?: return
+        val back0 = badgeLabelAlt ?: return
+        val pill = badgePill ?: return
+        val currentText = front0.text?.toString() ?: badgeLabelText
+        if (newText == currentText && newText == badgeLabelText) return
+        // 이미 진행 중인 전환의 목표 문구와 같으면 아무것도 하지 않는다(중복 갱신으로 전환이 늘어지지 않게).
+        if (labelAnimator != null && back0.visibility == View.VISIBLE && back0.text?.toString() == newText) return
+        // 펼침/접힘·첫 표시·모션 OFF: 애니메이션 없이 즉시 반영(펼쳐진 창이 배지 폭으로 줄지 않게)
+        if (chatExpanded || chatTransitioning || chatBar?.visibility == View.VISIBLE || !animationsEnabled() ||
+            badgeLabelText.isEmpty() || front0.width <= 0 || pill.width <= 0
+        ) {
+            cancelBadgeLabelTransitionLocked(frontText = newText)
             return
         }
-        // Round 6 Q6-4: 아웃 단계 중 새 문구가 계속 와도 아웃을 반복하지 않고, 진행 중인 인에서 최신값만 보여 준다.
-        if (labelAnimator != null && labelOutPhase) {
-            pendingLabel = newText
-            return
+        if (labelAnimator != null) {
+            // 새 글자가 이미 옛 글자보다 진하게 보이면 승격한다(연속 취소 시 점프 0).
+            if (back0.visibility == View.VISIBLE && back0.alpha > front0.alpha) {
+                badgeLabel = back0
+                badgeLabelAlt = front0
+            }
+            // leading-edge 즉시 시작 + 시작 직후(45ms) 연속 도착은 마지막 것만 병합.
+            // 전환 종료까지 기다리지 않고 병합 창이 끝나는 즉시(최대 ~45ms) 최신 문구로 재타깃한다.
+            if (currentTransitionElapsedMs in 0f..OverlayMotionPolicy.LABEL_COALESCE_MS.toFloat() && newText != currentText) {
+                pendingLabel = newText
+                val delay = (OverlayMotionPolicy.LABEL_COALESCE_MS - currentTransitionElapsedMs).toLong().coerceAtLeast(8L)
+                mainHandler.removeCallbacks(pendingLabelRunnable)
+                mainHandler.postDelayed(pendingLabelRunnable, delay)
+                return
+            }
         }
+        val active = badgeLabel ?: return
+        val incoming = badgeLabelAlt ?: return
+        val outStartAlpha = if (labelAnimator != null) active.alpha.coerceIn(0f, 1f) else 1f
+        val outStartTransDp = if (labelAnimator != null) active.translationY / density else 0f
+        // 이전 애니메이터 무효화(취소도 세대 토큰으로 무시)
+        labelAnimGeneration += 1L
         labelAnimator?.cancel()
         labelAnimator = null
         pendingLabel = null
-        if (oldText.isEmpty() || label.width <= 0 || !animationsEnabled()) {
-            // 첫 생성 시점·시스템 모션 끔 — 애니메이션 없이 바로 교체
-            label.animate().cancel()
-            label.text = newText
-            label.alpha = 1f
-            label.translationY = 0f
-            badgeLabelText = newText
-            animateBadgeWidthLocked()
-            return
+        currentTransitionElapsedMs = -1f
+        val oldText = active.text?.toString() ?: currentText
+        incoming.text = newText
+        // 폭 측정은 미부착 측정 전용 TextView 로 한다(라이브 뷰 measure 캐시·레이아웃 상태 무변경).
+        val labelW = measureLabelWidthPx(newText)
+        val screenW = try { ScreenMetrics.displaySize(appContext).first } catch (_: Throwable) { dp(360) }
+        val targetW = computePillWidthForLabelLocked(labelW, showStop).coerceAtMost((screenW - dp(24)).coerceAtLeast(dp(160)))
+        val startW = currentPillWidthPxLocked(pill, active, showStop)
+        val growing = targetW > startW
+        val minor = OverlayMotionPolicy.isMinorLabelUpdate(oldText, newText)
+        val timeline = OverlayMotionPolicy.badgeLabelTimeline(growing, minor)
+        // 새 글자는 inStart 전까지 GONE: FrameLayout 폭 측정에 끼어들어 ■ 정지 버튼 폭을 밀어내지 않게 한다.
+        incoming.visibility = View.GONE
+        incoming.alpha = 0f
+        incoming.translationY = dpf(timeline.slideDp)
+        active.visibility = View.VISIBLE
+        active.alpha = outStartAlpha
+        active.translationY = dpf(outStartTransDp)
+        lastLabelTargetWidthPx = targetW
+        // 전환 동안만 pill 폭을 명시적으로 보간한다(상위 타입 LP 사용 — 부모 타입과 무관하게 동작).
+        val plp = pill.layoutParams
+        if (plp != null) {
+            plp.width = startW
+            pill.layoutParams = plp
         }
-        val digitsOnly = OverlayMotionPolicy.differsOnlyInDigits(oldText, newText)
-        val outMs = if (digitsOnly) 45L else OverlayMotionPolicy.LABEL_OUT_MS
-        val inMs = if (digitsOnly) 55L else OverlayMotionPolicy.LABEL_IN_MS
-        val slide = if (digitsOnly) 0f else dpf(OverlayMotionPolicy.LABEL_SLIDE_DP)
-        val total = (outMs + inMs).coerceAtLeast(1L)
-        val startOutAlpha = label.alpha.coerceIn(0f, 1f)
-        var swapped = false
-        labelOutPhase = true
-        var targetText = newText
-        val anim = ValueAnimator.ofFloat(0f, 1f)
-        anim.duration = total
+        val gen = labelAnimGeneration
+        var lastWidth = startW
+        val anim = ValueAnimator.ofFloat(0f, timeline.totalMs.toFloat())
+        anim.duration = timeline.totalMs.coerceAtLeast(1L)
         anim.interpolator = LinearInterpolator()
         anim.addUpdateListener { va ->
+            if (gen != labelAnimGeneration) return@addUpdateListener
             try {
-                val t = (va.animatedValue as Float).coerceIn(0f, 1f)
-                val outFrac = outMs.toFloat() / total.toFloat()
-                if (t < outFrac) {
-                    val p = if (outFrac > 0f) t / outFrac else 1f
-                    label.alpha = startOutAlpha * (1f - p)
-                    label.translationY = -slide * p
-                } else {
-                    if (!swapped) {
-                        swapped = true
-                        labelOutPhase = false
-                        pendingLabel?.let { targetText = it }
-                        pendingLabel = null
-                        label.text = targetText
-                        badgeLabelText = targetText
-                        animateBadgeWidthLocked()
-                        label.translationY = slide
+                val elapsed = (va.animatedValue as Float).coerceIn(0f, timeline.totalMs.toFloat())
+                currentTransitionElapsedMs = elapsed
+                val f = OverlayMotionPolicy.badgeLabelFrame(elapsed, timeline, outStartAlpha, outStartTransDp)
+                active.alpha = f.outAlpha
+                active.translationY = dpf(f.outSlideDp)
+                // 아웃이 끝나면 옛 글자는 GONE — INVISIBLE 로 두면 FrameLayout 측정에 계속 끼어들어
+                // 줄어드는 동안 ■ 버튼이 0폭으로 눌린다.
+                if (f.outAlpha <= 0.001f && active.visibility != View.GONE) active.visibility = View.GONE
+                if (f.inStarted) {
+                    if (incoming.visibility != View.VISIBLE) incoming.visibility = View.VISIBLE
+                    incoming.alpha = f.inAlpha
+                    incoming.translationY = dpf(f.inSlideDp)
+                }
+                val w = (startW + (targetW - startW) * f.widthProgress).roundToInt().coerceAtLeast(1)
+                if (w != lastWidth) {
+                    lastWidth = w
+                    val lp = pill.layoutParams
+                    if (lp != null) {
+                        lp.width = w
+                        pill.layoutParams = lp
                     }
-                    val q = ((t - outFrac) / (1f - outFrac).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
-                    val eased = 1f - (1f - q) * (1f - q)
-                    label.alpha = eased
-                    label.translationY = slide * (1f - eased)
                 }
             } catch (_: Throwable) {
             }
         }
         anim.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationCancel(animation: Animator) {
-                if (labelAnimator === animation) labelOutPhase = false
-            }
-
             override fun onAnimationEnd(animation: Animator) {
-                if (labelAnimator !== animation) return
+                if (labelAnimator !== animation || gen != labelAnimGeneration) return
                 labelAnimator = null
-                labelOutPhase = false
-                if (!swapped) {
-                    val latest = pendingLabel ?: newText
-                    pendingLabel = null
-                    label.text = latest
-                    badgeLabelText = latest
+                currentTransitionElapsedMs = -1f
+                lastLabelTargetWidthPx = 0
+                active.visibility = View.GONE
+                active.alpha = 0f
+                active.translationY = 0f
+                incoming.visibility = View.VISIBLE
+                incoming.alpha = 1f
+                incoming.translationY = 0f
+                badgeLabel = incoming
+                badgeLabelAlt = active
+                badgeLabelText = newText
+                val lp = pill.layoutParams
+                if (lp != null && lp.width != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                    lp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+                    pill.layoutParams = lp
                 }
-                label.alpha = 1f
-                label.translationY = 0f
+                val pending = pendingLabel
+                pendingLabel = null
+                if (pending != null) {
+                    mainHandler.removeCallbacks(pendingLabelRunnable)
+                    try {
+                        applyBadgeVisualLocked()
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         })
         labelAnimator = anim
         anim.start()
     }
 
-    /**
-     * 접힌 배지 알약의 창 폭을 옛 폭 → 새 문구 실측 폭으로 부드럽게 보간한다.
-     * 끝나면 WRAP_CONTENT 로 돌려 다른 상태 변화에 자동으로 맞게 한다.
-     */
-    private fun animateBadgeWidthLocked() {
-        val root = badgeRoot ?: return
-        val pill = badgePill ?: return
-        val lp = badgeParams ?: return
-        if (chatExpanded || chatTransitioning || chatBar?.visibility == View.VISIBLE) return
-        val unspec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        try {
-            pill.measure(unspec, unspec)
-        } catch (_: Throwable) {
-            return
+    /** 진행 중 라벨 전환을 무효화하고 front 를 [frontText] 로 즉시 스냅한다(펼침·퇴장·모션 OFF). */
+    private fun cancelBadgeLabelTransitionLocked(frontText: String? = null) {
+        labelAnimGeneration += 1L
+        labelAnimator?.cancel()
+        labelAnimator = null
+        pendingLabel = null
+        mainHandler.removeCallbacks(pendingLabelRunnable)
+        currentTransitionElapsedMs = -1f
+        lastLabelTargetWidthPx = 0
+        val front = badgeLabel
+        val back = badgeLabelAlt
+        if (frontText != null && front != null) {
+            if (front.text?.toString() != frontText) front.text = frontText
+            badgeLabelText = frontText
         }
-        val targetW = pill.measuredWidth.coerceAtLeast(1)
-        val curW = when {
-            lp.width > 0 -> lp.width
-            root.width > 0 -> root.width
-            else -> targetW
+        front?.let {
+            it.visibility = View.VISIBLE
+            it.alpha = 1f
+            it.translationY = 0f
+            badgeLabelText = frontText ?: it.text?.toString() ?: badgeLabelText
         }
-        labelWidthAnimator?.cancel()
-        labelWidthAnimator = null
-        if (curW == targetW || !animationsEnabled()) {
-            if (lp.width != WindowManager.LayoutParams.WRAP_CONTENT) {
-                lp.width = WindowManager.LayoutParams.WRAP_CONTENT
-                try {
-                    hostWm.updateViewLayout(root, lp)
-                } catch (_: Throwable) {
-                }
-            }
-            return
+        back?.let {
+            it.visibility = View.GONE
+            it.alpha = 0f
+            it.translationY = 0f
         }
-        val anim = ValueAnimator.ofFloat(curW.toFloat(), targetW.toFloat())
-        anim.duration = OverlayMotionPolicy.LABEL_WIDTH_MS
-        anim.interpolator = easeStandard()
-        var cancelled = false
-        anim.addUpdateListener { va ->
-            try {
-                val w = (va.animatedValue as Float).roundToInt().coerceAtLeast(1)
-                if (lp.width != w) {
-                    lp.width = w
-                    hostWm.updateViewLayout(root, lp)
-                    syncSubtitlePositionLocked()
-                }
-            } catch (_: Throwable) {
-            }
+        val pill = badgePill
+        val plp = pill?.layoutParams
+        if (plp != null && plp.width != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            plp.width = ViewGroup.LayoutParams.WRAP_CONTENT
+            pill.layoutParams = plp
         }
-        anim.addListener(object : AnimatorListenerAdapter() {
-            override fun onAnimationCancel(animation: Animator) {
-                cancelled = true
-            }
-
-            override fun onAnimationEnd(animation: Animator) {
-                if (cancelled) return
-                labelWidthAnimator = null
-                try {
-                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
-                    hostWm.updateViewLayout(root, lp)
-                    syncSubtitlePositionLocked()
-                } catch (_: Throwable) {
-                }
-            }
-        })
-        labelWidthAnimator = anim
-        anim.start()
     }
+
+    /** 미부착 측정 전용 TextView 로 새 문구의 실제 폭(px)을 잰다(maxWidth 로 상한). */
+    private fun measureLabelWidthPx(newText: String): Int {
+        val m = badgeLabelMeasurer ?: return dp(80)
+        m.text = newText
+        m.measure(
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        return m.measuredWidth.coerceAtLeast(0).coerceAtMost(maxBadgeLabelWidthPx())
+    }
+
+    /** 라벨 최대 가로 폭(px) — 인디케이터 23dp + 정지 버튼 49dp + 패딩 최대 32dp + 여백을 빼고 화면 밖 확장을 막는다. */
+    private fun maxBadgeLabelWidthPx(): Int = try {
+        val (sw, _) = ScreenMetrics.displaySize(appContext)
+        (sw - dp(128)).coerceAtLeast(dp(80))
+    } catch (_: Throwable) {
+        dp(240)
+    }
+
+    /** 라벨 [labelW] px + 현재 pill 패딩·인디케이터 + 정지 버튼 최종 폭(showStop)으로 pill 목표 폭을 계산한다. */
+    private fun computePillWidthForLabelLocked(labelW: Int, showStop: Boolean): Int {
+        val pill = badgePill ?: return labelW
+        val indW = (badgeIndicator?.layoutParams as? LinearLayout.LayoutParams)?.let { it.width + it.marginEnd }
+            ?: (dp(16) + dp(7))
+        // applyStopProgressLocked(p=1) 최종값과 정확히 같은 합: stop 38dp + divider 1dp + margin 9dp + 1dp
+        val stopW = if (showStop) dp(38) + dp(1) + dp(9) + dp(1) else 0
+        return pill.paddingLeft + pill.paddingRight + indW + labelW + stopW
+    }
+
+    /** 현재 pill 폭(px) — 보간 중이면 진행 중 LayoutParams 폭, 아니면 실측 폭. */
+    private fun currentPillWidthPxLocked(pill: View, label: TextView, showStop: Boolean): Int {
+        val lpW = pill.layoutParams?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT
+        if (lpW > 0) return lpW
+        if (pill.width > 0) return pill.width
+        val lw = if (label.width > 0) label.width else label.measuredWidth
+        return computePillWidthForLabelLocked(lw, showStop)
+    }
+
 
     /**
      * ■ 정지 버튼 + 1dp 구분선 등장/퇴장 — 폭(0↔30dp)·마진·알파·스케일(0.8↔1.0)을 함께 보간한다.
@@ -918,10 +1003,7 @@ class OverlayController(
         mainHandler.removeCallbacks(transientLabelRunnable)
         badgeShowAnimator?.cancel()
         badgeShowAnimator = null
-        labelAnimator?.cancel()
-        labelAnimator = null
-        labelWidthAnimator?.cancel()
-        labelWidthAnimator = null
+        cancelBadgeLabelTransitionLocked()
         stopAnimator?.cancel()
         stopAnimator = null
         if (root == null || lp == null || !animationsEnabled() || chatExpanded) {
@@ -1141,8 +1223,7 @@ class OverlayController(
         // v1.2.8-test (code 62): 하단 바 모션 애니메이터·프레스 애니메이터 정리(누수·유령 제거 방지)
         badgeShowAnimator?.cancel(); badgeShowAnimator = null
         badgeHideAnimator?.cancel(); badgeHideAnimator = null
-        labelAnimator?.cancel(); labelAnimator = null
-        labelWidthAnimator?.cancel(); labelWidthAnimator = null
+        cancelBadgeLabelTransitionLocked()
         stopAnimator?.cancel(); stopAnimator = null
         for (a in pressAnimators.values) {
             try { a.cancel() } catch (_: Throwable) { }
@@ -1221,6 +1302,9 @@ class OverlayController(
         badgeRoot = null
         badgePill = null
         badgeLabel = null
+        badgeLabelAlt = null
+        badgeLabelStack = null
+        badgeLabelMeasurer = null
         badgeIndicator = null
         badgeDivider = null
         badgeStopButton = null
@@ -1694,7 +1778,8 @@ class OverlayController(
             // --- 접힌 상태: 작은 "Gemini가 사용 중" 알약 배지 (v1.1.9: 단색 다크 미니멀)
             val pill = LinearLayout(hostContext).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+                // v1.2.9-test (code 70): 폭 보간 중에도 내용(인디케이터·라벨·정지 버튼)이 가운데 유지된다.
+                gravity = Gravity.CENTER
                 setPadding(dp(12), dp(6), dp(12), dp(6))
                 background = badgeBackground()
                 isClickable = true
@@ -1712,20 +1797,41 @@ class OverlayController(
                 indicator,
                 LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(7) }
             )
-            val label = TextView(hostContext).apply {
+            val labelStyle: () -> TextView = {
+                TextView(hostContext).apply {
+                    setTextColor(COLOR_TEXT_PRIMARY)
+                    textSize = 11.5f
+                    maxLines = 1
+                    includeFontPadding = false
+                    letterSpacing = 0.01f
+                    // v1.2.9-test (code 70): 아주 긴 문구는 화면 밖으로 넘치지 않고 말줄임(잘림·줄바꿈 방지).
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = maxBadgeLabelWidthPx()
+                    // v1.2.8-test (code 61): 스텝 숫자(2/4) 가 바뀔 때 배지 폼이 떨리지 않게 고정폭 숫자.
+                    fontFeatureSettings = "tnum"
+                    isClickable = false
+                    isFocusable = false
+                }
+            }
+            val label = labelStyle().apply {
                 // v1.2.8-test (code 54): 시작 직후에는 "연결 중" — 연결 완료 시 updateConnectionState(ACTIVE) 로 바뀐다.
                 text = badgeTextForState(connectionBadgeState)
-                setTextColor(COLOR_TEXT_PRIMARY)
-                textSize = 11.5f
-                maxLines = 1
-                includeFontPadding = false
-                letterSpacing = 0.01f
-                // v1.2.8-test (code 61): 스텝 숫자(2/4) 가 바뀔 때 배지 폼이 떨리지 않게 고정폭 숫자.
-                fontFeatureSettings = "tnum"
-                isClickable = false
-                isFocusable = false
             }
-            pill.addView(label)
+            val labelAlt = labelStyle().apply {
+                text = ""
+                alpha = 0f
+                visibility = View.GONE
+            }
+            // v1.2.9-test (code 70): 두 라벨을 겹쳐 crossfade 한다. ±3dp 슬라이드가 잘리지 않게 상하 클리핑을 끈다.
+            val labelStack = FrameLayout(hostContext).apply {
+                clipChildren = false
+                clipToPadding = false
+                addView(label, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+                addView(labelAlt, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL))
+            }
+            pill.addView(labelStack)
+            // v1.2.9-test (code 70): 폭 측정 전용(미부착) — 라이브 TextView 의 measure 상태를 오염시키지 않는다.
+            val labelMeasurer = labelStyle()
 
             // v1.2.8-test (code 61): 실행·발화 중에만 나타나는 우측 정지 버튼(■).
             val divider = View(hostContext).apply {
@@ -1902,6 +2008,9 @@ class OverlayController(
             badgeBasePaddingBottom = root.paddingBottom
             badgePill = pill
             badgeLabel = label
+            badgeLabelAlt = labelAlt
+            badgeLabelStack = labelStack
+            badgeLabelMeasurer = labelMeasurer
             badgeIndicator = indicator
             badgeDivider = divider
             badgeStopButton = stop
@@ -2046,7 +2155,11 @@ class OverlayController(
         }
         // 접힌 배지의 실제 크기를 기준으로 그 자리에서 자라난다.
         if (lp.width == WindowManager.LayoutParams.WRAP_CONTENT && root.width > 0) {
-            collapsedW = root.width
+            // v1.2.9-test (code 70): 라벨 폭 전환 중이면 아직 중간 픽셀인 root.width 대신 최종 목표 폭을 쓰고
+            // 전환을 즉시 끝내(WRAP 복원) 펼침이 튀지 않게 한다.
+            val transitionTarget = if (labelAnimator != null) lastLabelTargetWidthPx else 0
+            if (labelAnimator != null) cancelBadgeLabelTransitionLocked(frontText = computeBadgeText())
+            collapsedW = if (transitionTarget > 0) transitionTarget else root.width
             collapsedH = root.height
         }
         if (collapsedW <= 0) collapsedW = dp(112)
@@ -2133,8 +2246,7 @@ class OverlayController(
         if (badgePill == null || chatBar == null) return
         badgeAnimator?.cancel()
         chatTransitioning = true
-        labelWidthAnimator?.cancel()
-        labelWidthAnimator = null
+        cancelBadgeLabelTransitionLocked()
         val targetF = if (expand) 1f else 0f
         val curW = lp.width.takeIf { it > 0 } ?: if (expand) collapsedW else expandedBarWidthPx()
         val curH = lp.height.takeIf { it > 0 } ?: if (expand) collapsedH else expandedBarHeightPx()
@@ -2193,7 +2305,7 @@ class OverlayController(
                         }
                         // 펼침 동안 미뤄 둔 배지 폭을 최종 문구 기준으로 맞춘다.
                         try {
-                            animateBadgeWidthLocked()
+                            cancelBadgeLabelTransitionLocked(frontText = computeBadgeText())
                         } catch (_: Throwable) {
                         }
                     }
@@ -2734,8 +2846,8 @@ class OverlayController(
         postSafe {
             if (!sessionShown) return@postSafe
             if (connectionBadgeState == ConnectionBadgeState.ACTIVE) {
-                badgeLabel?.text = usageBadgeLabel(modelName)
-                badgeLabel?.setTextColor(COLOR_TEXT_PRIMARY)
+                // v1.2.9-test (code 70): 직접 대입(애니·폭 보간 우회) 대신 공용 전환 경로로 통일한다.
+                applyBadgeVisualLocked()
             }
         }
     }

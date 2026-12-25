@@ -1,5 +1,7 @@
 package com.skyagent.app.overlay
 
+import kotlin.math.roundToLong
+
 /**
  * v1.2.8-test (code 62): 하단 바(배지·정지 버튼·인라인 채팅) 전환 애니메이션의 순수 정책.
  *
@@ -17,13 +19,163 @@ object OverlayMotionPolicy {
     const val SHOW_SLIDE_DP = 10f
     const val SHOW_START_SCALE = 0.94f
 
-    /** 상태 라벨 교체: 옛 문구 70ms 아웃(위로 4dp) → 새 문구 150ms 인(아래 4dp 에서 올라옴). */
+    /** 상태 라벨 교체: 옛 문구 70ms 아웃(위로 3dp) → 새 문구 150ms 인(아래 3dp 에서 올라옴). */
     const val LABEL_OUT_MS = 70L
     const val LABEL_IN_MS = 150L
-    const val LABEL_SLIDE_DP = 4f
+    const val LABEL_SLIDE_DP = 3f
 
-    /** 배지 문구 길이가 바뀔 때 알약 창 폭을 부드럽게 보간하는 시간. */
+    /** 배지 문구 길이가 바뀔 때 알약 창 폭을 부드럽게 보간하는 시간. (code 70: 전환별 타임라인은 badgeLabelTimeline) */
     const val LABEL_WIDTH_MS = 190L
+
+    // ---------------------------------------------------------------- v1.2.9-test (code 70): 배지 라벨 전환 타임라인
+    // "글 바뀔 때 어색" 근본 원인 수정:
+    //  - 아웃 70ms 뒤 교체 순간 글자가 비며, 폭 보간(190ms)이 인페이드(150ms)보다 느려 긴 문구가 창 폭 부족으로 잘렸다.
+    //  - 이제 **폭이 먼저 자라고**(쿼틱 감속, t=0 시작) 새 글자는 폭이 94% 준비된 뒤에만 페이드 인한다(잘림 0).
+    //  - 줄어들 때는 옛 글자가 빠져나간 뒤(아웃 종료)부터 줄여 짧은 새 글자만 보이게 한다.
+    //  - 숫자/카운터만 바뀌는 경미한 변경은 슬라이드 없는 짧은 전환(95~110ms).
+    /** 새 문구가 더 길 때(늘어날 때) 폭 보간 시간. t=0부터 시작한다. */
+    const val LABEL_GROW_MS = 120L
+    /** 새 문구가 더 짧을 때(줄어들 때) 폭 보간 시간. 아웃 종료 후 시작한다. */
+    const val LABEL_SHRINK_MS = 120L
+    /** 늘어날 때 새 글자 페이드 인을 시작하기 전에 확보해야 하는 폭 진행률. */
+    const val LABEL_WIDTH_READY = 0.94f
+    const val LABEL_MINOR_OUT_MS = 40L
+    const val LABEL_MINOR_WIDTH_MS = 70L
+    const val LABEL_MINOR_IN_MS = 55L
+    const val LABEL_MINOR_SLIDE_DP = 2f
+    /** 전환이 막 시작된 뒤 이 시간 안에 연속 도착한 문구는 마지막 것만 보여 준다(leading-edge 즉시 시작 + 짧은 병합). */
+    const val LABEL_COALESCE_MS = 45L
+    /** 옛 글자 아웃 종료 전에 새 글자 인을 시작하는 겹침(ms) — 두 글자가 모두 alpha 0 인 빈 배지 깜빡임 방지. */
+    const val LABEL_CROSSFADE_OVERLAP_MS = 20L
+    /** 경미한 변경(minor)에서의 아웃→인 겹침(ms). */
+    const val LABEL_MINOR_OVERLAP_MS = 15L
+    private val COUNTER_REGEX = Regex("\\d+/\\d+")
+
+    /** 배지 라벨 전환 타임라인(ms·dp). growing=새 문구가 더 길다, minor=숫자/카운터만 변경. */
+    data class BadgeLabelTimeline(
+        val outMs: Long,
+        val widthDelayMs: Long,
+        val widthMs: Long,
+        val inStartMs: Long,
+        val inMs: Long,
+        val totalMs: Long,
+        val slideDp: Float,
+        val growing: Boolean,
+        val minor: Boolean
+    )
+
+    /** 한 프레임의 라벨 전환 상태(순수 값). */
+    data class BadgeLabelFrame(
+        val outAlpha: Float,
+        val outSlideDp: Float,
+        val inAlpha: Float,
+        val inSlideDp: Float,
+        val widthProgress: Float,
+        val widthDone: Boolean,
+        val inStarted: Boolean
+    )
+
+    /** 쿼틱 감속(1-(1-p)^4) 이 [threshold] 에 도달하는 정규화 시간(0..1). */
+    fun quarticOutReadyTime(threshold: Float): Float {
+        val t = threshold.coerceIn(0f, 0.9999f)
+        return 1f - Math.pow((1.0 - t).toDouble(), 0.25).toFloat()
+    }
+
+    fun cubicOut(p: Float): Float {
+        val q = 1f - p.coerceIn(0f, 1f)
+        return 1f - q * q * q
+    }
+
+    fun quarticOut(p: Float): Float {
+        val q = 1f - p.coerceIn(0f, 1f)
+        val q2 = q * q
+        return 1f - q2 * q2
+    }
+
+    /** 숫자 스텝(2/4→3/4) 또는 같은 접두사 + " · n/m" 카운터만 바뀌는 경미한 변경인가. */
+    fun isMinorLabelUpdate(oldText: String, newText: String): Boolean {
+        if (oldText.isEmpty() || newText.isEmpty()) return false
+        if (differsOnlyInDigits(oldText, newText)) return true
+        return isCounterSuffix(oldText, newText) || isCounterSuffix(newText, oldText)
+    }
+
+    private fun isCounterSuffix(short: String, long: String): Boolean {
+        if (!long.startsWith(short)) return false
+        val rest = long.substring(short.length)
+        if (!rest.startsWith(" · ")) return false
+        return rest.substring(3).matches(COUNTER_REGEX)
+    }
+
+    /**
+     * 전환 타임라인 계산 (code 70 Round 2 수정: outMs 이중 합산으로 생기던 63ms 빈 배지 깜빡임 제거).
+     *  - growing: 폭은 t=0부터 자라고(쿼틱 감속, 94% 도달 ≈ 61ms). 새 글자 인은 "폭 준비 시각"과
+     *    "아웃 종료 − 겹침(20ms)" 중 늦은 쪽에서 시작한다(= 61ms, 옛 글자와 약 9ms 자연 겹침, 빈 공백 0). 총 ≈211ms.
+     *  - shrinking: 인은 아웃 종료 − 20ms(= 50ms)에 시작, 폭은 아웃 종료(70ms)부터 120ms 줄어든다. 총 200ms.
+     *  - minor: 슬라이드 2dp·짧은 전환, 겹침 15ms. 총 ≤ 120ms.
+     */
+    fun badgeLabelTimeline(growing: Boolean, minor: Boolean): BadgeLabelTimeline {
+        if (minor) {
+            val out = LABEL_MINOR_OUT_MS
+            val wms = LABEL_MINOR_WIDTH_MS
+            val widthDelay = if (growing) 0L else out
+            val inStart = (out - LABEL_MINOR_OVERLAP_MS).coerceAtLeast(0L)
+            val total = maxOf(out, widthDelay + wms, inStart + LABEL_MINOR_IN_MS)
+            return BadgeLabelTimeline(out, widthDelay, wms, inStart, LABEL_MINOR_IN_MS, total, LABEL_MINOR_SLIDE_DP, growing, true)
+        }
+        val out = LABEL_OUT_MS
+        val wms = if (growing) LABEL_GROW_MS else LABEL_SHRINK_MS
+        val widthDelay = if (growing) 0L else out
+        val overlapStart = (out - LABEL_CROSSFADE_OVERLAP_MS).coerceAtLeast(0L)
+        val inStart = if (growing) {
+            val readyMs = (wms * quarticOutReadyTime(LABEL_WIDTH_READY)).roundToLong()
+            maxOf(overlapStart, readyMs)
+        } else {
+            overlapStart
+        }
+        val total = maxOf(out, widthDelay + wms, inStart + LABEL_IN_MS)
+        return BadgeLabelTimeline(out, widthDelay, wms, inStart, LABEL_IN_MS, total, LABEL_SLIDE_DP, growing, false)
+    }
+
+    /**
+     * [elapsedMs] 시점의 프레임.
+     *  - outAlpha/outSlideDp: 옛 글자(시작값 [outStartAlpha]/[outStartTransDp] 에서 이어받음 → −slideDp).
+     *  - inAlpha/inSlideDp: 새 글자(0→1, +slideDp→0). inStartMs 이전에는 항상 alpha 0.
+     *  - widthProgress: pill 폭 보간 0..1(늘어날 때 쿼틱 감속, 줄어들 때 큐빅 감속).
+     */
+    fun badgeLabelFrame(
+        elapsedMs: Float,
+        timeline: BadgeLabelTimeline,
+        outStartAlpha: Float = 1f,
+        outStartTransDp: Float = 0f
+    ): BadgeLabelFrame {
+        val t = elapsedMs.coerceAtLeast(0f)
+        val outP = if (timeline.outMs > 0L) (t / timeline.outMs).coerceIn(0f, 1f) else 1f
+        val outQ = 1f - outP
+        val outAlpha = outStartAlpha.coerceIn(0f, 1f) * outQ * outQ
+        val outEase = 1f - outQ * outQ * outQ
+        val outSlide = outStartTransDp + (-timeline.slideDp - outStartTransDp) * outEase
+        val widthP = when {
+            t <= timeline.widthDelayMs -> 0f
+            timeline.widthMs <= 0L -> 1f
+            else -> ((t - timeline.widthDelayMs) / timeline.widthMs).coerceIn(0f, 1f)
+        }
+        val widthProgress = if (timeline.growing) quarticOut(widthP) else cubicOut(widthP)
+        val inP = when {
+            t <= timeline.inStartMs -> 0f
+            timeline.inMs <= 0L -> 1f
+            else -> ((t - timeline.inStartMs) / timeline.inMs).coerceIn(0f, 1f)
+        }
+        val inEased = cubicOut(inP)
+        return BadgeLabelFrame(
+            outAlpha = outAlpha.coerceIn(0f, 1f),
+            outSlideDp = outSlide,
+            inAlpha = if (t <= timeline.inStartMs) 0f else inEased.coerceIn(0f, 1f),
+            inSlideDp = timeline.slideDp * (1f - inEased),
+            widthProgress = widthProgress,
+            widthDone = widthP >= 1f,
+            inStarted = t > timeline.inStartMs
+        )
+    }
 
     /** 정지 버튼(■)·구분선 등장/퇴장: 폭 0↔30dp + 알파 + 0.8↔1.0 스케일. */
     const val STOP_IN_MS = 190L

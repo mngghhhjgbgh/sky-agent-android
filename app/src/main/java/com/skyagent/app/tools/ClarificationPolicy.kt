@@ -63,25 +63,62 @@ object ClarificationPolicy {
         var i = 0
         while (i + len <= u.length) {
             val sub = u.substring(i, i + len)
-            if (editDistanceAtMost(t, sub, maxDist) && !isRegularInflection(t, sub)) return true
+            if (editDistanceAtMost(t, sub, maxDist) && !isRegularInflection(t, sub, u, i + len)) return true
             i++
         }
         return false
     }
 
-    /** 규칙적 활용(간접화법 어미·받침 변화) 쌍 — STT 오인식으로 보지 않는다. */
+    /**
+     * 규칙적 활용(간접화법 어미·받침 변화) 쌍 — STT 오인식으로 보지 않는다.
+     * v1.2.9-test (code 70): 실사용에서 놓치던 좁은 활용 쌍만 보강(오↔와, 봐↔보, 줘↔주, 써↔쓰, 가↔갈, 해↔할).
+     */
     private val INFLECTION_LAST_PAIRS: List<Pair<Char, Char>> = listOf(
         '하' to '해', '냐' to '어', '냐' to '아', '냐' to '지', '다' to '어', '다' to '아', '다' to '야',
         '다' to '지', '간' to '가', '온' to '와', '한' to '해', '할' to '해', '든' to '들', '은' to '어', '는' to '어',
-        '는' to '아', '야' to '아', '자' to '자'
+        '는' to '아', '야' to '아', '자' to '자',
+        // code 70 Round 2: '자'↔'요' 는 2글자 명사("피자"↔"피요") 오인식을 통과시키므로 넣지 않는다 — 규칙 B(길이≥3+문맥)가 처리한다.
+        '오' to '와', '봐' to '보', '줘' to '주', '써' to '쓰', '가' to '갈', '해' to '할'
     )
 
-    private fun isRegularInflection(text: String, sub: String): Boolean {
+    /** 간접화법 인용 표지 — 매칭 구간 바로 뒤에 이어지면 인용문을 자연스럽게 바꾼 활용으로 본다. */
+    private val QUOTE_MARKERS: List<String> = listOf("고", "라고", "다고", "자고", "냐고")
+
+    /** 발화 쪽 인용 종결어미(최소 3글자 구문에서만). */
+    private val CITATION_ENDINGS: Set<Char> = setOf('자', '다', '냐', '니', '라')
+
+    /** 보낼 문구 쪽 대화 종결어미(요/어/아/…). '해·한·할·하' 는 넣지 않는다 — "사랑래"↔"사랑해" 오인식을 계속 검출하기 위해서다. */
+    private val SPEECH_ENDINGS: Set<Char> = setOf('요', '어', '아', '여', '지', '네', '죠', '야', '게', '자', '까')
+
+    /**
+     * v1.2.9-test (code 70): 활용/인용 변환을 방향성·문맥으로 판정한다(평면 어미 집합 금지 — "사랑라"↔"사랑해", "바다"↔"바라" 오통과 방지).
+     *  - 규칙 C: 마지막 글자 1개 쌍(위 표) — 기존 동작 유지.
+     *  - 규칙 A: 인용 표지 경계 + 존댓말(요) 변환 — 앞부분(len-1) 완전 일치, text.last()=='요',
+     *           발화 매칭 구간 바로 뒤에 인용 표지(고/라고/다고/자고/냐고)가 이어짐. ("사랑해라"→"사랑해요")
+     *  - 규칙 B: 방향성 종결어미 치환 — 길이 3+ 에서 발화 끝 글자가 인용 종결어미{자,다,냐,니,라}이고
+     *           바로 뒤가 '고' 이거나 발화 끝일 때, text 끝 글자가 대화 종결어미면 활용. ("만나자"→"만나요")
+     */
+    private fun isRegularInflection(text: String, sub: String, utterance: String, matchEnd: Int): Boolean {
         if (text.length != sub.length || text.length < 2) return false
-        if (text.dropLast(1) != sub.dropLast(1)) return false
-        val a = text.last()
-        val b = sub.last()
-        return INFLECTION_LAST_PAIRS.any { (x, y) -> (a == x && b == y) || (a == y && b == x) }
+        if (text.dropLast(1) == sub.dropLast(1)) {
+            val a = text.last()
+            val b = sub.last()
+            if (INFLECTION_LAST_PAIRS.any { (x, y) -> (a == x && b == y) || (a == y && b == x) }) return true
+        }
+        if (text.length >= 3 && text.last() == '요' && text.dropLast(1) == sub.dropLast(1)) {
+            // code 70 Round 2: matchEnd 는 sub 를 잘라낸 문자열(정규화된 u) 기준 인덱스 — 경계 밖이면 빈 꼬리.
+            val tail = if (matchEnd in 0..utterance.length) utterance.substring(matchEnd) else ""
+            if (QUOTE_MARKERS.any { tail.startsWith(it) }) return true
+        }
+        if (text.length >= 3) {
+            val uChar = sub.last()
+            val tChar = text.last()
+            if (uChar in CITATION_ENDINGS && tChar in SPEECH_ENDINGS) {
+                val after = utterance.getOrNull(matchEnd)
+                if (after == '고' || matchEnd >= utterance.length) return true
+            }
+        }
+        return false
     }
 
     /**

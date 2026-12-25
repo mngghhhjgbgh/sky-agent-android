@@ -131,20 +131,18 @@ class LiveProtocolTest {
 
     @Test
     fun earlierActionFirstAndScopeGuidanceIsKept() {
-        // code 67 Action-First + 최소 확인
+        // code 67 Action-First — code 70 에서 질문 허용 목록(3경우) 중심으로 재정리
         assertTrue(ko.contains("행동 우선"))
-        assertTrue(ko.contains("되묻지 말고 즉시 실행"))
+        assertTrue(ko.contains("허락·재확인 없이 즉시 실행"))
         assertTrue(ko.contains("순수 화면 읽기"))
-        assertTrue(ko.contains("최소 확인"))
-        assertTrue(ko.contains("진행할까요?"))
+        assertTrue(ko.contains("질문 허용 목록"))
         assertTrue(ko.contains("SIDE_EFFECT_NOT_REQUESTED"))
         assertTrue(ko.contains("종이비행기"))
         assertTrue(ko.contains("Direct·Messages·Inbox·Chat"))
         assertTrue(ko.contains("정상 경로 스크롤·뒤로 1회까지 허용"))
         assertTrue(en.contains("Action-first"))
-        assertTrue(en.contains("never ask \"Shall I...? / May I...?\""))
-        assertTrue(en.contains("Minimal confirmation"))
-        assertTrue(en.contains("Should I proceed?"))
+        assertTrue(en.contains("closed question allowlist"))
+        assertTrue(en.contains("verify on screen instead of asking"))
         assertTrue(en.contains("paper plane"))
         assertTrue(en.contains("Direct, Messages, Inbox, paper plane"))
         assertTrue(en.contains("one normal scroll/back is allowed"))
@@ -170,14 +168,23 @@ class LiveProtocolTest {
 
     @Test
     fun code68ClarifyBalanceAndFalseNegativeGuidance() {
-        // ② 행동 우선 vs 1회 확인의 균형 — 명확하면 즉시, 깨진 STT·불명확하면 딱 한 번 짧게 되묻는다
-        assertTrue(ko.contains("행동 우선 + 못 알아들으면 1회 확인"))
-        assertTrue(ko.contains("딱 한 번 짧고 자연스럽게 되묻는다"))
-        assertTrue(ko.contains("사랑해라고 보내면 될까요?"))
-        assertTrue(ko.contains("긍정(응/어/맞아)이 오면 곧바로 실행"))
-        assertTrue(en.contains("Action-first + ask once when truly unclear"))
-        assertTrue(en.contains("ask ONE short question"))
-        assertTrue(en.contains("never ask again"))
+        // ② code 70: 질문 허용 목록 3경우(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED)만 묻고,
+        //    "~할까요?" 질문 템플릿은 시스템 프롬프트에서 제거됐다(과잉 질문 재발 방지).
+        assertTrue(ko.contains("질문 허용 목록(아래 3가지 경우에만 묻는다)"))
+        assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 3가지뿐이다"))
+        assertTrue(ko.contains("검색·열린 탐색에는 적용하지 않는다"))
+        assertTrue(ko.contains("clarify_required"))
+        assertTrue(ko.contains("긍정(응/어/맞아/보내)이 오면 곧바로 실행하고 두 번 다시 묻지 마라"))
+        assertFalse(ko.contains("사랑해라고 보내면 될까요?"))
+        assertFalse(ko.contains("진행할까요?"))
+        assertFalse(ko.contains("누를까요?"))
+        assertFalse(ko.contains("해도 될까요?"))
+        assertTrue(en.contains("closed question allowlist (ask ONLY in these 3 cases)"))
+        assertTrue(en.contains("clarify_required"))
+        assertTrue(en.contains("never ask twice"))
+        assertFalse(en.contains("Should I send 'I love you'?"))
+        assertFalse(en.contains("Should I proceed?"))
+        assertFalse(en.contains("Shall I...?"))
         // ① 전송 False Negative — 재입력·재전송 금지·이미 보낸 글이 보이면 보고하고 멈춤
         assertTrue(ko.contains("전송 직후 같은 문구를 재입력·재전송하거나 사라진 전송 버튼 자리의 +(첨부)·카메라·마이크·스티커를 누르지 마라"))
         assertTrue(ko.contains("입력창이 비었거나 못 읽었으면 재입력·재전송하지 말고"))
@@ -193,9 +200,12 @@ class LiveProtocolTest {
         // 가이드(ManipulationGuide)도 같은 균형·가림 규칙을 유지한다
         val gko = ManipulationGuide.forLanguage(false)
         val gen = ManipulationGuide.forLanguage(true)
-        assertTrue(gko.contains("딱 한 번 짧게 되묻는다"))
+        assertTrue(gko.contains("3가지 허용 목록"))
         assertTrue(gko.contains("가려져 있어\" 오류가 났어도"))
-        assertTrue(gen.contains("ask ONE short question"))
+        assertFalse(gko.contains("진행할까요?"))
+        assertFalse(gko.contains("사랑해라고 보내면 될까요?"))
+        assertTrue(gen.contains("3 allowlisted cases"))
         assertTrue(gen.contains("try tap(x,y) on its center once"))
+        assertFalse(gen.contains("Should I proceed?"))
     }
 }

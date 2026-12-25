@@ -38,9 +38,29 @@ class ActivityIndicatorView(context: Context) : View(context) {
     private var crossfade: Float = 1f
     private var phase: Float = 0f
 
-    /** 표시 모드 변경. 같은 모드면 아무 일도 하지 않는다 — phase 는 절대 리셋하지 않는다. */
+    /**
+     * 표시 모드 변경. 같은 모드면 아무 일도 하지 않는다 — phase 는 절대 리셋하지 않는다.
+     * v1.2.9-test (code 70): 150ms 크로스페이드 도중 다시 모드가 바뀌면 가중치가 튀지 않게
+     *  - 직전 모드로 되돌아가면 현재 가중치를 이어받아 역방향으로 전환(점프 0),
+     *  - 제3의 모드면 현재 더 지배적인 모드를 prev 로 승계한다.
+     */
     fun setMode(newMode: IndicatorMode) {
         if (mode == newMode) return
+        if (crossfade < 1f) {
+            if (newMode == prevMode) {
+                val keep = crossfade
+                prevMode = mode
+                mode = newMode
+                crossfade = 1f - keep
+                invalidate()
+                return
+            }
+            prevMode = if (crossfade >= 0.5f) mode else prevMode
+            mode = newMode
+            crossfade = 0f
+            invalidate()
+            return
+        }
         prevMode = mode
         mode = newMode
         crossfade = 0f

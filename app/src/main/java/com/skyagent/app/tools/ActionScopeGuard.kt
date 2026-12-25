@@ -448,8 +448,10 @@ object ActionScopeGuard {
             iconHints = listOf("send"),
             userCues = listOf(
                 "보내", "전송", "발송", "send", "submit", "게시", "올려", "등록", "제출", "답장",
-                "댓글 달", "댓글달", "댓글 쓰", "댓글쓰", "답글 달", "답글달", "문자해", "카톡해",
-                "메시지해", "디엠해", "메일", "답해"
+                "댓글 달", "댓글달", "댓글 쓰", "댓글쓰", "댓글 써", "댓글써", "답글 달", "답글달", "답글 써", "답글써",
+                "문자해", "카톡해", "메시지해", "디엠해", "메일", "답해",
+                // v1.2.9-test (code 70): 구어 활용 누락 보강 — 명확한 전송 지시가 SIDE_EFFECT_NOT_REQUESTED 로 막히지 않게.
+                "남겨", "날려", "전해", "메시지 써", "메시지써", "한마디 해", "한마디해"
             )
         )
     )
@@ -1561,8 +1563,12 @@ class ActionScopeTracker(
         /** v1.2.9-test (code 69): 진행 중 작업 컨텍스트 TTL — 마지막 사용자 발화·도구 활동으로부터 120초. */
         const val ACTIVE_GOAL_TTL_MS = 120_000L
 
-        /** 확인 질문(clarify)·부작용 승인 대기 TTL — ClarificationPolicy.CONFIRM_TTL_MS / PendingConfirmationPolicy.TTL_MS 와 동일. */
-        const val AWAITING_GOAL_TTL_MS = 45_000L
+        /**
+         * 확인 질문(clarify)·부작용 승인 대기 상태를 재연결 프롬프트에 주입하는 최대 시간.
+         * v1.2.9-test (code 70): 45초 → 20초. 승인/확인 슬롯 자체의 유효시간(45초)은 그대로 두고,
+         * 오래된 "대기 중" 문구가 새 요청을 막고 되묻게 만드는 창만 줄인다.
+         */
+        const val AWAITING_GOAL_TTL_MS = 20_000L
 
         /** 바지인 직후 이어가기("계속해")를 받아 줄 수 있는 보존 시간. */
         const val INTERRUPTED_GOAL_TTL_MS = 40_000L

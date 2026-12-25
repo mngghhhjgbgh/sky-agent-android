@@ -3681,18 +3681,18 @@ class SkyForegroundService : Service() {
             "AWAITING_CLARIFY" -> L.t(
                 "[사용자 답변 대기 중]\n" +
                     "- 확인 질문을 하고 사용자의 답을 기다리는 중이다: \"$safeGoal\"\n" +
-                    "- 사용자가 답하기 전에는 어떤 도구도 실행하지 마라. 답이 오면 원래 요청을 그대로 이어서 처리하라.",
+                    "- 사용자가 답하기 전에는 어떤 도구도 실행하지 마라. 단, 사용자가 이미 답했거나 다른 요청을 말했으면 이 대기 문구를 무시하고 새 지시를 바로 실행하라. 답이 오면 원래 요청을 그대로 이어서 처리하라.",
                 "[Waiting for the user's answer]\n" +
                     "- You asked a clarifying question and are waiting for the user's answer: \"$safeGoal\"\n" +
-                    "- Do not call any tool before the user answers. When they reply, continue the original request."
+                    "- Do not call any tool before the user answers — unless the user has already answered or stated a new request: then ignore this waiting note and act on the new instruction. When they reply, continue the original request."
             )
             "AWAITING_CONFIRM" -> L.t(
                 "[사용자 승인 대기 중]\n" +
-                    "- 부작용이 있는 동작 전에 \"진행할까요?\"라고 묻고 사용자의 승인을 기다리는 중이다: \"$safeGoal\"\n" +
-                    "- 사용자가 승인하기 전에는 그 동작을 실행하지 마라. 승인하면 바로 이어서 실행하라.",
+                    "- 부작용이 있는 동작이 막혀 사용자의 승인을 기다리는 중이다: \"$safeGoal\"\n" +
+                    "- 사용자가 승인하기 전에는 그 동작을 실행하지 마라. 단, 사용자가 이미 승인했거나 다른 요청을 말했으면 이 대기 문구를 무시하고 새 지시를 바로 실행하라. 승인하면 바로 이어서 실행하라.",
                 "[Waiting for the user's approval]\n" +
-                    "- You asked \"Should I proceed?\" before a side-effect action and are waiting for approval: \"$safeGoal\"\n" +
-                    "- Do not run that action before the user approves. On approval, execute it right away."
+                    "- A side-effect action was blocked and you are waiting for the user's approval: \"$safeGoal\"\n" +
+                    "- Do not run that action before the user approves — unless the user has already approved or stated a new request: then ignore this waiting note and act on the new instruction. On approval, execute it right away."
             )
             else -> L.t(
                 "[진행 중인 작업]\n" +
