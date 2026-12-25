@@ -149,7 +149,8 @@ class CompletionClaimGuard(
             }
         }
         if (state == EvidenceState.VERIFIED || signal.sentVerified == true || signal.textVerified == true) {
-            latestVerifiedSeq = recordSeq
+            // 기록이 새로 없는 verified 신호(input_text status=ok 등)도 있으므로 마커 시퀀스를 하나 소비한다.
+            latestVerifiedSeq = ++recordSeq
         }
     }
 

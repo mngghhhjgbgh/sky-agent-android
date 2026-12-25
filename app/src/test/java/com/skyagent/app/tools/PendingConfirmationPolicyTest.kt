@@ -206,6 +206,6 @@ class PendingConfirmationPolicyTest {
         }
         // 확인 대기 중 다른 부작용을 말해도 승인되지 않는다.
         assertEquals(PendingConfirmationPolicy.Outcome.NONE,
-            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "이거 삭제 말고 결제해", 2_000L).outcome)
+            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "이거 삭제하고 결제해", 2_000L).outcome)
     }
 }
