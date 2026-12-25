@@ -544,6 +544,46 @@ class PostActionVerificationTest {
     }
 
     @Test
+    fun pickerTimeOnlyOrEditableTimeChangeIsStillAVisibleChange() {
+        // v1.2.9-test (code 66.3): 시간만 있는 피커(07:00→07:30)와 편집 가능한 시간 입력은 진짜 변화다
+        val picker = PostActionVerification.evaluate(
+            PostActionVerification.Inputs(
+                tool = "tap",
+                before = snap(elements = listOf(el("07:00"))),
+                after = snap(elements = listOf(el("07:30"))),
+                tappedFound = true
+            )
+        )
+        assertEquals(PostActionVerification.VERIFIED, picker.result)
+
+        val editable = PostActionVerification.evaluate(
+            PostActionVerification.Inputs(
+                tool = "tap",
+                before = snap(elements = listOf(el("07:00", editable = true))),
+                after = snap(elements = listOf(el("07:30", editable = true))),
+                tappedFound = true
+            )
+        )
+        assertEquals(PostActionVerification.VERIFIED, editable.result)
+    }
+
+    @Test
+    fun fingerprintFallbackBlockedWhenAfterSnapshotHasNoElements() {
+        // v1.2.9-test (code 66.3): after 요소가 비어 해시가 뒤집힌 경우엔 폴백 금지
+        val v = PostActionVerification.evaluate(
+            PostActionVerification.Inputs(
+                tool = "tap",
+                before = null,
+                after = PostActionVerification.Snapshot(foregroundPackage = "com.instagram.android"),
+                tappedFound = true,
+                uiFingerprintChanged = true
+            )
+        )
+        assertEquals(PostActionVerification.UNVERIFIED, v.result)
+        assertTrue(v.failedChecks.contains("snapshot_unreadable"))
+    }
+
+    @Test
     fun shouldRecheckOnlyForTransientUnverified() {
         val transient = PostActionVerification.evaluate(
             PostActionVerification.Inputs(

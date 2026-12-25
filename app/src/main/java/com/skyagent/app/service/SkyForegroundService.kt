@@ -2686,8 +2686,11 @@ class SkyForegroundService : Service() {
                 overlay.updateTranscript(AgentState.turns.value)
                 // v1.2.9-test (code 66.2): 자막은 누적만 하고, 판정은 turnComplete 시점의 완성 턴 자막으로 1회 한다
                 //  (스트리밍 중간 조각의 "전송했"…이 뒤의 "나요?/는데"를 보기 전에 오탐하던 문제 방지).
+                // v1.2.9-test (code 66.3): UI 경고 배지는 스트리밍 중에도 즉시 띄운다(정정 문구·횟수는 소모하지 않음).
                 try {
                     completionClaimGuard.append(clean)
+                    val warnOnly = completionClaimGuard.warnOnly(nowMs)
+                    if (warnOnly.shouldWarn) showCompletionClaimWarning(warnOnly.kind)
                 } catch (_: Throwable) {
                 }
             }
@@ -4332,10 +4335,15 @@ class SkyForegroundService : Service() {
         /** v1.2.9-test (code 66): 허위 완료 정정 주입 직후 정기 화면 프레임을 잠시 멈추는 시간(66.2: 1500→600ms). */
         private const val CORRECTION_VIDEO_PAUSE_MS = 600L
 
-        /** v1.2.9-test (code 66): 허위 완료 정정 주입 — 첫 시도 지연·발화/재생 대기 재확인 간격·최대 대기(66.2: 6s→3s). */
+        /**
+         * v1.2.9-test (code 66): 허위 완료 정정 주입 — 첫 시도 지연·발화/재생 대기 재확인 간격·최대 대기.
+         * v1.2.9-test (code 66.3): Live TTS 가 실시간보다 빨라 turnComplete 가 재생 종료보다 2~5초 먼저 온다 —
+         *  3초 캡을 turnComplete 부터 재면 긴 발화의 정정이 매번 폐기되므로, 오디오 드레인 상한 9초로 잡는다
+         *  (오디오가 잔잔해진 뒤에는 250ms 재확인 간격 안에 곧바로 주입된다).
+         */
         private const val CLAIM_CORRECTION_DELAY_MS = 250L
         private const val CLAIM_CORRECTION_RETRY_MS = 250L
-        private const val CLAIM_CORRECTION_MAX_WAIT_MS = 3000L
+        private const val CLAIM_CORRECTION_MAX_WAIT_MS = 9000L
 
         /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS 보류 뒤 새 출력이 없으면 턴을 강제 종료하는 시간. */
         private const val INTERACTION_IN_PROGRESS_TIMEOUT_MS = 13_000L

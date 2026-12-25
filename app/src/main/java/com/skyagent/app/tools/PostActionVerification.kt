@@ -215,13 +215,27 @@ object PostActionVerification {
     /** 보이는 요소 서명(순서 포함 · checked/selected 같은 토글 상태는 별도 판정 · 시계/타이머 HH:MM 은 제외). */
     fun elementSignature(s: Snapshot): String =
         s.elements.take(24).joinToString("\u001f") { e ->
-            normTime(e.text) + "|" + normTime(e.desc) + "|" + e.resId + "|" + norm(e.zone)
+            val raw = e.editable || e.selected || e.focused
+            val t = if (raw) norm(e.text) else normTime(e.text)
+            val d = if (raw) norm(e.desc) else normTime(e.desc)
+            t + "|" + d + "|" + e.resId + "|" + norm(e.zone)
         }
 
     private val TIME_TOKEN_RE = Regex("(?<!\\d)\\d{1,2}:\\d{2}(?!\\d)")
+    private val LETTER_RE = Regex("[\\p{L}]")
 
-    /** 시계·타이머(01:23→01:24) 같은 순수 시간 토큰을 제거해 거짓 변화를 막는다. */
-    private fun normTime(s: String): String = norm(s).replace(TIME_TOKEN_RE, "#t")
+    /**
+     * 시계·타이머(01:23→01:24) 같은 순수 시간 토큰을 제거해 거짓 변화를 막는다.
+     * v1.2.9-test (code 66.3): 시간만 있는 피커 노드(07:00→07:30)는 진짜 변화이므로 그대로 둔다
+     *  (시간 토큰 밖에 문자·한글이 남을 때만 정규화).
+     */
+    private fun normTime(s: String): String {
+        val n = norm(s)
+        val replaced = n.replace(TIME_TOKEN_RE, "#t")
+        if (replaced == n) return n
+        val rest = replaced.replace("#t", "").replace(Regex("[\\s\\d:.,~-]"), "")
+        return if (LETTER_RE.containsMatchIn(rest)) replaced else n
+    }
 
     private data class Flags(val checked: Boolean, val selected: Boolean, val state: String, val label: String)
 
@@ -232,7 +246,10 @@ object PostActionVerification {
             val base = if (e.resId.isNotBlank()) {
                 "id:" + e.resId + "|" + norm(e.zone)
             } else {
-                "t:" + normTime(e.text) + "|" + normTime(e.desc) + "|" + norm(e.zone)
+                val raw = e.editable || e.selected || e.focused
+                val t = if (raw) norm(e.text) else normTime(e.text)
+                val d = if (raw) norm(e.desc) else normTime(e.desc)
+                "t:" + t + "|" + d + "|" + norm(e.zone)
             }
             val n = (seen[base] ?: 0) + 1
             seen[base] = n
@@ -444,8 +461,10 @@ object PostActionVerification {
                 )
             }
         } else {
-            // 전/후 스냅샷을 못 읽은 경우: 요소 지문 변화(ui_fingerprint_changed)만 폴백으로 인정한다.
-            if (i.uiFingerprintChanged == true) {
+            // 전/후 스냅샷을 못 읽은 경우: after 요소가 실제로 읽힌 경우에만 요소 지문 변화(ui_fingerprint_changed)를 인정한다.
+            // (v1.2.9-test code 66.3: after 요소가 비어 해시가 뒤집힌 경우(false true)에는 폴백을 금지하고 snapshot_unreadable 로 잠근다)
+            val afterReadable = i.after != null && i.after.elements.isNotEmpty()
+            if (i.uiFingerprintChanged == true && afterReadable) {
                 ev.add("ui_fingerprint_changed=true")
                 return verified(tool, ev)
             }

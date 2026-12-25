@@ -1323,7 +1323,7 @@ class ToolExecutor(
         }
         // v1.2.9-test (code 64): target_match·ui_fingerprint_changed 검증 신호, 정정·지시어 해석 힌트.
         try {
-            enrichVerification(name, args, response, snapshot, eventBaselineUptime)
+            enrichVerification(name, args, response, snapshot, eventBaselineUptime, toolStartAtElapsed)
         } catch (_: Throwable) {
         }
         // v1.2.6 (code 47): 모든 toolResponse 최상단에 컴팩트 task_progress 를 자동 주입한다.
@@ -1342,7 +1342,8 @@ class ToolExecutor(
         args: JSONObject,
         response: JSONObject,
         snapshot: SkyAccessibilityService.UiSnapshot?,
-        eventBaselineUptime: Long
+        eventBaselineUptime: Long,
+        toolStartAtElapsed: Long
     ) {
         val tool = CommandDeduplicator.canonicalToolName(name)
         val jsElements = snapshot?.elements
@@ -1488,7 +1489,9 @@ class ToolExecutor(
             preActionSnapshot?.foregroundPackage.orEmpty(),
             afterSnap?.foregroundPackage.orEmpty()
         )
-        val searchContext = if (tool == "input_text" && submitFlag) looksLikeSearchContext(args, response, afterSnap) else false
+        val searchContext = if (tool == "input_text" && submitFlag) {
+            looksLikeSearchContext(args, response, preActionSnapshot, afterSnap)
+        } else false
         val inputs = PostActionVerification.Inputs(
             tool = tool,
             ok = response.optBoolean("ok", false),
@@ -1522,24 +1525,34 @@ class ToolExecutor(
         var verdict = PostActionVerification.evaluate(inputs)
         // v1.2.9-test (code 66.2): 애니메이션 지연·Compose 100ms 배지으로 생기는 일시 unverified 에 한해
         //  경량 트리·이벤트만 1회 다시 읽어 재평가한다(스크린샷·JPEG·SoM 생산 없음).
+        // v1.2.9-test (code 66.3): BLOCKING 응답 워치독 잔여 예산이 waitMs + 500ms 미만이면 재확인을 건너뛴다.
         if (PostActionVerification.shouldRecheck(verdict)) {
             val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
-            val after2 = recheckSnapshotOnce(waitMs)
-            if (after2 != null) {
-                try {
-                    verdict = PostActionVerification.evaluate(
-                        inputs.copy(
-                            after = after2,
-                            errorToastTexts = errorToastTextsSince(
-                                eventBaselineUptime,
-                                preActionSnapshot?.foregroundPackage.orEmpty(),
-                                after2.foregroundPackage
-                            ),
-                            uiFingerprintChanged = null,
-                            screenChanged = false
+            val budgetMs = try {
+                responseTimeoutMs(tool, args)
+            } catch (_: Throwable) {
+                0L
+            }
+            val elapsed = SystemClock.elapsedRealtime() - toolStartAtElapsed
+            val remainingWatchdogMs = budgetMs - elapsed
+            if (remainingWatchdogMs >= waitMs + 500L) {
+                val after2 = recheckSnapshotOnce(waitMs)
+                if (after2 != null) {
+                    try {
+                        verdict = PostActionVerification.evaluate(
+                            inputs.copy(
+                                after = after2,
+                                errorToastTexts = errorToastTextsSince(
+                                    eventBaselineUptime,
+                                    preActionSnapshot?.foregroundPackage.orEmpty(),
+                                    after2.foregroundPackage
+                                ),
+                                uiFingerprintChanged = null,
+                                screenChanged = false
+                            )
                         )
-                    )
-                } catch (_: Throwable) {
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }
@@ -1645,9 +1658,12 @@ class ToolExecutor(
 
     /**
      * v1.2.9-test (code 66): [baselineUptime] 이후 이벤트 링버퍼에서 오류 문구가 있는 짧은 글만 추린다(최대 3건).
-     * v1.2.9-test (code 66.2): 백그라운드 앱 푸시 알림 오탐을 막기 위해
-     *  - 토스트(클래스명에 Toast) 또는
-     *  - 전경 앱(before/after 패키지)의 윈도우/콘텐츠 전이 이벤트만 허용한다.
+     * v1.2.9-test (code 66.2/66.3): 백그라운드 앱 푸시·화면 본문 오탐을 막고 토스트 누락을 줄이기 위해
+     *  - 토스트(/스냅바) 성격의 이벤트만 허용(TYPE_NOTIFICATION_STATE_CHANGED·TYPE_ANNOUNCEMENT),
+     *    className 에 Toast 또는 Snackbar 가 있고 Notification 클래스는 제외,
+     *    패키지는 전경(before/after)·android·com.android.systemui 만.
+     *  - WINDOW_CONTENT/WINDOW_STATE_CHANGED 는 전경 앱의 Toast/Snackbar 클래스만.
+     *  - 일반 채팅 본문·웹 문서의 "실패/오류" 문구를 도구 실패로 오인하지 않는다.
      */
     private fun errorToastTextsSince(baselineUptime: Long, beforePkg: String, afterPkg: String): List<String> {
         return try {
@@ -1657,14 +1673,17 @@ class ToolExecutor(
                 val t = ev.text.trim()
                 if (t.isEmpty() || t.length > 80) continue
                 val cls = ev.className
-                val isToast = ev.type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
-                    (cls.contains("Toast", ignoreCase = true) || ev.pkg.isEmpty() || ev.pkg == "android")
                 val inForeground = ev.pkg.isNotEmpty() && (
                     (beforePkg.isNotEmpty() && ev.pkg == beforePkg) || (afterPkg.isNotEmpty() && ev.pkg == afterPkg)
                 )
-                val isInAppEvent = (ev.type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                    ev.type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) && inForeground
-                if (!isToast && !isInAppEvent) continue
+                val systemPkg = ev.pkg.isEmpty() || ev.pkg == "android" || ev.pkg == "com.android.systemui"
+                val toastLike = cls.contains("Toast", ignoreCase = true) || cls.contains("Snackbar", ignoreCase = true)
+                val notNotification = !cls.contains("Notification", ignoreCase = true)
+                val isToastEvent = (ev.type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+                    ev.type == AccessibilityEvent.TYPE_ANNOUNCEMENT) && toastLike && notNotification && (inForeground || systemPkg)
+                val isInAppToast = (ev.type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                    ev.type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) && inForeground && toastLike && notNotification
+                if (!isToastEvent && !isInAppToast) continue
                 if (!SendVerificationPolicy.containsErrorSign(listOf(t))) continue
                 val clsShort = if (cls.isNotBlank()) cls.substringAfterLast('.').take(24) + ":" else ""
                 val label = clsShort + t.take(60)
@@ -1679,20 +1698,22 @@ class ToolExecutor(
     /**
      * v1.2.9-test (code 66): 검색 제출 맥락인지 — **포커스된 입력창 자체**의 hint·desc·res_id 에만
      * 검색·찾기·search·query·돋보기·magnif 가 있을 때만 인정한다.
-     * (code 66.2: 화면 상단에 상시 노출된 돋보기 버튼을 보고 검색으로 오분류하던 전역 action_buttons 검사 제거)
+     * v1.2.9-test (code 66.3): 제출 직후 포커스가 바로 풀리거나 결과 화면으로 바뀔 수 있으므로
+     *  before·after 스냅샷 둘 다의 포커스된 editable 입력창을 검사한다.
      */
     private fun looksLikeSearchContext(
         args: JSONObject,
         response: JSONObject,
+        before: PostActionVerification.Snapshot?,
         after: PostActionVerification.Snapshot?
     ): Boolean {
         return try {
             val words = listOf("검색", "찾기", "search", "query", "돋보기", "magnif")
-            if (after != null) {
-                for (e in after.elements) {
+            for (s in listOfNotNull(before, after)) {
+                for (e in s.elements) {
                     if (e.focused && e.editable) {
-                        val s = (e.hint + " " + e.desc + " " + e.resId).lowercase()
-                        if (words.any { it in s }) return true
+                        val t = (e.hint + " " + e.desc + " " + e.resId).lowercase()
+                        if (words.any { it in t }) return true
                     }
                 }
             }
@@ -1751,7 +1772,7 @@ class ToolExecutor(
         res: JSONObject,
         before: PostActionVerification.Snapshot?,
         eventBaselineUptime: Long,
-        allowRecheck: Boolean = true
+        canRecheck: () -> Boolean = { true }
     ): PostActionVerification.Verdict {
         val tool = CommandDeduplicator.canonicalToolName(stepName)
         if (!PostActionVerification.isSupported(tool)) {
@@ -1811,14 +1832,14 @@ class ToolExecutor(
                 afterSnap?.foregroundPackage.orEmpty()
             ),
             searchContext = if (tool == "input_text" && stepArgs.optBoolean("submit", false)) {
-                looksLikeSearchContext(stepArgs, res, afterSnap)
+                looksLikeSearchContext(stepArgs, res, before, afterSnap)
             } else false,
             screenChanged = false,
             uiFingerprintChanged = null
         )
         var verdict = PostActionVerification.evaluate(inputs)
-        // v1.2.9-test (code 66.2): 배치 잔여 예산(11s 소프트 데드라인 - 2s)이 있을 때만 스텝당 1회 재확인.
-        if (allowRecheck && PostActionVerification.shouldRecheck(verdict)) {
+        // v1.2.9-test (code 66.2/66.3): 호출자가 넘긴 예산·횟수 상한(배치 경과 9s 미만, 배치 전체 최대 2회) 안에서만 재확인.
+        if (PostActionVerification.shouldRecheck(verdict) && canRecheck()) {
             val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
             val after2 = recheckSnapshotOnce(waitMs)
             if (after2 != null) {
@@ -2010,6 +2031,8 @@ class ToolExecutor(
         }
         // v1.2.9-test (code 66.2): 배치 경과 시간 — 소프트 데드라인 잔여 예산이 부족하면 사후 재확인을 건너뛴다.
         val batchStartElapsed = SystemClock.elapsedRealtime()
+        // v1.2.9-test (code 66.3): 배치 전체 재확인 횟수 상한(2회) — 반응 없는 화면에서 스텝마다 지연 누적 방지.
+        var batchRecheckLeft = 2
         for (i in 0 until steps.length()) {
             // v1.2.8-test (code 61): 바지인·수동 정지로 job 이 취소되면 다음 스텝으로 넘어가지 않는다.
             coroutineContext.ensureActive()
@@ -2148,7 +2171,13 @@ class ToolExecutor(
                     // v1.2.9-test (code 66): 스텝별 사후 검증 — 미확인이면 일시정지, 실패면 중단하고 정직하게 보고한다.
                     val stepVerdict = evaluateBatchStep(
                         stepName, stepArgs, res, stepBefore, stepStartUptime,
-                        allowRecheck = SystemClock.elapsedRealtime() - batchStartElapsed < BATCH_SOFT_DEADLINE_MS - 2000L
+                        canRecheck = {
+                            val okBudget = SystemClock.elapsedRealtime() - batchStartElapsed < BATCH_SOFT_DEADLINE_MS - 2000L
+                            if (okBudget && batchRecheckLeft > 0) {
+                                batchRecheckLeft--
+                                true
+                            } else false
+                        }
                     )
                     if (stepVerdict.applicable) {
                         stepVerifications.put(stepVerificationJson(i, stepName, stepVerdict))

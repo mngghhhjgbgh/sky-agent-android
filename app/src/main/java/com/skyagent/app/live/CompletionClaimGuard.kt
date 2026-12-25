@@ -69,6 +69,8 @@ class CompletionClaimGuard(
     /** 도구 응답 신호를 증거 원장에 반영한다. */
     @Synchronized
     fun onToolSignal(signal: ToolSignal, nowMs: Long) {
+        // v1.2.9-test (code 66.3): 새 도구 응답(원장 갱신) 시 정정 턴 음소거를 즉시 해제한다.
+        inCorrectionTurn = false
         val tool = canonical(signal.tool)
         val status = signal.status.trim().lowercase()
         val result = signal.verificationResult.trim().lowercase()
@@ -162,6 +164,30 @@ class CompletionClaimGuard(
      */
     @Synchronized
     fun evaluateTurn(nowMs: Long, ko: Boolean): Outcome = evaluateInternal(nowMs, ko)
+
+    /**
+     * v1.2.9-test (code 66.3): 스트리밍 중 UI 경고 배지만 먼저 띄우는 검사(정정 문구·횟수는 소모하지 않음).
+     *  - 바지인·interactionStatus 보류·필러 억제로 handleModelTurnComplete 가 늦거나 건너뛰여도
+     *    경고 표시가 늦거나 누락되지 않게 한다. 음성 정정은 turnComplete 시점 evaluateTurn 1회만.
+     */
+    @Synchronized
+    fun warnOnly(nowMs: Long): Outcome {
+        if (inCorrectionTurn) return Outcome(false, false, null, "")
+        expire(nowMs)
+        val text = accumulated.toString()
+        if (text.isBlank()) return Outcome(false, false, null, "")
+        val claim = findUnsatisfiedClaim(text, nowMs) ?: return Outcome(false, false, null, "")
+        val shouldWarn = !warnedThisTurn
+        if (shouldWarn) warnedThisTurn = true
+        return Outcome(
+            unverifiedClaim = true,
+            shouldWarn = shouldWarn,
+            correctionText = null,
+            matched = claim.matched,
+            kind = claim.kind,
+            evidence = records[claim.kind]?.state ?: EvidenceState.NONE
+        )
+    }
 
     /**
      * 자막 조각 하나를 검사한다(호출자는 받은 delta 를 그대로 넘긴다 — 누적은 가드가 한다).
@@ -339,9 +365,13 @@ class CompletionClaimGuard(
         internal fun isContextClaim(text: String, start: Int, end: Int): Boolean {
             val lower = text.lowercase()
             val from = (start - NEGATION_LOOKBEHIND).coerceAtLeast(0)
+            // v1.2.9-test (code 66.3): 문장 구두점에서 앞쪽 탐색 창을 끊는다("아까 실패했어요. 열었어요"에서 앞 문장의 "실패"가 새 문장을 면제하지 않게).
             val prefix = lower.substring(from, start)
+                .substringAfterLast('.').substringAfterLast('?').substringAfterLast('!')
+                .substringAfterLast('\n').substringAfterLast('。')
             if (NEGATION_PREFIXES.any { it in prefix }) return false
-            val after = text.substring(end).trimStart().take(8).lowercase()
+            val afterRaw = text.substring(end).trimStart()
+            val after = afterRaw.take(8).lowercase()
             if (after.startsWith("?") || after.startsWith("까") || after.startsWith("나요") ||
                 after.startsWith("니") || after.startsWith("냐") || after.startsWith("을까")
             ) return false
@@ -349,8 +379,10 @@ class CompletionClaimGuard(
             if (after.startsWith("는지") || after.startsWith("는가") || after.startsWith("던지")) return false
             // v1.2.9-test (code 66.2): 관형·조건 어미("열었던", "검색했을 때", "했으면") 제외
             if (after.startsWith("던") || after.startsWith("을 때") || after.startsWith("을때") || after.startsWith("으면")) return false
-            // v1.2.9-test (code 66.2): 후치 부정·역접·실패 보고("눌렀는데 반응이 없어요", "바꿨지만 그대로예요") 제외
-            val afterWide = text.substring(end).trimStart().take(16).lowercase()
+            // v1.2.9-test (code 66.2/66.3): 후치 부정·역접·실패 보고("눌렀는데 반응이 없어요", "바꿨지만 그대로예요") 제외.
+            //  뒤쪽 탐색 창도 문장 구두점에서 끊어("보냈어요. 다른 건 없나요?"는 클레임 유지) 다음 문장의 "없"에 면제되지 않게 한다.
+            val afterWide = afterRaw.take(16).lowercase()
+                .takeWhile { it != '.' && it != '?' && it != '!' && it != '\n' && it != '。' }
             if (POST_NEGATION_MARKERS.any { it in afterWide }) return false
             return true
         }
@@ -360,7 +392,8 @@ class CompletionClaimGuard(
         )
 
         private val NEGATION_PREFIXES: List<String> = listOf(
-            "안 ", "안보냈", "못 ", "못보냈", "못했", "않", "아직 ", "아니", "not ", "n't ", "no ", "never ",
+            "안 ", "안보냈", "안보", "안열", "안바", "안켰", "안눌", "안했", "안됐",
+            "못 ", "못보냈", "못보", "못했", "않", "아직 ", "아니", "not ", "n't ", "no ", "never ",
             "haven't", "hasn't", "didn't", "did not", "cannot", "can't", "unable"
         )
 

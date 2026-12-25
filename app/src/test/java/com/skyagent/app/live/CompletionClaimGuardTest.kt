@@ -179,6 +179,50 @@ class CompletionClaimGuardTest {
     }
 
     @Test
+    fun sentenceBoundaryStopsCrossSentenceExemption() {
+        // v1.2.9-test (code 66.3): 다음 문장의 "없"이 앞 문장의 허위 완료를 면제하지 않는다
+        val g = CompletionClaimGuard()
+        val out = g.inspect("메시지 보냈어요. 다른 건 없나요?", 1_100L, ko = true)
+        assertTrue(out.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.SEND, out.kind)
+
+        // 앞 문장의 "실패"도 새 문장을 면제하지 않는다
+        val g2 = CompletionClaimGuard()
+        val out2 = g2.inspect("아까 실패했어요. 이번엔 열었어요", 1_100L, ko = true)
+        assertTrue(out2.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.OPEN, out2.kind)
+    }
+
+    @Test
+    fun warnOnlyDoesNotConsumeCorrection() {
+        val g = CompletionClaimGuard()
+        g.append("메시지 보냈어요")
+        val w = g.warnOnly(1_000L)
+        assertTrue(w.unverifiedClaim)
+        assertTrue(w.shouldWarn)
+        assertNull(w.correctionText)
+        // turnComplete 판정에서는 경고는 반복하지 않지만 정정 문구는 이번 턴 처음으로 나온다
+        val turn = g.evaluateTurn(1_100L, ko = true)
+        assertTrue(turn.unverifiedClaim)
+        assertFalse(turn.shouldWarn)
+        assertNotNull(turn.correctionText)
+    }
+
+    @Test
+    fun newToolSignalReleasesCorrectionMute() {
+        val g = CompletionClaimGuard()
+        g.onCorrectionInjected()
+        g.append("죄송해요, 보냈어요라고 잘못 말했어요")
+        assertFalse(g.evaluateTurn(1_000L, ko = true).unverifiedClaim)
+        // 새 도구 응답이 오면 음소거를 풀고 다음 발화를 다시 검사한다
+        g.onToolSignal(signal(tool = "scroll", result = "unverified"), 1_100L)
+        g.append(" \n인스타그램 열었어요")
+        val out = g.evaluateTurn(1_200L, ko = true)
+        assertTrue(out.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.OPEN, out.kind)
+    }
+
+    @Test
     fun correctionTurnIsMutedAndTurnEvaluationWorks() {
         val g = CompletionClaimGuard()
         // 스트리밍 대신 turnComplete 시점 평가: 조각을 누적하고 evaluateTurn 으로 1회 판정
