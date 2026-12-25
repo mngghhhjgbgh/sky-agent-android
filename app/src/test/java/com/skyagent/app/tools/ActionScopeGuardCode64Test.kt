@@ -108,11 +108,14 @@ class ActionScopeGuardCode64Test {
         t.onNewTurn("아니 취소")
         assertNull(t.pendingConfirmationValue())
         assertFalse(t.currentProfile().allowedSideEffects.contains(ActionScopeGuard.SideEffect.DELETE))
-        // code 67: 취소/뒤로 발화도 EXECUTE 로 넓게 허용한다.
-        assertEquals(ActionScopeGuard.Intent.EXECUTE, t.currentProfile().intent)
-        assertFalse(t.currentProfile().observeOnly)
+        // Round 3: 거부("아니 취소")는 폴스루로 다른 버튼을 누르지 않도록 관찰 전용(조작 정지)으로 고정한다.
+        assertEquals(ActionScopeGuard.Intent.OBSERVE_ONLY, t.currentProfile().intent)
+        assertTrue(t.currentProfile().observeOnly)
+        assertTrue(t.currentProfile().allowedSideEffects.isEmpty())
         // 사용자가 방금 "삭제 눌러"라고 했던 문맥의 허용은 남지 않는다(새 발화 "아니 취소").
-        assertNotNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), deleteTarget))
+        val blocked = ActionScopeGuard.evaluateTargetTap(t.currentProfile(), deleteTarget)
+        assertNotNull(blocked)
+        assertEquals(ActionScopeGuard.REASON_OBSERVE_ONLY, blocked?.reasonCode)
     }
 
     @Test
@@ -133,12 +136,15 @@ class ActionScopeGuardCode64Test {
         assertNotNull("no context yet", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
         t.recordInputText("com.instagram.android")
         assertNull("same turn after input_text", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
-        // 다른 패키지로 이동한 직후의 전송 버튼은 전송 맥락이 아니다.
+        // Round 3: input_text 직후 다음 일반 턴("파란 버튼 눌러줘")에서도 SEND 맥락이 1턴 유지된다.
         val otherPkg = ActionScopeTracker(clock = { 1_000L })
         otherPkg.onNewTurn("인스타에서 첫 번째 사람한테 인사해")
         otherPkg.recordInputText("com.instagram.android")
-        otherPkg.onNewTurn("카톡 열어")
-        // 새 일반 턴은 프로파일을 새로 만들므로 SEND 맥락이 사라진다.
+        otherPkg.onNewTurn("파란 버튼 눌러줘")
+        assertNull("next general turn keeps 1-turn send context",
+            ActionScopeGuard.evaluateTargetTap(otherPkg.currentProfile(), sendTarget))
+        // 그 다음 턴에는 문맥이 만료되어 다시 확인이 필요하다.
+        otherPkg.onNewTurn("설정 열어")
         assertNotNull(ActionScopeGuard.evaluateTargetTap(otherPkg.currentProfile(), sendTarget))
         // 같은 턴의 "어" 이어가기에서는 직전 input_text 맥락이 유지된다.
         val next = ActionScopeTracker(clock = { 1_000L })
@@ -164,12 +170,21 @@ class ActionScopeGuardCode64Test {
 
     @Test
     fun requestFormQuestionsWithSideEffectVerbsAreExecute() {
-        // code 67: "이거 삭제해도 돼?" 는 관찰 질문이 아니라 삭제 요청(확인형 의문문)이다.
-        for (u in listOf("이거 삭제해도 돼?", "삭제해줄 수 있어?", "여기 결제해도 돼?", "이거 전화해줄래?")) {
+        // 요청형 의문문("~해줄 수 있어?/~줄래?")은 실행 요청이다.
+        for (u in listOf("삭제해줄 수 있어?", "이거 전화해줄래?", "결제해줄 수 있어?")) {
             val p = ActionScopeGuard.analyze(u)
             assertEquals("[$u] EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
             assertFalse("[$u] observeOnly", p.observeOnly)
         }
+        // Round 3: "~해도 돼?/~해도 될까?" 조언 질문 + 게이트 부작용은 실행하지 않고 답만 한다(OBSERVE_ONLY).
+        for (u in listOf("이거 삭제해도 돼?", "여기 결제해도 돼?", "이거 삭제해도 될까?")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertEquals("[$u] OBSERVE_ONLY", ActionScopeGuard.Intent.OBSERVE_ONLY, p.intent)
+            assertTrue("[$u] observeOnly", p.observeOnly)
+            assertTrue("[$u] no side-effect permissions", p.allowedSideEffects.isEmpty())
+        }
+        // 부작용 없는 "설정 들어가도 돼?"는 실행 요청으로 본다.
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, ActionScopeGuard.analyze("설정 들어가도 돼?").intent)
     }
 
     @Test

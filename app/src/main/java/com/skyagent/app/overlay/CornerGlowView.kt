@@ -213,13 +213,14 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return
-        val c = min(w, h).toFloat()
+        val wf = w.toFloat()
+        val hf = h.toFloat()
         for (i in GlowPalette.LAYER_FRACS.indices) {
             val stroke = (thicknessPx * GlowPalette.LAYER_FRACS[i]).coerceAtLeast(1f)
             // 각 레이어의 중심선 깊이 = 안쪽 여유 + 스트로크 반폭
             // → 모든 레이어의 바깥 경계가 화면 경계에서 insetPx 만큼 안쪽에 놓인다.
             val depth = insetPx + stroke / 2f
-            buildLayerPath(paths[i], c, radiusPx, centerXPx, centerYPx, depth)
+            buildLayerPath(paths[i], wf, hf, radiusPx, centerXPx, centerYPx, depth)
         }
         cachedW = w
         cachedH = h
@@ -237,23 +238,23 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
      *  - r > d 이면 반지름 (r - d) 의 동심 호로 둥글게,
      *  - r <= d 이면(각진 모서리 또는 아주 작은 곡률) 인셋한 위치의 90° 꺾임으로 이어진다.
      */
-    private fun buildLayerPath(out: Path, c: Float, r: Float, cx: Float, cy: Float, d: Float) {
+    private fun buildLayerPath(out: Path, wf: Float, hf: Float, r: Float, cx: Float, cy: Float, d: Float) {
         out.reset()
         val R = r - d
         if (R > 0.5f) {
             pathRect.set(cx - R, cy - R, cx + R, cy + R)
             when (corner) {
                 Corner.TOP_LEFT -> {
-                    out.moveTo(c, cy - R)
+                    out.moveTo(wf, cy - R)
                     out.lineTo(cx, cy - R)
                     out.arcTo(pathRect, 270f, -90f, false)
-                    out.lineTo(cx - R, c)
+                    out.lineTo(cx - R, hf)
                 }
                 Corner.TOP_RIGHT -> {
                     out.moveTo(0f, cy - R)
                     out.lineTo(cx, cy - R)
                     out.arcTo(pathRect, 270f, 90f, false)
-                    out.lineTo(cx + R, c)
+                    out.lineTo(cx + R, hf)
                 }
                 Corner.BOTTOM_RIGHT -> {
                     out.moveTo(cx + R, 0f)
@@ -262,32 +263,33 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
                     out.lineTo(0f, cy + R)
                 }
                 Corner.BOTTOM_LEFT -> {
-                    out.moveTo(c, cy + R)
+                    out.moveTo(wf, cy + R)
                     out.lineTo(cx, cy + R)
                     out.arcTo(pathRect, 90f, 90f, false)
                     out.lineTo(cx - R, 0f)
                 }
             }
         } else {
+            // Round 3 리뷰: 비정방(non-square) 코너에서도 실제 w/h 를 축별로 사용한다.
             when (corner) {
                 Corner.TOP_LEFT -> {
-                    out.moveTo(c, d)
+                    out.moveTo(wf, d)
                     out.lineTo(d, d)
-                    out.lineTo(d, c)
+                    out.lineTo(d, hf)
                 }
                 Corner.TOP_RIGHT -> {
                     out.moveTo(0f, d)
-                    out.lineTo(c - d, d)
-                    out.lineTo(c - d, c)
+                    out.lineTo(wf - d, d)
+                    out.lineTo(wf - d, hf)
                 }
                 Corner.BOTTOM_RIGHT -> {
-                    out.moveTo(c - d, 0f)
-                    out.lineTo(c - d, c - d)
-                    out.lineTo(0f, c - d)
+                    out.moveTo(wf - d, 0f)
+                    out.lineTo(wf - d, hf - d)
+                    out.lineTo(0f, hf - d)
                 }
                 Corner.BOTTOM_LEFT -> {
-                    out.moveTo(c, c - d)
-                    out.lineTo(d, c - d)
+                    out.moveTo(wf, hf - d)
+                    out.lineTo(d, hf - d)
                     out.lineTo(d, 0f)
                 }
             }
@@ -302,7 +304,8 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
         val w = width
         val h = height
         if (w <= 0 || h <= 0) return
-        val c = min(w, h).toFloat()
+        val wf = w.toFloat()
+        val hf = h.toFloat()
         // 가장 바깥 레이어(두께 전체)의 중심선 깊이
         val d0 = insetPx + thicknessPx * 0.5f
         val r = radiusPx
@@ -328,22 +331,22 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
                 }
             }
         } else {
-            // 각진 모서리(L자): 경로 시작 → 끝을 잇는 대각선
+            // 각진 모서리(L자): 경로 시작 → 끝을 잇는 대각선 (축별 실제 w/h 사용)
             when (corner) {
                 Corner.TOP_LEFT -> {
-                    startX = c; startY = d0
-                    endX = d0; endY = c
+                    startX = wf; startY = d0
+                    endX = d0; endY = hf
                 }
                 Corner.TOP_RIGHT -> {
                     startX = 0f; startY = d0
-                    endX = c - d0; endY = c
+                    endX = wf - d0; endY = hf
                 }
                 Corner.BOTTOM_RIGHT -> {
-                    startX = c - d0; startY = 0f
-                    endX = 0f; endY = c - d0
+                    startX = wf - d0; startY = 0f
+                    endX = 0f; endY = hf - d0
                 }
                 Corner.BOTTOM_LEFT -> {
-                    startX = c; startY = c - d0
+                    startX = wf; startY = hf - d0
                     endX = d0; endY = 0f
                 }
             }
@@ -384,17 +387,12 @@ class CornerGlowView(context: Context, val corner: Corner) : View(context) {
     private fun updateShaderMatrix() {
         val sh = shader ?: return
         if (chordLen < 1.5f || abs(pDeltaPx) < 0.0001f) return
-        val inv = 1f / pDeltaPx
-        val offset = phase * cycleLenPx - pStartPx
-        shaderValues[0] = chordX * inv
-        shaderValues[1] = 0f
-        shaderValues[2] = startX + chordX * offset * inv
-        shaderValues[3] = chordY * inv
-        shaderValues[4] = 0f
-        shaderValues[5] = startY + chordY * offset * inv
-        shaderValues[6] = 0f
-        shaderValues[7] = 0f
-        shaderValues[8] = 1f
+        // Round 3 리뷰: 2열을 직교 벡터로 채운 가역(닮음+이동) 행렬 — 특이 행렬로 Skia 셰이더가 깨지지 않는다.
+        GlowShaderMath.shaderToView(
+            startX, startY, endX, endY,
+            pStartPx, pDeltaPx, phase, cycleLenPx,
+            shaderValues
+        )
         shaderMatrix.setValues(shaderValues)
         sh.setLocalMatrix(shaderMatrix)
     }

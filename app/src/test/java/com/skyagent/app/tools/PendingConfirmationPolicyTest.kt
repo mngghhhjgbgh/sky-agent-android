@@ -167,4 +167,45 @@ class PendingConfirmationPolicyTest {
         assertFalse(PendingConfirmationPolicy.isExplicitAcceptance(pending(ActionScopeGuard.SideEffect.DELETE), "응"))
         assertNull(PendingConfirmationPolicy.evaluate(null, "눌러", 2_000L).grantedEffect)
     }
+
+    // ------------------------------------------------------------ v1.2.9-test (code 67.1, Round 3): 오매칭 방지
+
+    @Test
+    fun unrelatedTopicWithNonGatedSideEffectDoesNotConfirmPurchaseOrDelete() {
+        val purchase = pending(ActionScopeGuard.SideEffect.PURCHASE)
+        val delete = pending(ActionScopeGuard.SideEffect.DELETE)
+        for (u in listOf("유튜브 검색해", "이거 저장해", "좋아요 눌러", "이거 공유해줘")) {
+            assertEquals("[$u] must not confirm PURCHASE", PendingConfirmationPolicy.Outcome.NONE,
+                PendingConfirmationPolicy.evaluate(purchase, u, 2_000L).outcome)
+            assertEquals("[$u] must not confirm DELETE", PendingConfirmationPolicy.Outcome.NONE,
+                PendingConfirmationPolicy.evaluate(delete, u, 2_000L).outcome)
+        }
+    }
+
+    @Test
+    fun singleSyllableAndEnglishTokensDoNotMatchInsideOtherWords() {
+        val p = pending(ActionScopeGuard.SideEffect.PURCHASE)
+        for (u in listOf("open tiktok", "open google", "go back", "콜라 담아줘", "okay한지 확인해줘")) {
+            assertFalse("[$u] not affirmative", PendingConfirmationPolicy.isAffirmative(u))
+            assertEquals("[$u] must not confirm", PendingConfirmationPolicy.Outcome.NONE,
+                PendingConfirmationPolicy.evaluate(p, u, 2_000L).outcome)
+        }
+        // 정확 토큰·동사형은 여전히 긍정이다.
+        for (u in listOf("ok", "go ahead", "tap it", "콜", "눌러줘", "삭제해줘~~")) {
+            assertTrue("[$u] affirmative", PendingConfirmationPolicy.isAffirmative(u))
+        }
+    }
+
+    @Test
+    fun questionLikeReplyDoesNotConfirm() {
+        val p = pending(ActionScopeGuard.SideEffect.PURCHASE)
+        for (u in listOf("결제 버튼 어디 있어?", "이거 진짜 결제야?", "뭐야 이거?", "설명해줘")) {
+            assertFalse("[$u] not affirmative", PendingConfirmationPolicy.isAffirmative(u))
+            assertEquals("[$u] must not confirm", PendingConfirmationPolicy.Outcome.NONE,
+                PendingConfirmationPolicy.evaluate(p, u, 2_000L).outcome)
+        }
+        // 확인 대기 중 다른 부작용을 말해도 승인되지 않는다.
+        assertEquals(PendingConfirmationPolicy.Outcome.NONE,
+            PendingConfirmationPolicy.evaluate(pending(ActionScopeGuard.SideEffect.DELETE), "이거 삭제 말고 결제해", 2_000L).outcome)
+    }
 }

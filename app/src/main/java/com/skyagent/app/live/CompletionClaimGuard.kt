@@ -51,7 +51,7 @@ class CompletionClaimGuard(
         val evidence: EvidenceState = EvidenceState.NONE
     )
 
-    private data class Record(var state: EvidenceState, var atMs: Long)
+    private data class Record(var state: EvidenceState, var atMs: Long, val seq: Long)
 
     private val records = HashMap<ClaimKind, Record>()
     private val accumulated: StringBuilder = StringBuilder()
@@ -66,7 +66,9 @@ class CompletionClaimGuard(
      * v1.2.9-test (code 67): 이번 턴에 마지막으로 verified 근거가 들어온 시각(ms).
      * 그보다 **먼저** 들어온 중간 tap·toggle 등의 unverified 는 뒤이은 verified 로 목표가 달성된 것으로 보고 오탐 정정하지 않는다.
      */
-    private var latestVerifiedAtMs: Long = Long.MIN_VALUE
+    private var latestVerifiedSeq: Long = -1L
+    /** 도구 신호 기록마다 단조 증가하는 시퀀스 — 같은 ms 안의 VERIFIED→UNVERIFIED 순서도 정확히 보존한다(Round 3). */
+    private var recordSeq: Long = 0L
 
     /** v1.2.9-test (code 67): 화면·전경 변화가 관찰된 중간 tap/scroll 의 unverified — 음성 정정 대신 경고만. */
     private val softUnverified: HashSet<ClaimKind> = HashSet()
@@ -147,7 +149,7 @@ class CompletionClaimGuard(
             }
         }
         if (state == EvidenceState.VERIFIED || signal.sentVerified == true || signal.textVerified == true) {
-            if (nowMs > latestVerifiedAtMs) latestVerifiedAtMs = nowMs
+            latestVerifiedSeq = recordSeq
         }
     }
 
@@ -164,7 +166,7 @@ class CompletionClaimGuard(
         warnedThisTurn = false
         correctedThisTurn = false
         inCorrectionTurn = false
-        latestVerifiedAtMs = Long.MIN_VALUE
+        latestVerifiedSeq = -1L
         softUnverified.clear()
     }
 
@@ -240,8 +242,15 @@ class CompletionClaimGuard(
         if (shouldWarn) warnedThisTurn = true
         var correction: String? = null
         // v1.2.9-test (code 67): 화면·전경 변화가 관찰된 중간 탐색 tap/scroll 은 음성 정정을 끼워 넣지 않고 경고 배지만.
-        val soft = state == EvidenceState.UNVERIFIED && kind in softUnverified &&
-            latestVerifiedAtMs <= (records[kind]?.atMs ?: Long.MAX_VALUE)
+        // Round 3: DONE("완료했어요")는 모든 unverified 가 soft 또는 뒤이은 verified 로 정리된 경우에도 음성 정정 없이 경고만.
+        val allUnverifiedAreSoft = records.entries.all { (k, r) ->
+            r.state != EvidenceState.UNVERIFIED || k in softUnverified ||
+                (k in RELAXABLE_WHEN_TURN_VERIFIED && r.seq < latestVerifiedSeq)
+        }
+        val doneSoft = kind == ClaimKind.DONE && allUnverifiedAreSoft &&
+            records.values.none { it.state == EvidenceState.FAILED }
+        val soft = (state == EvidenceState.UNVERIFIED && kind in softUnverified &&
+            (records[kind]?.seq ?: Long.MAX_VALUE) > latestVerifiedSeq) || doneSoft
         val cooldownOk = lastCorrectionAtMs == Long.MIN_VALUE || nowMs - lastCorrectionAtMs >= correctionCooldownMs
         if (!soft && !correctedThisTurn && cooldownOk) {
             correctedThisTurn = true
@@ -259,7 +268,8 @@ class CompletionClaimGuard(
     }
 
     private fun put(kind: ClaimKind, state: EvidenceState, nowMs: Long) {
-        records[kind] = Record(state, nowMs)
+        recordSeq += 1L
+        records[kind] = Record(state, nowMs, recordSeq)
     }
 
     private fun expire(nowMs: Long) {
@@ -275,10 +285,10 @@ class CompletionClaimGuard(
         val state = records[kind]?.state ?: return false
         if (state == EvidenceState.VERIFIED) return true
         // v1.2.9-test (code 67): 이 unverified 보다 **나중에** 같은 턴의 verified 근거가 있으면 목표 달성으로 본다.
-        //  (verified → unverified 순서는 그대로 잡는다 — 뒤늦은 미확인 동작을 앞선 성공이 덮지 않는다.)
+        //  (Round 3: atMs 대신 단조 시퀀스로 비교 — 같은 ms 안 VERIFIED→UNVERIFIED 순서를 뒤집지 않는다.)
         val rec = records[kind]
         if (state == EvidenceState.UNVERIFIED && kind in RELAXABLE_WHEN_TURN_VERIFIED &&
-            rec != null && rec.atMs <= latestVerifiedAtMs
+            rec != null && rec.seq < latestVerifiedSeq
         ) return true
         return false
     }
@@ -291,10 +301,13 @@ class CompletionClaimGuard(
             when (rec.state) {
                 EvidenceState.VERIFIED -> hasVerified = true
                 EvidenceState.UNVERIFIED -> {
-                    if (kind in RELAXABLE_WHEN_TURN_VERIFIED && rec.atMs <= latestVerifiedAtMs) continue
+                    if (kind in RELAXABLE_WHEN_TURN_VERIFIED && rec.seq < latestVerifiedSeq) continue
                     hasBad = true
                 }
-                EvidenceState.FAILED, EvidenceState.DRAFT_READY -> hasBad = true
+                // Round 3: typed_not_sent(DRAFT_READY)는 SEND 주장("보냈어요")에서는 막지만,
+                //  입력만 시킨 작업의 "완료했어요" 주장을 해위 완료로 오탐하지 않는다.
+                EvidenceState.DRAFT_READY -> {}
+                EvidenceState.FAILED -> hasBad = true
                 EvidenceState.NONE -> {}
             }
         }

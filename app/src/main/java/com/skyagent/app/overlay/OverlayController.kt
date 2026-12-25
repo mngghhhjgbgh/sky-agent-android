@@ -2657,11 +2657,15 @@ class OverlayController(
             }
             if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.postAtFrontOfQueue(action)
         } else {
-            // 이미 다른 캡처가 숨김을 소유 중 — 이 호출은 end 책임이 없다.
-            try {
-                onApplied?.invoke(false)
-            } catch (_: Throwable) {
+            // 이미 다른 캡처가 숨김을 소유 중 — 앞선 숨김 적용(메인 최앞줄) 뒤에 콜백이 오도록 펜스를 건다.
+            //  (Round 3: B 가 숨김 적용 전에 캡처를 시작하는 레이스를 막는다. 소유권과 무관하게 end 는 1:1 로 호출한다.)
+            val action = Runnable {
+                try {
+                    onApplied?.invoke(false)
+                } catch (_: Throwable) {
+                }
             }
+            if (Looper.myLooper() == Looper.getMainLooper()) action.run() else mainHandler.post(action)
         }
         return transition
     }
@@ -3253,10 +3257,12 @@ class OverlayController(
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!frameLoopRunning) return
+            var scheduleIdle = false
             try {
                 val nowMs = frameTimeNanos / 1_000_000L
                 val active = targetActive
                 val idle = !active && motionEngine.isFlashIdle() && motionEngine.activeBlendValue() < 0.02f
+                scheduleIdle = idle
                 val minInterval = if (idle) {
                     OverlayMotionPolicy.FRAME_MIN_INTERVAL_IDLE_MS
                 } else {
@@ -3297,7 +3303,12 @@ class OverlayController(
             }
             if (frameLoopRunning) {
                 try {
-                    choreographer?.postFrameCallback(this)
+                    // Round 3: 대기 중에는 24ms 지연 예약으로 120Hz VSync 상시 점유를 피한다.
+                    if (scheduleIdle) {
+                        choreographer?.postFrameCallbackDelayed(this, 24L)
+                    } else {
+                        choreographer?.postFrameCallback(this)
+                    }
                 } catch (_: Throwable) {
                     frameLoopRunning = false
                 }
@@ -3309,9 +3320,9 @@ class OverlayController(
      * v1.2.9-test (code 67): 화면 켜짐/꺼짐 상태를 반영한다(SkyForegroundService 의 SCREEN_ON/OFF 수신).
      */
     fun setScreenInteractive(interactive: Boolean) {
-        screenInteractive = interactive
         val action = Runnable {
             try {
+                screenInteractive = interactive
                 ensureFrameLoopStateOnMain()
             } catch (_: Throwable) {
             }

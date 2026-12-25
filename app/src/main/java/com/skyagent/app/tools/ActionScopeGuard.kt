@@ -178,12 +178,19 @@ object ActionScopeGuard {
     )
 
     /**
-     * v1.2.9-test (code 67): 요청형 의문문("~해줄 수 있어?", "~해도 돼?", "~할래?", "can you ...?")은
+     * v1.2.9-test (code 67): 요청형 의문문("~해줄 수 있어?", "~할래?", "can you ...?")은
      * 질문이 아니라 **실행 요청**으로 본다.
+     * v1.2.9-test (code 67.1, Round 3): "~해도 돼?/~해도 될까?" 는 **조언·허락 질문**으로 분리했다.
+     *  - 결제·삭제·전화·차단/신고·전송 같은 게이트 부작용이 함께 언급되면 실행하지 않고 OBSERVE_ONLY 로 답만 한다.
+     *  - 부작용 없는 "설정 들어가도 돼?" 는 일반 실행 요청(EXECUTE)으로 처리한다.
      */
     private val REQUEST_QUESTION_CUES = listOf(
-        "해줄 수 있", "해 줄 수 있", "해줄수있", "해도 돼", "해도 되", "해도 될까", "할 수 있", "할수있",
+        "해줄 수 있", "해 줄 수 있", "해줄수있", "할 수 있", "할수있",
         "줄래", "줄 수 있", "줄수있", "가능해", "가능한가", "can you", "could you", "would you", "will you"
+    )
+
+    private val ADVICE_QUESTION_CUES = listOf(
+        "해도 돼", "해도 되", "해도 될까", "해도 괜찮", "해도괜찮", "해도돼", "해도될까"
     )
 
     private val TAP_CUES = listOf(
@@ -201,6 +208,15 @@ object ActionScopeGuard {
 
     private val INPUT_CUES = listOf(
         "입력", "적어", "써줘", "써 줘", "쳐줘", "타이핑", "검색", "찾아", "type", "write", "search", "find"
+    )
+
+    /**
+     * Round 3: 강한 실행 동사 판정에 쓰는 입력 큐 — 명사 "검색" 때문에 "여기 검색 버튼 있어?" 가
+     * EXECUTE 로 오판되지 않도록 동사형만 넣는다(관찰 질문이 아니면 어차피 EXECUTE 다).
+     */
+    private val INPUT_STRONG_CUES = listOf(
+        "입력해", "입력하", "입력해줘", "적어", "적어줘", "써줘", "써 줘", "쳐줘", "타이핑",
+        "검색해", "검색하", "찾아줘", "찾아 줘", "type", "write", "search it", "search for", "find it"
     )
 
     private val BACK_CUES = listOf(
@@ -240,12 +256,15 @@ object ActionScopeGuard {
         "보내", "전송해", "발송해", "게시해", "등록해", "제출해", "답장해", "댓글 달", "댓글달", "답글 달", "답글달",
         "저장해", "저장할", "공유해", "퍼가", "좋아요 눌", "하트 눌", "리포스트해", "재게시", "팔로우해", "구독해",
         "검색해", "찾아줘", "찾아 줘", "전화해", "전화 걸", "전화걸", "통화해", "결제해", "구매해", "주문해", "사줘", "사 줘",
-        "신고해", "차단해", "숨겨", "send it", "delete", "remove", "share it", "save it", "follow", "search", "call", "pay", "buy", "order"
+        "신고해", "차단해", "숨겨",
+        // Round 3: 영문은 명령형 구문만(단어 "delete/call/pay" 가 명사로 쓰인 "where is the call button?" 오판 방지)
+        "send it", "delete it", "delete this", "remove it", "share it", "save it", "follow him", "follow her",
+        "search for", "call him", "call her", "call now", "pay now", "buy it", "buy now", "order it"
     )
 
     /** 강한 실행 동사 — 이게 있으면 질문 표지가 있어도 OBSERVE_ONLY 로 보지 않는다. */
     private val STRONG_ACTION_CUES: List<String> get() =
-        TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS
+        TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS
 
     /** 문장 끝이 명령형이면 "?"가 붙어도 질문(관찰)으로 보지 않는다. */
     private val IMPERATIVE_TAILS: List<String> = listOf(
@@ -494,11 +513,15 @@ object ActionScopeGuard {
         val observeCue = hasAny(norm, OBSERVE_CUES) || hasAny(norm, LOCATION_QUESTION_CUES)
         val imperativeTail = endsWithAnyCompact(norm, IMPERATIVE_TAILS)
         val requestQuestion = hasAny(norm, REQUEST_QUESTION_CUES)
+        val adviceQuestion = hasAny(norm, ADVICE_QUESTION_CUES)
         val questionMark = norm.endsWith("?") && !imperativeTail && !requestQuestion
         val questionTail = endsWithAnyCompact(norm, QUESTION_TAILS) && !requestQuestion
-        val hasObserve = (observeCue || questionMark || questionTail) && !requestQuestion
-        val hasStrongAction = hasAny(norm, STRONG_ACTION_CUES)
-        if (hasObserve && !hasStrongAction) {
+        // Round 3: 명시적 관찰 표지("읽어/설명해/뭐야")는 요청형 의문문보다 우선한다("이 글 읽어줄 수 있어?" → OBSERVE).
+        val hasObserve = observeCue || ((questionMark || questionTail) && !requestQuestion)
+        // 조언·허락 질문("지금 결제해도 돼?", "이거 삭제해도 될까?")에 게이트 부작용이 언급되면 실행하지 않고 답만 한다.
+        val gatedMentioned = sideEffects.any { it in GATED_SIDE_EFFECTS }
+        val hasStrongAction = if (adviceQuestion && gatedMentioned) false else hasAny(norm, STRONG_ACTION_CUES)
+        if ((hasObserve && !hasStrongAction) || (adviceQuestion && gatedMentioned)) {
             return Profile(
                 raw = raw, normalized = norm, intent = Intent.OBSERVE_ONLY, empty = false, observeOnly = true,
                 allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
@@ -529,6 +552,25 @@ object ActionScopeGuard {
         return Profile(
             raw = raw, normalized = norm, intent = Intent.EXECUTE, empty = false,
             allowedSideEffects = sideEffects
+        )
+    }
+
+    // ------------------------------------------------------------------ 보조 판정/프로파일
+
+    /** 이 (정규화된) 발화에 명시적 실행 동사가 있는가(거부·취소 뒤 폴스루 판정 등). */
+    fun isExplicitActionRequest(normalized: String): Boolean = hasAny(normalized, STRONG_ACTION_CUES)
+
+    /** 취소·중지·뒤로 같은 멈춤 발화인가. */
+    fun isCancelOrStopRequest(normalized: String): Boolean = hasAny(normalized, BACK_CUES)
+
+    /** 조작을 막는 관찰 전용 프로파일(거부 뒤 멈춤 등). */
+    fun observeOnlyProfile(raw: String): Profile {
+        val norm = normalize(raw)
+        return Profile(
+            raw = raw, normalized = norm, intent = Intent.OBSERVE_ONLY, empty = norm.isEmpty(), observeOnly = true,
+            allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
+            allowsBack = false, allowsHome = false, allowsInput = false, allowsDraw = false,
+            allowedSideEffects = emptySet()
         )
     }
 
@@ -797,6 +839,8 @@ class ActionScopeTracker(
     /** v1.2.9-test (code 67): input_text 가 성공한 턴과 그 패키지 — SEND 즉시 허용(전송 맥락) 판정. */
     private var lastInputTurnId: Long = -1L
     private var lastInputPackage: String = ""
+    /** SEND 를 직접 발화("보내/전송…")로 허용한 마지막 턴 — "응/어" 이어가기에서도 1턴만 유지한다(Round 3). */
+    private var sendRequestTurnId: Long = -1L
 
     private fun sendContextNow(): Boolean = (turnCounter - lastInputTurnId) in 0L..1L
 
@@ -836,32 +880,41 @@ class ActionScopeTracker(
         turnCounter += 1L
         val pending = pendingConfirmation
         if (pending != null) {
+            // Round 3: STT 첫 조각이 "음/아" 같은 수동 추임새만이면 대기 슬롯을 보존한다(뒤 조각이 "음, 응 눌러" 로 이어진다).
+            if (ActionScopeGuard.isPassiveBackchannel(t)) {
+                locked = false
+                actionsUsed = 0
+                noProgressStreak = 0
+                blockedStreak = 0
+                ackInherited = false
+                return
+            }
             val decision = PendingConfirmationPolicy.evaluate(pending, t, clock())
             when (decision.outcome) {
                 PendingConfirmationPolicy.Outcome.CONFIRMED -> {
-                    pendingConfirmation = null
-                    val grant = decision.grantedEffect
-                    confirmedGrant = grant
-                    utterance = t
-                    actionsUsed = 0
-                    noProgressStreak = 0
-                    blockedStreak = 0
-                    locked = false
-                    val effects = if (grant != null) profile.allowedSideEffects + grant else profile.allowedSideEffects
-                    profile = allAllowed(profile).copy(
-                        raw = t,
-                        normalized = ActionScopeGuard.normalize(t),
-                        allowedSideEffects = effects,
-                        sendContextUnlocked = sendContextNow()
-                    )
-                    inheritedProfile = true
-                    ackInherited = false
+                    applyConfirmed(decision.grantedEffect, t)
                     return
                 }
                 PendingConfirmationPolicy.Outcome.DENIED -> {
                     pendingConfirmation = null
                     confirmedGrant = null
-                    // 거부한 새 발화로 일반 분류한다(아래로 진행).
+                    val analyzed = ActionScopeGuard.analyze(t)
+                    // 거부("아니/취소/하지마")는 새 실행 요청이 아니면 조작을 막고 멈춘다(폴스루로 다른 버튼을 누르지 않게).
+                    if (!ActionScopeGuard.isExplicitActionRequest(analyzed.normalized) ||
+                        ActionScopeGuard.isCancelOrStopRequest(analyzed.normalized)
+                    ) {
+                        utterance = t
+                        actionsUsed = 0
+                        noProgressStreak = 0
+                        blockedStreak = 0
+                        locked = false
+                        profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
+                        inheritedProfile = false
+                        ackInherited = false
+                        lastGoal = t
+                        return
+                    }
+                    // "아니 그거 말고 두 번째 눌러" 처럼 새 실행 동사가 있으면 아래 일반 분류로 진행.
                 }
                 PendingConfirmationPolicy.Outcome.NONE -> {
                     pendingConfirmation = null
@@ -882,6 +935,7 @@ class ActionScopeTracker(
             return
         }
         // 3) 능동 긍정·이어가기 — 이전 프로파일을 이어받되 observeOnly 는 EXECUTE 로 승격, 고위험 4종은 제거.
+        //    SEND 는 전송 맥락(input_text 직후) 또는 SEND 발화 직후 1턴까지만 유지한다(Round 3: 무기한 상속 방지).
         if (ActionScopeGuard.isActiveAffirmative(t) || ActionScopeGuard.isContinuationRequest(t) || ActionScopeGuard.isPureAck(t)) {
             locked = false
             actionsUsed = 0
@@ -889,7 +943,9 @@ class ActionScopeTracker(
             blockedStreak = 0
             val base = if (profile.empty) ActionScopeGuard.analyze("") else profile
             val wasObserve = base.observeOnly || base.intent == ActionScopeGuard.Intent.OBSERVE_ONLY
-            val kept = base.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4
+            var kept = base.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4
+            val keepSend = sendContextNow() || (turnCounter - sendRequestTurnId) <= 1L
+            if (!keepSend) kept = kept - ActionScopeGuard.SideEffect.SEND
             val next = if (wasObserve) allAllowed(base) else base
             profile = next.copy(
                 raw = t,
@@ -914,9 +970,30 @@ class ActionScopeTracker(
         profile = when {
             keepEffects -> p.copy(allowedSideEffects = prev.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4)
             else -> p
-        }.copy(sendContextUnlocked = false)
+        }.copy(sendContextUnlocked = sendContextNow())
+        if (ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
         inheritedProfile = keepEffects
         if (!keepEffects) lastGoal = t
+    }
+
+    /** 확인(CONFIRMED) 결과를 한 턴 상태에 반영한다(onNewTurn·onUtterance 공용). */
+    private fun applyConfirmed(grant: ActionScopeGuard.SideEffect?, t: String) {
+        pendingConfirmation = null
+        confirmedGrant = grant
+        utterance = t
+        actionsUsed = 0
+        noProgressStreak = 0
+        blockedStreak = 0
+        locked = false
+        val effects = if (grant != null) profile.allowedSideEffects + grant else profile.allowedSideEffects
+        profile = allAllowed(profile).copy(
+            raw = t,
+            normalized = ActionScopeGuard.normalize(t),
+            allowedSideEffects = effects,
+            sendContextUnlocked = sendContextNow()
+        )
+        inheritedProfile = true
+        ackInherited = false
     }
 
     /** 같은 턴의 자막이 누적될 때마다 전체 발화로 프로파일을 갱신한다(카운터·잠금은 유지). */
@@ -924,6 +1001,26 @@ class ActionScopeTracker(
     fun onUtterance(text: String) {
         val t = text.trim()
         if (t.isEmpty() || ActionScopeGuard.isPureAck(t) || ActionScopeGuard.isPassiveBackchannel(t)) return
+        // Round 3: 확인 대기 중 누적 자막이 이어지면 여기서 다시 판정한다("음" 첫 조각으로 슬롯이 살아남은 뒤 "음, 응 눌러").
+        val pend = pendingConfirmation
+        if (pend != null) {
+            val d = PendingConfirmationPolicy.evaluate(pend, t, clock())
+            when (d.outcome) {
+                PendingConfirmationPolicy.Outcome.CONFIRMED -> {
+                    applyConfirmed(d.grantedEffect, t)
+                    return
+                }
+                PendingConfirmationPolicy.Outcome.DENIED -> {
+                    pendingConfirmation = null
+                    confirmedGrant = null
+                }
+                PendingConfirmationPolicy.Outcome.NONE -> {
+                    // 아직 추임새·미완성 조각이면 대기 유지, 내용이 있는 무관한 발화면 새 요청으로 넘긴다.
+                    pendingConfirmation = null
+                    confirmedGrant = null
+                }
+            }
+        }
         utterance = t
         if (inheritedProfile && ActionScopeGuard.isContinuationRequest(t)) {
             // 아직 이어가기·재개 발화가 누적 중 — 상속한 이전 프로파일을 유지한다(raw/normalized만 갱신).
@@ -946,9 +1043,12 @@ class ActionScopeTracker(
         }
         val analyzed = ActionScopeGuard.analyze(t)
         val hadSendCtx = profile.sendContextUnlocked && sendContextNow()
-        val keepGrant = confirmedGrant != null && profile.allowedSideEffects.isNotEmpty() && analyzed.allowedSideEffects.isEmpty()
-        profile = if (keepGrant) {
-            analyzed.copy(allowedSideEffects = profile.allowedSideEffects, sendContextUnlocked = hadSendCtx)
+        val grant = confirmedGrant
+        profile = if (grant != null) {
+            // Round 3: 확인으로 허용된 카테고리는 누적 발화가 조금 바뀌어도 합집합으로 유지한다.
+            val merged = (profile.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4 - setOfNotNull(grant)) +
+                analyzed.allowedSideEffects + setOfNotNull(grant)
+            analyzed.copy(allowedSideEffects = merged, sendContextUnlocked = hadSendCtx)
         } else {
             analyzed.copy(sendContextUnlocked = hadSendCtx)
         }
@@ -980,6 +1080,7 @@ class ActionScopeTracker(
         confirmedGrant = null
         lastInputTurnId = -1L
         lastInputPackage = ""
+        sendRequestTurnId = -1L
     }
 
     /**
@@ -1034,6 +1135,8 @@ class ActionScopeTracker(
         blockedStreak = 0
         if (screenChanged) {
             noProgressStreak = 0
+            // Round 3: 화면이 실제로 바뀌었으면 직전 부작용 확인 슬롯은 이제 무의미하다(유령 승인 방지).
+            pendingConfirmation = null
         } else {
             noProgressStreak++
             if (noProgressStreak >= maxNoProgressStreak) locked = true

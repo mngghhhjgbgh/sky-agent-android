@@ -41,7 +41,7 @@ class ActionScopeGuardTest {
         for (u in listOf(
             "인스타에서 디엠 눌러", "유튜브 열어", "아래로 내려줘", "뒤로 가", "이거 입력해",
             "홈으로 가", "이 팝업 닫아", "인스타에서 디엠 눌러", "유튜브 보여줘", "날씨 알려줘",
-            "볼륨 좀 줄여줄래?", "설정 들어가도 돼?", "이거 삭제해도 돼?", "이거 지워줘",
+            "볼륨 좀 줄여줄래?", "설정 들어가도 돼?", "이거 삭제해줘", "이거 지워줘",
             "인스타 열어서 디엠 눌러"
         )) {
             val p = ActionScopeGuard.analyze(u)
@@ -86,10 +86,21 @@ class ActionScopeGuardTest {
 
     @Test
     fun requestFormQuestionsAreExecuteNotObserve() {
-        for (u in listOf("볼륨 좀 줄여줄 수 있어?", "설정 들어가도 돼?", "이거 삭제해도 돼?", "문자 보내줄래?", "can you open youtube?")) {
+        for (u in listOf("볼륨 좀 줄여줄 수 있어?", "설정 들어가도 돼?", "삭제해줄 수 있어?", "문자 보내줄래?", "can you open youtube?")) {
             val p = ActionScopeGuard.analyze(u)
             assertEquals("[$u] EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
             assertFalse("[$u] observeOnly", p.observeOnly)
+        }
+        // Round 3: "~해도 돼?" 조언·허락 질문에 게이트 부작용이 언급되면 실행하지 않고 관찰 전용(답만)이다.
+        for (u in listOf("이거 삭제해도 돼?", "지금 결제해도 돼?", "이거 삭제해도 될까?", "전화해도 돼?")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertEquals("[$u] OBSERVE_ONLY (advice question)", ActionScopeGuard.Intent.OBSERVE_ONLY, p.intent)
+            assertTrue("[$u] observeOnly", p.observeOnly)
+            assertTrue("[$u] gated side effects sealed", p.allowedSideEffects.isEmpty())
+        }
+        // 명시적 관찰 표지는 요청형 의문문보다 우선한다.
+        for (u in listOf("이 글 읽어줄 수 있어?", "이 화면 설명해줄 수 있어?")) {
+            assertEquals("[$u] OBSERVE_ONLY", ActionScopeGuard.Intent.OBSERVE_ONLY, ActionScopeGuard.analyze(u).intent)
         }
         // 대기/상태 폭주 방지: "응/어/그래"는 능동 긍정, "아/음/오"는 수동 추임새.
         assertTrue(ActionScopeGuard.isActiveAffirmative("응"))
@@ -546,9 +557,11 @@ class ActionScopeGuardTest {
         t.onNewTurn("응 해")
         assertTrue(ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
         assertNull(ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
-        // "어" 단독 맞장구도 프로파일(부작용 허용)은 유지한다.
+        // Round 3: SEND 발화 직후 1턴의 이어가기까지만 SEND 를 유지한다(무기한 상속 방지).
         t.onNewTurn("어")
-        assertTrue(ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
+        assertFalse("두 번째 이어가기에서는 SEND 권한이 해제된다",
+            ActionScopeGuard.SideEffect.SEND in t.currentProfile().allowedSideEffects)
+        assertNotNull("SEND tap needs confirmation again", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), sendTarget))
         // "디엠 보내" 목표는 이어가기 후에도 그대로 남는다(재연결 컨텍스트용).
         assertEquals("디엠 보내", t.currentGoal())
     }

@@ -38,10 +38,6 @@ class ActivityIndicatorView(context: Context) : View(context) {
     private var crossfade: Float = 1f
     private var phase: Float = 0f
 
-    init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
-    }
-
     /** 표시 모드 변경. 같은 모드면 아무 일도 하지 않는다 — phase 는 절대 리셋하지 않는다. */
     fun setMode(newMode: IndicatorMode) {
         if (mode == newMode) return
@@ -57,10 +53,13 @@ class ActivityIndicatorView(context: Context) : View(context) {
      */
     fun renderExternalFrame(externalPhase: Float, dtMs: Float) {
         val p = ((externalPhase % 1f) + 1f) % 1f
-        if (crossfade < 1f) {
+        val wasFading = crossfade < 1f
+        if (wasFading) {
             crossfade = (crossfade + dtMs.coerceAtLeast(0f) / OverlayMotionPolicy.INDICATOR_MODE_CROSSFADE_MS).coerceAtMost(1f)
+            if (crossfade >= 1f) prevMode = mode
         }
-        if (mode == IndicatorMode.FAILED && prevMode == mode) return
+        // FAILED 정적 아이콘 — 크로스페이드가 끝난 뒤에는 매 틱 다시 그리지 않는다.
+        if (mode == IndicatorMode.FAILED && !wasFading) return
         phase = p
         invalidate()
     }

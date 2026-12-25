@@ -1466,13 +1466,16 @@ class SkyForegroundService : Service() {
         // 커서·글로우)가 캡처에 찍혀 버튼을 가린다. **도구 결과용 신선한 1장**을 찍는 이 순간에만
         // ~70ms 동언 alpha 0 으로 숨기고 복원한다(1 FPS 연속 프레임에는 적용하지 않아 깜박임 없음).
         val usingWindowSource = windowCaptureActive && windowCapturer != null
-        var hudHidden = false
+        // Round 3: 참조 카운트는 중첩 호출에서도 1:1 — begin 이 성공한 모든 호출이 finally 에서 end 를 부른다.
+        //  await 중 취소(CancellationException)되어도 depthAcquired 가 먼저 서 있어 누수가 없다.
+        var depthAcquired = false
         try {
             if (!usingWindowSource) {
                 // v1.2.9-test (code 67): 참조 카운트 기반 HUD 숨김 — 8개 글로우 창은 숨기지 않는다(캡처 깜빡임 제거).
-                //  begin 이 메인 핸들러 적용 완료를 콜백으로 알려 주면 합성 여유(40ms)만 비동기 코루틴 대기한다.
-                hudHidden = beginCaptureHudHideAndAwait()
-                if (hudHidden) {
+                //  begin 이 메인 핸들러 적용(또는 앞선 숨김 펜스) 완료를 콜백으로 알려 주면 합성 여유(40ms)만 비동기 대기한다.
+                depthAcquired = true
+                val firstHide = beginCaptureHudHideAndAwait()
+                if (firstHide) {
                     try {
                         delay(CAPTURE_HUD_HIDE_SETTLE_MS)
                     } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1513,7 +1516,7 @@ class SkyForegroundService : Service() {
                 false
             }
         } finally {
-            if (hudHidden) {
+            if (depthAcquired) {
                 try {
                     overlay.endCaptureHudHide()
                 } catch (_: Throwable) {

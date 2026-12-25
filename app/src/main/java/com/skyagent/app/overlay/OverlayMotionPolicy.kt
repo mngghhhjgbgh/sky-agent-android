@@ -213,3 +213,64 @@ class CaptureOverlayHidePolicy {
         depth.set(0)
     }
 }
+
+/**
+ * v1.2.9-test (code 67, Round 3 리뷰 반영): CornerGlowView 의 셰이더→뷰 선형 사상(순수 Kotlin).
+ *
+ * 셰이더 공간 x = 둘레 좌표 u [px], 뷰 좌표 P(f) = start + chord·f (f=0..1).
+ *  u(f) = pStart + pDelta·f - phase·cycleLen
+ *  ⇒ P(u) = start + (chord / pDelta)·(u - pStart + phase·cycleLen)
+ * 행렬의 2열을 직교 벡터로 채워 **항상 가역**(det = a² + b² > 0)으로 만든다(Round 3: 특이 행렬로
+ * Skia 가 빈 셰이더를 그리던 버그 수정). LinearGradient(0..cycleLen, x축)은 v 축에 불변이라
+ * 직교 열은 색 투영에 영향을 주지 않는다.
+ */
+object GlowShaderMath {
+    /** Android Matrix.setValues 순서(3x3 row-major). [out] 을 재사용해 할당 0. */
+    fun shaderToView(
+        startX: Float, startY: Float, endX: Float, endY: Float,
+        pStart: Float, pDelta: Float, phase: Float, cycleLen: Float,
+        out: FloatArray = FloatArray(9)
+    ): FloatArray {
+        val chordX = endX - startX
+        val chordY = endY - startY
+        val chordLen = kotlin.math.hypot(chordX.toDouble(), chordY.toDouble())
+        if (chordLen < 1.5 || kotlin.math.abs(pDelta) < 1e-4f) {
+            out[0] = 1f; out[1] = 0f; out[2] = 0f
+            out[3] = 0f; out[4] = 1f; out[5] = 0f
+            out[6] = 0f; out[7] = 0f; out[8] = 1f
+            return out
+        }
+        val a = chordX / pDelta
+        val b = chordY / pDelta
+        val offset = phase * cycleLen - pStart
+        out[0] = a
+        out[1] = -b
+        out[2] = startX + a * offset
+        out[3] = b
+        out[4] = a
+        out[5] = startY + b * offset
+        out[6] = 0f
+        out[7] = 0f
+        out[8] = 1f
+        return out
+    }
+
+    /** 3x3 affine 행렬의 역행렬(테스트·검증용). 특이하면 null. */
+    fun invert(m: FloatArray): FloatArray? {
+        val a = m[0]; val b = m[1]; val c = m[2]
+        val d = m[3]; val e = m[4]; val f = m[5]
+        val det = a * e - b * d
+        if (kotlin.math.abs(det) < 1e-9f) return null
+        val inv = FloatArray(9)
+        inv[0] = e / det
+        inv[1] = -b / det
+        inv[2] = (b * f - c * e) / det
+        inv[3] = -d / det
+        inv[4] = a / det
+        inv[5] = (c * d - a * f) / det
+        inv[6] = 0f
+        inv[7] = 0f
+        inv[8] = 1f
+        return inv
+    }
+}

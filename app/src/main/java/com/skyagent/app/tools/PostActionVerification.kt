@@ -45,7 +45,7 @@ object PostActionVerification {
     const val WARNING_SEND_UNVERIFIED =
         " WARNING: verification.result=unverified, sent_verified=false — the send/submit is NOT verified. " +
             "Do NOT say it was sent; if the text is still in the input field tap the Send/Submit button, " +
-            "otherwise tell the user honestly it has not been sent yet."
+            "otherwise check the fresh screen and retry the send — do not claim it was sent."
 
     const val HINT_OPEN_UNVERIFIED =
         "The requested app is not confirmed in the foreground yet (verification.result=unverified). Do NOT say it opened yet. " +

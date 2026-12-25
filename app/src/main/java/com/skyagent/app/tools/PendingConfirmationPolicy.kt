@@ -72,16 +72,22 @@ object PendingConfirmationPolicy {
     )
 
     /**
-     * 수락·실행 낱말(공백 제거). 단음절 "해/어/응/네" 는 넣지 않는다 — 아무 짧은 명령("인스타 열어")에
-     * 우연히 들어 있는 글자로 확인을 오인하지 않게 하기 위해서다(단독 "어/응"은 PURE_ACKS 가 처리).
+     * Round 3 리뷰 반영: 수락 판정을 **정확 토큰**과 **한국어 동사형 부분 문자열**로 분리했다.
+     *  - ACCEPT_EXACT: 공백 제거 후 전체가 정확히 이 토큰일 때만(단음절·영문·"콜/고고/ok/go…" 의 부분 문자열 오매칭 방지:
+     *    "open tiktok" 의 "ok", "콜라 담아줘" 의 "콜" 등).
+     *  - ACCEPT_SUBSTR: 한국어 동사형 어미가 붙는 표현("눌러/해줘/보내/결제해/그걸로…")만. 비게이트 동작
+     *    (좋아요·공유·팔로우·저장·검색)은 넣지 않는다 — 화제를 돌린 발화가 결제·삭제 확인을 승인하지 않게.
      */
-    private val ACCEPT_CUES: List<String> = listOf(
-        "눌러", "눌러줘", "눌러봐", "눌러라", "해줘", "해봐", "해라", "해줘요", "해주세요",
-        "보내", "보내줘", "전송", "전송해", "삭제해", "삭제", "결제해", "결제", "전화해", "전화",
-        "신고해", "신고", "차단해", "차단", "공유해", "공유", "좋아요", "팔로우", "팔로우해", "저장해", "저장",
-        "검색해", "검색", "진행", "진행해", "시작", "시작해", "실행", "실행해", "오케이", "콜", "그래", "맞아",
-        "그거", "그걸로", "아그거", "좋아", "고고", "ㅇㅋ", "ㅇㅇ",
-        "yes", "ok", "okay", "sure", "go", "doit", "send", "delete", "pay", "call", "share", "please", "proceed", "tap it", "go ahead"
+    private val ACCEPT_EXACT: Set<String> = setOf(
+        "콜", "고고", "ㅇㅋ", "ㅇㅇ", "굿", "오케이", "그래", "그래그래", "맞아", "맞아요", "좋아", "좋아요", "그거", "그걸로",
+        "아그거", "그거해", "해", "해줘", "해봐", "해라", "눌러", "눌러줘", "진행", "진행해", "가자",
+        "ok", "okay", "yes", "yeah", "yep", "sure", "go", "goahead", "doit", "tapit", "proceed", "sendit", "deleteit"
+    )
+
+    private val ACCEPT_SUBSTR: List<String> = listOf(
+        "눌러", "해줘", "해봐", "해라", "해주세요", "해줘요",
+        "보내", "전송", "삭제", "결제", "전화", "신고", "차단", "진행", "시작", "실행",
+        "오케이", "그래", "맞아", "그거", "그걸로", "아그거", "좋아"
     )
 
     private fun compact(text: String): String = text.trim().lowercase().replace(Regex("\\s+"), "")
@@ -102,9 +108,14 @@ object PendingConfirmationPolicy {
         return c in PURE_ACKS
     }
 
+    /** 질문·관찰 형태인가("결제 버튼 어디 있어?", "뭐야?") — 확인 긍정으로 보지 않는다. */
+    private fun looksLikeQuestion(t: String, c: String): Boolean =
+        t.endsWith("?") || t.contains("?") ||
+            listOf("어디", "뭐야", "뭐지", "뭐임", "뭔데", "무슨", "설명", "읽어", "있어", "있나").any { c.contains(it) }
+
     /**
-     * 확인(긍정) 답변인가. — 짧은 발화여야 하고(≤ [MAX_REPLY_CHARS]) 부정이 아니어야 한다.
-     * 수동적 추임새("아/음/오")는 제외. 맞장구 · 이어가기 · 수락 낱말("눌러/해줘/보내/그걸로")을 포함한다.
+     * 확인(긍정) 답변인가. — 짧은 발화여야 하고(≤ [MAX_REPLY_CHARS]) 부정·수동 추임새·질문이 아니어야 한다.
+     * 정확 토큰(ACCEPT_EXACT/PURE_ACKS) · 이어가기 · 한국어 동사형 수락 표현을 인정한다.
      */
     fun isAffirmative(text: String): Boolean {
         val t = stripTailPunct(text)
@@ -113,8 +124,10 @@ object PendingConfirmationPolicy {
         if (isDenial(t)) return false
         if (c in PASSIVE) return false
         if (c in PURE_ACKS) return true
+        if (c in ACCEPT_EXACT) return true
+        if (looksLikeQuestion(text.trim(), c)) return false
         if (ActionScopeGuard.isContinuationRequest(t)) return true
-        return ACCEPT_CUES.any { c.contains(it) }
+        return ACCEPT_SUBSTR.any { c.contains(it) }
     }
 
     /**
@@ -155,8 +168,10 @@ object PendingConfirmationPolicy {
         if (t.isEmpty()) return Decision(Outcome.NONE)
         if (isDenial(t)) return Decision(Outcome.DENIED)
         if (isAffirmative(t)) {
+            // Round 3: 다른 부작용(게이트 여부 무관)을 언급한 발화는 확인이 아니라 새 요청으로 본다.
+            //  ("유튜브 검색해", "좋아요 눌러" 가 대기 중 결제·삭제를 승인하지 않게)
             val mentioned = ActionScopeGuard.sideEffectsMentioned(t)
-            if (mentioned.any { it != pending.category && it in ActionScopeGuard.GATED_SIDE_EFFECTS }) {
+            if (mentioned.any { it != pending.category }) {
                 return Decision(Outcome.NONE)
             }
             return Decision(Outcome.CONFIRMED, grantedEffect = pending.category)

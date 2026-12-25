@@ -360,4 +360,45 @@ class CompletionClaimGuardTest {
         assertTrue(out.unverifiedClaim)
         assertNull("중간 탐색 tap 은 음성 정정 대신 경고만", out.correctionText)
     }
+
+    // ------------------------------------------------------------ v1.2.9-test (code 67.1, Round 3)
+
+    @Test
+    fun doneClaimWithOnlySoftUnverifiedTapWarnsWithoutVoiceCorrection() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(
+            CompletionClaimGuard.ToolSignal(tool = "tap_text", verificationResult = "unverified", status = "ok", screenChanged = true),
+            1_000L
+        )
+        val out = g.inspect("다 했어요", 1_100L, ko = true)
+        assertTrue("DONE still flagged as unverified", out.unverifiedClaim)
+        assertNull("soft unverified tap → warning only, no voice correction", out.correctionText)
+    }
+
+    @Test
+    fun typedNotSentDoesNotBlockDoneClaimForTypingTask() {
+        val g = CompletionClaimGuard()
+        g.onToolSignal(
+            signal(tool = "input_text", result = "verified", status = "typed_not_sent", textVerified = true, sentVerified = false),
+            1_000L
+        )
+        val done = g.inspect("완료했어요", 1_100L, ko = true)
+        assertFalse("typing task done claim is legitimate", done.unverifiedClaim)
+        // SEND 주장("보냈어요")은 여전히 정정한다.
+        val sent = g.inspect("메시지 보냈어요", 1_200L, ko = true)
+        assertTrue(sent.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.SEND, sent.kind)
+    }
+
+    @Test
+    fun sameMillisecondVerifiedThenUnverifiedStillFlagsLaterAction() {
+        val g = CompletionClaimGuard()
+        // 같은 nowMs 로 verified 기록 후 곧바로 unverified 기록 — 순서(시퀀스)로 판단해야 한다.
+        g.onToolSignal(signal(tool = "open_app", result = "verified"), 1_000L)
+        g.onToolSignal(signal(tool = "tap_text", result = "unverified"), 1_000L)
+        val out = g.inspect("눌렀어요", 1_100L, ko = true)
+        assertTrue("later unverified tap must still be flagged", out.unverifiedClaim)
+        assertEquals(CompletionClaimGuard.ClaimKind.TAP, out.kind)
+        assertNotNull(out.correctionText)
+    }
 }
