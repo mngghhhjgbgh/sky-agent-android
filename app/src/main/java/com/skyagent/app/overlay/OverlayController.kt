@@ -63,6 +63,8 @@ import com.skyagent.app.TranscriptSanitizer
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.capture.ScreenMetrics
 import com.skyagent.app.i18n.L
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -3314,7 +3316,7 @@ class OverlayController(
             } catch (_: Throwable) {
             }
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe(action)
+        if (Looper.myLooper() == Looper.getMainLooper()) action.run() else postSafe { action.run() }
     }
 
     /**
