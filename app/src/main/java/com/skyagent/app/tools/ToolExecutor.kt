@@ -375,7 +375,7 @@ class ToolExecutor(
      */
     private fun composerMisclickBlock(tool: String, args: JSONObject, turnId: Long, nowMs: Long): JSONObject? {
         val attempt = sendGuard.lastClearedAttemptSameTurn(turnId, nowMs) ?: return null
-        val info: JSONObject? = when (tool) {
+        val info = when (tool) {
             "tap_text" -> {
                 val q = args.optString("text", "").trim()
                 if (q.isEmpty()) null
