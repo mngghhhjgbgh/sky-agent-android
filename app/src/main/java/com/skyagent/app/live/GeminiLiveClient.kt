@@ -31,6 +31,14 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
         /** v1.2.6: 모델이 현재 세그먼트 생성을 끝냈을 때(오디오 재생만 남음). */
         fun onGenerationComplete()
         fun onTurnComplete()
+        /**
+         * v1.2.9-test (code 65): interactionStatus 와 함께 온 turnComplete.
+         * 기본 구현은 [onTurnComplete] 로 위임한다(기존 구현체·Live Interactions 클라이언트 호환).
+         * 값은 "IN_PROGRESS"(배경 추론 모드의 중간 세그먼트) / "IDLE" / "REQUIRES_ACTION"(deprecated) / ""(필드 없음).
+         */
+        fun onTurnComplete(interactionStatus: String) {
+            onTurnComplete()
+        }
         fun onInputTranscription(text: String)
         /**
          * v1.2.8-test (code 61): 아직 확정되지 않은 잠정 사용자 전사(표시 전용).
@@ -338,7 +346,15 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
         val t = text.trim()
         if (t.isEmpty()) return false
         if (!isReady()) return false
-        return sendClientContent(t, turnComplete = true)
+        // v1.2.9-test (code 65): 자동 VAD 가 켜진 실시간 세션의 공식 텍스트 입력 경로는 realtimeInput.text 다.
+        //  clientContent 와 realtimeInput(video/text) 혼용은 서버가 최적화를 시도할 뿐 순서·턴 경계를 보장하지
+        //  않는다("there are no guarantees") — 마이크 음소거 + 채팅 "인스타" 뒤 필러 루프에 빠진 실기기 제보의
+        //  유력 원인이라 실시간 스트림으로 통일한다. 응답이 3초 안에 없거나 빈 턴이 오면 서비스가 clientContent 로 1회 폴백한다.
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put("text", t)
+        )
+        return sendRaw(msg.toString())
     }
 
     /**
@@ -577,8 +593,13 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
             }
 
             if (sc.optBoolean("turnComplete", false)) {
-                Log.i(TAG, "serverContent turnComplete=true")
-                listener.onTurnComplete()
+                // v1.2.9-test (code 65): interactionStatus("IN_PROGRESS"/"IDLE"/"REQUIRES_ACTION")를 turnComplete 와
+                //  같은 프레임에서 원자적으로 넘긴다. 배경 추론 모드(thinking LOW+)는 발화 세그먼트마다 turnComplete 를
+                //  보내므로, 서비스는 IN_PROGRESS 인 동안 턴을 닫지 않는다. turnCompleteReason 은 진단 로그용.
+                val interactionStatus = sc.optString("interactionStatus", "")
+                val reason = sc.optString("turnCompleteReason", "")
+                Log.i(TAG, "serverContent turnComplete=true interactionStatus=$interactionStatus reason=$reason")
+                listener.onTurnComplete(interactionStatus)
             }
             return
         }

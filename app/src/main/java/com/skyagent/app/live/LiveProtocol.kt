@@ -73,8 +73,11 @@ object LiveProtocol {
         //  "또 말 못알아듣고 이상한짓해"). 정확도를 위해 HIGH 를 유지한다.
         generationConfig.put("mediaResolution", "MEDIA_RESOLUTION_HIGH")
         // v1.1.2 속도: 모델별로 안전하게 지원하는 최소 추론 설정.
-        //  - gemini-live-1 / gemini-4-live / gemini-3.1-flash-live: thinkingLevel MINIMAL (기본 초저지연)
-        //  - extended-thinking 모델: MINIMAL 이 거부되므로 LOW
+        //  - v1.2.9-test (code 65): gemini-live-1 / gemini-4-live / gemini-3.1-flash-live 는 thinkingConfig 필드 자체를
+        //    **생략**한다(공식 마이그레이션 기본 스니펫과 같은 Fast default mode — MINIMAL 명시와 동작은 같지만
+        //    프리셋 전환·스키마 충돌 여지가 없다. 제미나이 협업 리뷰 결론).
+        //  - extended-thinking 모델: MINIMAL 이 거부되므로 LOW (배경 추론 모드 — interactionStatus IN_PROGRESS 처리 +
+        //    FillerLoopWatchdog 로 방어한다)
         //  - gemini-3.8-live: thinkingLevel 자체가 미지원이라 넣지 않는다
         //  - duplex: minimal 거부
         //  - 2.5 flash 계열(thinkingBudget 지원): thinkingBudget 0
@@ -212,8 +215,9 @@ object LiveProtocol {
             id.contains("duplex") -> null
             id.contains("extended-thinking") -> JSONObject().put("thinkingLevel", "LOW")
             id.contains("3.8-live") -> null
+            // v1.2.9-test (code 65): gemini-live-1 / gemini-4-live / 3.1-flash-live 는 thinkingConfig 생략(Fast default mode).
             id.startsWith("gemini-live-1") || id.startsWith("gemini-4-live") ||
-                id.contains("3.1-flash-live") -> JSONObject().put("thinkingLevel", "MINIMAL")
+                id.contains("3.1-flash-live") -> null
             id.startsWith("gemini-2.5-flash") || id.startsWith("gemini-2.5-pro") ->
                 JSONObject().put("thinkingBudget", 0)
             else -> null

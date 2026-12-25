@@ -598,8 +598,78 @@ object ActionScopeGuard {
             if (c.contains(n)) return true
             val stem = n.take(3)
             if (stem.length >= 2 && c.contains(stem)) return true
+            // v1.2.9-test (code 65): 한영 별칭 양방향 매칭 — open_app(app_name="Instagram", package_name="com.instagram.android")
+            //  호출이 한국어 발화("인스타 디엠 눌러")와도 같은 앱으로 인식되게 한다(예전에는 영문 인자 ↔ 한글 발화가
+            //  접두 3글자 매칭에서 실패해 TAP_TARGET 발화의 open_app 이 차단됐다).
+            val group = aliasGroupOf(n) ?: aliasGroupOf(compact(raw).take(5))
+            if (group != null && group.any { alias -> compact(alias).isNotEmpty() && c.contains(compact(alias)) }) return true
         }
         return false
+    }
+
+    /**
+     * v1.2.9-test (code 65): 같은 앱을 가리키는 한글·영문·줄임말 별칭 묶음.
+     * 발화-인자 간 언어가 달라도 같은 앱이면 mentionsApp 이 true 가 되게 한다.
+     */
+    val APP_ALIAS_GROUPS: List<List<String>> = listOf(
+        listOf("인스타그램", "인스타", "instagram", "insta"),
+        listOf("카카오톡", "카톡", "kakaotalk", "kakao"),
+        listOf("유튜브", "유튭", "youtube"),
+        listOf("유튜브뮤직", "유튜브 뮤직", "youtubemusic"),
+        listOf("배달의민족", "배민", "baemin", "baedal"),
+        listOf("당근마켓", "당근", "karrot"),
+        listOf("쿠팡", "coupang"),
+        listOf("토스", "toss"),
+        listOf("네이버", "naver"),
+        listOf("디스코드", "디코", "discord"),
+        listOf("크롬", "chrome"),
+        listOf("지메일", "gmail"),
+        listOf("틱톡", "tiktok"),
+        listOf("넷플릭스", "netflix"),
+        listOf("카카오맵", "kakaomap"),
+        listOf("티맵", "tmap"),
+        listOf("플레이스토어", "playstore", "play store"),
+        listOf("설정", "settings"),
+        listOf("카메라", "camera"),
+        listOf("갤러리", "gallery"),
+        listOf("계산기", "calculator"),
+        listOf("시계", "clock"),
+        listOf("메시지", "messages", "messaging"),
+        listOf("전화", "phone", "dialer"),
+        listOf("캘린더", "calendar"),
+        listOf("듀오링고", "duolingo"),
+        listOf("CGV", "씨지브이"),
+        listOf("메가박스", "megabox"),
+        listOf("롯데시네마", "lottecinema", "lotte"),
+        listOf("스포티파이", "spotify"),
+        listOf("멜론", "melon"),
+        listOf("카카오뱅크", "kakaobank"),
+        listOf("카카오페이", "kakaopay"),
+        listOf("네이버지도", "navermap"),
+        listOf("구글", "google"),
+        listOf("드라이브", "drive"),
+        listOf("지도", "maps"),
+        listOf("문서", "docs"),
+        listOf("포토", "photos"),
+        listOf("파일", "files"),
+        listOf("노트", "notes"),
+        listOf("카카오스토리", "kakaostory"),
+        listOf("디시", "디시인사이드", "dcinside"),
+        listOf("스레드", "threads"),
+        listOf("페북", "페이스북", "facebook")
+    )
+
+    /** 인자 조각(compact)이 어떤 별칭 묶음에 속하는지 찾는다. 정확 일치 또는 4자 이상 접두 일치. */
+    private fun aliasGroupOf(token: String): List<String>? {
+        if (token.length < 2) return null
+        return APP_ALIAS_GROUPS.firstOrNull { g ->
+            g.any { a ->
+                val ca = compact(a)
+                ca == token ||
+                    (token.length >= 4 && ca.startsWith(token)) ||
+                    (ca.length >= 3 && token.startsWith(ca))
+            }
+        }
     }
 
     /** "인스타에서…"처럼 앱 맥락이 있는 발화인가(패키지명만으로 open_app 할 때의 보조 허용). */

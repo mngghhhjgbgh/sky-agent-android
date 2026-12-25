@@ -44,6 +44,7 @@ import com.skyagent.app.capture.WindowScreenshotCapturer
 import com.skyagent.app.i18n.L
 import com.skyagent.app.live.AdaptiveNetworkPolicy
 import com.skyagent.app.live.DualTransportLiveClient
+import com.skyagent.app.live.FillerLoopWatchdog
 import com.skyagent.app.live.GeminiLiveClient
 import com.skyagent.app.live.LiveInteractionsWebRtcClient
 import com.skyagent.app.live.LiveProtocol
@@ -192,6 +193,73 @@ class SkyForegroundService : Service() {
     /** v1.2.8-test (code 61): 이번 사용자 턴에서 모델이 이미 응답(오디오·전사·툴·턴)을 시작했는지. */
     @Volatile
     private var modelRespondedInTurn: Boolean = false
+
+    /** v1.2.9-test (code 65): 모델 자기 대기 멘트(필러) 무한 루프 감지 워치독 — 순수 Kotlin. */
+    private val fillerWatchdog = FillerLoopWatchdog()
+
+    /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS(배경 추론 모드의 중간 발화 세그먼트) 보류 중인지. */
+    @Volatile
+    private var interactionInProgress: Boolean = false
+
+    /** v1.2.9-test (code 65): IN_PROGRESS 보류 후 이 시간 동안 새 출력·도구 호출이 없으면 강제로 턴을 닫는다. */
+    private val interactionInProgressRunnable = Runnable {
+        if (!running) return@Runnable
+        if (interactionInProgress) {
+            Log.w(TAG, "interactionStatus IN_PROGRESS safety timeout (${INTERACTION_IN_PROGRESS_TIMEOUT_MS}ms) — force-finalize turn")
+            interactionInProgress = false
+            handleModelTurnComplete("IDLE")
+        }
+    }
+
+    /** v1.2.9-test (code 65): 채팅(realtimeInput.text) 전송 뒤 아직 서버 출력이 없을 때 clientContent 로 1회 폴백할 텍스트. */
+    @Volatile
+    private var pendingChatText: String = ""
+
+    /** v1.2.9-test (code 65): 채팅 텍스트가 3초 안에 응답을 못 받으면 clientContent(turnComplete=true)로 1회 재요청. */
+    private val chatFallbackRunnable = Runnable {
+        val t = pendingChatText
+        if (!running || t.isEmpty()) return@Runnable
+        if (modelRespondedInTurn) {
+            pendingChatText = ""
+            return@Runnable
+        }
+        pendingChatText = ""
+        try {
+            val ok = liveClient?.sendClientContent(t, turnComplete = true) ?: false
+            Log.i(TAG, "chat text got no response in ${CHAT_TEXT_FALLBACK_MS}ms → clientContent fallback sent=$ok")
+            if (ok) AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.9-test (code 65): 채팅 턴의 첫 서버 반응까지 정기 화면 프레임 전송을 잠시 멈춘다(경과 시각, elapsedRealtime). */
+    @Volatile
+    private var chatTurnVideoPauseUntil: Long = 0L
+
+    /** v1.2.9-test (code 65): 필러 루프 억제를 시작한 uptimeMillis — 0 이면 해당 없음. */
+    @Volatile
+    private var fillerSuppressedAt: Long = 0L
+
+    /** v1.2.9-test (code 65): 필러 루프 억제 뒤 클린 재연결 에스컬레이션을 이미 예약했는지. */
+    @Volatile
+    private var fillerReconnectScheduled: Boolean = false
+
+    private val fillerEscalationRunnable = Runnable {
+        if (!running) return@Runnable
+        val since = fillerSuppressedAt
+        if (since <= 0L || !suppressServerOutput) return@Runnable
+        if (SystemClock.uptimeMillis() - since < FILLER_ESCALATE_MS) return@Runnable
+        if (fillerReconnectScheduled) return@Runnable
+        fillerReconnectScheduled = true
+        Log.w(TAG, "server kept streaming after filler-loop suppression — clean reconnect (no resumption)")
+        cleanReconnectAfterFillerLoop()
+    }
+
+    private val listeningStatusRestoreRunnable = Runnable {
+        if (running && currentToolName == null && !modelGenerating) {
+            updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+        }
+    }
 
     /** v1.2.8-test (code 61): 배치 진행 문구 상단 알림 스로틀(최소 1000ms 간격). */
     @Volatile
@@ -1471,6 +1539,17 @@ class SkyForegroundService : Service() {
             return false
         }
         if (!fresh && !force && currentToolName != null) return false
+        // v1.2.9-test (code 65): 채팅 텍스트(realtimeInput.text) 턴의 첫 서버 반응까지 정기 화면 프레임을 잠시 멈춘다 —
+        //  텍스트 활동과 비디오 스트림 인터리빙으로 턴 경계가 꼬이는 것을 줄인다(최대 CHAT_VIDEO_PAUSE_MS).
+        if (!fresh && !force && chatTurnVideoPauseUntil > 0L) {
+            val pauseNow = SystemClock.elapsedRealtime()
+            if (pauseNow < chatTurnVideoPauseUntil) {
+                lastFrameSkipReason = "chat_turn_pause"
+                refreshDiagnostics()
+                return false
+            }
+            chatTurnVideoPauseUntil = 0L
+        }
         val now = SystemClock.elapsedRealtime()
         if (!fresh && !force && lastUiElementsResponseAt > 0L &&
             now - lastUiElementsResponseAt < SOM_TOOL_FRAME_GUARD_MS
@@ -2258,6 +2337,8 @@ class SkyForegroundService : Service() {
                 reconnectAttempts = 0
                 reconnectNoticeShown = false
                 goAwayHandoffScheduled = false
+                // v1.2.9-test (code 65): 새 세션 — 필러 워치독·IN_PROGRESS 보류·채팅 폴백 상태를 초기화한다.
+                resetTurnGuardsForNewSession()
                 modelGenerating = false
                 // v1.2.6: 소켓이 없을 때 보관해 둔 toolResponse 가 있으면 재개 세션에 다시 보낸다.
                 flushPendingToolResponses(connectingWithHandle)
@@ -2302,7 +2383,13 @@ class SkyForegroundService : Service() {
             override fun onAudioData(pcm: ByteArray) {
                 if (!isCurrent()) return
                 // v1.2.8-test (code 61): 수동 정지 뒤 서버의 남은 응답 오디오는 재생하지 않는다(다음 턴까지).
-                if (suppressServerOutput) return
+                if (suppressServerOutput) {
+                    // v1.2.9-test (code 65): 필러 루프 억제 뒤에도 서버가 계속 출력하면 클린 재연결로 에스컬레이션한다.
+                    maybeEscalateFillerLoop()
+                    return
+                }
+                // v1.2.9-test (code 65): 모델 응답이 시작됐다 — 채팅 폴백·화면 프레임 일시정지를 해제한다.
+                noteServerResponseStarted()
                 liveGotResponse = true
                 modelGenerating = true
                 // v1.2.8-test (code 61): 이번 턴에 모델 응답이 시작됐다 — 늦게 온 WS 사용자 전사의 잔정 되돌림 방지.
@@ -2335,6 +2422,8 @@ class SkyForegroundService : Service() {
                 speakingNotified = false
                 suppressServerOutput = false
                 mainHandler.removeCallbacks(suppressTimeoutRunnable)
+                // v1.2.9-test (code 65): 인터럽트 — IN_PROGRESS 보류·채팅 폴백·필러 워치독 상태 정리.
+                resetTurnGuardsForNewSession()
                 cancelStallTimers()
                 AgentState.clearInterim()
                 setActivity(AgentActivityState.LISTENING)
@@ -2360,29 +2449,13 @@ class SkyForegroundService : Service() {
 
             override fun onTurnComplete() {
                 if (!isCurrent()) return
-                speakingNotified = false
-                modelGenerating = false
-                modelRespondedInTurn = false
-                // v1.2.8-test (code 61): 턴 종료 — 무응답 타이머·잠정 자막·수동 정지 억제를 정리하고 듣기로 돌아간다.
-                cancelStallTimers()
-                AgentState.clearInterim()
-                suppressServerOutput = false
-                mainHandler.removeCallbacks(suppressTimeoutRunnable)
-                setActivity(AgentActivityState.LISTENING)
-                userTurnTracker.onModelTurnComplete()
-                // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
-                sendClaimGuard.onModelTurnComplete()
-                // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
-                recordMemoryTurn()
-                synchronized(memoryLock) { memoryAwaitingUser = true }
-                // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
-                // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
-                AgentState.closeTurn()
-                overlay.onTurnComplete()
-                if (running && currentToolName == null) {
-                    updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
-                }
-                maybeRunPendingGoAway()
+                handleModelTurnComplete("")
+            }
+
+            /** v1.2.9-test (code 65): interactionStatus 와 함께 온 turnComplete (IN_PROGRESS = 배경 추론 중간 세그먼트). */
+            override fun onTurnComplete(interactionStatus: String) {
+                if (!isCurrent()) return
+                handleModelTurnComplete(interactionStatus)
             }
 
             override fun onInputTranscription(text: String) {
@@ -2426,6 +2499,12 @@ class SkyForegroundService : Service() {
                     if (turnEvent.newTurn) {
                         // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                         sendClaimGuard.onNewUserTurn()
+                        // v1.2.9-test (code 65): 새 음성 턴 — 필러 워치독·채팅 폴백·IN_PROGRESS 보류 상태 초기화.
+                        resetTurnGuardsForNewSession()
+                        try {
+                            fillerWatchdog.onUserTurn(nowMs)
+                        } catch (_: Throwable) {
+                        }
                     }
                     toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, fullUtterance)
                 } else {
@@ -2474,7 +2553,11 @@ class SkyForegroundService : Service() {
             override fun onOutputTranscription(text: String) {
                 if (!isCurrent()) return
                 // v1.2.8-test (code 61): 수동 정지 뒤 남은 응답 전사는 버린다.
-                if (suppressServerOutput) return
+                if (suppressServerOutput) {
+                    // v1.2.9-test (code 65): 필러 루프 억제 뒤에도 서버가 계속 전사를 보내면 클린 재연결로 에스컬레이션한다.
+                    maybeEscalateFillerLoop()
+                    return
+                }
                 val clean = TranscriptSanitizer.cleanDelta(text)
                 if (clean.isEmpty()) return
                 val nowMs = SystemClock.uptimeMillis()
@@ -2482,6 +2565,18 @@ class SkyForegroundService : Service() {
                 if (clean == lastOutputDelta && clean.length >= 2 && nowMs - lastOutputDeltaAt < OUTPUT_DUP_WINDOW_MS) {
                     Log.i(TAG, "duplicate outputTranscription chunk dropped: ${clean.take(60)}")
                     return
+                }
+                // v1.2.9-test (code 65): 모델 응답이 시작됐다 — 채팅 폴백 예약·화면 프레임 일시정지 해제.
+                noteServerResponseStarted()
+                // v1.2.9-test (code 65): 필러 루프 워치독 — toolCall 없이 맞장구·대기 멘트만 반복하면 즉시 끊는다.
+                try {
+                    val verdict = fillerWatchdog.onOutputDelta(clean, nowMs)
+                    if (verdict.triggered) {
+                        Log.w(TAG, "filler loop watchdog triggered: ${verdict.reason}")
+                        stopFillerLoop(verdict.reason)
+                        return
+                    }
+                } catch (_: Throwable) {
                 }
                 lastOutputDelta = clean
                 lastOutputDeltaAt = nowMs
@@ -2513,6 +2608,7 @@ class SkyForegroundService : Service() {
             override fun onModelTurn() {
                 if (!isCurrent()) return
                 if (suppressServerOutput) return
+                noteServerResponseStarted()
                 modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
@@ -2524,6 +2620,8 @@ class SkyForegroundService : Service() {
                 // v1.2.8-test (code 61): 수동 정지 직후 도착한 남은 도구 호출은 실행하지 않고
                 //  즉시 취소 응답만 보낸다(BLOCKING 모드 교착 방지 — 다음 사용자 발화·턴 종료로 억제 해제).
                 if (suppressServerOutput) {
+                    // v1.2.9-test (code 65): 억제 뒤에도 도구 호출이 계속 오면 클린 재연결로 에스컬레이션한다.
+                    maybeEscalateFillerLoop()
                     try {
                         val cancelled = JSONObject()
                             .put("status", "cancelled_by_user")
@@ -2537,6 +2635,12 @@ class SkyForegroundService : Service() {
                     } catch (_: Throwable) {
                     }
                     return
+                }
+                // v1.2.9-test (code 65): 이번 턴은 도구 호출이 왔다 — 필러 루프 워치독 조건 해제 + 응답 시작 표시.
+                noteServerResponseStarted()
+                try {
+                    fillerWatchdog.onToolCall()
+                } catch (_: Throwable) {
                 }
                 liveGotResponse = true
                 modelGenerating = true
@@ -2687,6 +2791,221 @@ class SkyForegroundService : Service() {
         holder[0] = client
         liveClient = client
         client.connect(apiKey, setup)
+    }
+
+    /**
+     * v1.2.9-test (code 65): turnComplete 처리.
+     *  interactionStatus == "IN_PROGRESS" 는 배경 추론 모드(thinking LOW+)의 **중간 발화 세그먼트**다 —
+     *  턴을 닫지 않고 계속 생성 중으로 두며, 13초 무응답 탈출 타이머를 건다.
+     *  IDLE · REQUIRES_ACTION(deprecated, 서버 처리 완료 의미) · UNSPECIFIED · 필드 없음은 모두 턴 종료로 처리한다.
+     *  (제미나이 협업 리뷰: 공식 InteractionStatus enum 주석 "REQUIRES_ACTION — Deprecated: Use IDLE instead")
+     */
+    private fun handleModelTurnComplete(interactionStatus: String) {
+        val status = interactionStatus.trim().uppercase()
+        if (status == "IN_PROGRESS") {
+            val nowMs = SystemClock.uptimeMillis()
+            val verdict = try {
+                fillerWatchdog.onTurnComplete(status, nowMs)
+            } catch (_: Throwable) {
+                FillerLoopWatchdog.Verdict(false)
+            }
+            if (verdict.triggered) {
+                Log.w(TAG, "filler loop watchdog triggered on turnComplete: ${verdict.reason}")
+                stopFillerLoop(verdict.reason)
+                return
+            }
+            // 중간 세그먼트 — 턴을 닫지 않는다. 상태는 계속 생성 중(배지 "사용 중"), 오디오 재생은 이어 간다.
+            speakingNotified = false
+            modelGenerating = true
+            interactionInProgress = true
+            cancelStallTimers()
+            mainHandler.removeCallbacks(interactionInProgressRunnable)
+            mainHandler.postDelayed(interactionInProgressRunnable, INTERACTION_IN_PROGRESS_TIMEOUT_MS)
+            Log.i(TAG, "turnComplete(IN_PROGRESS) — intermediate segment, keeping turn open")
+            return
+        }
+        interactionInProgress = false
+        mainHandler.removeCallbacks(interactionInProgressRunnable)
+        // v1.2.9-test (code 65): 채팅 텍스트가 빈 턴(내용 0)으로 끝났으면 clientContent 로 1회 폴백한다.
+        if (pendingChatText.isNotEmpty() && !modelRespondedInTurn) {
+            val t = pendingChatText
+            pendingChatText = ""
+            mainHandler.removeCallbacks(chatFallbackRunnable)
+            try {
+                val ok = liveClient?.sendClientContent(t, turnComplete = true) ?: false
+                Log.i(TAG, "empty turn after chat text → clientContent fallback sent=$ok")
+                if (ok) AgentState.addToolLog(L.t("채팅 응답 재요청", "Retried chat request"))
+            } catch (_: Throwable) {
+            }
+        }
+        pendingChatText = ""
+        mainHandler.removeCallbacks(chatFallbackRunnable)
+        chatTurnVideoPauseUntil = 0L
+        try {
+            fillerWatchdog.reset()
+        } catch (_: Throwable) {
+        }
+        speakingNotified = false
+        modelGenerating = false
+        modelRespondedInTurn = false
+        // v1.2.8-test (code 61): 턴 종료 — 무응답 타이머·잠정 자막·수동 정지 억제를 정리하고 듣기로 돌아간다.
+        cancelStallTimers()
+        AgentState.clearInterim()
+        suppressServerOutput = false
+        mainHandler.removeCallbacks(suppressTimeoutRunnable)
+        setActivity(AgentActivityState.LISTENING)
+        userTurnTracker.onModelTurnComplete()
+        // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
+        sendClaimGuard.onModelTurnComplete()
+        // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
+        recordMemoryTurn()
+        synchronized(memoryLock) { memoryAwaitingUser = true }
+        // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
+        // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
+        AgentState.closeTurn()
+        overlay.onTurnComplete()
+        if (running && currentToolName == null) {
+            updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+        }
+        maybeRunPendingGoAway()
+    }
+
+    /** v1.2.9-test (code 65): 모델 응답이 시작됐을 때 채팅 폴백 예약·화면 프레임 일시정지를 해제한다. */
+    private fun noteServerResponseStarted() {
+        if (pendingChatText.isNotEmpty()) {
+            pendingChatText = ""
+            mainHandler.removeCallbacks(chatFallbackRunnable)
+        }
+        if (chatTurnVideoPauseUntil != 0L) chatTurnVideoPauseUntil = 0L
+    }
+
+    /** v1.2.9-test (code 65): 새 세션·인터럽트·새 사용자 턴에서 턴 보조 가드 상태를 초기화한다. */
+    private fun resetTurnGuardsForNewSession() {
+        interactionInProgress = false
+        mainHandler.removeCallbacks(interactionInProgressRunnable)
+        pendingChatText = ""
+        mainHandler.removeCallbacks(chatFallbackRunnable)
+        chatTurnVideoPauseUntil = 0L
+        mainHandler.removeCallbacks(fillerEscalationRunnable)
+        mainHandler.removeCallbacks(listeningStatusRestoreRunnable)
+        fillerSuppressedAt = 0L
+        fillerReconnectScheduled = false
+        try {
+            fillerWatchdog.reset()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.9-test (code 65): 필러 루프 억제 뒤에도 서버가 계속 출력하면 클린 재연결로 에스컬레이션한다. */
+    private fun maybeEscalateFillerLoop() {
+        val since = fillerSuppressedAt
+        if (since <= 0L || fillerReconnectScheduled) return
+        val nowMs = SystemClock.uptimeMillis()
+        val waited = nowMs - since
+        if (waited >= FILLER_ESCALATE_MS) {
+            fillerReconnectScheduled = true
+            Log.w(TAG, "server kept streaming after filler-loop suppression — clean reconnect (no resumption)")
+            cleanReconnectAfterFillerLoop()
+        } else {
+            mainHandler.removeCallbacks(fillerEscalationRunnable)
+            mainHandler.postDelayed(fillerEscalationRunnable, FILLER_ESCALATE_MS - waited + 50L)
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 65): 오염된 세션(필러 수십 개)을 끊고 세션 재개 핸들 없이 새 세션으로 재연결한다.
+     *  - 남은 대기 도구가 있으면 cancelled 응답을 보내 BLOCKING 교착을 막는다.
+     *  - 새 세션 setup 의 [진행 중인 요청] 컨텍스트로 마지막 사용자 목표를 이어 받는다.
+     */
+    private fun cleanReconnectAfterFillerLoop() {
+        if (!running || quotaExhaustedAll) return
+        try {
+            val pending = toolExecutor?.onManualBargeIn().orEmpty()
+            val cancelledJson = JSONObject().apply {
+                put("status", "cancelled")
+                put("reason", "repeat_loop_stopped")
+                put("ok", false)
+                put("action_performed", false)
+                put("executed_now", false)
+                put("completed_action", false)
+                put("not_done_yet", true)
+            }
+            for ((id, name) in pending) {
+                try {
+                    sendOrQueueToolResponse(id, name, cancelledJson)
+                } catch (_: Throwable) {
+                }
+            }
+            audioPlayer?.flush()
+            audioRouter?.onInterrupted()
+        } catch (_: Throwable) {
+        }
+        resumptionHandle = ""
+        reconnectAttempts = 0
+        pendingGoAwayReconnect = false
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.postDelayed(reconnectRunnable, 150L)
+    }
+
+    /**
+     * v1.2.9-test (code 65): 모델이 toolCall 없이 맞장구·대기 멘트만 반복할 때(필러 루프) 즉시 끊는다.
+     *  - 재생 flush + 진행 중·대기 도구 취소(cancelled 응답 전송 — 서버는 이 정지를 모른다: BLOCKING 교착 방지).
+     *  - suppressServerOutput 으로 남은 출력·도구 호출을 버리고(도구 호출은 cancelled 응답), 2.5초 넘게 계속 오면
+     *    클린 재연결로 에스컬레이션한다.
+     */
+    private fun stopFillerLoop(reason: String) {
+        if (!running) return
+        try {
+            val pending = toolExecutor?.onManualBargeIn().orEmpty()
+            val cancelledJson = JSONObject().apply {
+                put("status", "cancelled")
+                put("reason", "repeat_loop_stopped")
+                put("ok", false)
+                put("action_performed", false)
+                put("executed_now", false)
+                put("completed_action", false)
+                put("not_done_yet", true)
+                put("message", L.t("반복 응답을 멈췄습니다", "Stopped a repeating response"))
+            }
+            for ((id, name) in pending) {
+                try {
+                    sendOrQueueToolResponse(id, name, cancelledJson)
+                } catch (_: Throwable) {
+                }
+            }
+            audioPlayer?.flush()
+            audioRouter?.onInterrupted()
+            userTurnTracker.onModelInterrupted()
+            sendClaimGuard.onModelTurnComplete()
+            modelGenerating = false
+            modelRespondedInTurn = false
+            speakingNotified = false
+            interactionInProgress = false
+            mainHandler.removeCallbacks(interactionInProgressRunnable)
+            chatTurnVideoPauseUntil = 0L
+            pendingChatText = ""
+            mainHandler.removeCallbacks(chatFallbackRunnable)
+            suppressServerOutput = true
+            fillerSuppressedAt = SystemClock.uptimeMillis()
+            fillerReconnectScheduled = false
+            mainHandler.removeCallbacks(suppressTimeoutRunnable)
+            mainHandler.postDelayed(suppressTimeoutRunnable, SUPPRESS_OUTPUT_TIMEOUT_MS)
+            cancelStallTimers()
+            mainHandler.removeCallbacks(interimExpireRunnable)
+            AgentState.clearInterim()
+            AgentState.closeTurn()
+            overlay.onTurnComplete()
+            setActivity(AgentActivityState.LISTENING)
+            updateStatus(L.t("응답이 반복돼 멈췄어요", "Stopped a repeating response"), COLOR_ORANGE)
+            AgentState.addToolLog(L.t("반복 응답을 중단함 ($reason)", "Stopped a repeating response ($reason)"))
+            // 2.5초 뒤에도 서버가 계속 출력하면 클린 재연결로 에스컬레이션한다.
+            mainHandler.removeCallbacks(fillerEscalationRunnable)
+            mainHandler.postDelayed(fillerEscalationRunnable, FILLER_ESCALATE_MS)
+            mainHandler.removeCallbacks(listeningStatusRestoreRunnable)
+            mainHandler.postDelayed(listeningStatusRestoreRunnable, 2_500L)
+        } catch (t: Throwable) {
+            Log.w(TAG, "stopFillerLoop failed", t)
+        }
     }
 
     private fun scheduleReconnect(delayMs: Long) {
@@ -3361,6 +3680,8 @@ class SkyForegroundService : Service() {
             // v1.2.8-test (code 61): 수동 정지 뒤 바로 새 텍스트 명령을 보내면 다음 모델 응답부터 억제를 푼다.
             suppressServerOutput = false
             mainHandler.removeCallbacks(suppressTimeoutRunnable)
+            // v1.2.9-test (code 65): 새 채팅 턴 — 이전 턴의 필러 억제·IN_PROGRESS 보류·채팅 폴백 상태를 초기화한다.
+            resetTurnGuardsForNewSession()
             modelRespondedInTurn = false
             // v1.2.8-test (code 61): 텍스트 명령 전송 전에 직전 음성의 잔여 잠정 자막(userInterim)을 비운다.
             AgentState.clearInterim()
@@ -3379,7 +3700,19 @@ class SkyForegroundService : Service() {
                 val turnEvent = userTurnTracker.onChatText(t, now)
                 // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                 sendClaimGuard.onNewUserTurn()
-                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t)
+                // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
+                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true)
+                // v1.2.9-test (code 65): 필러 워치독 새 턴 + 첫 서버 반응까지 화면 프레임 일시정지 +
+                //  3초 무응답/빈 턴이면 clientContent 로 1회 폴백 예약.
+                val nowUptime = SystemClock.uptimeMillis()
+                try {
+                    fillerWatchdog.onUserTurn(nowUptime)
+                } catch (_: Throwable) {
+                }
+                chatTurnVideoPauseUntil = SystemClock.elapsedRealtime() + CHAT_VIDEO_PAUSE_MS
+                pendingChatText = t
+                mainHandler.removeCallbacks(chatFallbackRunnable)
+                mainHandler.postDelayed(chatFallbackRunnable, CHAT_TEXT_FALLBACK_MS)
             }
             if (!ok) updateStatus(L.t("연결 대기 중… (채팅 메시지 대기)", "Waiting for connection… (chat message queued)"), COLOR_YELLOW)
             ok
@@ -3427,6 +3760,7 @@ class SkyForegroundService : Service() {
         // v1.2.8-test (code 61): 수동 정지 억제·무응답 타이머 정리. 첫 사용 안내는 세션을 한 번 마치면 본 것으로 처리.
         suppressServerOutput = false
         mainHandler.removeCallbacks(suppressTimeoutRunnable)
+        resetTurnGuardsForNewSession()
         cancelStallTimers()
         liveUsingWebRtc = false
         try {
@@ -3593,6 +3927,8 @@ class SkyForegroundService : Service() {
             suppressServerOutput = true
             mainHandler.removeCallbacks(suppressTimeoutRunnable)
             mainHandler.postDelayed(suppressTimeoutRunnable, SUPPRESS_OUTPUT_TIMEOUT_MS)
+            // v1.2.9-test (code 65): 수동 정지 — IN_PROGRESS 보류·채팅 폴백·필러 워치독 상태 정리.
+            resetTurnGuardsForNewSession()
             cancelStallTimers()
             mainHandler.removeCallbacks(interimExpireRunnable)
             AgentState.clearInterim()
@@ -3853,6 +4189,18 @@ class SkyForegroundService : Service() {
 
         /** v1.2.8-test (code 61): 수동 정지 뒤 서버 출력 억제 안전 타임아웃(ms). */
         private const val SUPPRESS_OUTPUT_TIMEOUT_MS = 8000L
+
+        /** v1.2.9-test (code 65): 채팅(realtimeInput.text) 무응답 시 clientContent 폴백까지 기다리는 시간. */
+        private const val CHAT_TEXT_FALLBACK_MS = 2800L
+
+        /** v1.2.9-test (code 65): 채팅 턴 시작 직후 첫 서버 반응까지 정기 화면 프레임을 멈추는 최대 시간. */
+        private const val CHAT_VIDEO_PAUSE_MS = 3000L
+
+        /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS 보류 뒤 새 출력이 없으면 턴을 강제 종료하는 시간. */
+        private const val INTERACTION_IN_PROGRESS_TIMEOUT_MS = 13_000L
+
+        /** v1.2.9-test (code 65): 필러 루프 억제 뒤에도 서버 출력이 계속되면 클린 재연결까지 기다리는 시간. */
+        private const val FILLER_ESCALATE_MS = 2_500L
 
         /** v1.2.8-test (code 61): 배치 진행 문구의 상단 알림 갱신 최소 간격(ms). */
         private const val PROGRESS_NOTIFY_MIN_INTERVAL_MS = 1000L

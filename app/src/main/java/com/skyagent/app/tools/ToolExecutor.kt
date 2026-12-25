@@ -95,6 +95,22 @@ class ToolExecutor(
     /** v1.2.7-test (code 51): interrupted/toolCallCancellation 으로 취소된 call.id — 같은 id가 다시 와도 실행하지 않는다. */
     private val cancelledIds = LinkedHashSet<String>()
 
+    /**
+     * v1.2.9-test (code 65): 채팅(텍스트) 입력으로 시작된 턴인지.
+     *  채팅은 전송 버튼을 누른 완성 문장이므로 IncompleteUtteranceGuard 650ms 보류를 건너뛴다
+     *  ("인스타" 같은 단어 하나짜리 채팅 명령이 보류되지 않게).
+     */
+    private var chatTextTurn: Boolean = false
+
+    /**
+     * v1.2.9-test (code 65): call.id 별 toolResponse 1회 전송 불변식 — 타임아웃 워치독과 늦게 끝난 실제 응답이
+     * 같은 id 로 두 번 나가지 않게 한다.
+     */
+    private val respondedIds = LinkedHashSet<String>()
+
+    /** v1.2.9-test (code 65): BLOCKING 도구 응답 타임아웃 워치독 job (call.id → job). */
+    private val responseWatchdogs = ConcurrentHashMap<String, Job>()
+
     /** v1.2.6: 실제로 OS 동작을 실행한 call.id 와, interrupted 로 응답이 폐기된 call.id. */
     private val startedIds = ConcurrentHashMap.newKeySet<String>()
     private val executedIds = ConcurrentHashMap.newKeySet<String>()
@@ -107,7 +123,9 @@ class ToolExecutor(
     fun isBusy(): Boolean = jobs.isNotEmpty()
 
     /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
-    fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "") {
+    fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "", fromChat: Boolean = false) {
+        // v1.2.9-test (code 65): 채팅 입력 턴이면 미완성 발화 보류를 건너뛴다.
+        chatTextTurn = fromChat
         // v1.2.8-test (code 57): "계속해/다시말해봐/하던 거 다시 해/응 해" 같은 이어가기·재개 발화도
         //  이전 명령의 재실행을 허용한다(이전 턴의 의도·부작용 허용은 scopeGuard 가 통째로 상속).
         val resume = try {
@@ -182,7 +200,7 @@ class ToolExecutor(
                     deduplicator.cancel(listOf(id))
                     val synth = scopeBlockedResponse(scopeBlock)
                     deduplicator.rememberSuppressed(id, synth.toString(), now)
-                    onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+                    deliverToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
                     try {
                         onToolFinished(name, "blocked · " + scopeBlock.reasonCode)
                     } catch (_: Throwable) {
@@ -192,9 +210,13 @@ class ToolExecutor(
                 Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
                 val canonicalName = CommandDeduplicator.canonicalToolName(name)
                 val turnId = deduplicator.currentTurnId()
+                // v1.2.9-test (code 65): BLOCKING 도구 응답 타임아웃 워치독 무장 — 어떤 경로로도 응답이 안 가면(뮤텍스 대기·
+                //  보류·화면 대기 정지 등) 서버가 영원히 기다리지 않게 시간 안에 timeout error toolResponse 를 보낸다.
+                armResponseWatchdog(id, name, args)
                 // v1.2.9-test (code 64): 문장이 접속어·연결어미로 끝난 직후(미완성 발화 의심)의 첫 행동 도구 호출은
                 //  650ms 1회 보류한다. 그 사이 후속 음성 조각이 들어오면 실행하지 않고 보류·취소 응답을 돌려준다.
-                if (ActionScopeGuard.isActionTool(canonicalName) &&
+                //  v1.2.9-test (code 65): 채팅 입력 턴은 완성 문장이므로 보류하지 않는다.
+                if (!chatTextTurn && ActionScopeGuard.isActionTool(canonicalName) &&
                     incompleteUtterance.shouldHold(turnId, scopeGuard.currentUtterance())
                 ) {
                     Log.i(TAG, "toolCall held (incomplete utterance likely): id=$id name=$name turn=$turnId")
@@ -236,7 +258,7 @@ class ToolExecutor(
                 )
                 val synth = duplicateSuppressed(name, decision)
                 deduplicator.rememberSuppressed(id, synth.toString(), now)
-                onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+                deliverToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
             }
         }
     }
@@ -338,7 +360,7 @@ class ToolExecutor(
                 // v1.2.6: 이미 실행된 뒤 인터럽트된 호출 — 서버는 이전 턴을 버렸으므로 stale toolResponse 를 보내지 않는다.
                 Log.i(TAG, "stale toolResponse suppressed after interrupted: id=$id name=$name")
             } else {
-                onToolResult(id, name, response)
+                deliverToolResult(id, name, response)
             }
             onToolFinished(name, response.optString("status", "?") + " · " + response.optString("message", ""))
         }
@@ -351,6 +373,104 @@ class ToolExecutor(
             }
         }
     }
+
+    /**
+     * v1.2.9-test (code 65): 한 call.id 에 toolResponse 를 정확히 1회만 보낸다(타임아웃 워치독·지연 응답 중복 방지).
+     * 타임아웃 워치독이 먼저 응답하면 늦게 끝난 실제 응답은 조용히 버려진다.
+     */
+    private fun deliverToolResult(id: String, name: String, response: JSONObject) {
+        val key = id.trim()
+        if (key.isNotEmpty()) {
+            val duplicate = synchronized(respondedIds) {
+                if (respondedIds.contains(key)) {
+                    true
+                } else {
+                    respondedIds.add(key)
+                    while (respondedIds.size > MAX_TRACKED_RESPONSE_IDS) {
+                        val it = respondedIds.iterator()
+                        if (!it.hasNext()) break
+                        it.next()
+                        it.remove()
+                    }
+                    false
+                }
+            }
+            if (duplicate) {
+                Log.i(TAG, "duplicate toolResponse suppressed (already responded): id=$id name=$name")
+                return
+            }
+            cancelResponseWatchdog(key)
+        }
+        onToolResult(id, name, response)
+    }
+
+    private fun armResponseWatchdog(id: String, name: String, args: JSONObject) {
+        val key = id.trim()
+        if (key.isEmpty()) return
+        val tool = CommandDeduplicator.canonicalToolName(name)
+        val budgetMs = responseTimeoutMs(tool, args)
+        val job = scope.launch {
+            try {
+                delay(budgetMs)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
+            val already = synchronized(respondedIds) { respondedIds.contains(key) }
+            if (already) return@launch
+            // BLOCKING 도구 호출에 응답이 시간 안에 안 가면 서버가 영원히 기다린다(stall).
+            //  같은 call.id 로 timeout error toolResponse 를 보내 모델을 진행시키고, 늦게 끝난 실제 응답은 deliverToolResult 가 버린다.
+            Log.w(TAG, "toolResponse timeout watchdog fired: id=$id name=$name budget=${budgetMs}ms")
+            try {
+                deduplicator.rememberSuppressed(id, timeoutResponse(budgetMs).toString(), clock())
+            } catch (_: Throwable) {
+            }
+            try {
+                onToolFinished(name, "timeout · ${budgetMs}ms")
+            } catch (_: Throwable) {
+            }
+            val stuck = jobs.remove(key)
+            jobNames.remove(key, name)
+            try {
+                stuck?.cancel(CancellationException("tool_response_timeout: $name"))
+            } catch (_: Throwable) {
+            }
+            deliverToolResult(id, name, attachTaskProgress(timeoutResponse(budgetMs), ToolStatus.SKIPPED))
+        }
+        val prev = responseWatchdogs.put(key, job)
+        prev?.cancel()
+    }
+
+    private fun cancelResponseWatchdog(id: String) {
+        responseWatchdogs.remove(id)?.cancel()
+    }
+
+    /** v1.2.9-test (code 65): 도구별 응답 타임아웃 예산 — 정상 실행 중 오탐으로 timeout 응답이 나가지 않게 도구 특성을 반영한다. */
+    private fun responseTimeoutMs(tool: String, args: JSONObject): Long = when (tool) {
+        "open_app" -> 6_000L
+        "wait" -> {
+            val ms = args.optLong("duration_ms", 800L).coerceIn(0L, 5_000L)
+            ms + 3_000L
+        }
+        "wait_for_text" -> args.optLong("timeout_ms", 1_500L).coerceIn(0L, 8_000L) + 3_000L
+        "execute_actions" -> 15_000L
+        else -> 4_000L
+    }
+
+    /** v1.2.9-test (code 65): 응답 타임아웃 시 모델에게 돌려주는 합성 응답. */
+    private fun timeoutResponse(budgetMs: Long): JSONObject = JSONObject()
+        .put("status", ToolStatus.ERROR)
+        .put("ok", false)
+        .put("action_performed", false)
+        .put("executed_now", false)
+        .put("completed_action", false)
+        .put("not_done_yet", true)
+        .put("retryable", true)
+        .put("reason", "timeout")
+        .put("reason_code", "TOOL_RESPONSE_TIMEOUT")
+        .put("timeout_ms", budgetMs)
+        .put("message", "도구 응답이 ${budgetMs}ms 안에 오지 않아 이번 호출은 확인하지 못했어요.")
+        .put("next_step_hint", "아직 실행 여부를 확인하지 못했어요. 같은 동작을 다시 시도하거나 사용자에게 상황을 짧게 알려 주세요.")
 
     /** v1.2.7-test (code 51): 같은 턴 자막이 누적될 때마다 전체 발화로 의도-범위 프로파일을 갱신한다. */
     fun onUserUtterance(userText: String) {
@@ -397,7 +517,7 @@ class ToolExecutor(
                     onToolFinished(name, "held_cancelled")
                 } catch (_: Throwable) {
                 }
-                onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+                deliverToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
                 return@launch
             }
             if (!jobs.containsKey(id) || jobs[id] === coroutineContext[Job]) {
@@ -442,6 +562,8 @@ class ToolExecutor(
             startedIds.remove(id)
             executedIds.remove(id)
             jobs.remove(id)?.cancel()
+            // v1.2.9-test (code 65): 취소된 호출의 타임아웃 워치독도 정리한다.
+            cancelResponseWatchdog(id.trim())
         }
     }
 
@@ -504,6 +626,7 @@ class ToolExecutor(
                 staleResponseIds.add(id)
                 pending.add(id to name)
                 deduplicator.cancel(listOf(id))
+                cancelResponseWatchdog(id)
             }
             job.cancel(CancellationException("manual_barge_in: $name"))
         }
@@ -552,6 +675,15 @@ class ToolExecutor(
         startedIds.clear()
         executedIds.clear()
         staleResponseIds.clear()
+        for (w in responseWatchdogs.values) {
+            try {
+                w.cancel()
+            } catch (_: Throwable) {
+            }
+        }
+        responseWatchdogs.clear()
+        synchronized(respondedIds) { respondedIds.clear() }
+        chatTextTurn = false
         try {
             scopeGuard.reset()
         } catch (_: Throwable) {
@@ -589,6 +721,7 @@ class ToolExecutor(
             .put("completed_action", false)
             .put("not_done_yet", true)
             .put("retryable", false)
+            .put("retry_allowed", !b.stopTurn)
             .put("scope_blocked", true)
             .put("blocked", true)
             .put("stop_turn", b.stopTurn)
@@ -1787,6 +1920,8 @@ class ToolExecutor(
     }
 
     companion object {
+        /** v1.2.9-test (code 65): 응답 완료 id 기억 상한. */
+        private const val MAX_TRACKED_RESPONSE_IDS = 512
         private const val TAG = "SkyToolExecutor"
         /** v1.2.8 (code 46): 단계별 ms 계측 로그 태그. */
         private const val PERF_TAG = "SkyPerf"

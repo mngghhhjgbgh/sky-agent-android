@@ -222,6 +222,11 @@ class DualTransportLiveClient(
             if (active()) listener.onTurnComplete()
         }
 
+        // v1.2.9-test (code 65): interactionStatus 를 함께 전달하는 turnComplete 도 그대로 넘긴다.
+        override fun onTurnComplete(interactionStatus: String) {
+            if (active()) listener.onTurnComplete(interactionStatus)
+        }
+
         override fun onInputTranscription(text: String) {
             if (active()) listener.onInputTranscription(text)
         }

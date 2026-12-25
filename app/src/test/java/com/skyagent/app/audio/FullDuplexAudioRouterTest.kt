@@ -113,14 +113,12 @@ class FullDuplexAudioRouterTest {
         // 유예(6프레임 = 120ms) 동안 에코 피크 1000 학습
         repeat(EchoGate.GRACE_FRAMES) { h.router.onAudioChunkFromMic(pcm(1000)) }
         assertTrue(h.sent.all { isSilence(it) })
-        // 피크 1000 × 1.10 = 1100 보다 확실히 큰 발화가 연속 3프레임 오면 게이트가 열린다
+        // 피크 1000 × 1.08 = 1080 보다 확실히 큰 발화가 연속 4프레임(80ms) 오면 게이트가 열린다(v1.2.9 code 65)
         val before = h.sent.size
-        h.router.onAudioChunkFromMic(pcm(3000))
-        h.router.onAudioChunkFromMic(pcm(3000))
-        h.router.onAudioChunkFromMic(pcm(3000))
+        repeat(EchoGate.OPEN_CONSECUTIVE_FRAMES) { h.router.onAudioChunkFromMic(pcm(3000)) }
         assertTrue("adaptive gate should open for loud user speech", h.gate.isOpen)
         val passed = h.sent.drop(before).filter { !isSilence(it) }
-        assertEquals(3, passed.size)
+        assertEquals(EchoGate.OPEN_CONSECUTIVE_FRAMES, passed.size)
     }
 
     @Test
@@ -134,11 +132,9 @@ class FullDuplexAudioRouterTest {
         repeat(EchoGate.GRACE_FRAMES) { h.router.onAudioChunkFromMic(pcm(600)) }
         assertTrue(h.sent.all { isSilence(it) })
         val before = h.sent.size
-        h.router.onAudioChunkFromMic(pcm(2000))
-        h.router.onAudioChunkFromMic(pcm(2000))
-        h.router.onAudioChunkFromMic(pcm(2000))
+        repeat(EchoGate.OPEN_CONSECUTIVE_FRAMES) { h.router.onAudioChunkFromMic(pcm(2000)) }
         assertTrue("adaptive gate should open with headset output", h.gate.isOpen)
-        assertEquals(3, h.sent.drop(before).count { !isSilence(it) })
+        assertEquals(EchoGate.OPEN_CONSECUTIVE_FRAMES, h.sent.drop(before).count { !isSilence(it) })
     }
 
     @Test
@@ -148,19 +144,17 @@ class FullDuplexAudioRouterTest {
         h.router.start()
         h.speaking = true
         h.now = 30_000L
-        // 유예(6프레임) 동안 스피커 에코 1600 학습 → 스피커 열림 임계 1600 × 1.20 = 1920
-        repeat(EchoGate.GRACE_FRAMES) { h.router.onAudioChunkFromMic(pcm(1600)) }
+        // 스피커 모드 유예(최소 240ms, code 65) 동안 에코 1600 학습 → 스피커 열림 임계 1600 × 1.45 = 2320
+        repeat(EchoGate.SPEAKER_GRACE_MIN_FRAMES) { h.router.onAudioChunkFromMic(pcm(1600)) }
         assertTrue(h.sent.all { isSilence(it) })
         // 임계보다 작은 에코 수준 프레임은 계속 차단(무음으로 대체)
         repeat(20) { h.router.onAudioChunkFromMic(pcm(1700)) }
         assertTrue("echo-level frames must stay gated on speaker", h.sent.all { isSilence(it) })
         assertFalse(h.gate.isOpen)
         assertTrue(h.gate.openThresholdRms() > 1700.0)
-        // 큰 사용자 목소리가 연속 3프레임 오면 스피커에서도 게이트가 열려 서버로 전달된다.
+        // 큰 사용자 목소리가 연속 4프레임(80ms) 오면 스피커에서도 게이트가 열려 서버로 전달된다.
         val before = h.sent.size
-        h.router.onAudioChunkFromMic(pcm(6000))
-        h.router.onAudioChunkFromMic(pcm(6000))
-        h.router.onAudioChunkFromMic(pcm(6000))
+        repeat(EchoGate.OPEN_CONSECUTIVE_FRAMES) { h.router.onAudioChunkFromMic(pcm(6000)) }
         assertTrue("speaker barge-in should open the adaptive gate", h.gate.isOpen)
         assertTrue(h.sent.drop(before).any { !isSilence(it) })
 
@@ -299,7 +293,9 @@ class FullDuplexAudioRouterTest {
         repeat(EchoGate.PLAYBACK_WINDOW_FRAMES + EchoGate.REF_GAP_FRAMES + 1) { h.router.onAudioChunkFromMic(pcm(0)) }
         assertTrue("gap must be detected", h.gate.isPlaybackGap())
         val before = h.sent.size
-        repeat(2) { h.router.onAudioChunkFromMic(pcm(1100)) }
+        repeat(EchoGate.OPEN_CONSECUTIVE_FRAMES - 1) { h.router.onAudioChunkFromMic(pcm(1100)) }
+        assertFalse("needs OPEN_CONSECUTIVE_FRAMES consecutive frames", h.gate.isOpen)
+        h.router.onAudioChunkFromMic(pcm(1100))
         assertTrue("user speech in the gap opens the gate", h.gate.isOpen)
         assertTrue(h.sent.drop(before).any { !isSilence(it) })
     }

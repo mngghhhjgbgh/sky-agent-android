@@ -8,16 +8,23 @@ package com.skyagent.app.audio
  * 하드웨어 AcousticEchoCanceler 는 VOICE_RECOGNITION 입력·USAGE_MEDIA 출력 조합에서 실제로
  * 에코 제거가 안 되는 기기가 많아 소프트웨어 게이트가 1차 방어다.
  *
- * v1.2.9-test (code 64) — "스피커로 AI 가 말할 때 끼어들기가 씹힌다" 대응:
- *  - **재생 레퍼런스 연동(far-end reference)**: [onPlaybackFrame] 으로 재생 중인 PCM 의 20ms RMS 를 받아
- *    최근 7프레임(140ms) 슬라이딩 피크를 추적한다. AI 발화 사이 틈새(피크 < [REF_GAP_RMS] 가 4프레임 이상)
- *    에서는 에코가 사실상 없다고 보고 열림 임계값을 최소 기준([baseOpen])으로 낮춘다 — AI 가 숨 쉬는 틈에
- *    사용자가 끼어들면 바로 열린다.
- *  - **순간 급상승(surge) 1프레임 열림**: 마이크 RMS 가 임계값×[SURGE_FACTOR] 이상으로 치솟고 직전 마이크보다
- *    커졌는데 재생 레퍼런스는 오히려 정체·하락이면 사용자 목소리로 보고 그 프레임에서 바로 연다.
- *  - 파라미터 재조정(스피커/이어폰 분리): 에코 피크 상한 3000/1200, 열림 배수 1.12/1.05, 최소 열림 420/350,
- *    윈도우 안 감쇠 0.94/프레임(약 200ms 반감 — 이전 0.985 는 너무 느려 AI 틈새에도 임계값이 높게 남았다),
- *    열림 연속 2프레임(40ms), 윈도우 시작 유예 6프레임(120ms) 유지.
+ * v1.2.9-test (code 64) — far-end 재생 레퍼런스(틈새에서 임계 하향·1프레임 급상승)와 완화 수치
+ * (상한 3000/1200, 배수 1.12/1.05, 최소 420/350, 감쇠 0.94, 2프레임, 레퍼런스 창 5프레임, 갭 2프레임)를
+ * 도입했으나, 스피커에서 자기 에코가 게이트를 뚫고 들어가 `네... 잠시만요...` 무한 반복이 발생했다.
+ *
+ * v1.2.9-test (code 65) — 스피커 모드 자기 에코 차단 최우선으로 재보강:
+ *  - 재생 레퍼런스 창 [PLAYBACK_WINDOW_FRAMES] 5 → 18프레임(360ms): 스피커→마이크 음향 지연(100~250ms)과
+ *    잔향 꼬리를 덮는다. 어절 사이 60~120ms 틈새로는 절대 틈새(gap)로 판정되지 않는다.
+ *  - 틈새 판정 [REF_GAP_FRAMES] 2 → 12프레임(240ms), 에코 피크 감쇠 0.94 → 0.98/프레임,
+ *    스피커 상한 3000 → 12000(고볼륨 근접 포화 방지), 열림 배수 스피커 1.12 → 1.45 / 이어폰 1.08,
+ *    최소 열림 420 → 600(이어폰 350 유지), 열림 연속 2 → 4프레임(80ms).
+ *  - 순간 급상승(surge) 1프레임 열림은 **스피커 모드에서 비활성화**(이어폰 모드만 유지) — 에코 파열음 스파이크 차단.
+ *  - 스피커 모드 적응형 시작 유예: 재생 시작 직후 최소 240ms([SPEAKER_GRACE_MIN_FRAMES])는 에코 학습을 위해
+ *    무조건 블랭킹하고, 에코가 아직 안 닿았으면(마이크 RMS < [REF_GAP_RMS]) 최대 400ms([SPEAKER_GRACE_MAX_FRAMES])까지
+ *    유예를 연장하다가 에코를 [SPEAKER_ECHO_LEARN_FRAMES]프레임 학습한 뒤 연다.
+ *  - 재생 레퍼런스 대비 결합비(coupling): 마이크 에코 RMS / 최근 재생 피크의 비를 시드 0.80 에서 추정해
+ *    열림 임계 하한을 `playbackPeakRecent × coupling × openFactor` 로 둔다 — 모델이 갑자기 큰 소리를 내도
+ *    에코가 임계를 뚫지 못한다(상승은 빠르게, 하락은 느리게 갱신, [ECHO_COUPLING_MIN]..[ECHO_COUPLING_MAX] 클램프).
  *  - 그 밖의 원칙 유지: 프리롤 300ms(첫 음절 보존·에코 추정 큰 프레임 제외), 닫힘 유예 15프레임,
  *    hardMute 는 라우터가 켜지 않음(기본 false), 에코 피크는 윈도우 사이에도 유지, 평상시 0.88/프레임 감쇠,
  *    녹음/재생 경로 변경·새 세션에서만 [reset].
@@ -46,6 +53,8 @@ class EchoGate(
     private var aboveCount: Int = 0
     private var belowCount: Int = 0
     private var graceLeft: Int = 0
+    private var graceElapsed: Int = 0
+    private var graceEchoFrames: Int = 0
     private var echoPeak: Double = 0.0
     private var speakerMode: Boolean = false
 
@@ -71,6 +80,9 @@ class EchoGate(
     /** 직전 마이크 RMS(급상승 판정용). */
     private var lastMicRms: Double = 0.0
 
+    /** v1.2.9-test (code 65): 재생 레퍼런스 대비 마이크 에코 결합비 추정. */
+    private var echoCoupling: Double = ECHO_COUPLING_SEED
+
     @Volatile
     private var hardMute: Boolean = false
 
@@ -79,7 +91,7 @@ class EchoGate(
         hardMute = value
     }
 
-    /** v1.2.6(code 44): 스피커 출력이면 열림 배수를 1.12, 이어폰·헤드셋이면 1.05 로 둔다. */
+    /** v1.2.9-test (code 65): 스피커 출력이면 열림 배수를 1.45, 이어폰·헤드셋이면 1.08 로 둔다. */
     fun setSpeakerMode(value: Boolean) {
         speakerMode = value
         val cap = maxEchoPeak()
@@ -98,16 +110,19 @@ class EchoGate(
     /** 현재 추정한 에코 피크(RMS). */
     val echoPeakRms: Double get() = echoPeak
 
+    /** v1.2.9-test (code 65): 현재 추정한 재생 레퍼런스 대비 에코 결합비(진단·테스트용). */
+    val echoCouplingRatio: Double get() = echoCoupling
+
     /** 현재 모드의 최소 열림 임계값. */
     fun baseOpenThreshold(): Double = if (speakerMode) baseOpenRms else minOf(baseOpenRms, BASE_OPEN_RMS_HEADSET)
 
     /** 현재 모드의 에코 피크 상한. */
     private fun maxEchoPeak(): Double = if (speakerMode) maxEchoPeak else minOf(maxEchoPeak, MAX_ECHO_PEAK_HEADSET)
 
-    /** 현재 적용되는 열림 배수(스피커 1.12 / 이어폰 1.05). */
+    /** 현재 적용되는 열림 배수(스피커 1.45 / 이어폰 1.08). */
     fun openFactor(): Double = if (speakerMode) openFactorSpeaker else openFactorHeadset
 
-    /** 재생 레퍼런스 최근 140ms 슬라이딩 피크. */
+    /** 재생 레퍼런스 최근 360ms 슬라이딩 피크. */
     fun playbackPeakRecent(): Double = playbackRing.maxOrNull() ?: 0.0
 
     /** AI 틈새(이번 윈도우에서 소리가 있었다가 재생 레퍼런스가 한동안 조용)인지. */
@@ -117,7 +132,12 @@ class EchoGate(
     fun openThresholdRms(): Double {
         val base = baseOpenThreshold()
         if (isPlaybackGap()) return base
-        return maxOf(base, echoPeak * openFactor())
+        var t = maxOf(base, echoPeak * openFactor())
+        if (playbackSeen) {
+            val pb = playbackPeakRecent()
+            if (pb > 0.0) t = maxOf(t, pb * echoCoupling * openFactor())
+        }
+        return t
     }
 
     /** 현재 적용될 닫힘 임계값(RMS). */
@@ -127,8 +147,8 @@ class EchoGate(
     fun preRollMaxRms(): Double = maxOf(baseOpenThreshold(), openThresholdRms() * preRollFraction)
 
     /**
-     * v1.2.9-test (code 64): 재생 중인 PCM 청크의 RMS(20ms 기준)를 라우터가 20ms 마이크 프레임마다 넘긴다.
-     * 최근 [PLAYBACK_WINDOW_FRAMES]프레임(140ms)의 피크로 스피커·마이크 음향 지연을 흡수한다.
+     * v1.2.9-test (code 64/65): 재생 중인 PCM 청크의 RMS(20ms 기준)를 라우터가 20ms 마이크 프레임마다 넘긴다.
+     * 최근 [PLAYBACK_WINDOW_FRAMES]프레임(360ms)의 피크로 스피커·마이크 음향 지연을 흡수한다.
      */
     fun onPlaybackFrame(playbackRms: Double) {
         val r = if (playbackRms.isNaN() || playbackRms < 0.0) 0.0 else playbackRms
@@ -143,7 +163,7 @@ class EchoGate(
     /**
      * 에코 윈도우에 들어갈 때 한 번 호출한다.
      * @param speakingNow 모델 오디오가 실제로 재생 중인 상태에서 윈도우가 시작됐는지.
-     *                    재생 중이면 시작 직후 [graceFrames] 동안 에코 레벨을 학습한다.
+     *                    재생 중이면 시작 직후 유예 동안 에코 레벨을 학습한다.
      */
     fun beginWindow(speakingNow: Boolean) {
         if (inWindow) return
@@ -155,7 +175,13 @@ class EchoGate(
         preRoll.clear()
         candidateFrames.clear()
         playbackLoudInWindow = playbackPeakRecent() >= REF_GAP_RMS
-        graceLeft = if (speakingNow) graceFrames else 0
+        graceElapsed = 0
+        graceEchoFrames = 0
+        graceLeft = if (speakingNow) {
+            if (speakerMode) maxOf(graceFrames, SPEAKER_GRACE_MIN_FRAMES) else graceFrames
+        } else {
+            0
+        }
     }
 
     /** 에코 윈도우에서 벗어날 때 호출한다. 게이트를 닫고 보관 중이던 프리롤은 버린다. (echoPeak 는 유지) */
@@ -166,15 +192,18 @@ class EchoGate(
         aboveCount = 0
         belowCount = 0
         graceLeft = 0
+        graceElapsed = 0
+        graceEchoFrames = 0
         preRoll.clear()
         candidateFrames.clear()
         lastMicRms = 0.0
     }
 
-    /** 새 세션 시작·오디오 경로 변경 시 학습한 에코 피크를 버린다. */
+    /** 새 세션 시작·오디오 경로 변경 시 학습한 에코 피크·결합비를 버린다. */
     fun reset() {
         endWindow()
         echoPeak = 0.0
+        echoCoupling = ECHO_COUPLING_SEED
         playbackRing.clear()
         playbackSeen = false
         playbackGapFrames = 0
@@ -216,9 +245,23 @@ class EchoGate(
         // 1) 시작 유예: 에코 레벨만 학습하고 프리롤에 보관한다.
         if (graceLeft > 0) {
             graceLeft--
+            graceElapsed++
+            if (rms >= REF_GAP_RMS) graceEchoFrames++
             learnEcho(rms)
             remember(frame, rms)
             lastMicRms = rms
+            if (speakerMode) {
+                // v1.2.9-test (code 65): 스피커 모드는 최소 240ms 를 무조건 블랭킹하고, 에코가 아직 마이크에
+                //  닿지 않았으면 최대 400ms 까지 유예를 연장하다가 에코를 SPEAKER_ECHO_LEARN_FRAMES 프레임 학습한 뒤 연다.
+                val learnedEnough = graceElapsed >= SPEAKER_GRACE_MIN_FRAMES &&
+                    graceEchoFrames >= SPEAKER_ECHO_LEARN_FRAMES
+                val capped = graceElapsed >= SPEAKER_GRACE_MAX_FRAMES
+                if (!learnedEnough && !capped) {
+                    graceLeft = 1
+                } else {
+                    graceLeft = 0
+                }
+            }
             return emptyList()
         }
 
@@ -241,10 +284,11 @@ class EchoGate(
 
         // 3) 닫힌 상태: 열림 판정.
         val threshold = openThresholdRms()
-        // 3a) v1.2.9-test (code 64): 순간 급상승(surge) — 사용자 목소리가 에코 위로 확 올라오는 첫 프레임.
-        //  에코가 거의 없는 상태(echoPeak 낮음)에서는 일반 열림 규칙에 맡긴다.
+        // 3a) v1.2.9-test (code 65): 순간 급상승(surge) 1프레임 열림은 이어폰·헤드셋 모드에서만 쓴다.
+        //  스피커 모드에서는 파열음·실내 공진 스파이크로 게이트가 즉시 열릴 수 있어 비활성화한다.
         val playbackRising = playbackSeen && playbackPeakRecent() > lastPlaybackPeak * 1.05
-        val surge = echoPeak > baseOpenThreshold() * 1.5 &&
+        val surge = !speakerMode &&
+            echoPeak > baseOpenThreshold() * 1.5 &&
             rms >= threshold * SURGE_FACTOR && rms > lastMicRms && !playbackRising
         if (surge) {
             aboveCount = 0
@@ -293,6 +337,18 @@ class EchoGate(
     private fun learnEcho(rms: Double) {
         val decayed = echoPeak * decayPerFrame
         echoPeak = minOf(maxEchoPeak(), maxOf(decayed, rms))
+        // v1.2.9-test (code 65): 재생 레퍼런스 대비 결합비(coupling) 추정.
+        //  분모는 음향 지연을 흡수하는 최근 재생 피크(360ms)를 쓴다. 재생이 충분히 클 때만 갱신하고,
+        //  상승(누수 위험)은 빠르게, 하락(바지인 오탐 위험)은 느리게 따라간다.
+        if (playbackSeen && rms >= REF_GAP_RMS) {
+            val pb = playbackPeakRecent()
+            if (pb >= ECHO_COUPLING_MIN_PLAYBACK_RMS) {
+                val ratio = (rms / pb).coerceIn(ECHO_COUPLING_MIN, ECHO_COUPLING_MAX)
+                val alpha = if (ratio > echoCoupling) 0.5 else 0.05
+                echoCoupling = (echoCoupling + (ratio - echoCoupling) * alpha)
+                    .coerceIn(ECHO_COUPLING_MIN, ECHO_COUPLING_MAX)
+            }
+        }
     }
 
     private fun remember(frame: ByteArray, rms: Double) {
@@ -307,29 +363,38 @@ class EchoGate(
         /** 첫 음절 보존용 프리롤 길이: 15프레임 = 300ms. */
         const val PRE_ROLL_FRAMES = 15
 
-        /** 모델 발화 시작 직후 에코 레벨만 학습하는 유예: 6프레임 = 120ms (v1.2.6 code 44: 10 → 6). */
+        /** 이어폰·헤드셋 모드에서 모델 발화 시작 직후 에코 레벨만 학습하는 유예: 6프레임 = 120ms. */
         const val GRACE_FRAMES = 6
 
-        /** 게이트 열림에 필요한 연속 임계 초과 프레임 수 (v1.2.9-test: 3 → 2프레임 = 40ms). */
-        const val OPEN_CONSECUTIVE_FRAMES = 2
+        /** v1.2.9-test (code 65): 스피커 모드 최소 블랭킹 유예: 12프레임 = 240ms. */
+        const val SPEAKER_GRACE_MIN_FRAMES = 12
+
+        /** v1.2.9-test (code 65): 스피커 모드 유예 상한(에코 도착 대기 포함): 20프레임 = 400ms. */
+        const val SPEAKER_GRACE_MAX_FRAMES = 20
+
+        /** v1.2.9-test (code 65): 스피커 모드에서 에코가 도착한 뒤 더 학습할 프레임 수. */
+        const val SPEAKER_ECHO_LEARN_FRAMES = 4
+
+        /** 게이트 열림에 필요한 연속 임계 초과 프레임 수 (v1.2.9-test code 65: 2 → 4프레임 = 80ms). */
+        const val OPEN_CONSECUTIVE_FRAMES = 4
 
         /** 게이트 유지(히스테리시스) 종료에 필요한 연속 무음 프레임 수 (15프레임 = 300ms). */
         const val CLOSE_HOLD_FRAMES = 15
 
-        /** 스피커 모드 최소 열림 임계값 (16-bit PCM RMS, 약 -37 dBFS). v1.2.9-test: 450 → 420. */
-        const val BASE_OPEN_RMS = 420.0
+        /** 스피커 모드 최소 열림 임계값 (16-bit PCM RMS). v1.2.9-test code 65: 420 → 600. */
+        const val BASE_OPEN_RMS = 600.0
 
-        /** 이어폰·헤드셋 최소 열림 임계값. v1.2.9-test: 450 → 350. */
+        /** 이어폰·헤드셋 최소 열림 임계값. */
         const val BASE_OPEN_RMS_HEADSET = 350.0
 
         /** 최소 닫힘 임계값 (히스테리시스 하한). */
         const val BASE_CLOSE_RMS = 300.0
 
-        /** 스피커 출력일 때 최근 에코 피크 대비 열림 임계 배수. v1.2.9-test: 1.20 → 1.12. */
-        const val OPEN_FACTOR_SPEAKER = 1.12
+        /** 스피커 출력일 때 최근 에코 피크 대비 열림 임계 배수. v1.2.9-test code 65: 1.12 → 1.45. */
+        const val OPEN_FACTOR_SPEAKER = 1.45
 
-        /** 이어폰·헤드셋일 때 최근 에코 피크 대비 열림 임계 배수. v1.2.9-test: 1.10 → 1.05. */
-        const val OPEN_FACTOR_HEADSET = 1.05
+        /** 이어폰·헤드셋일 때 최근 에코 피크 대비 열림 임계 배수. code 65: 1.05 → 1.08. */
+        const val OPEN_FACTOR_HEADSET = 1.08
 
         /** (하위 호환) 기본 열림 배수 — 스피커 기준 값. */
         const val OPEN_FACTOR = OPEN_FACTOR_SPEAKER
@@ -337,16 +402,16 @@ class EchoGate(
         /** 최근 에코 피크 대비 닫힘 임계 배수. */
         const val CLOSE_FACTOR = 0.70
 
-        /** 에코 피크 감쇠(프레임당, 윈도우 안) — v1.2.9-test: 0.985 → 0.94 (약 200ms 반감). */
-        const val ECHO_PEAK_DECAY = 0.94
+        /** 에코 피크 감쇠(프레임당, 윈도우 안) — v1.2.9-test code 65: 0.94 → 0.98. */
+        const val ECHO_PEAK_DECAY = 0.98
 
         /** 에코 피크 감쇠(프레임당, 윈도우 밖) — 1초에 약 0.0016배로 빠르게 식힌다. */
         const val ECHO_PEAK_IDLE_DECAY = 0.88
 
-        /** 스피커 모드에서 학습하는 에코 피크의 상한. v1.2.9-test: 5000 → 3000. */
-        const val MAX_ECHO_PEAK = 3000.0
+        /** 스피커 모드에서 학습하는 에코 피크의 상한. v1.2.9-test code 65: 3000 → 12000. */
+        const val MAX_ECHO_PEAK = 12000.0
 
-        /** 이어폰·헤드셋 모드에서 학습하는 에코 피크의 상한. v1.2.9-test: 1200. */
+        /** 이어폰·헤드셋 모드에서 학습하는 에코 피크의 상한. */
         const val MAX_ECHO_PEAK_HEADSET = 1200.0
 
         /** 이 아래로 내려간 피크는 0 으로 정리한다. */
@@ -355,16 +420,28 @@ class EchoGate(
         /** 열림 직전 프리롤 배출 기준 = max(baseOpenRms, openThreshold × 이 비율). */
         const val PRE_ROLL_OPEN_FRACTION = 0.6
 
-        /** 재생 레퍼런스 슬라이딩 창(프레임 수): 5프레임 = 100ms. */
-        const val PLAYBACK_WINDOW_FRAMES = 5
+        /** 재생 레퍼런스 슬라이딩 창(프레임 수): 18프레임 = 360ms. */
+        const val PLAYBACK_WINDOW_FRAMES = 18
 
         /** 재생 레퍼런스가 이 RMS 미만으로 [REF_GAP_FRAMES]프레임 이어지면 AI 틈새로 본다. */
         const val REF_GAP_RMS = 250.0
 
-        /** AI 틈새로 인정하는 최소 연속 조용 프레임 수(2프레임 = 40ms). */
-        const val REF_GAP_FRAMES = 2
+        /** AI 틈새로 인정하는 최소 연속 조용 프레임 수(12프레임 = 240ms). */
+        const val REF_GAP_FRAMES = 12
 
-        /** 순간 급상승 1프레임 열림 기준 배수. */
+        /** 순간 급상승 1프레임 열림 기준 배수(이어폰·헤드셋 전용). */
         const val SURGE_FACTOR = 1.35
+
+        /** v1.2.9-test (code 65): 에코 결합비 초기 시드(재생 RMS 대비 마이크 에코 RMS 비). */
+        const val ECHO_COUPLING_SEED = 0.80
+
+        /** v1.2.9-test (code 65): 결합비 하한. */
+        const val ECHO_COUPLING_MIN = 0.35
+
+        /** v1.2.9-test (code 65): 결합비 상한. */
+        const val ECHO_COUPLING_MAX = 1.8
+
+        /** v1.2.9-test (code 65): 결합비를 학습할 최소 재생 피크(RMS). */
+        const val ECHO_COUPLING_MIN_PLAYBACK_RMS = 800.0
     }
 }
