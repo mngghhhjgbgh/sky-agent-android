@@ -29,6 +29,9 @@ object ToolStatus {
     const val SEND_UNCERTAIN = "send_uncertain"
     const val PAUSED_SCREEN_CHANGED = "paused_screen_changed"
 
+    /** v1.2.9-test (code 66): 배치 스텝이 실행됐지만 화면에서 결과를 확인하지 못해(attempted_unverified) 일시정지. */
+    const val PAUSED_UNVERIFIED = "paused_unverified"
+
     /** 도구 결과의 큰 분류. */
     enum class ExecResult { SUCCESS, PARTIAL, UNCERTAIN, FAILED }
 

@@ -1,7 +1,9 @@
 package com.skyagent.app.tools
 
+import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
+import android.view.accessibility.AccessibilityEvent
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.accessibility.SkyAccessibilityService
 import com.skyagent.app.memory.AgentMemoryStore
@@ -91,6 +93,13 @@ class ToolExecutor(
 
     /** v1.2.9-test (code 64): 직전 응답의 UI 구조 지문(변화 여부 판정용). */
     private var lastUiFingerprint: Long? = null
+
+    /** v1.2.9-test (code 66): 동작 직전에 읽어 둔 검증용 스냅샷(전/후 비교 — somMap·tap 스냅샷 불변). */
+    private var preActionSnapshot: PostActionVerification.Snapshot? = null
+
+    /** v1.2.9-test (code 66): 같은 방향 스크롤 연속 무변화 횟수(목록 바닥 도달 힌트용). */
+    private var lastScrollDirection: String = ""
+    private var scrollUnchangedStreak: Int = 0
 
     /** v1.2.7-test (code 51): interrupted/toolCallCancellation 으로 취소된 call.id — 같은 id가 다시 와도 실행하지 않는다. */
     private val cancelledIds = LinkedHashSet<String>()
@@ -320,6 +329,8 @@ class ToolExecutor(
                     if (id.isNotBlank()) startedIds.add(id)
                     // v1.2.8 (code 46): 이벤트 기반 안정화 판정의 기준 시각(액션 시작 전 uptimeMillis).
                     val actionEventBaseline = SystemClock.uptimeMillis()
+                    // v1.2.9-test (code 66): 사후 검증용 동작 전 스냅샷(읽기 전용 — 번호표·탭 스냅샷 불변).
+                    preActionSnapshot = capturePreActionSnapshot(name)
                     val actionStartAt = SystemClock.elapsedRealtime()
                     val result = execute(name, args)
                     val actionMs = SystemClock.elapsedRealtime() - actionStartAt
@@ -1312,7 +1323,7 @@ class ToolExecutor(
         }
         // v1.2.9-test (code 64): target_match·ui_fingerprint_changed 검증 신호, 정정·지시어 해석 힌트.
         try {
-            enrichVerification(name, args, response, snapshot)
+            enrichVerification(name, args, response, snapshot, eventBaselineUptime)
         } catch (_: Throwable) {
         }
         // v1.2.6 (code 47): 모든 toolResponse 최상단에 컴팩트 task_progress 를 자동 주입한다.
@@ -1326,11 +1337,12 @@ class ToolExecutor(
      *  - ambiguous_target 이면 "두 번째/위에 거" 같은 지시어를 후보 목록에서 해석해 recommand(단일)·되묻기 힌트(모호)를 붙인다.
      *  - 오탭(MISMATCH) 또는 탭 후 UI 구조 그대로면 next_step_hint 끝에 짧은 경고를 동적으로 붙인다.
      */
-    private fun enrichVerification(
+    private suspend fun enrichVerification(
         name: String,
         args: JSONObject,
         response: JSONObject,
-        snapshot: SkyAccessibilityService.UiSnapshot?
+        snapshot: SkyAccessibilityService.UiSnapshot?,
+        eventBaselineUptime: Long
     ) {
         val tool = CommandDeduplicator.canonicalToolName(name)
         val jsElements = snapshot?.elements
@@ -1463,6 +1475,371 @@ class ToolExecutor(
                 if (!base.contains("WARNING:")) response.put("next_step_hint", base + warn)
             }
         }
+        // ---- v1.2.9-test (code 66): 도구별 사후 완료 검증(Post-Action Verification) ----
+        if (tool == "execute_actions" || !PostActionVerification.isSupported(tool)) return
+        val afterSnap = verificationSnapshotOf(snapshot)
+        val status = response.optString("status", "")
+        val sendChecked = response.optBoolean("send_checked", false)
+        val submitFlag = args.optBoolean("submit", false) || tool == "send"
+        val scrollDir = args.optString("direction", "").trim().lowercase()
+        val sameDir = scrollDir.isNotEmpty() && scrollDir == lastScrollDirection
+        val errorToastTexts = errorToastTextsSince(
+            eventBaselineUptime,
+            preActionSnapshot?.foregroundPackage.orEmpty(),
+            afterSnap?.foregroundPackage.orEmpty()
+        )
+        val searchContext = if (tool == "input_text" && submitFlag) looksLikeSearchContext(args, response, afterSnap) else false
+        val inputs = PostActionVerification.Inputs(
+            tool = tool,
+            ok = response.optBoolean("ok", false),
+            status = status,
+            executedNow = response.optBoolean("executed_now", true),
+            before = preActionSnapshot,
+            after = afterSnap,
+            openAppPackage = response.optString("package", "").ifBlank { args.optString("package_name", "") },
+            openAppName = response.optString("app", "").ifBlank { args.optString("app_name", "") },
+            homeLaunchers = if (tool == "press_home") homeLauncherPackages() else emptySet(),
+            requestedText = args.optString("text", ""),
+            targetMatch = targetMatch,
+            tappedLabel = tappedJson?.optString("label", "").orEmpty(),
+            tappedResId = tappedJson?.optString("res_id", "").orEmpty(),
+            tappedFound = tappedFound,
+            submit = submitFlag,
+            textVerified = if (response.has("text_verified")) response.optBoolean("text_verified", false) else null,
+            sentVerified = if (response.has("sent_verified")) response.optBoolean("sent_verified", false) else null,
+            sendChecked = sendChecked,
+            fieldCleared = if (response.has("field_cleared")) response.optBoolean("field_cleared", false) else null,
+            errorShown = response.optBoolean("send_error_shown", false),
+            failedChecks = stringList(response.optJSONArray("failed_checks")),
+            scrollDirection = scrollDir,
+            sameDirectionUnchangedStreak = if (sameDir) scrollUnchangedStreak + 1 else 1,
+            found = response.optBoolean("found", false),
+            errorToastTexts = errorToastTexts,
+            searchContext = searchContext,
+            screenChanged = response.optBoolean("screen_changed", false),
+            uiFingerprintChanged = changed
+        )
+        var verdict = PostActionVerification.evaluate(inputs)
+        // v1.2.9-test (code 66.2): 애니메이션 지연·Compose 100ms 배지으로 생기는 일시 unverified 에 한해
+        //  경량 트리·이벤트만 1회 다시 읽어 재평가한다(스크린샷·JPEG·SoM 생산 없음).
+        if (PostActionVerification.shouldRecheck(verdict)) {
+            val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
+            val after2 = recheckSnapshotOnce(waitMs)
+            if (after2 != null) {
+                try {
+                    verdict = PostActionVerification.evaluate(
+                        inputs.copy(
+                            after = after2,
+                            errorToastTexts = errorToastTextsSince(
+                                eventBaselineUptime,
+                                preActionSnapshot?.foregroundPackage.orEmpty(),
+                                after2.foregroundPackage
+                            ),
+                            uiFingerprintChanged = null,
+                            screenChanged = false
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (!verdict.applicable) return
+        response.put("verification", verificationJson(verdict))
+        if (tool == "scroll" || tool == "swipe") {
+            when {
+                verdict.unverified -> {
+                    scrollUnchangedStreak = if (sameDir) scrollUnchangedStreak + 1 else 1
+                    if (scrollDir.isNotEmpty()) lastScrollDirection = scrollDir
+                }
+                verdict.verified -> scrollUnchangedStreak = 0
+            }
+        }
+        val baseHint = response.optString("next_step_hint", "")
+        if (verdict.warning.isNotBlank() && !baseHint.contains("WARNING:")) {
+            response.put("next_step_hint", baseHint + verdict.warning)
+        }
+    }
+
+    /** v1.2.9-test (code 66): JSON 배열에서 비어 있지 않은 문자열만 꺼낸다. */
+    private fun stringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "")
+            if (s.isNotBlank()) out.add(s)
+        }
+        return out
+    }
+
+    /** v1.2.9-test (code 66): 동작 직전 스냅샷(읽기 전용 — somMap·lastTapSnapshot 을 건드리지 않는다). */
+    private fun capturePreActionSnapshot(name: String): PostActionVerification.Snapshot? {
+        val tool = CommandDeduplicator.canonicalToolName(name)
+        if (!PostActionVerification.isSupported(tool) || tool == "execute_actions") return null
+        return try {
+            val svc = SkyAccessibilityService.instance ?: return null
+            val elements = svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT)
+            val fg = svc.foregroundAppInfo()
+            VerificationSnapshots.fromUiElements(
+                elements = elements,
+                foregroundPackage = fg?.first.orEmpty(),
+                foregroundApp = fg?.second.orEmpty(),
+                capturedAtMs = SystemClock.uptimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** v1.2.9-test (code 66): postProcess 스냅샷 → 검증용 Snapshot. */
+    private fun verificationSnapshotOf(snap: SkyAccessibilityService.UiSnapshot?): PostActionVerification.Snapshot? {
+        if (snap == null) return null
+        return try {
+            VerificationSnapshots.fromUiElements(
+                snap.elements, snap.foregroundPackage, snap.foregroundApp, SystemClock.uptimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** v1.2.9-test (code 66): 홈 런처 패키지(CATEGORY_HOME) — press_home 검증용. */
+    private fun homeLauncherPackages(): Set<String> {
+        return try {
+            val svc = SkyAccessibilityService.instance ?: return emptySet()
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val list = svc.packageManager.queryIntentActivities(intent, 0)
+            val out = LinkedHashSet<String>()
+            for (ri in list) {
+                val p = ri.activityInfo?.packageName
+                if (!p.isNullOrBlank()) out.add(p)
+            }
+            out
+        } catch (_: Throwable) {
+            emptySet()
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 66.2): 1회 제한 재확인(bounded recheck) — [waitMs] 대기 후 경량 트리만 다시 읽는다.
+     *  취소되면 CancellationException 을 그대로 전파한다.
+     */
+    private suspend fun recheckSnapshotOnce(waitMs: Long): PostActionVerification.Snapshot? {
+        try {
+            kotlinx.coroutines.delay(waitMs)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            val svc = SkyAccessibilityService.instance ?: return null
+            val fg = svc.foregroundAppInfo()
+            VerificationSnapshots.fromUiElements(
+                svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT),
+                fg?.first.orEmpty(), fg?.second.orEmpty(), SystemClock.uptimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 66): [baselineUptime] 이후 이벤트 링버퍼에서 오류 문구가 있는 짧은 글만 추린다(최대 3건).
+     * v1.2.9-test (code 66.2): 백그라운드 앱 푸시 알림 오탐을 막기 위해
+     *  - 토스트(클래스명에 Toast) 또는
+     *  - 전경 앱(before/after 패키지)의 윈도우/콘텐츠 전이 이벤트만 허용한다.
+     */
+    private fun errorToastTextsSince(baselineUptime: Long, beforePkg: String, afterPkg: String): List<String> {
+        return try {
+            val svc = SkyAccessibilityService.instance ?: return emptyList()
+            val out = ArrayList<String>()
+            for (ev in svc.recentUiEvents(baselineUptime)) {
+                val t = ev.text.trim()
+                if (t.isEmpty() || t.length > 80) continue
+                val cls = ev.className
+                val isToast = ev.type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                    (cls.contains("Toast", ignoreCase = true) || ev.pkg.isEmpty() || ev.pkg == "android")
+                val inForeground = ev.pkg.isNotEmpty() && (
+                    (beforePkg.isNotEmpty() && ev.pkg == beforePkg) || (afterPkg.isNotEmpty() && ev.pkg == afterPkg)
+                )
+                val isInAppEvent = (ev.type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                    ev.type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) && inForeground
+                if (!isToast && !isInAppEvent) continue
+                if (!SendVerificationPolicy.containsErrorSign(listOf(t))) continue
+                val clsShort = if (cls.isNotBlank()) cls.substringAfterLast('.').take(24) + ":" else ""
+                val label = clsShort + t.take(60)
+                if (label !in out && out.size < 3) out.add(label)
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 66): 검색 제출 맥락인지 — **포커스된 입력창 자체**의 hint·desc·res_id 에만
+     * 검색·찾기·search·query·돋보기·magnif 가 있을 때만 인정한다.
+     * (code 66.2: 화면 상단에 상시 노출된 돋보기 버튼을 보고 검색으로 오분류하던 전역 action_buttons 검사 제거)
+     */
+    private fun looksLikeSearchContext(
+        args: JSONObject,
+        response: JSONObject,
+        after: PostActionVerification.Snapshot?
+    ): Boolean {
+        return try {
+            val words = listOf("검색", "찾기", "search", "query", "돋보기", "magnif")
+            if (after != null) {
+                for (e in after.elements) {
+                    if (e.focused && e.editable) {
+                        val s = (e.hint + " " + e.desc + " " + e.resId).lowercase()
+                        if (words.any { it in s }) return true
+                    }
+                }
+            }
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** v1.2.9-test (code 66): 응답에 싣는 구조화 verification 블록. */
+    private fun verificationJson(v: PostActionVerification.Verdict): JSONObject {
+        val o = JSONObject()
+            .put("result", v.result)
+            .put("action", v.action)
+            .put("claim_allowed", v.claimAllowed)
+        val ev = JSONArray()
+        for (e in v.evidence) ev.put(e)
+        o.put("evidence", ev)
+        if (v.failedChecks.isNotEmpty()) {
+            val fc = JSONArray()
+            for (f in v.failedChecks) fc.put(f)
+            o.put("failed_checks", fc)
+        }
+        if (!v.verified && v.reasonCode.isNotBlank()) o.put("reason_code", v.reasonCode)
+        if (!v.verified) {
+            val ra = PostActionVerification.recoveryAction(v)
+            if (ra.isNotBlank()) o.put("recovery_action", ra)
+        }
+        if (v.nextStepHint.isNotBlank()) o.put("next_step_hint", v.nextStepHint)
+        if (v.toggleChanged) o.put("toggle_changed", true)
+        return o
+    }
+
+    /** v1.2.9-test (code 66): 배치 스텝 1개의 검증 결과 JSON. */
+    private fun stepVerificationJson(step: Int, action: String, v: PostActionVerification.Verdict): JSONObject {
+        val o = JSONObject()
+            .put("step", step)
+            .put("action", action)
+            .put("result", if (v.applicable) v.result else PostActionVerification.VERIFIED)
+        val ev = JSONArray()
+        for (e in v.evidence) ev.put(e)
+        o.put("evidence", ev)
+        if (v.failedChecks.isNotEmpty()) {
+            val fc = JSONArray()
+            for (f in v.failedChecks) fc.put(f)
+            o.put("failed_checks", fc)
+        }
+        if (v.nextStepHint.isNotBlank()) o.put("next_step_hint", v.nextStepHint)
+        return o
+    }
+
+    /** v1.2.9-test (code 66): execute_actions 스텝 하나의 사후 검증(전/후 스냅샷 + 응답 신호). */
+    private suspend fun evaluateBatchStep(
+        stepName: String,
+        stepArgs: JSONObject,
+        res: JSONObject,
+        before: PostActionVerification.Snapshot?,
+        eventBaselineUptime: Long,
+        allowRecheck: Boolean = true
+    ): PostActionVerification.Verdict {
+        val tool = CommandDeduplicator.canonicalToolName(stepName)
+        if (!PostActionVerification.isSupported(tool)) {
+            return PostActionVerification.Verdict(PostActionVerification.NOT_APPLICABLE, tool)
+        }
+        val afterSnap = try {
+            val svc = SkyAccessibilityService.instance
+            if (svc == null) null else {
+                val fg = svc.foregroundAppInfo()
+                VerificationSnapshots.fromUiElements(
+                    svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT),
+                    fg?.first.orEmpty(), fg?.second.orEmpty(), SystemClock.uptimeMillis()
+                )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val tt = res.optJSONObject("tapped_target")
+        val tappedFound = tt?.optBoolean("found", false) == true
+        val label = tt?.optString("label", "").orEmpty()
+        val resId = tt?.optString("res_id", "").orEmpty()
+        val targetMatch = when (tool) {
+            "tap_text" -> if (tappedFound && (label.isNotEmpty() || resId.isNotEmpty())) {
+                ActionVerificationReport.targetMatch(stepArgs.optString("text", ""), label, resId)
+            } else ActionVerificationReport.UNVERIFIED
+            "tap_id" -> if (tappedFound) ActionVerificationReport.EXACT else ActionVerificationReport.UNVERIFIED
+            else -> ""
+        }
+        val inputs = PostActionVerification.Inputs(
+            tool = tool,
+            ok = res.optBoolean("ok", false),
+            status = res.optString("status", ""),
+            executedNow = res.optBoolean("executed_now", true),
+            before = before,
+            after = afterSnap,
+            openAppPackage = res.optString("package", "").ifBlank { stepArgs.optString("package_name", "") },
+            openAppName = res.optString("app", "").ifBlank { stepArgs.optString("app_name", "") },
+            homeLaunchers = if (tool == "press_home") homeLauncherPackages() else emptySet(),
+            requestedText = stepArgs.optString("text", ""),
+            targetMatch = targetMatch,
+            tappedLabel = label,
+            tappedResId = resId,
+            tappedFound = tappedFound,
+            submit = stepArgs.optBoolean("submit", false),
+            textVerified = if (res.has("text_verified")) res.optBoolean("text_verified", false) else null,
+            sentVerified = if (res.has("sent_verified")) res.optBoolean("sent_verified", false) else null,
+            sendChecked = res.optBoolean("send_checked", false),
+            fieldCleared = if (res.has("field_cleared")) res.optBoolean("field_cleared", false) else null,
+            errorShown = res.optBoolean("send_error_shown", false),
+            failedChecks = stringList(res.optJSONArray("failed_checks")),
+            scrollDirection = stepArgs.optString("direction", "").trim().lowercase(),
+            sameDirectionUnchangedStreak = 1,
+            found = res.optBoolean("found", false),
+            errorToastTexts = errorToastTextsSince(
+                eventBaselineUptime,
+                before?.foregroundPackage.orEmpty(),
+                afterSnap?.foregroundPackage.orEmpty()
+            ),
+            searchContext = if (tool == "input_text" && stepArgs.optBoolean("submit", false)) {
+                looksLikeSearchContext(stepArgs, res, afterSnap)
+            } else false,
+            screenChanged = false,
+            uiFingerprintChanged = null
+        )
+        var verdict = PostActionVerification.evaluate(inputs)
+        // v1.2.9-test (code 66.2): 배치 잔여 예산(11s 소프트 데드라인 - 2s)이 있을 때만 스텝당 1회 재확인.
+        if (allowRecheck && PostActionVerification.shouldRecheck(verdict)) {
+            val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
+            val after2 = recheckSnapshotOnce(waitMs)
+            if (after2 != null) {
+                try {
+                    verdict = PostActionVerification.evaluate(
+                        inputs.copy(
+                            after = after2,
+                            errorToastTexts = errorToastTextsSince(
+                                eventBaselineUptime,
+                                before?.foregroundPackage.orEmpty(),
+                                after2.foregroundPackage
+                            ),
+                            uiFingerprintChanged = null,
+                            screenChanged = false
+                        )
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return verdict
     }
 
     /**
@@ -1484,6 +1861,9 @@ class ToolExecutor(
                     val arr = JSONArray()
                     for (r in progress.remaining) arr.put(stepViewJson(r))
                     put("remaining", arr)
+                    put("verified", progress.verified)
+                    put("unverified", progress.unverified)
+                    if (progress.failedVerify > 0) put("failed_verify", progress.failedVerify)
                     if (progress.lastVerifiedState.isNotBlank()) put("last_verified_state", progress.lastVerifiedState)
                     if (progress.allDone) put("all_done", true)
                 }
@@ -1507,6 +1887,7 @@ class ToolExecutor(
         .put("action", v.action)
         .put("label", v.label)
         .put("state", v.state)
+        .put("verify", v.verify)
 
     /** execute_actions 스텝을 체크리스트 라벨 문자열로 요약한다. */
     private fun describeStep(action: String, args: JSONObject?): String {
@@ -1608,6 +1989,8 @@ class ToolExecutor(
             null
         }
         val completed = JSONArray()
+        // v1.2.9-test (code 66): 스텝별 사후 검증 기록(verified / unverified / failed).
+        val stepVerifications = JSONArray()
         var failedStep = -1
         var failedAction = ""
         var failureReason = ""
@@ -1625,6 +2008,8 @@ class ToolExecutor(
         } catch (_: Throwable) {
             -1L
         }
+        // v1.2.9-test (code 66.2): 배치 경과 시간 — 소프트 데드라인 잔여 예산이 부족하면 사후 재확인을 건너뛴다.
+        val batchStartElapsed = SystemClock.elapsedRealtime()
         for (i in 0 until steps.length()) {
             // v1.2.8-test (code 61): 바지인·수동 정지로 job 이 취소되면 다음 스텝으로 넘어가지 않는다.
             coroutineContext.ensureActive()
@@ -1695,6 +2080,8 @@ class ToolExecutor(
             } catch (_: Throwable) {
             }
             val stepStartUptime = SystemClock.uptimeMillis()
+            // v1.2.9-test (code 66): 스텝 실행 직전의 검증용 스냅샷(읽기 전용).
+            val stepBefore = capturePreActionSnapshot(stepName)
             val res = try {
                 execute(stepName, stepArgs)
             } catch (ce: CancellationException) {
@@ -1730,6 +2117,11 @@ class ToolExecutor(
                     failureReason = verdict.reason
                     failureResult = res
                     checklist.markFailed(i, verdict.reason)
+                    stepVerifications.put(
+                        JSONObject().put("step", i).put("action", stepName)
+                            .put("result", PostActionVerification.FAILED)
+                            .put("failed_checks", JSONArray().put(verdict.reason))
+                    )
                     break
                 }
                 ToolStatus.BatchDecision.PAUSE_FOR_MODEL -> {
@@ -1738,19 +2130,14 @@ class ToolExecutor(
                     pausedReason = verdict.reason
                     pausedResult = res
                     checklist.markPaused(i, verdict.reason)
+                    stepVerifications.put(
+                        JSONObject().put("step", i).put("action", stepName)
+                            .put("result", PostActionVerification.UNVERIFIED)
+                            .put("failed_checks", JSONArray().put(verdict.reason))
+                    )
                     break
                 }
                 ToolStatus.BatchDecision.CONTINUE -> {
-                    completed.put(
-                        JSONObject()
-                            .put("step", i)
-                            .put("action", stepName)
-                            .put("ok", true)
-                            .put("status", res.optString("status", "ok"))
-                            .put("message", res.optString("message", "").take(120))
-                    )
-                    checklist.markStepDone(i, res.optString("status", "ok"))
-                    lastCompletedAction = stepName
                     // 다음 스텝(또는 최종 스크린샷) 전에 화면이 자리 잡을 때까지 기다린다 — 이벤트 기반은 ≈150ms.
                     awaitScreenSettle(stepName, stepArgs, stepStartUptime)
                     val curFp = try {
@@ -1758,6 +2145,53 @@ class ToolExecutor(
                     } catch (_: Throwable) {
                         -1L
                     }
+                    // v1.2.9-test (code 66): 스텝별 사후 검증 — 미확인이면 일시정지, 실패면 중단하고 정직하게 보고한다.
+                    val stepVerdict = evaluateBatchStep(
+                        stepName, stepArgs, res, stepBefore, stepStartUptime,
+                        allowRecheck = SystemClock.elapsedRealtime() - batchStartElapsed < BATCH_SOFT_DEADLINE_MS - 2000L
+                    )
+                    if (stepVerdict.applicable) {
+                        stepVerifications.put(stepVerificationJson(i, stepName, stepVerdict))
+                    }
+                    if (stepVerdict.failed) {
+                        failedStep = i
+                        failedAction = stepName
+                        failureReason = "verification_failed"
+                        try {
+                            res.put("verification", verificationJson(stepVerdict))
+                        } catch (_: Throwable) {
+                        }
+                        failureResult = res
+                        checklist.markFailed(i, failureReason)
+                        break
+                    }
+                    if (stepVerdict.unverified) {
+                        pausedStep = i
+                        pausedAction = stepName
+                        pausedReason = ToolStatus.PAUSED_UNVERIFIED
+                        try {
+                            res.put("verification", verificationJson(stepVerdict))
+                        } catch (_: Throwable) {
+                        }
+                        pausedResult = res
+                        checklist.markPaused(i, ToolStatus.PAUSED_UNVERIFIED)
+                        break
+                    }
+                    val stepSummary = JSONObject()
+                        .put("step", i)
+                        .put("action", stepName)
+                        .put("ok", true)
+                        .put("status", res.optString("status", "ok"))
+                        .put("message", res.optString("message", "").take(120))
+                    if (stepVerdict.applicable) {
+                        stepSummary.put("verification_result", stepVerdict.result)
+                        val evArr = JSONArray()
+                        for (e in stepVerdict.evidence) evArr.put(e)
+                        stepSummary.put("evidence", evArr)
+                    }
+                    completed.put(stepSummary)
+                    checklist.markStepDone(i, res.optString("status", "ok"), TaskChecklist.VerifyState.VERIFIED)
+                    lastCompletedAction = stepName
                     try {
                         val stepChanged = ActionBatchPolicy.screenChanged(batchInitialFp, curFp)
                         scopeGuard.noteExecuted(ToolStatus.isExecSucceeded(res.optString("status", "ok")), stepChanged)
@@ -1796,6 +2230,37 @@ class ToolExecutor(
         if (lastCompletedAction.isNotBlank()) out.put("last_completed_action", lastCompletedAction)
         if (failedStep >= 0 && failureResult != null) out.put("failed_result", failureResult)
         if (pausedStep >= 0 && pausedResult != null) out.put("paused_result", pausedResult)
+        // v1.2.9-test (code 66): 배치 전체의 사후 검증 요약 — 일부만 됐는데 전체 완료로 보고하지 못하게 한다.
+        val verifiedSteps = if (doneAll) total else countStepVerifications(stepVerifications, PostActionVerification.VERIFIED)
+        val batchResult = when {
+            doneAll -> PostActionVerification.VERIFIED
+            failedStep >= 0 -> PostActionVerification.FAILED
+            else -> PostActionVerification.UNVERIFIED
+        }
+        val batchHint = when (batchResult) {
+            PostActionVerification.VERIFIED ->
+                "All steps were verified on the fresh screen. Report briefly; do not repeat them."
+            PostActionVerification.FAILED ->
+                "At least one step failed (verification.result=failed) — the request is NOT complete. " +
+                    "Do NOT say it is done. Check the fresh screen and continue with remaining_steps or tell the user honestly."
+            else ->
+                "The batch paused before all steps were verified (verification.result=unverified) — the request is NOT complete. " +
+                    "Do NOT say the whole request is done. Check the fresh screen and continue with remaining_steps or tell the user honestly."
+        }
+        out.put(
+            "verification",
+            JSONObject()
+                .put("result", batchResult)
+                .put("action", "execute_actions")
+                .put("steps", stepVerifications)
+                .put("verified_steps", verifiedSteps)
+                .put("total_steps", total)
+                .put("next_step_hint", batchHint)
+        )
+        if (batchResult != PostActionVerification.VERIFIED) {
+            val h = out.optString("next_step_hint", "")
+            if (!h.contains("verification.result=")) out.put("next_step_hint", h + " " + batchHint)
+        }
         // v1.2.7-test (code 51): 스텝 또는 스텝앞 가드가 범위 위반으로 막혔으면 최상위 응답에도 표시한다.
         val fr = failureResult
         if (fr != null && fr.optBoolean("scope_blocked", false)) {
@@ -1809,7 +2274,17 @@ class ToolExecutor(
         return out
     }
 
-    /** v1.2.6 (code 47): 배치 일시정지(paused_screen_changed · send_uncertain) 응답. */
+    /** v1.2.9-test (code 66): steps 검증 배열에서 특정 결과의 개수를 센다. */
+    private fun countStepVerifications(steps: JSONArray, result: String): Int {
+        var n = 0
+        for (i in 0 until steps.length()) {
+            val o = steps.optJSONObject(i) ?: continue
+            if (o.optString("result", "") == result) n++
+        }
+        return n
+    }
+
+    /** v1.2.6 (code 47): 배치 일시정지(paused_screen_changed · send_uncertain · paused_unverified) 응답. */
     private fun pausedResponse(
         reason: String,
         pausedStep: Int,
@@ -1820,10 +2295,14 @@ class ToolExecutor(
         pausedResult: JSONObject?
     ): JSONObject {
         val isSend = reason == ToolStatus.SEND_UNCERTAIN
+        val isUnverified = reason == ToolStatus.PAUSED_UNVERIFIED
         val remaining = remainingStepsJson(steps, pausedStep)
         val message = if (isSend) {
             "${completedCount}개 스텝 뒤 ${pausedStep}번째 스텝($pausedAction)에서 전송을 확인하지 못해 일시정지했어요(send_uncertain). " +
                 "아직 전송되지 않았을 수 있으니 최신 화면을 확인하세요."
+        } else if (isUnverified) {
+            "${completedCount}개 스텝 뒤 ${pausedStep}번째 스텝($pausedAction)은 실행했지만 화면에서 결과를 확인하지 못해 일시정지했어요(attempted_unverified). " +
+                "아직 전체 요청이 끝난 것이 아니에요. 최신 화면에서 결과를 확인한 뒤 남은 스텝을 이어가거나 다시 시도하세요."
         } else {
             "${completedCount}개 스텝 뒤 화면이 바뀌어 ${pausedStep}번째 스텝($pausedAction)부터 안전하게 일시정지했어요(paused_screen_changed). " +
                 "최신 ui_elements의 새 tap_id/center 로 남은 스텝을 이어가세요."
@@ -1833,6 +2312,11 @@ class ToolExecutor(
                 "Read the latest ui_elements/action_buttons on the attached screen: if the text is still in the input field, " +
                 "tap the Send button (tap_id / tap_text / tap) and check sent_verified=true; or tell the user plainly it is not sent yet. " +
                 "remaining_steps lists what is left."
+        } else if (isUnverified) {
+            "The batch paused because step $pausedStep ($pausedAction) could NOT be verified on the fresh screen " +
+                "(status=paused_unverified, verification.result=unverified). Do NOT say the whole request is done. " +
+                "Check the latest screen/ui_elements: if it took effect, continue with remaining_steps; if not, retry with a fresh target; " +
+                "otherwise tell the user honestly what is not done yet. remaining_steps lists what is left."
         } else {
             "The screen changed after an earlier step, so this step stopped safely before using a stale tap_id/tap coordinate " +
                 "(status=paused_screen_changed). Use the fresh ui_elements tap_id / center on the attached screen to continue with remaining_steps. " +
@@ -1840,7 +2324,7 @@ class ToolExecutor(
         }
         return JSONObject()
             .put("status", reason)
-            .put("ok", !isSend)
+            .put("ok", !isSend && !isUnverified)
             .put("executed_now", true)
             .put("completed_action", false)
             .put("not_done_yet", true)
@@ -1932,6 +2416,11 @@ class ToolExecutor(
 
         /** v1.2.8-test (code 59) #6: open_app 상호작용 요소 준비 재확인 간격(ms). */
         private const val OPEN_APP_READY_POLL_MS = 100L
+
+        /** v1.2.9-test (code 66.2): 1회 제한 재확인 대기(터치·입력 일반 / 앱 전환·홈) 및 배치 소프트 데드라인. */
+        private const val RECHECK_WAIT_MS_DEFAULT = 350L
+        private const val RECHECK_WAIT_MS_APP = 500L
+        private const val BATCH_SOFT_DEADLINE_MS = 11_000L
 
     }
 }

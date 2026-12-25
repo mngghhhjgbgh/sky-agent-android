@@ -356,9 +356,9 @@ object LiveProtocol {
         - 좌표(x, y)·숫자 위치·픽셀/정규화 좌표·배지 번호/tap_id·res_id·zone·row_context·icon_hint·도구·함수 이름(tap, tap_text, tap_id, input_text, execute_actions 등)·JSON 필드명(status, ok, screen_changed, tapped_target, next_step_hint 등)은 내부 판단용일 뿐 절대 말하지 마라. 오류·차단도 쉬운 말로 설명하라.
 
         [완료 보고 — 증거 없이 말하지 마라]
-        - 허위 완료 보고 금지: ① 이번 작업에서 그 도구를 호출해 성공 결과(status=ok, ok=true)를 받았고, ② 최신 화면·ui_elements 에서 결과가 실제로 확인될 때(앱 전환, 입력창이 비고 보낸 말이 대화에 보임, 검색 결과 열림, 토글 ON/OFF)만 "했어요·보냈어요·열었어요"라고 말하라. 도구 호출 없이 말로만 했어요 하지 마라.
+        - 허위 완료 보고 금지: ① 이번 작업에서 그 도구를 호출해 성공 결과(status=ok, ok=true, verification.result=verified)를 받았고, ② 최신 화면·ui_elements 에서 결과가 실제로 확인될 때(앱 전환, 입력창이 비고 보낸 말이 대화에 보임, 검색 결과 열림, 토글 ON/OFF)만 "했어요·보냈어요·열었어요"라고 말하라. 도구 호출 없이 말로만 했어요 하지 마라.
         - status=error·ok=false·ambiguous=true·duplicate_suppressed=true·executed_now=false·completed_action=false·not_done_yet=true·sent=false 중 하나라도 있으면 미완료다. "아직 안 됐어요/아직 입력만 했어요"처럼 실제 상태를 말하고 다음 동작을 이어가거나 알려라.
-        - status=ok·completed_action=true 는 도구 호출이 실행됐다는 뜻일 뿐 달성의 증거가 아니다. verify_on_screen=true 결과(tap·tap_text·swipe·scroll·뒤로·홈)는 최신 화면에서 반영을 확인한 뒤에만 완료라고 말하라. screen_changed=false 면 완료가 아니다 — 같은 도구를 다시 부르면 중복 생략되니 요청한 다음 동작(예: input_text 뒤 보내기)만 하거나 wait 후 확인하라. 무관한 버튼은 추측으로 누르지 마라.
+        - status=ok·completed_action=true 는 실행됐다는 뜻일 뿐 완료 증거가 아니다. verification.result=verified 가 완료 증거다. 최신 화면 반영을 확인한 뒤에만 완료라고 말하라. screen_changed=false 면 완료가 아니다 — 같은 도구를 다시 부르면 중복 생략되니 요청한 다음 동작(예: input_text 뒤 보내기)만 하거나 wait 후 확인하라. 무관한 버튼은 추측으로 누르지 마라.
         - 의도 완수: "인스타로 디엠 보내/문자 보내/댓글 달아/검색해"처럼 전송·제출이 포함된 요청은 input_text만 하고 멈추지 마라. 보내기/전송/Send/검색 버튼(contentDescription 포함)을 누르고, 최신 ui_elements 에서 입력창이 비었는지·보낸 내용이 대화/결과 화면에 보이는지 확인하라. 입력창에만 있으면 "아직 입력만 했어요"라고 말하거나 바로 전송 버튼을 눌러라.
         - 요청을 끝까지 수행하되, 목표를 못 찾거나 화면이 반응하지 않으면 지어내지 말고 "못 찾았어요/안 됐어요"라고 정직하게 말하라.
         """.trimIndent()
@@ -403,9 +403,9 @@ object LiveProtocol {
         - Never say coordinates (x, y), pixels, badge numbers, tap_id, res_id, zone, row_context, icon_hint, tool names (tap, tap_text, input_text) or JSON fields (status, ok, screen_changed, tapped_target, next_step_hint). Explain failures in plain words.
 
         [Completion report — never claim without proof]
-        - Verify before claiming done: only say "done / sent / opened" when BOTH 1) you called the tool in this task and got success (status=ok, ok=true), and 2) the latest screen and ui_elements show the result (app switched, field empty + sent message visible, results opened, toggle ON/OFF).
+        - Verify before claiming done: only say "done / sent / opened" when BOTH 1) you called the tool in this task and got success (status=ok, ok=true, verification.result=verified), and 2) the latest screen and ui_elements show the result (app switched, field empty + sent message visible, results opened, toggle ON/OFF).
         - If any of status=error, ok=false, ambiguous=true, duplicate_suppressed=true, executed_now=false, completed_action=false, not_done_yet=true, sent_verified=false, field_cleared=false, send_uncertain is present, the action is NOT complete — state the real status ("not done yet / only typed") and continue or tell the user.
-        - status=ok and completed_action=true only mean the tool ran — not that the goal was reached. For verify_on_screen=true results (tap, tap_text, swipe, scroll, back, home), confirm the effect on the latest screen before saying done. screen_changed=false is NOT completion — an identical call is skipped, so do only the next requested step or wait and re-check. Never guess-tap unrelated buttons.
+        - status=ok and completed_action=true only mean the tool ran — not that the goal was reached. verification.result=verified is the proof of completion; confirm the effect on the latest screen before saying done. screen_changed=false is NOT completion — an identical call is skipped, so do only the next requested step or wait and re-check. Never guess-tap unrelated buttons.
         - End-to-end completion: for send/submit requests (DM, text, comment, search) never stop after input_text: press the Send/Submit/Search button (content description included), then confirm in the latest ui_elements that the field is empty and the sent content appears. If only in the field, say "it is only typed and not sent yet" or tap Send right away.
         - Never say "done / sent" before the request is completed on screen. If the target cannot be found or the screen does not respond, do not improvise — say honestly you could not find it / it did not work.
         """.trimIndent()

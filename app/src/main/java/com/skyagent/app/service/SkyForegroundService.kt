@@ -52,7 +52,7 @@ import com.skyagent.app.live.LiveSessionClient
 import com.skyagent.app.live.LiveTransportPolicy
 import com.skyagent.app.live.WebRtcFallbackPolicy
 import com.skyagent.app.live.SelfHeardFilter
-import com.skyagent.app.live.SendClaimGuard
+import com.skyagent.app.live.CompletionClaimGuard
 import com.skyagent.app.live.UserTurnTracker
 import com.skyagent.app.live.VideoFramePacer
 import com.skyagent.app.memory.AgentMemoryStore
@@ -67,6 +67,8 @@ import com.skyagent.app.overlay.InkStrokeSpec
 import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
+import com.skyagent.app.tools.CommandDeduplicator
+import com.skyagent.app.tools.PostActionVerification
 import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.TapDiagnosticLog
 import com.skyagent.app.tools.TapTargetSnap
@@ -135,8 +137,22 @@ class SkyForegroundService : Service() {
     /** v1.2.6: 새 사용자 발화/채팅 턴 판정 — 같은 턴 안의 도구 중복 재실행을 막는다. */
     private val userTurnTracker = UserTurnTracker()
 
-    /** v1.2.6 (code 47): 자막의 "보냈어요" 허위 전송 클레임 경보·1회 정정 가드. */
-    private val sendClaimGuard = SendClaimGuard()
+    /**
+     * v1.2.9-test (code 66): 자막의 허위 완료 발화(전송·열기·누르기·토글·검색·완료 …) 경보·1회 정정 가드.
+     * (code 47 의 전송 전용 SendClaimGuard 를 일반화한 CompletionClaimGuard)
+     */
+    private val completionClaimGuard = CompletionClaimGuard()
+
+    /** v1.2.9-test (code 66): 정정 주입 직후 clientContent × 영상 인터리빙을 줄이기 위한 일시 프레임 정지(경과 시각). */
+    @Volatile
+    private var completionCorrectionVideoPauseUntil: Long = 0L
+
+    /** v1.2.9-test (code 66): 허위 완료 정정 문구 — 모델 발화·오디오 재생이 잔잔해진 뒤 1회 주입하기 위해 보류한다. */
+    @Volatile
+    private var pendingClaimCorrection: String = ""
+    @Volatile
+    private var pendingClaimCorrectionAt: Long = 0L
+    private val claimCorrectionFlushRunnable = Runnable { flushPendingClaimCorrection() }
 
     /** v1.2.6: 화면 프레임이 바뀔 때만 올라가는 revision (scroll/swipe 상태 가드·screen_changed 판정). */
     @Volatile
@@ -1558,6 +1574,16 @@ class SkyForegroundService : Service() {
             }
             chatTurnVideoPauseUntil = 0L
         }
+        // v1.2.9-test (code 66): 허위 완료 정정(clientContent) 주입 직후 잠시 영상 프레임을 멈춰 인터리빙을 줄인다.
+        if (!fresh && !force && completionCorrectionVideoPauseUntil > 0L) {
+            val pauseNow = SystemClock.elapsedRealtime()
+            if (pauseNow < completionCorrectionVideoPauseUntil) {
+                lastFrameSkipReason = "correction_pause"
+                refreshDiagnostics()
+                return false
+            }
+            completionCorrectionVideoPauseUntil = 0L
+        }
         val now = SystemClock.elapsedRealtime()
         if (!fresh && !force && lastUiElementsResponseAt > 0L &&
             now - lastUiElementsResponseAt < SOM_TOOL_FRAME_GUARD_MS
@@ -1754,30 +1780,88 @@ class SkyForegroundService : Service() {
     }
 
     /**
-     * v1.2.6 (code 47): 도구 응답의 전송 검증 상태(sent_verified / send_checked / status)를
-     * [SendClaimGuard] 에 반영한다.
-     *  - sent_verified=true → SENT_VERIFIED (경고 대상 아님)
-     *  - status=typed_not_sent → DRAFT_READY (입력만 됨)
-     *  - send_checked=true 또는 status=send_uncertain → SEND_UNCERTAIN (전송 미확인)
+     * v1.2.9-test (code 66): 도구 응답의 구조화된 `verification` 블록과 기존 전송 신호를
+     * [CompletionClaimGuard] 증거 원장에 반영한다.
+     *  - verification.result=verified/unverified/failed + toggle_changed
+     *  - sent_verified · send_checked · text_verified · tapped_target.label
      */
-    private fun recordSendStateFromResponse(response: JSONObject) {
+    private fun recordVerificationState(name: String, response: JSONObject) {
         try {
             val status = response.optString("status", "")
-            val verified = response.optBoolean("sent_verified", false)
-            val checked = response.optBoolean("send_checked", false)
-            val now = SystemClock.uptimeMillis()
-            when {
-                verified -> sendClaimGuard.onSendAttempt(true, now)
-                status == ToolStatus.TYPED_NOT_SENT -> sendClaimGuard.onDraftTyped(now)
-                status == ToolStatus.SEND_UNCERTAIN || checked -> sendClaimGuard.onSendAttempt(false, now)
+            val ver = response.optJSONObject("verification")
+            val verResult = ver?.optString("result", "").orEmpty()
+            val hasSent = response.has("sent_verified")
+            val sentVerified: Boolean? = if (hasSent) response.optBoolean("sent_verified", false) else null
+            val sendChecked = response.optBoolean("send_checked", false) && status != ToolStatus.TYPED_NOT_SENT
+            val textVerified: Boolean? = if (response.has("text_verified")) response.optBoolean("text_verified", false) else null
+            val submit = response.optBoolean("submitted", false) || response.optString("submit_method", "").isNotBlank()
+            val toggleChanged = ver?.optBoolean("toggle_changed", false) ?: false
+            val tt = response.optJSONObject("tapped_target")
+            val label = tt?.optString("label", "").orEmpty().ifBlank { tt?.optString("res_id", "").orEmpty() }
+            val signal = CompletionClaimGuard.ToolSignal(
+                tool = CommandDeduplicator.canonicalToolName(name),
+                verificationResult = verResult,
+                status = status,
+                submit = submit,
+                textVerified = textVerified,
+                sentVerified = sentVerified,
+                sendChecked = sendChecked,
+                toggleChanged = toggleChanged,
+                targetLabel = label
+            )
+            completionClaimGuard.onToolSignal(signal, SystemClock.uptimeMillis())
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 66): 보류한 허위 완료 정정 문구를 모델 발화·오디오 재생이 잔잔해진 뒤 1회 주입한다.
+     *  - 최대 CLAIM_CORRECTION_MAX_WAIT_MS 까지 기다린다(그 뒤에는 발화 중이어도 1회 주입).
+     *  - 주입 성공 시 직후 정기 영상 프레임을 잠시 멈춰 clientContent × video 인터리빙을 줄인다.
+     */
+    private fun flushPendingClaimCorrection() {
+        if (!running) {
+            pendingClaimCorrection = ""
+            return
+        }
+        val text = pendingClaimCorrection
+        if (text.isEmpty()) return
+        val now = SystemClock.uptimeMillis()
+        val waited = now - pendingClaimCorrectionAt
+        val busy = try {
+            modelGenerating || interactionInProgress || (audioPlayer?.isActive() ?: false)
+        } catch (_: Throwable) {
+            false
+        }
+        if (busy) {
+            if (waited < CLAIM_CORRECTION_MAX_WAIT_MS) {
+                mainHandler.removeCallbacks(claimCorrectionFlushRunnable)
+                mainHandler.postDelayed(claimCorrectionFlushRunnable, CLAIM_CORRECTION_RETRY_MS)
+                return
+            }
+            // v1.2.9-test (code 66.2): 최대 대기 초과 — 발화 중 주입은 이중 발화·필러 루프 위험 →
+            //  음성 정정은 폐기하고 경고 표시(오버레이·자막)만 남긴다.
+            pendingClaimCorrection = ""
+            Log.i(TAG, "completion claim correction dropped after ${waited}ms (model/audio busy)")
+            return
+        }
+        pendingClaimCorrection = ""
+        try {
+            val injected = liveClient?.sendClientContent(text, turnComplete = true) ?: false
+            Log.i(TAG, "completion claim correction injected=$injected (waited=${waited}ms)")
+            if (injected) {
+                completionClaimGuard.onCorrectionInjected()
+                completionCorrectionVideoPauseUntil = SystemClock.elapsedRealtime() + CORRECTION_VIDEO_PAUSE_MS
+            } else {
+                completionClaimGuard.onModelTurnComplete()
             }
         } catch (_: Throwable) {
         }
     }
 
-    /** v1.2.6 (code 47): 전송 미확인 상태에서 자막이 전송 완료를 단정할 때 오버레이·상태에 짧은 경고를 띄운다. */
-    private fun showSendClaimWarning() {
-        val warn = SendClaimGuard.warningText(L.isKo)
+    /** v1.2.9-test (code 66): 확인되지 않은 완료 단정이 자막에 나올 때 오버레이·상태에 짧은 경고를 띄운다. */
+    private fun showCompletionClaimWarning(kind: CompletionClaimGuard.ClaimKind?) {
+        val warn = CompletionClaimGuard.warningText(kind, L.isKo)
         try {
             updateStatus(warn, COLOR_ORANGE)
             AgentState.addToolLog("⚠ $warn")
@@ -1848,8 +1932,8 @@ class SkyForegroundService : Service() {
         recordTapDiag(name, response)
         // v1.2.7-test (code 50): 모든 도구 결과를 최근 10건 링 버퍼에 남긴다(진단 카드 "최근 로그 10건 복사" 버튼).
         recordToolLog(name, response)
-        // v1.2.6 (code 47): 전송 검증 상태를 클레임 가드에 반영한다(전송 미확인 상태에서 "보냈어요" 자막 방지).
-        recordSendStateFromResponse(response)
+        // v1.2.9-test (code 66): 완료 검증 상태를 클레임 가드 원장에 반영한다(허위 완료 자막 방지).
+        recordVerificationState(name, response)
         // v1.2.7 (code 45): 도구 실행 직후 캡처해 둔 화면 스크린샷을 toolResponse.parts[].inlineData 로 원자 첨부한다.
         // v1.2.8 (code 46): AI에게 보내는 JPEG 사본에만 Set-of-Mark 번호 배지를 그린다(사용자 화면에는 절대 안 그림).
         val screenshot = renderSomScreenshotBitmap(takePendingToolBitmap(now), takePendingToolScreenshot(now), response)
@@ -2426,7 +2510,7 @@ class SkyForegroundService : Service() {
                 // v1.2.8-test (code 61): 묶음 작업·대기는 남은 스텝까지 즉시 취소된다.
                 val cancelledTools = toolExecutor?.onInterrupted() ?: false
                 userTurnTracker.onModelInterrupted()
-                sendClaimGuard.onModelTurnComplete()
+                completionClaimGuard.onModelTurnComplete()
                 modelGenerating = false
                 modelRespondedInTurn = false
                 speakingNotified = false
@@ -2508,7 +2592,7 @@ class SkyForegroundService : Service() {
                 if (turnEvent.newTurn || turnEvent.repeatAllowed) {
                     if (turnEvent.newTurn) {
                         // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
-                        sendClaimGuard.onNewUserTurn()
+                        completionClaimGuard.onNewUserTurn()
                         // v1.2.9-test (code 65): 새 음성 턴 — 필러 워치독·채팅 폴백·IN_PROGRESS 보류 상태 초기화.
                         resetTurnGuardsForNewSession()
                         try {
@@ -2600,16 +2684,10 @@ class SkyForegroundService : Service() {
                 noteMemoryOutput(clean)
                 AgentState.appendAgentText(clean)
                 overlay.updateTranscript(AgentState.turns.value)
-                // v1.2.6 (code 47): 아직 전송이 확인되지 않았는데 자막이 "보냈/전송했/sent"라고 단정하면
-                //  오버레이·상태에 경고를 띄우고, 턴당 정확히 1회만 짧은 사실 정정을 send_client_content 로 주입한다.
+                // v1.2.9-test (code 66.2): 자막은 누적만 하고, 판정은 turnComplete 시점의 완성 턴 자막으로 1회 한다
+                //  (스트리밍 중간 조각의 "전송했"…이 뒤의 "나요?/는데"를 보기 전에 오탐하던 문제 방지).
                 try {
-                    val claim = sendClaimGuard.inspect(clean, nowMs, L.isKo)
-                    if (claim.shouldWarn) showSendClaimWarning()
-                    if (claim.correctionText != null) {
-                        val injected = liveClient?.sendClientContent(claim.correctionText, turnComplete = true) ?: false
-                        Log.i(TAG, "send claim correction injected=$injected matched=${claim.matched.take(20)}")
-                        if (!injected) sendClaimGuard.onModelTurnComplete()
-                    }
+                    completionClaimGuard.append(clean)
                 } catch (_: Throwable) {
                 }
             }
@@ -2875,8 +2953,20 @@ class SkyForegroundService : Service() {
         mainHandler.removeCallbacks(suppressTimeoutRunnable)
         setActivity(AgentActivityState.LISTENING)
         userTurnTracker.onModelTurnComplete()
+        // v1.2.9-test (code 66.2): 완성된 턴 자막으로 허위 완료 클레임을 1회 판정하고, 필요하면 짧은 사실 정정을 보류한다.
+        try {
+            val outcome = completionClaimGuard.evaluateTurn(SystemClock.uptimeMillis(), L.isKo)
+            if (outcome.shouldWarn) showCompletionClaimWarning(outcome.kind)
+            if (outcome.correctionText != null) {
+                pendingClaimCorrection = outcome.correctionText
+                pendingClaimCorrectionAt = SystemClock.uptimeMillis()
+                mainHandler.removeCallbacks(claimCorrectionFlushRunnable)
+                mainHandler.postDelayed(claimCorrectionFlushRunnable, CLAIM_CORRECTION_DELAY_MS)
+            }
+        } catch (_: Throwable) {
+        }
         // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
-        sendClaimGuard.onModelTurnComplete()
+        completionClaimGuard.onModelTurnComplete()
         // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 최근 작업 이력(TaskMemory)에 자동 저장한다.
         recordMemoryTurn()
         synchronized(memoryLock) { memoryAwaitingUser = true }
@@ -2907,6 +2997,10 @@ class SkyForegroundService : Service() {
         pendingChatSentAt = 0L
         mainHandler.removeCallbacks(chatFallbackRunnable)
         chatTurnVideoPauseUntil = 0L
+        completionCorrectionVideoPauseUntil = 0L
+        pendingClaimCorrection = ""
+        pendingClaimCorrectionAt = 0L
+        mainHandler.removeCallbacks(claimCorrectionFlushRunnable)
         mainHandler.removeCallbacks(fillerEscalationRunnable)
         mainHandler.removeCallbacks(listeningStatusRestoreRunnable)
         fillerSuppressedAt = 0L
@@ -2997,7 +3091,7 @@ class SkyForegroundService : Service() {
             audioPlayer?.flush()
             audioRouter?.onInterrupted()
             userTurnTracker.onModelInterrupted()
-            sendClaimGuard.onModelTurnComplete()
+            completionClaimGuard.onModelTurnComplete()
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false
@@ -3727,7 +3821,7 @@ class SkyForegroundService : Service() {
                 // v1.2.6: 채팅 명령도 새 사용자 턴으로 기록한다(반복 표현이면 동일 명령 재실행 허용).
                 val turnEvent = userTurnTracker.onChatText(t, now)
                 // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
-                sendClaimGuard.onNewUserTurn()
+                completionClaimGuard.onNewUserTurn()
                 // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
                 toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true)
                 // v1.2.9-test (code 65): 필러 워치독 새 턴 + 첫 서버 반응까지 화면 프레임 일시정지.
@@ -3954,7 +4048,7 @@ class SkyForegroundService : Service() {
             audioPlayer?.flush()
             audioRouter?.onInterrupted()
             userTurnTracker.onModelInterrupted()
-            sendClaimGuard.onModelTurnComplete()
+            completionClaimGuard.onModelTurnComplete()
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false
@@ -4234,6 +4328,14 @@ class SkyForegroundService : Service() {
 
         /** v1.2.9-test (code 65): 채팅 턴 시작 직후 첫 서버 반응까지 정기 화면 프레임을 멈추는 최대 시간. */
         private const val CHAT_VIDEO_PAUSE_MS = 3000L
+
+        /** v1.2.9-test (code 66): 허위 완료 정정 주입 직후 정기 화면 프레임을 잠시 멈추는 시간(66.2: 1500→600ms). */
+        private const val CORRECTION_VIDEO_PAUSE_MS = 600L
+
+        /** v1.2.9-test (code 66): 허위 완료 정정 주입 — 첫 시도 지연·발화/재생 대기 재확인 간격·최대 대기(66.2: 6s→3s). */
+        private const val CLAIM_CORRECTION_DELAY_MS = 250L
+        private const val CLAIM_CORRECTION_RETRY_MS = 250L
+        private const val CLAIM_CORRECTION_MAX_WAIT_MS = 3000L
 
         /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS 보류 뒤 새 출력이 없으면 턴을 강제 종료하는 시간. */
         private const val INTERACTION_IN_PROGRESS_TIMEOUT_MS = 13_000L

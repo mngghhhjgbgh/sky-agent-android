@@ -83,6 +83,32 @@ class SkyAccessibilityService : AccessibilityService() {
     /** v1.2.8 (code 46): 화면 안정화 판정용 — 마지막 접근성 UI 이벤트 시각(uptimeMillis). */
     private val lastUiEventMs = AtomicLong(0L)
 
+    /**
+     * v1.2.9-test (code 66): 사후 검증용 경량 이벤트 링버퍼(최근 32건).
+     *  - 토스트(TYPE_NOTIFICATION_STATE_CHANGED)·시스템 오류 이벤트·스크롤/윈도우 전이를 잡아
+     *    "실행 직후 오류가 떴는지"를 결정론적으로기 위해 onAccessibilityEvent 에서 최소 비용으로 기록한다.
+     *  - 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
+     */
+    data class UiEventRecord(
+        val type: Int,
+        val className: String,
+        val text: String,
+        val pkg: String,
+        val atMs: Long
+    )
+
+    private val uiEventRing = ArrayDeque<UiEventRecord>()
+    private val uiEventRingLock = Any()
+
+    /** v1.2.9-test (code 66): [sinceUptime] 이후에 기록된 최근 접근성 이벤트(최대 32건). */
+    fun recentUiEvents(sinceUptime: Long): List<UiEventRecord> = synchronized(uiEventRingLock) {
+        val out = ArrayList<UiEventRecord>()
+        for (e in uiEventRing) {
+            if (e.atMs >= sinceUptime) out.add(e)
+        }
+        out
+    }
+
     /** v1.2.8-test (code 59) #6: 이벤트 푸시 대기자(awaitUiEventAfter) — onAccessibilityEvent 가 즉시 깨운다. */
     private val uiEventLock = Any()
     private val uiEventWaiters = ArrayList<kotlinx.coroutines.CompletableDeferred<Long>>()
@@ -217,6 +243,26 @@ class SkyAccessibilityService : AccessibilityService() {
         //  시각만 가볍게 기록한다. 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
         val now = SystemClock.uptimeMillis()
         lastUiEventMs.set(now)
+        // v1.2.9-test (code 66): 사후 검증용 경량 이벤트 링버퍼(토스트·오류·윈도우/콘텐츠 전이).
+        try {
+            val type = event?.eventType ?: 0
+            if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+                type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                type == AccessibilityEvent.TYPE_VIEW_SCROLLED
+            ) {
+                val text = event?.text?.joinToString(" ") { it?.toString().orEmpty() }?.trim().orEmpty().take(120)
+                val cls = event?.className?.toString().orEmpty().take(80)
+                val pkg = event?.packageName?.toString().orEmpty().take(60)
+                if (text.isNotEmpty() || type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+                    synchronized(uiEventRingLock) {
+                        uiEventRing.addLast(UiEventRecord(type, cls, text, pkg, now))
+                        while (uiEventRing.size > MAX_UI_EVENT_RING) uiEventRing.removeFirst()
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
         // v1.2.8-test (code 62): 다른 앱(특히 은행·인증 앱)으로 넘어가면 화면 위 잉크를 즉시 정리한다.
         //  (남아 있으면 setFilterTouchesWhenObscured 등으로 터치가 막힐 수 있어 오버레이 창까지 1×1 로 접는다)
         try {
@@ -4225,6 +4271,40 @@ class SkyAccessibilityService : AccessibilityService() {
         pkg
     }
 
+    /**
+     * v1.2.9-test (code 66): 사후 검증 전/후 비교용 읽기 전용 요소 스냅샷.
+     * captureUiSnapshot 과 같은 정렬·주석(zone·row_context)을 붙이지만 somMap·lastTapSnapshot 을
+     * 건드리지 않는다 — tap_id 번호표·탐 스냅샷 가드(code 50)에 영향을 주지 않기 위해서다.
+     */
+    fun captureVerificationElements(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): JSONArray {
+        val elements = JSONArray()
+        val scan = try {
+            scanWindows()
+        } catch (_: Throwable) {
+            return elements
+        }
+        if (scan.roots.isEmpty()) return elements
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return elements
+        val limit = maxElements.coerceIn(5, UiReadPolicy.MAX_ELEMENT_LIMIT)
+        val candidates = collectCandidates(scan, w, h)
+        val imeTopForScan = scan.imeTop
+        val visibleUi = if (imeTopForScan > 0) {
+            candidates.map { it.ui }.filter { c -> (c.top + c.bottom) / 2 < imeTopForScan }
+        } else {
+            candidates.map { it.ui }
+        }
+        val sorted = UiReadPolicy.sortAndLimit(visibleUi, limit, w, h)
+        val nodeByIndex = HashMap<Int, AccessibilityNodeInfo>(candidates.size)
+        for (nc in candidates) nodeByIndex[nc.ui.index] = nc.node
+        val annotated = annotateCandidates(sorted, nodeByIndex, scan, w, h)
+        val mp = mapping()
+        for (i in annotated.indices) {
+            elements.put(elementJson(i, annotated[i], mp, w, h, 0))
+        }
+        return elements
+    }
+
     private fun buildUiElementsFrom(
         candidates: List<NodeCandidate>,
         scan: WindowScan,
@@ -5191,6 +5271,8 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val TAP_TAG = "SkyTap"
 
         private const val MAX_SCAN_NODES = 1200
+        /** v1.2.9-test (code 66): 사후 검증용 이벤트 링버퍼 상한. */
+        private const val MAX_UI_EVENT_RING = 32
         private const val MAX_MATCHES = 60
         private const val MAX_ELEMENT_SCAN_NODES = 2400
         private const val MAX_ELEMENT_CANDIDATES = 240

@@ -16,12 +16,32 @@ class TaskChecklist(private val maxSteps: Int = 16) {
 
     enum class Status { PENDING, CURRENT, DONE, FAILED, PAUSED }
 
+    /**
+     * v1.2.9-test (code 66): 스텝별 사후 검증 상태.
+     *  - VERIFIED: 실행 후 화면에서 결과가 확인됨
+     *  - ATTEMPTED_UNVERIFIED: 실행은 됐지만 결과를 화면에서 확인하지 못함
+     *  - FAILED: 실행 실패(또는 검증 실패)
+     */
+    enum class VerifyState { PENDING, VERIFIED, ATTEMPTED_UNVERIFIED, FAILED }
+
     data class StepInput(val action: String, val label: String = "")
 
-    data class Item(val index: Int, val action: String, val label: String, var status: Status = Status.PENDING)
+    data class Item(
+        val index: Int,
+        val action: String,
+        val label: String,
+        var status: Status = Status.PENDING,
+        var verify: VerifyState = VerifyState.PENDING
+    )
 
     /** 응답에 넣을 직렬화 전 스텝 표현. */
-    data class StepView(val step: Int, val action: String, val label: String, val state: String)
+    data class StepView(
+        val step: Int,
+        val action: String,
+        val label: String,
+        val state: String,
+        val verify: String = VerifyState.PENDING.name.lowercase()
+    )
 
     /** 응답에 넣을 직렬화 전 진행 스냅샷. */
     data class Progress(
@@ -30,7 +50,10 @@ class TaskChecklist(private val maxSteps: Int = 16) {
         val current: StepView?,
         val remaining: List<StepView>,
         val lastVerifiedState: String,
-        val allDone: Boolean
+        val allDone: Boolean,
+        val verified: Int = 0,
+        val unverified: Int = 0,
+        val failedVerify: Int = 0
     )
 
     private val items = ArrayList<Item>()
@@ -60,25 +83,36 @@ class TaskChecklist(private val maxSteps: Int = 16) {
         lastVerifiedState = "registered"
     }
 
-    /** 배치 i번 스텝이 완료됐을 때(예: typed_not_sent 도 다음 스텝으로 이어졌으므로 DONE 처리). */
-    fun markStepDone(index: Int, verifiedState: String = "ok") {
+    /**
+     * 배치 i번 스텝이 완료됐을 때(예: typed_not_sent 도 다음 스텝으로 이어졌으므로 DONE 처리).
+     * v1.2.9-test (code 66): [verify] 로 사후 검증 상태를 함께 기록한다(기본 VERIFIED — 기존 호출 호환).
+     */
+    fun markStepDone(index: Int, verifiedState: String = "ok", verify: VerifyState = VerifyState.VERIFIED) {
         val it = items.firstOrNull { it.index == index } ?: return
         it.status = Status.DONE
+        it.verify = verify
         if (verifiedState.isNotBlank()) lastVerifiedState = verifiedState
         advanceCurrent()
     }
 
-    /** 배치 i번 스텝에서 일시정지(화면 변경·전송 미확인). */
-    fun markPaused(index: Int, reason: String) {
+    /** v1.2.9-test (code 66): 실행은 됐지만 화면에서 결과가 확인되지 않은 스텝(DONE + ATTEMPTED_UNVERIFIED). */
+    fun markStepDoneUnverified(index: Int, reason: String = "attempted_unverified") {
+        markStepDone(index, reason, VerifyState.ATTEMPTED_UNVERIFIED)
+    }
+
+    /** 배치 i번 스텝에서 일시정지(화면 변경·전송 미확인·결과 미확인). */
+    fun markPaused(index: Int, reason: String, verify: VerifyState = VerifyState.ATTEMPTED_UNVERIFIED) {
         val it = items.firstOrNull { it.index == index } ?: return
         it.status = Status.PAUSED
+        it.verify = verify
         if (reason.isNotBlank()) lastVerifiedState = reason
     }
 
     /** 배치 i번 스텝 실패. */
-    fun markFailed(index: Int, reason: String) {
+    fun markFailed(index: Int, reason: String, verify: VerifyState = VerifyState.FAILED) {
         val it = items.firstOrNull { it.index == index } ?: return
         it.status = Status.FAILED
+        it.verify = verify
         if (reason.isNotBlank()) lastVerifiedState = reason
     }
 
@@ -119,20 +153,33 @@ class TaskChecklist(private val maxSteps: Int = 16) {
         if (s.isNotEmpty() && s != ToolStatus.SKIPPED) lastVerifiedState = s
         val total = items.size
         val done = items.count { it.status == Status.DONE }
-        fun view(it: Item) = StepView(it.index, it.action, it.label, it.status.name.lowercase())
+        val verified = items.count { it.status == Status.DONE && it.verify == VerifyState.VERIFIED }
+        val failedVerify = items.count { it.status == Status.FAILED || it.verify == VerifyState.FAILED }
+        val unverified = items.count {
+            it.verify == VerifyState.ATTEMPTED_UNVERIFIED ||
+                (it.status == Status.DONE && it.verify != VerifyState.VERIFIED && it.verify != VerifyState.FAILED)
+        }
+        fun view(it: Item) = StepView(it.index, it.action, it.label, it.status.name.lowercase(), it.verify.name.lowercase())
         val current = items.firstOrNull { it.status == Status.CURRENT || it.status == Status.PAUSED }
             ?: items.firstOrNull { it.status == Status.PENDING }
         val remaining = items
-            .filter { it.status == Status.PENDING || it.status == Status.CURRENT || it.status == Status.PAUSED }
+            .filter {
+                it.status == Status.PENDING || it.status == Status.CURRENT || it.status == Status.PAUSED ||
+                    (it.status == Status.DONE && it.verify != VerifyState.VERIFIED)
+            }
             .map { view(it) }
-        val allDone = total > 0 && done == total
+        // v1.2.9-test (code 66): 모든 스텝이 DONE 이라도 전부 검증(VERIFIED)돼야 완료로 본다.
+        val allDone = total > 0 && done == total && verified == total && unverified == 0 && failedVerify == 0
         val snapshot = Progress(
             total = total,
             completed = done,
             current = current?.let { view(it) },
             remaining = remaining,
             lastVerifiedState = lastVerifiedState,
-            allDone = allDone
+            allDone = allDone,
+            verified = verified,
+            unverified = unverified,
+            failedVerify = failedVerify
         )
         if (allDone) {
             items.clear()
