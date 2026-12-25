@@ -942,8 +942,17 @@ class SkyForegroundService : Service() {
                 //         바지인을 허용한다. 유선/블루투스(A2DP 포함) 이어폰·헤드셋은 1.10 로 더 민감하게 받는다.
                 // v1.2.7(code 45): 에코 윈도우 진입 시 audioStreamEnd 를 보내지 않는다 — AI 말 시작 순간
                 //         사용자 발화의 앞부분이 서버에서 잘리던 원인. 게이트가 닫힌 동안엔 무음 프레임을 계속 보낸다.
-                isSpeakerOutput = { isSpeakerOrBuiltinOutput() }
-                // v1.2.8-test (code 60): 발화 종료용 자동 audioStreamEnd(Hybrid VAD)를 중단했다 — 서버 VAD(700ms/LOW)
+                isSpeakerOutput = { isSpeakerOrBuiltinOutput() },
+                // v1.2.9-test (code 64): AI 재생 중인 PCM 의 최근 RMS(재생 레퍼런스)를 에코 게이트에 넘긴다 —
+                //  AI 발화 틈새에서 게이트가 바로 열려 스피커에서도 바지인이 통한다. 게이트 열림 판정에만 쓰고 재생은 건드리지 않는다.
+                playbackRmsProvider = {
+                    try {
+                        audioPlayer?.recentPlaybackRms() ?: 0.0
+                    } catch (_: Throwable) {
+                        0.0
+                    }
+                }
+                // v1.2.8-test (code 60): 발화 종료용 자동 audioStreamEnd(Hybrid VAD)를 중단했다 — 서버 VAD(900ms/LOW)
                 //         보다 먼저 턴을 확정해 말이 중간에 끊기던 원인. audioStreamEnd 는 음소거(toggleMute) 때만 보낸다.
             )
             audioRouter = router

@@ -48,6 +48,54 @@ class AudioPlayer {
     /** v1.2.8-test (code 59): write() 와 flush()/stop()/트랙 재생성을 직렬화한다. */
     private val trackLock = Any()
 
+    /**
+     * v1.2.9-test (code 64): 에코 게이트용 재생 레퍼런스 — 쓰기 타임라인 위의 (재생 종료 예상 시각, RMS) 구간.
+     * 라우터가 20ms 마이크 프레임마다 [recentPlaybackRms]를 읽어 EchoGate 에 넘긴다(게이트 판정 전용, 재생은 건드리지 않는다).
+     */
+    private data class RefSegment(val endAtMs: Long, val rms: Double)
+    private val refSegments = ArrayDeque<RefSegment>()
+    private val refLock = Any()
+
+    /** 재생 타임라인 기준 최근 [windowMs] 안에 걸린 구간들의 최대 RMS(없으면 0). */
+    fun recentPlaybackRms(windowMs: Long = REF_WINDOW_MS): Double {
+        val now = SystemClock.elapsedRealtime()
+        val cutoff = now - windowMs
+        synchronized(refLock) {
+            while (refSegments.isNotEmpty() && refSegments.first().endAtMs < cutoff) refSegments.removeFirst()
+            var max = 0.0
+            for (s in refSegments) if (s.rms > max) max = s.rms
+            return max
+        }
+    }
+
+    private fun recordPlaybackRef(data: ByteArray, offset: Int, len: Int) {
+        val end = minOf(data.size, offset + len)
+        var sum = 0.0
+        var n = 0
+        var i = offset
+        while (i + 1 < end) {
+            val lo = data[i].toInt() and 0xFF
+            val hi = data[i + 1].toInt()
+            val s = (hi shl 8) or lo
+            sum += s.toDouble() * s.toDouble()
+            n++
+            i += 2
+        }
+        if (n <= 0) return
+        val rms = kotlin.math.sqrt(sum / n)
+        val durMs = n * 1000L / OUTPUT_SAMPLE_RATE
+        val now = SystemClock.elapsedRealtime()
+        synchronized(refLock) {
+            val base = maxOf(now, refSegments.lastOrNull()?.endAtMs ?: 0L)
+            refSegments.addLast(RefSegment(base + durMs, rms))
+            while (refSegments.size > MAX_REF_SEGMENTS) refSegments.removeFirst()
+        }
+    }
+
+    private fun clearPlaybackRef() {
+        synchronized(refLock) { refSegments.clear() }
+    }
+
     fun start(): Boolean {
         if (running) return true
         val t = synchronized(trackLock) { buildTrack() } ?: return false
@@ -158,6 +206,7 @@ class AudioPlayer {
                     }
                 }
                 if (written > 0) {
+                    recordPlaybackRef(data, offset, written)
                     offset += written
                     consecutiveErrors = 0
                     onBytesWritten(written)
@@ -227,6 +276,7 @@ class AudioPlayer {
         queue.clear()
         speaking = false
         tail.reset()
+        clearPlaybackRef()
         synchronized(trackLock) {
             val t = track ?: return
             try {
@@ -244,6 +294,7 @@ class AudioPlayer {
         speaking = false
         generation++
         tail.reset()
+        clearPlaybackRef()
         queue.clear()
         try {
             worker?.interrupt()
@@ -272,6 +323,12 @@ class AudioPlayer {
 
         /** AudioTrack 내부 버퍼·출력 지연을 덮는 짧은 꼬리(ms). 판정 시 한 번만 더한다. */
         const val HARDWARE_TAIL_MS = 120L
+
+        /** v1.2.9-test (code 64): 재생 레퍼런스 슬라이딩 창(ms) — 7×20ms. */
+        const val REF_WINDOW_MS = 140L
+
+        /** 재생 레퍼런스 구간 보관 상한. */
+        const val MAX_REF_SEGMENTS = 32
     }
 }
 

@@ -113,7 +113,7 @@ class LiveProtocolTest {
         val vad = setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
         assertEquals("END_SENSITIVITY_LOW", vad.getString("endOfSpeechSensitivity"))
         assertEquals("START_SENSITIVITY_HIGH", vad.getString("startOfSpeechSensitivity"))
-        assertEquals(700, vad.getInt("silenceDurationMs"))
+        assertEquals(900, vad.getInt("silenceDurationMs"))
         assertEquals(500, vad.getInt("prefixPaddingMs"))
         // 화질: MEDIA_RESOLUTION_HIGH 복원 + 한국어 앱 이름 음성 편향 어휘 ≤ 100개
         assertEquals("MEDIA_RESOLUTION_HIGH", setup.getJSONObject("generationConfig").getString("mediaResolution"))
@@ -123,6 +123,10 @@ class LiveProtocolTest {
         for (term in listOf("토스", "배민", "넷플릭스", "틱톡", "카카오맵")) {
             assertTrue("vocab has $term", joined.contains(term))
         }
+        // v1.2.9-test (code 64): 오인식 변형("다엠")과 일반 동사구("열어 줘" 등)는 편향 목록에서 뺐다.
+        assertTrue("vocab must not bias mis-hearing '다엠'", !joined.contains("다엠"))
+        assertTrue("verb phrases stay out of vocabulary", !joined.contains("열어 줘") && !joined.contains("검색해 줘"))
+        assertTrue("vocab stays curated (45~80)", vocab.length() in 45..80)
     }
 
     @Test

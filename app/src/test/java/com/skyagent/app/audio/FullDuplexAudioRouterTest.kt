@@ -17,7 +17,8 @@ class FullDuplexAudioRouterTest {
     private class Harness(
         var speaking: Boolean = false,
         var speaker: Boolean = true,
-        var aec: Boolean = false
+        var aec: Boolean = false,
+        var playbackRms: Double = 0.0
     ) {
         var now: Long = 10_000L
         val sent = ArrayList<ByteArray>()
@@ -27,6 +28,7 @@ class FullDuplexAudioRouterTest {
             isAiSpeaking = { speaking },
             aecActive = { aec },
             isSpeakerOutput = { speaker },
+            playbackRmsProvider = { playbackRms },
             gate = gate,
             clock = { now }
         )
@@ -46,8 +48,11 @@ class FullDuplexAudioRouterTest {
     private fun isSilence(frame: ByteArray): Boolean = frame.all { it == 0.toByte() }
 
     @Test
-    fun cooldownIs250Ms() {
-        assertEquals(250L, FullDuplexAudioRouter.ECHO_COOLDOWN_MS)
+    fun cooldownIs150MsSpeakerAnd60MsHeadset() {
+        // v1.2.9-test (code 64): 스피커 250→150ms, 이어폰·헤드셋 60ms.
+        assertEquals(150L, FullDuplexAudioRouter.ECHO_COOLDOWN_MS)
+        assertEquals(150L, FullDuplexAudioRouter.ECHO_COOLDOWN_SPEAKER_MS)
+        assertEquals(60L, FullDuplexAudioRouter.ECHO_COOLDOWN_HEADSET_MS)
     }
 
     @Test
@@ -80,7 +85,7 @@ class FullDuplexAudioRouterTest {
     }
 
     @Test
-    fun cooldownEndsExactly250MsAfterSpeech() {
+    fun headsetCooldownEndsExactly60MsAfterSpeech() {
         val h = Harness(speaker = false)
         h.router.start()
         h.speaking = true
@@ -88,12 +93,12 @@ class FullDuplexAudioRouterTest {
         h.router.onAudioChunkFromMic(pcm(300))
         h.speaking = false
 
-        h.now = 1_249L // 249ms after last speaking frame → still echo window
+        h.now = 1_059L // 59ms after last speaking frame → still echo window
         val before = pcm(300)
         h.router.onAudioChunkFromMic(before)
         assertFalse("mic frame must not pass during cooldown", h.sent.any { it === before })
 
-        h.now = 1_250L // 250ms → cooldown over, frame passes untouched
+        h.now = 1_060L // 60ms → cooldown over, frame passes untouched
         val after = pcm(300)
         h.router.onAudioChunkFromMic(after)
         assertSame(after, h.sent.last())
@@ -181,8 +186,8 @@ class FullDuplexAudioRouterTest {
         repeat(EchoGate.GRACE_FRAMES) { headsetGate.onFrame(pcm(16), 1000.0) }
         val headsetThreshold = headsetGate.openThresholdRms()
 
-        assertEquals(1200.0, speakerThreshold, 0.01)
-        assertEquals(1100.0, headsetThreshold, 0.01)
+        assertEquals(1000.0 * EchoGate.OPEN_FACTOR_SPEAKER, speakerThreshold, 0.01)
+        assertEquals(1000.0 * EchoGate.OPEN_FACTOR_HEADSET, headsetThreshold, 0.01)
         assertTrue(speakerThreshold > headsetThreshold)
     }
 
@@ -276,5 +281,26 @@ class FullDuplexAudioRouterTest {
         h.router.onTurnComplete()
         h.router.onInterrupted()
         assertEquals(total, h.sent.size)
+    }
+
+    @Test
+    fun playbackReferenceGapLetsUserBargeInThroughRouter() {
+        // v1.2.9-test (code 64): AI 재생 레퍼런스가 잠시 0 이면 라우터가 게이트에 그 사실을 넘겨
+        //  스피커에서도 사용자 발화가 바로 통과한다.
+        val h = Harness(speaker = true, playbackRms = 2500.0)
+        h.router.start()
+        h.speaking = true
+        h.now = 80_000L
+        repeat(EchoGate.GRACE_FRAMES) { h.router.onAudioChunkFromMic(pcm(2500)) }
+        repeat(8) { h.router.onAudioChunkFromMic(pcm(2200)) }
+        assertFalse("echo-level frames stay gated", h.gate.isOpen)
+        // AI 발화 틈새: 재생 레퍼런스 0
+        h.playbackRms = 0.0
+        repeat(EchoGate.PLAYBACK_WINDOW_FRAMES + EchoGate.REF_GAP_FRAMES + 1) { h.router.onAudioChunkFromMic(pcm(0)) }
+        assertTrue("gap must be detected", h.gate.isPlaybackGap())
+        val before = h.sent.size
+        repeat(2) { h.router.onAudioChunkFromMic(pcm(1100)) }
+        assertTrue("user speech in the gap opens the gate", h.gate.isOpen)
+        assertTrue(h.sent.drop(before).any { !isSilence(it) })
     }
 }

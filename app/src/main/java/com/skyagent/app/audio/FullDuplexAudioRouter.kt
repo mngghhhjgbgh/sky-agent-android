@@ -40,9 +40,12 @@ class FullDuplexAudioRouter(
     private val isAiSpeaking: () -> Boolean = { false },
     /** 하드웨어 AEC가 실제로 켜져 있는지 (AudioStreamer.aecEnabled). 로그·진단용 참고값. */
     private val aecActive: () -> Boolean = { false },
-    /** 내장 스피커/수화부 출력인지 — true면 게이트를 스피커 모드(열림 배수 1.20)로 둔다(A2DP·유선·BLE 헤드셋은 false → 1.10). */
+    /** 내장 스피커/수화부 출력인지 — true면 게이트를 스피커 모드(열림 배수 1.12)로 둔다(A2DP·유선·BLE 헤드셋은 false → 1.05). */
     private val isSpeakerOutput: () -> Boolean = { true },
-    private val echoCooldownMs: Long = ECHO_COOLDOWN_MS,
+    /** v1.2.9-test (code 64): AI 재생 중인 PCM 의 최근 20ms RMS(재생 레퍼런스). AudioPlayer 가 공급한다. */
+    private val playbackRmsProvider: () -> Double = { 0.0 },
+    /** 테스트·진단용 쿨다운 고정값. 음수(기본)면 출력 경로별 스피커 150ms / 이어폰 60ms 를 자동 적용한다. */
+    private val echoCooldownMs: Long = -1L,
     private val gate: EchoGate = EchoGate(),
     /** v1.2.7: 단위 테스트에서 시각을 주입할 수 있는 단조 시계(기본 uptimeMillis). */
     private val clock: () -> Long = { SystemClock.uptimeMillis() }
@@ -131,13 +134,28 @@ class FullDuplexAudioRouter(
         if (!running || frame.isEmpty()) return
         val now = clock()
         val rms = rmsOf(frame)
+        val speaker = try {
+            isSpeakerOutput()
+        } catch (_: Throwable) {
+            true
+        }
+        // v1.2.9-test (code 64): 재생 레퍼런스(AI 출력의 최근 RMS)를 게이트에 전달한다.
+        try {
+            gate.onPlaybackFrame(playbackRmsProvider())
+        } catch (_: Throwable) {
+        }
         val speakingNow = try {
             isAiSpeaking()
         } catch (_: Throwable) {
             false
         }
         if (speakingNow) lastSpeakingAt = now
-        val echoWindow = speakingNow || (lastSpeakingAt > 0L && now - lastSpeakingAt < echoCooldownMs)
+        val cooldown = when {
+            echoCooldownMs >= 0L -> echoCooldownMs
+            speaker -> ECHO_COOLDOWN_SPEAKER_MS
+            else -> ECHO_COOLDOWN_HEADSET_MS
+        }
+        val echoWindow = speakingNow || (lastSpeakingAt > 0L && now - lastSpeakingAt < cooldown)
 
         if (!echoWindow) {
             if (inEchoWindow) {
@@ -150,12 +168,6 @@ class FullDuplexAudioRouter(
             // v1.2.8-test (code 60): 발화 종료용 audioStreamEnd 자동 전송을 중단했다.
             //  서버 silenceDurationMs 를 우회해 턴을 즉시 확정하므로 서버 VAD(700ms/LOW)보다 먼저 발화를 끊었다.
             return
-        }
-
-        val speaker = try {
-            isSpeakerOutput()
-        } catch (_: Throwable) {
-            true
         }
 
         if (lastSpeaker != null && lastSpeaker != speaker) {
@@ -254,10 +266,16 @@ class FullDuplexAudioRouter(
         const val DEFAULT_FRAME_BYTES = 640
 
         /**
-         * AI 발화 종료 후 잔향 쿨다운(ms). v1.2.7: 400 → 250ms.
+         * AI 발화 종료 후 잔향 쿨다운(ms) — 스피커 기준 v1.2.9-test: 250 → 150ms.
          * AudioPlayer.isActive() 가 유한한 재생 꼬리(playbackEndAtMs + HARDWARE_TAIL_MS)까지
          * 덮으므로, 그 뒤에 남는 잔향만 짧게 보호해 AI 발화 직후의 첫 대답이 잘리지 않게 한다.
          */
-        const val ECHO_COOLDOWN_MS = 250L
+        const val ECHO_COOLDOWN_MS = 150L
+
+        /** v1.2.9-test (code 64): 스피커 출력 쿨다운. */
+        const val ECHO_COOLDOWN_SPEAKER_MS = ECHO_COOLDOWN_MS
+
+        /** v1.2.9-test (code 64): 이어폰·헤드셋 출력 쿨다운(외부 출력은 잔향이 적어 더 짧다). */
+        const val ECHO_COOLDOWN_HEADSET_MS = 60L
     }
 }

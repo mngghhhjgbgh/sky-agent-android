@@ -167,8 +167,37 @@ object ActionScopeGuard {
     )
 
     private val BACK_CUES = listOf(
-        "뒤로", "back", "나가", "돌아가", "이전", "취소", "그만", "멈춰", "cancel"
+        "뒤로", "back", "나가", "돌아가", "이전", "취소", "그만", "멈춰", "cancel",
+        // v1.2.9-test (code 64): 구어 취소·중단 표현 보강("됐어", "그만해", "스탑", "중지", "하지마").
+        "됐어", "그만해", "스탑", "중지", "중단", "하지마", "하지 마", "그만둬"
     )
+
+    /**
+     * v1.2.9-test (code 64): 관찰(질문) 판정용 — "실제로 화면을 조작해 달라"는 동작 동사만 모은다.
+     * "좋아요·공유·결제·삭제·신고" 같은 부작용 **명사**는 여기 넣지 않는다(질문문에 들어 있어도 조작으로 보지 않는다).
+     */
+    private val STRONG_VERB_CUES: List<String>
+        get() = TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES +
+            BACK_CUES + HOME_CUES + DRAW_CUES
+
+    /** 입력 중 진짜 타이핑·검색 동사("검색"·"찾아"는 부작용 명사로도 쓰여 제외). */
+    private val INPUT_STRONG_CUES: List<String> = listOf("입력", "적어", "써줘", "써 줘", "쳐줘", "타이핑", "type", "write")
+
+    /** 문장 끝이 명령형이면 "?"가 붙어도 질문(관찰)으로 보지 않는다. */
+    private val IMPERATIVE_TAILS: List<String> = listOf(
+        "해줘", "해 줘", "해줘요", "해주세요", "해봐", "해라", "해 줄래", "줘", "줘요", "주세요", "할래", "할래요", "보여줘"
+    )
+
+    /** 물음표가 없어도 질문으로 보는 끝맺음("있어", "돼", "뭐야" …). */
+    private val QUESTION_TAILS: List<String> = listOf(
+        "있어", "있어요", "있나", "있나요", "있음", "보여", "보여요", "보이나", "될까", "될까요",
+        "돼", "돼요", "맞아", "맞아요", "맞나", "얼마", "얼마야", "얼마예요", "뭐야", "뭐지", "뭔데"
+    )
+
+    private fun endsWithAnyCompact(norm: String, tails: List<String>): Boolean {
+        val c = norm.replace(" ", "").trimEnd('?', '!', '~', '.', ',')
+        return tails.any { c.endsWith(it.replace(" ", "")) }
+    }
 
     /**
      * v1.2.8-test (code 59): "나가라니까 홈화면으로 못 가게 돼 있어요" 제보 수정 —
@@ -431,25 +460,41 @@ object ActionScopeGuard {
         return out
     }
 
+    /** v1.2.9-test (code 64): 이 발화가 언급한 부작용 카테고리(확인 답변 판정용). */
+    fun sideEffectsMentioned(text: String): Set<SideEffect> =
+        allowedSideEffectsOf(normalize(UtteranceNormalizer.normalize(text)))
+
     // ------------------------------------------------------------------ 의도 분석
 
     fun analyze(utterance: String): Profile {
-        val raw = utterance.trim()
+        // v1.2.9-test (code 64): 흔한 음성 오인식("다엠"→"디엠", "눌러조"→"눌러줘" …)을 정책 입력 직전에만 보정한다.
+        val raw = UtteranceNormalizer.normalize(utterance.trim())
         val norm = normalize(raw)
         val sideEffects = allowedSideEffectsOf(norm)
         if (norm.isEmpty()) {
             return Profile(raw = raw, normalized = "", intent = Intent.BROAD_EXECUTION, empty = true, allowedSideEffects = emptySet())
         }
-        val hasObserve = norm.endsWith("?") || hasAny(norm, OBSERVE_CUES)
-        val hasAction = hasAny(norm, ACTION_CUES)
-        if (hasObserve && !hasAction) {
+        // v1.2.9-test (code 64): 관찰/실행 경계 정교화.
+        //  - 강한 조작 동사(눌러·열어·스크롤·입력·뒤로·그려…)가 없으면 질문·존재 확인("결제 버튼 있어?", "삭제 메뉴 보여?",
+        //    "이거 삭제해도 돼?")은 OBSERVE_ONLY — 부작용 명사가 들어 있어도 부작용 허용을 열지 않는다.
+        //  - 명령형 끝맺음("공유해줘?", "눌러줘?")은 "?"가 붙어도 질문으로 보지 않는다.
+        //  - 명시적 관찰 큐("설명해줘", "알려줘")는 그대로 관찰이다.
+        val observeCue = hasAny(norm, OBSERVE_CUES)
+        val imperativeTail = endsWithAnyCompact(norm, IMPERATIVE_TAILS)
+        val questionMark = norm.endsWith("?") && !imperativeTail
+        val questionTail = endsWithAnyCompact(norm, QUESTION_TAILS)
+        val hasObserve = observeCue || questionMark || questionTail
+        val hasStrongAction = hasAny(norm, STRONG_VERB_CUES)
+        if (hasObserve && !hasStrongAction) {
             return Profile(
                 raw = raw, normalized = norm, intent = Intent.OBSERVE_ONLY, empty = false, observeOnly = true,
                 allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
                 allowsBack = false, allowsHome = false, allowsInput = false, allowsDraw = false,
-                allowedSideEffects = sideEffects
+                // v1.2.9-test (code 64): 질문문 안의 부작용 낱말은 허용을 열지 않는다.
+                allowedSideEffects = emptySet()
             )
         }
+        val hasAction = hasAny(norm, ACTION_CUES)
 
         val tapCue = hasAny(norm, TAP_CUES)
         val openCue = hasAny(norm, OPEN_CUES)
@@ -653,7 +698,12 @@ object ActionScopeGuard {
             message = ToolResultPolicy.sideEffectConfirmMessage(name, cat.id),
             nextAction = NEXT_STOP_REPORT,
             stopTurn = true,
-            nextStepHint = ToolResultPolicy.sideEffectConfirmHint(name, cat.id),
+            nextStepHint = ToolResultPolicy.sideEffectConfirmHint(name, cat.id) + if (cat in PendingConfirmationPolicy.HIGH_RISK) {
+                " HIGH-RISK ($name): after you ask, a bare \"어/응\" is NOT enough. The user's next turn is accepted only if they name the action " +
+                    "(e.g. 결제해 / 삭제해 / 차단해 / 전화해) or the target + a verb (e.g. $name 눌러). If they only say a short yes, ask them once to say the action word."
+            } else {
+                " When the user answers \"어/응/눌러\", call this same tap again right away — the confirmation unlocks it once."
+            },
             blockedTarget = name,
             category = cat.id
         )
@@ -701,7 +751,9 @@ object ActionScopeGuard {
 class ActionScopeTracker(
     private val maxActionsPerTurn: Int = ActionScopeGuard.MAX_ACTIONS_PER_TURN,
     private val maxNoProgressStreak: Int = ActionScopeGuard.MAX_NO_PROGRESS_STREAK,
-    private val maxBlockedAttempts: Int = ActionScopeGuard.MAX_BLOCKED_ATTEMPTS
+    private val maxBlockedAttempts: Int = ActionScopeGuard.MAX_BLOCKED_ATTEMPTS,
+    /** v1.2.9-test (code 64): 확인 대기 TTL 판정용 시계(테스트에서 주입). */
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
 
     private var utterance: String = ""
@@ -715,6 +767,11 @@ class ActionScopeTracker(
     private var lastGoal: String = ""
     /** 새 턴의 첫 조각이 "어/응" 같은 맞장구였는지 — 다음 조각에서 진짜 요청이 이어지면 새 턴으로 초기화한다. */
     private var ackInherited: Boolean = false
+    /** v1.2.9-test (code 64): 부작용 차단 뒤 대기 중인 확인 요청(단일 슬롯, TTL 20초). */
+    private var pendingConfirmation: PendingConfirmationPolicy.Pending? = null
+    /** v1.2.9-test (code 64): 확인으로 1회 허용된 카테고리(그 턴 동안만 유지). */
+    private var confirmedGrant: ActionScopeGuard.SideEffect? = null
+    private var turnCounter: Long = 0L
 
     /**
      * 새 사용자 턴.
@@ -725,6 +782,48 @@ class ActionScopeTracker(
     @Synchronized
     fun onNewTurn(text: String, repeatAllowed: Boolean = false) {
         val t = text.trim()
+        turnCounter += 1L
+        // v1.2.9-test (code 64): 부작용 차단 뒤의 확인 질문("정말 누를까요? 한 번만 말해 주세요.")에 대한 답을
+        //  기존 "맞장구=잠금 유지" 규칙보다 먼저 판정한다.
+        val pending = pendingConfirmation
+        if (pending != null) {
+            val decision = PendingConfirmationPolicy.evaluate(pending, t, clock())
+            when (decision.outcome) {
+                PendingConfirmationPolicy.Outcome.CONFIRMED -> {
+                    pendingConfirmation = null
+                    val grant = decision.grantedEffect
+                    confirmedGrant = grant
+                    utterance = t
+                    actionsUsed = 0
+                    noProgressStreak = 0
+                    blockedStreak = 0
+                    locked = false
+                    val effects = if (grant != null) profile.allowedSideEffects + grant else profile.allowedSideEffects
+                    profile = profile.copy(
+                        raw = t,
+                        normalized = ActionScopeGuard.normalize(t),
+                        allowedSideEffects = effects
+                    )
+                    inheritedProfile = true
+                    ackInherited = false
+                    return
+                }
+                PendingConfirmationPolicy.Outcome.KEPT_PENDING -> {
+                    // 고위험 카테고리에 1음절 맞장구만 — 잠금과 대기를 그대로 둔다.
+                    return
+                }
+                PendingConfirmationPolicy.Outcome.DENIED -> {
+                    pendingConfirmation = null
+                    confirmedGrant = null
+                }
+                PendingConfirmationPolicy.Outcome.NONE -> {
+                    pendingConfirmation = null
+                    confirmedGrant = null
+                }
+            }
+        } else {
+            confirmedGrant = null
+        }
         if (ActionScopeGuard.isPureAck(t)) {
             ackInherited = true
             return
@@ -767,10 +866,21 @@ class ActionScopeTracker(
         if (inheritedProfile && ActionScopeGuard.isContinuationRequest(t)) {
             // 아직 이어가기·재개 발화가 누적 중 — 상속한 이전 프로파일을 유지한다(raw/normalized만 갱신).
             profile = profile.copy(raw = t, normalized = ActionScopeGuard.normalize(t))
+            confirmedGrant?.let { g ->
+                if (g !in profile.allowedSideEffects) {
+                    profile = profile.copy(allowedSideEffects = profile.allowedSideEffects + g)
+                }
+            }
             return
         }
         // 발화가 실제 새 요청으로 자랐으니 새로 분석한다(이전 턴의 허용을 덮어쓴다).
+        // 단 확인으로 1회 허용된 카테고리는 이 턴이 이어지는 동안 유지한다("어" → "어 눌러" 분할 전사).
         profile = ActionScopeGuard.analyze(t)
+        confirmedGrant?.let { g ->
+            if (g !in profile.allowedSideEffects) {
+                profile = profile.copy(allowedSideEffects = profile.allowedSideEffects + g)
+            }
+        }
         inheritedProfile = false
         lastGoal = t
     }
@@ -783,6 +893,9 @@ class ActionScopeTracker(
     @Synchronized fun noProgressStreakValue(): Int = noProgressStreak
     @Synchronized fun blockedStreakValue(): Int = blockedStreak
 
+    /** v1.2.9-test (code 64): 대기 중인 확인 요청(없으면 null) — 진단·테스트용. */
+    @Synchronized fun pendingConfirmationValue(): PendingConfirmationPolicy.Pending? = pendingConfirmation
+
     @Synchronized
     fun reset() {
         utterance = ""
@@ -794,6 +907,8 @@ class ActionScopeTracker(
         inheritedProfile = false
         ackInherited = false
         lastGoal = ""
+        pendingConfirmation = null
+        confirmedGrant = null
     }
 
     /**
@@ -821,8 +936,20 @@ class ActionScopeTracker(
 
     /** 서비스(대상 검사)나 배치 스텝에서 돌려받은 차단을 기록한다. */
     @Synchronized
-    fun noteBlocked(reasonCode: String, stopTurn: Boolean) {
+    fun noteBlocked(reasonCode: String, stopTurn: Boolean, category: String = "", targetLabel: String = "") {
         blockedStreak++
+        // v1.2.9-test (code 64): 부작용 차단이면 확인 대기 슬롯에 카테고리·대상을 기억한다.
+        if (reasonCode == ActionScopeGuard.REASON_SIDE_EFFECT) {
+            val eff = PendingConfirmationPolicy.categoryOf(category)
+            if (eff != null) {
+                pendingConfirmation = PendingConfirmationPolicy.Pending(
+                    category = eff,
+                    targetLabel = targetLabel.take(60),
+                    createdAtMs = clock(),
+                    turnId = turnCounter
+                )
+            }
+        }
         if (stopTurn) {
             locked = true
         } else if (blockedStreak >= maxBlockedAttempts) {
@@ -851,6 +978,18 @@ class ActionScopeTracker(
 
     private fun registerBlocked(b: ActionScopeGuard.Block): ActionScopeGuard.Block {
         blockedStreak++
+        // v1.2.9-test (code 64): 부작용 차단이면 확인 대기 슬롯에 카테고리·대상을 기억한다.
+        if (b.reasonCode == ActionScopeGuard.REASON_SIDE_EFFECT) {
+            val eff = PendingConfirmationPolicy.categoryOf(b.category)
+            if (eff != null) {
+                pendingConfirmation = PendingConfirmationPolicy.Pending(
+                    category = eff,
+                    targetLabel = b.blockedTarget.take(60),
+                    createdAtMs = clock(),
+                    turnId = turnCounter
+                )
+            }
+        }
         if (b.stopTurn) {
             locked = true
             return b

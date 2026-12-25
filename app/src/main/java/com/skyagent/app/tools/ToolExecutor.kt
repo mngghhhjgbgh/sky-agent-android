@@ -82,6 +82,16 @@ class ToolExecutor(
     /** v1.2.7-test (code 51): 의도-범위 가드·턴 행동 예산·무진전 스톨 트래커. */
     private val scopeGuard = ActionScopeTracker()
 
+    /** v1.2.9-test (code 64): 미완성 발화 조기 실행 방지 — 문장이 이어질 듯하면 도구 호출을 650ms 1회 보류한다. */
+    private val incompleteUtterance = IncompleteUtteranceGuard()
+
+    /** v1.2.9-test (code 64): 정정·지시어("그거 말고 두 번째", "위에 거") 참조 해석용 최근 화면 스냅샷. */
+    private var resolverSnapshot = CorrectionReferenceResolver.Snapshot()
+    private val resolver = CorrectionReferenceResolver()
+
+    /** v1.2.9-test (code 64): 직전 응답의 UI 구조 지문(변화 여부 판정용). */
+    private var lastUiFingerprint: Long? = null
+
     /** v1.2.7-test (code 51): interrupted/toolCallCancellation 으로 취소된 call.id — 같은 id가 다시 와도 실행하지 않는다. */
     private val cancelledIds = LinkedHashSet<String>()
 
@@ -107,6 +117,11 @@ class ToolExecutor(
         }
         val allowRepeat = repeatAllowed || resume
         deduplicator.newUserTurn(allowRepeat)
+        // v1.2.9-test (code 64): 새 사용자 턴 — 미완성 발화 보류 한도 초기화 + 발화 활동 알림.
+        try {
+            incompleteUtterance.resetForNewTurn()
+        } catch (_: Throwable) {
+        }
         // v1.2.7-test (code 51): 새 사용자 턴의 전체 발화로 의도-범위 가드·예산·스톨을 초기화한다.
         try {
             scopeGuard.onNewTurn(userText, allowRepeat)
@@ -175,7 +190,18 @@ class ToolExecutor(
                     return
                 }
                 Log.i(TAG, "toolCall accepted id=$id name=$name turn=${deduplicator.currentTurnId()} state=$stateToken")
-                launchToolCall(id, name, args, canonicalArgs, stateToken, instanceKey)
+                val canonicalName = CommandDeduplicator.canonicalToolName(name)
+                val turnId = deduplicator.currentTurnId()
+                // v1.2.9-test (code 64): 문장이 접속어·연결어미로 끝난 직후(미완성 발화 의심)의 첫 행동 도구 호출은
+                //  650ms 1회 보류한다. 그 사이 후속 음성 조각이 들어오면 실행하지 않고 보류·취소 응답을 돌려준다.
+                if (ActionScopeGuard.isActionTool(canonicalName) &&
+                    incompleteUtterance.shouldHold(turnId, scopeGuard.currentUtterance())
+                ) {
+                    Log.i(TAG, "toolCall held (incomplete utterance likely): id=$id name=$name turn=$turnId")
+                    holdToolCall(id, name, args, canonicalArgs, stateToken, instanceKey, incompleteUtterance.generation())
+                } else {
+                    launchToolCall(id, name, args, canonicalArgs, stateToken, instanceKey)
+                }
             }
 
             CommandDeduplicator.Decision.SkipInFlight -> {
@@ -328,11 +354,85 @@ class ToolExecutor(
 
     /** v1.2.7-test (code 51): 같은 턴 자막이 누적될 때마다 전체 발화로 의도-범위 프로파일을 갱신한다. */
     fun onUserUtterance(userText: String) {
+        // v1.2.9-test (code 64): 같은 발화가 더 이어지고 있다 — 보류 중이던 도구 호출을 취소하게 만든다.
+        try {
+            incompleteUtterance.noteSpeechActivity()
+        } catch (_: Throwable) {
+        }
         try {
             scopeGuard.onUtterance(userText)
         } catch (_: Throwable) {
         }
     }
+
+    /**
+     * v1.2.9-test (code 64): 문장이 이어질 가능성이 높을 때 행동 도구 호출을 [IncompleteUtteranceGuard.holdMs] 동안
+     * 보류한다. 그 사이 새 음성 전사가 들어오면 실행하지 않고 `held_cancelled` 응답을 돌려준다.
+     */
+    private fun holdToolCall(
+        id: String,
+        name: String,
+        args: JSONObject,
+        canonicalArgs: String,
+        stateToken: Long,
+        instanceKey: String,
+        generationAtStart: Long
+    ) {
+        val job = scope.launch {
+            try {
+                delay(incompleteUtterance.holdMs())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
+            if (incompleteUtterance.generation() != generationAtStart) {
+                val synth = heldCancelledResponse()
+                val now = clock()
+                try {
+                    deduplicator.cancel(listOf(id))
+                    if (id.isNotBlank()) deduplicator.rememberSuppressed(id, synth.toString(), now)
+                } catch (_: Throwable) {
+                }
+                try {
+                    onToolFinished(name, "held_cancelled")
+                } catch (_: Throwable) {
+                }
+                onToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+                return@launch
+            }
+            if (!jobs.containsKey(id) || jobs[id] === coroutineContext[Job]) {
+                launchToolCall(id, name, args, canonicalArgs, stateToken, instanceKey)
+            }
+        }
+        if (id.isNotBlank()) {
+            jobNames[id] = name
+            jobs[id] = job
+            job.invokeOnCompletion {
+                if (jobs[id] === job) jobs.remove(id)
+                if (jobNames[id] == name && jobs[id] == null) jobNames.remove(id)
+            }
+        }
+    }
+
+    /** v1.2.9-test (code 64): 미완성 발화 보류로 실행되지 않았을 때의 응답. */
+    private fun heldCancelledResponse(): JSONObject = JSONObject()
+        .put("status", ToolStatus.SKIPPED)
+        .put("ok", false)
+        .put("action_performed", false)
+        .put("executed_now", false)
+        .put("completed_action", false)
+        .put("not_done_yet", true)
+        .put("retryable", true)
+        .put("hold_reason", "incomplete_utterance_likely")
+        .put("reason_code", "INCOMPLETE_UTTERANCE")
+        .put("reason", "incomplete_utterance_likely")
+        .put("message", "사용자가 말을 이어 가고 있어(문장이 끝나지 않은 듯) 실행을 잠시 보류했어요. 이번 호출은 실행되지 않았습니다.")
+        .put(
+            "next_step_hint",
+            "The user's last sentence looked unfinished (it ended with a connective) and they kept speaking, " +
+                "so this call did NOT run. Wait for their complete request / the latest transcription, check the fresh screen, " +
+                "then act on the full instruction. Do not report anything as done."
+        )
 
     fun cancel(ids: List<String>) {
         rememberCancelled(ids)
@@ -509,7 +609,13 @@ class ToolExecutor(
         if (response.optBoolean("scope_blocked", false)) {
             // execute_actions 스텝의 차단은 루프 안에서 이미 기록했다(중복 카운트 방지).
             if (tool != "execute_actions") {
-                scopeGuard.noteBlocked(response.optString("reason_code", ""), response.optBoolean("stop_turn", false))
+                // v1.2.9-test (code 64): 확인 대기 슬롯을 위해 카테고리·대상도 넘긴다.
+                scopeGuard.noteBlocked(
+                    response.optString("reason_code", ""),
+                    response.optBoolean("stop_turn", false),
+                    response.optString("category", ""),
+                    response.optString("blocked_target", "")
+                )
             }
             return
         }
@@ -1071,8 +1177,159 @@ class ToolExecutor(
             } catch (_: Throwable) {
             }
         }
+        // v1.2.9-test (code 64): target_match·ui_fingerprint_changed 검증 신호, 정정·지시어 해석 힌트.
+        try {
+            enrichVerification(name, args, response, snapshot)
+        } catch (_: Throwable) {
+        }
         // v1.2.6 (code 47): 모든 toolResponse 최상단에 컴팩트 task_progress 를 자동 주입한다.
         return attachTaskProgress(response, response.optString("status", ""))
+    }
+
+    /**
+     * v1.2.9-test (code 64): 도구 결과에 검증 신호와 정정·지시어 해석 힌트를 더한다.
+     *  - target_match: tap_text 의 요청 글자와 실제로 눌린 요소(tapped_target)의 일치 정도.
+     *  - ui_fingerprint_changed: 상위 20개 ui_elements + foreground_app + 포커스 입력창 길이의 구조 해시 변화.
+     *  - ambiguous_target 이면 "두 번째/위에 거" 같은 지시어를 후보 목록에서 해석해 recommand(단일)·되묻기 힌트(모호)를 붙인다.
+     *  - 오탭(MISMATCH) 또는 탭 후 UI 구조 그대로면 next_step_hint 끝에 짧은 경고를 동적으로 붙인다.
+     */
+    private fun enrichVerification(
+        name: String,
+        args: JSONObject,
+        response: JSONObject,
+        snapshot: SkyAccessibilityService.UiSnapshot?
+    ) {
+        val tool = CommandDeduplicator.canonicalToolName(name)
+        val jsElements = snapshot?.elements
+        val elements = ArrayList<CorrectionReferenceResolver.Candidate>()
+        val fpElements = ArrayList<ActionVerificationReport.Element>()
+        var focusedInputLen = 0
+        if (jsElements != null) {
+            for (i in 0 until jsElements.length()) {
+                val o = jsElements.optJSONObject(i) ?: continue
+                val center = o.optJSONArray("center")
+                val cx = center?.optInt(0, 0) ?: 0
+                val cy = center?.optInt(1, 0) ?: 0
+                val label = o.optString("text", "").ifBlank { o.optString("desc", "") }
+                elements.add(
+                    CorrectionReferenceResolver.Candidate(
+                        tapId = o.optInt("tap_id", 0),
+                        label = label,
+                        zone = o.optString("zone", ""),
+                        rowContext = o.optString("row_context", ""),
+                        cx = cx,
+                        cy = cy,
+                        ordinal = o.optString("ordinal", "")
+                    )
+                )
+                fpElements.add(
+                    ActionVerificationReport.Element(
+                        text = o.optString("text", ""),
+                        desc = o.optString("desc", ""),
+                        zone = o.optString("zone", "")
+                    )
+                )
+                if (o.optBoolean("focused", false) && o.optBoolean("editable", false)) {
+                    focusedInputLen = o.optString("text", "").length
+                }
+            }
+        }
+        val candidates = ArrayList<CorrectionReferenceResolver.Candidate>()
+        response.optJSONArray("candidates")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val center = o.optJSONArray("center")
+                candidates.add(
+                    CorrectionReferenceResolver.Candidate(
+                        tapId = o.optInt("tap_id", 0),
+                        label = o.optString("label", ""),
+                        zone = o.optString("zone", ""),
+                        rowContext = o.optString("row_context", ""),
+                        cx = center?.optInt(0, 0) ?: 0,
+                        cy = center?.optInt(1, 0) ?: 0,
+                        ordinal = o.optString("ordinal", "")
+                    )
+                )
+            }
+        }
+        val tappedJson = response.optJSONObject("tapped_target")
+        val tappedFound = tappedJson != null && tappedJson.optBoolean("found", false)
+        val tappedCandidate = if (tappedFound) {
+            val c = tappedJson?.optJSONArray("center")
+            CorrectionReferenceResolver.Candidate(
+                tapId = 0,
+                label = tappedJson?.optString("label", "").orEmpty(),
+                cx = c?.optInt(0, 0) ?: 0,
+                cy = c?.optInt(1, 0) ?: 0
+            )
+        } else null
+        resolverSnapshot = CorrectionReferenceResolver.Snapshot(
+            lastTapped = tappedCandidate ?: resolverSnapshot.lastTapped,
+            candidates = when {
+                candidates.isNotEmpty() -> candidates
+                tool == "tap_text" || tool == "tap_id" -> emptyList()
+                else -> resolverSnapshot.candidates
+            },
+            elements = if (elements.isNotEmpty()) elements else resolverSnapshot.elements
+        )
+        // 정정·지시어 해석: ambiguous_target 결과에만 힌트를 붙인다.
+        if (response.optBoolean("ambiguous", false) && response.optString("reason", "") == "ambiguous_target") {
+            val res = resolver.resolve(scopeGuard.currentUtterance(), resolverSnapshot)
+            if (res.resolved.size == 1) {
+                val pick = res.resolved[0]
+                response.put(
+                    "reference_resolved",
+                    JSONObject()
+                        .put("tap_id", pick.tapId)
+                        .put("label", pick.label.take(60))
+                        .put("zone", pick.zone)
+                        .put("row_context", pick.rowContext.take(60))
+                        .put("reason", "reference_to_${res.targetPhrase.take(24)}")
+                )
+            } else if (res.clarify) {
+                val (ko, en) = resolver.clarifyMesages(res)
+                response.put("clarify_message", ko)
+                response.put("clarify_prompt_hint", en)
+            }
+        }
+        // target_match (tap_text / tap_id)
+        var targetMatch = ""
+        if (tool == "tap_text") {
+            val requested = args.optString("text", "")
+            val label = tappedJson?.optString("label", "").orEmpty()
+            val resId = tappedJson?.optString("res_id", "").orEmpty()
+            if (tappedFound && (label.isNotEmpty() || resId.isNotEmpty())) {
+                targetMatch = ActionVerificationReport.targetMatch(requested, label, resId)
+            } else if (response.optBoolean("ok", false)) {
+                targetMatch = ActionVerificationReport.UNVERIFIED
+            }
+            if (targetMatch.isNotEmpty()) response.put("target_match", targetMatch)
+        } else if (tool == "tap_id") {
+            if (tappedFound) {
+                targetMatch = ActionVerificationReport.EXACT
+                response.put("target_match", targetMatch)
+            } else if (response.optBoolean("ok", false)) {
+                targetMatch = ActionVerificationReport.UNVERIFIED
+                response.put("target_match", targetMatch)
+            }
+        }
+        // ui 구조 지문(요소가 있을 때만)
+        var changed: Boolean? = null
+        if (fpElements.isNotEmpty()) {
+            val fg = response.optString("foreground_app", "")
+            val fp = ActionVerificationReport.uiFingerprint(fpElements, fg, focusedInputLen)
+            changed = ActionVerificationReport.fingerprintChanged(lastUiFingerprint, fp)
+            if (changed != null) response.put("ui_fingerprint_changed", changed)
+            lastUiFingerprint = fp
+        }
+        // 경고 주입 — 화면 반영 확인이 필요한 탭·뒤로·홈에서만(스크롤·스와이프는 자체 screen_changed 가드가 있다).
+        if (tool in setOf("tap", "tap_text", "tap_id", "press_back", "press_home")) {
+            val warn = ActionVerificationReport.warningFor(targetMatch, changed)
+            if (warn.isNotBlank()) {
+                val base = response.optString("next_step_hint", "")
+                if (!base.contains("WARNING:")) response.put("next_step_hint", base + warn)
+            }
+        }
     }
 
     /**
@@ -1316,7 +1573,12 @@ class ToolExecutor(
             // v1.2.7-test (code 51): 서비스(대상 검사)가 차단한 스텝이면 트래커에도 기록한다.
             if (res.optBoolean("scope_blocked", false)) {
                 try {
-                    scopeGuard.noteBlocked(res.optString("reason_code", ""), res.optBoolean("stop_turn", false))
+                    scopeGuard.noteBlocked(
+                        res.optString("reason_code", ""),
+                        res.optBoolean("stop_turn", false),
+                        res.optString("category", ""),
+                        res.optString("blocked_target", "")
+                    )
                 } catch (_: Throwable) {
                 }
             }
