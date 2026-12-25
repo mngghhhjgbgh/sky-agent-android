@@ -43,9 +43,10 @@ object PostActionVerification {
             "what the user asked for. Do NOT report success. Check the fresh screen: undo it (press_back) or tap the right element."
 
     const val WARNING_SEND_UNVERIFIED =
-        " WARNING: verification.result=unverified, sent_verified=false — the send/submit is NOT verified. " +
-            "Do NOT say it was sent; if the text is still in the input field tap the Send/Submit button, " +
-            "otherwise check the fresh screen and retry the send — do not claim it was sent."
+        " WARNING: verification.result=unverified, sent_verified=false — the send is NOT confirmed yet. " +
+            "Do NOT say it was sent, and do NOT type or send the same message again (it may already have gone out — avoid a duplicate). " +
+            "Check the fresh screen/ui_elements: if the sent text is visible in the conversation, report it briefly and stop; " +
+            "only if the text is still in the input field, tap Send once more."
 
     const val HINT_OPEN_UNVERIFIED =
         "The requested app is not confirmed in the foreground yet (verification.result=unverified). Do NOT say it opened yet. " +
@@ -69,8 +70,13 @@ object PostActionVerification {
         "The field text does not match what was requested (verification.result=failed). Do NOT say it was typed. " +
             "Check the focused input or tap the field again."
     const val HINT_SEND_UNVERIFIED =
-        "The send/submit is NOT verified (verification.result=unverified, sent_verified=false). Do NOT say it was sent. " +
-            "Check the fresh screen: if the text is still in the input field, tap the Send/Submit button; otherwise retry the send."
+        "The send/submit is NOT confirmed yet (verification.result=unverified, sent_verified=false). Do NOT say it was sent. " +
+            "Do NOT type or send the same text again — it may already have been sent (a resend would duplicate it). " +
+            "Check the latest screen/ui_elements: if the sent text is visible in the conversation, it WAS sent — report it briefly and stop. " +
+            "Only if the text is still in the input field, tap the Send/Submit button once more."
+    const val HINT_SEND_RESEND_ONCE =
+        "The send/submit is NOT verified yet (verification.result=unverified, sent_verified=false) and the text is still in the input field. " +
+            "Do NOT say it was sent and do NOT retype it. Tap the Send/Submit button once more (the one from action_buttons)."
     const val HINT_SEND_FAILED =
         "The send/submit FAILED (verification.result=failed). Do NOT say it was sent. " +
             "Report what failed in one short line and what is needed."
@@ -154,6 +160,8 @@ object PostActionVerification {
         val fieldCleared: Boolean? = null,
         val errorShown: Boolean = false,
         val failedChecks: List<String> = emptyList(),
+        /** v1.2.9-test (code 68): 전/후 스냅샷에서 보낸 문구가 비입력창 글자(말풍선·결과)에 보이는가(트리 지연 보정용). */
+        val sentTextSeen: Boolean? = null,
         // scroll / swipe
         val scrollDirection: String = "",
         val sameDirectionUnchangedStreak: Int = 0,
@@ -312,6 +320,38 @@ object PostActionVerification {
         )
     }
 
+    /**
+     * v1.2.9-test (code 68): 스냅샷의 **비입력창** 글자(text·desc)에 [text] 가 보이는가.
+     * (보낸 말풍선이 접근성 트리에 늦게 나타나는 경우를 사후 검증에서 구제한다)
+     */
+    fun snapshotContainsText(s: Snapshot?, text: String): Boolean {
+        if (s == null || text.isBlank()) return false
+        val t = norm(text)
+        if (t.isEmpty()) return false
+        val prefix = t.substring(0, minOf(t.length, 12)).trim()
+        for (e in s.elements) {
+            if (e.editable) continue
+            val cand = norm(e.text + " " + e.desc).trim()
+            if (cand.isEmpty()) continue
+            if (prefix.length >= 2 && cand.contains(prefix)) return true
+            if (cand == t) return true
+        }
+        return false
+    }
+
+    /**
+     * v1.2.9-test (code 68): 전/후 스냅샷으로 본 "보낸 문구가 새로 보임" 증거.
+     *  - after 에는 보이고 before 에는 없었으면 true(새 말풍선).
+     *  - before 에도 같은 문구가 있었으면(반복 전송) 필드가 비워진 경우에만 true 로 본다.
+     */
+    fun sentTextSeen(before: Snapshot?, after: Snapshot?, requestedText: String, fieldCleared: Boolean?): Boolean? {
+        if (after == null || requestedText.isBlank()) return null
+        val inAfter = snapshotContainsText(after, requestedText)
+        if (!inAfter) return false
+        val inBefore = snapshotContainsText(before, requestedText)
+        return if (!inBefore) true else (fieldCleared == true)
+    }
+
     /** 도구 이름이 검증 대상 동작 도구인지. */
     fun isSupported(rawTool: String): Boolean = canonical(rawTool) in SUPPORTED_TOOLS
 
@@ -396,13 +436,15 @@ object PostActionVerification {
      * v1.2.9-test (code 66.2): 시간 지연(애니메이션 중값 482ms · Compose 100ms 배지)으로 해소될 수 있는
      * unverified 에만 1회 제한 재확인(bounded recheck)을 허용한다.
      *  - FAILED · target_mismatch · error_shown · 스크롤 연속 무변화(목록 끝)는 재확인 없이 바로 종료.
+     *  - v1.2.9-test (code 68): 전송 미확인(send)도 말풍선이 트리에 늦게 올라올 수 있으므로 1회 재확인 대상에 넣는다.
      */
     fun shouldRecheck(v: Verdict): Boolean {
         if (!v.unverified) return false
         if (v.nextStepHint == HINT_SCROLL_AT_EDGE) return false
+        if (v.action == "send") return true
         return v.failedChecks.any {
             it == "no_visible_change" || it == "snapshot_unreadable" || it == "foreground_not_switched" ||
-                it == "foreground_unreadable" || it == "field_not_cleared"
+                it == "foreground_unreadable" || it == "field_not_cleared" || it == "field_unreadable"
         }
     }
 
@@ -520,6 +562,14 @@ object PostActionVerification {
             if (i.fieldCleared == false) ev.add("field_not_cleared")
             return verified(action, ev)
         }
+        // v1.2.9-test (code 68): 도구 응답은 미확인이었어도, 최신 스냅샷의 비입력창 글자(말풍선)에
+        //  보낸 문구가 보이면(또는 입력창이 비고 말풍선이 보이면) 실제 전송 성공으로 인정한다.
+        if (!hasError && i.sentTextSeen == true) {
+            ev.add("sent_verified=true")
+            ev.add("sent_text_visible=true")
+            if (i.fieldCleared == true) ev.add("field_cleared=true")
+            return verified(action, ev)
+        }
         // 검색 제출은 검색어가 입력창에 남는 것이 정상 — 화면·결과 변화 + 오류 없음이면 검증으로 본다.
         if (i.searchContext && !hasError && i.fieldCleared == false &&
             "no_screen_or_content_change" !in i.failedChecks && "error_shown" !in i.failedChecks
@@ -535,6 +585,11 @@ object PostActionVerification {
             return failed(
                 action, ev, fail, HINT_SEND_FAILED, WARNING_SEND_UNVERIFIED
             )
+        }
+        // v1.2.9-test (code 68): 입력창에 글이 남아 있을 때만 "Send 한 번 더" 를 안내한다.
+        //  입력창이 비었거나 못 읽었으면 재전송을 유도하지 않는다(이미 전송됐을 수 있음 → 중복 발송 방지).
+        if (i.fieldCleared == false) {
+            return unverified(action, ev, fail, HINT_SEND_RESEND_ONCE, WARNING_SEND_UNVERIFIED)
         }
         return unverified(action, ev, fail, HINT_SEND_UNVERIFIED, WARNING_SEND_UNVERIFIED)
     }

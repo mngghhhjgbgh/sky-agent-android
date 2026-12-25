@@ -759,6 +759,26 @@ object UiReadPolicy {
             )
         }
         val failed = verdict.failedChecks.joinToString(",")
+        // v1.2.9-test (code 68): 입력창에 글이 남아 있을 때(resend_allowed)만 "Send 한 번 더"를 안내한다.
+        //  비었거나 못 읽었으면 재전송을 유도하지 않는다(이미 전송됐을 수 있음 → 중복 발송 방지).
+        val uncMessage = if (verdict.resendAllowed) {
+            "전송/제출($submitMethod)을 시도했지만 아직 확인되지 않았어요(send_uncertain: $failed). " +
+                "입력창에 글이 남아 있으니 전송 버튼을 한 번 더 눌러 보세요(다시 입력하지 마세요).$note"
+        } else {
+            "전송/제출($submitMethod)을 시도했지만 전송 여부를 확인하지 못했어요(send_uncertain: $failed). " +
+                "이미 전송됐을 수 있으니 같은 문구를 재입력·재전송하지 말고 최신 화면에서 보낸 글을 확인하세요.$note"
+        }
+        val uncHint = if (verdict.resendAllowed) {
+            "A send/submit action ($submitMethod) was attempted and NOT verified yet " +
+                "(status=send_uncertain, sent=false, sent_verified=false, failed=$failed), but the text is still in the input field. " +
+                "Tap the Send/Submit button once more (tap/tap_id/tap_text) and check sent_verified=true — do NOT retype the text."
+        } else {
+            "A send/submit action ($submitMethod) was attempted and NOT confirmed " +
+                "(status=send_uncertain, sent=false, sent_verified=false, failed=$failed). The draft is no longer readable in the input, " +
+                "so do NOT type or send the same message again — it may already have been sent. Check the latest screen/ui_elements: " +
+                "if the sent text is visible in the conversation, it WAS sent — report it briefly and stop. If an error is shown report it; " +
+                "otherwise tell the user plainly it could not be confirmed and ask before retrying."
+        }
         return InputTextPlan(
             ok = false,
             status = ToolStatus.SEND_UNCERTAIN,
@@ -773,12 +793,8 @@ object UiReadPolicy {
             notDoneYet = true,
             remainingStep = "send",
             failedChecks = verdict.failedChecks,
-            message = "전송/제출($submitMethod)을 시도했지만 전송을 확인하지 못했어요(send_uncertain: $failed) — 아직 전송되지 않았어요.$note",
-            nextStepHint = "A send/submit action ($submitMethod) was attempted but NOT verified " +
-                "(status=send_uncertain, sent=false, sent_verified=false, failed=$failed). Do NOT say it was sent — it is NOT sent until verified. " +
-                "Check the latest ui_elements/action_buttons — if the field still has the text tap the Send button again " +
-                "(tap/tap_id/tap_text) and check sent_verified=true; if an error is shown report it; " +
-                "if it still cannot be confirmed, tell the user plainly that it has not been sent yet.",
+            message = uncMessage,
+            nextStepHint = uncHint,
             nextActionHint = verdict.nextActionHint
         )
     }

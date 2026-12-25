@@ -6,6 +6,7 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import com.skyagent.app.SkyAgentApp
 import com.skyagent.app.accessibility.SkyAccessibilityService
+import com.skyagent.app.accessibility.UiReadPolicy
 import com.skyagent.app.memory.AgentMemoryStore
 import com.skyagent.app.service.SkyForegroundService
 import kotlinx.coroutines.CancellationException
@@ -94,6 +95,12 @@ class ToolExecutor(
     /** v1.2.9-test (code 64): 직전 응답의 UI 구조 지문(변화 여부 판정용). */
     private var lastUiFingerprint: Long? = null
 
+    /** v1.2.9-test (code 68): 중복 전송·전송 직후 컴포저 보조 버튼 오클릭 하드 가드. */
+    private val sendGuard = SendAttemptGuard()
+
+    /** v1.2.9-test (code 68): 이번 사용자 턴이 명시적 반복 허용("다시 해") 으로 시작됐는가. */
+    private var lastRepeatAllowed: Boolean = false
+
     /** v1.2.9-test (code 66): 동작 직전에 읽어 둔 검증용 스냅샷(전/후 비교 — somMap·tap 스냅샷 불변). */
     private var preActionSnapshot: PostActionVerification.Snapshot? = null
 
@@ -143,6 +150,7 @@ class ToolExecutor(
             false
         }
         val allowRepeat = repeatAllowed || resume
+        lastRepeatAllowed = allowRepeat
         deduplicator.newUserTurn(allowRepeat)
         // v1.2.9-test (code 64): 새 사용자 턴 — 미완성 발화 보류 한도 초기화 + 발화 활동 알림.
         try {
@@ -193,6 +201,25 @@ class ToolExecutor(
         val instanceKey = dedupeInstanceKey(name, args)
         when (val decision = deduplicator.begin(id, name, canonicalArgs, now, stateToken, instanceKey)) {
             CommandDeduplicator.Decision.Execute -> {
+                // v1.2.9-test (code 68): 전송 관련 하드 가드(중복 재입력·컴포저 보조 버튼 오클릭·깨진 STT 1회 확인) —
+                //  모두 실행 전에 동기적으로 막고 합성 응답을 돌려준다(예산·타임아웃 시계 소모 없음).
+                val gatedCanonical = CommandDeduplicator.canonicalToolName(name)
+                val preBlock: JSONObject? = try {
+                    preExecutionSendGate(gatedCanonical, args, now)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (preBlock != null) {
+                    Log.i(TAG, "toolCall pre-gated id=$id name=$name reason=${preBlock.optString("reason_code", "")}")
+                    deduplicator.cancel(listOf(id))
+                    deduplicator.rememberSuppressed(id, preBlock.toString(), now)
+                    deliverToolResult(id, name, attachTaskProgress(preBlock, ToolStatus.SKIPPED))
+                    try {
+                        onToolFinished(name, "blocked · " + preBlock.optString("reason_code", ""))
+                    } catch (_: Throwable) {
+                    }
+                    return
+                }
                 // v1.2.7-test (code 51): 의도-범위 가드·턴 행동 예산·무진전 스톨 — 실행 전에 검사한다.
                 val intentArgs = ActionScopeGuard.ToolIntentArgs(
                     appName = args.optString("app_name", ""),
@@ -269,6 +296,158 @@ class ToolExecutor(
                 deduplicator.rememberSuppressed(id, synth.toString(), now)
                 deliverToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
             }
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 68): 실행 전 전송 관련 하드 가드.
+     *  ① input_text + 깨진 STT/내용 없는 발화 → 1회 확인 질문(입력 자체를 안 한다).
+     *  ② input_text + 방금 이미 전송 시도한 같은 문구 → 중복 재입력 차단.
+     *  ③ tap/tap_id/tap_text + 전송 직후 입력창이 접힌 뒤 같은 턴의 컴포저 보조 버튼(+, 카메라, 마이크…) → 오클릭 차단.
+     */
+    private fun preExecutionSendGate(tool: String, args: JSONObject, nowMs: Long): JSONObject? {
+        val turnId = deduplicator.currentTurnId()
+        when (tool) {
+            "input_text" -> {
+                val text = args.optString("text", "")
+                if (text.isBlank()) return null
+                val pkg = try {
+                    SkyAccessibilityService.instance?.foregroundAppInfo()?.first.orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val blocked = sendGuard.blockerForRetype(text, pkg, turnId, nowMs, lastRepeatAllowed)
+                if (blocked != null) return duplicateSendBlockedResponse(blocked)
+                val decision = ClarificationPolicy.evaluateSendText(
+                    scopeGuard.currentUtterance(), text, scopeGuard.isSendTextConfirmed(text)
+                )
+                if (decision.needsConfirm) {
+                    scopeGuard.requestSendClarify(text, System.currentTimeMillis())
+                    return clarifyNeededResponse(decision, text)
+                }
+                return null
+            }
+            "tap", "tap_id", "tap_text" -> return composerMisclickBlock(tool, args, turnId, nowMs)
+            else -> return null
+        }
+    }
+
+    private fun duplicateSendBlockedResponse(attempt: SendAttemptGuard.Attempt): JSONObject = JSONObject()
+        .put("status", ToolStatus.SKIPPED)
+        .put("ok", false)
+        .put("action_performed", false)
+        .put("executed_now", false)
+        .put("completed_action", false)
+        .put("not_done_yet", true)
+        .put("retryable", false)
+        .put("duplicate_suppressed", true)
+        .put("duplicate_send_blocked", true)
+        .put("already_sent_state", attempt.sentVerified || attempt.fieldCleared != false)
+        .put("reason_code", "DUPLICATE_SEND_BLOCKED")
+        .put("reason", SendAttemptGuard.REASON_DUPLICATE_SEND)
+        .put("message", SendAttemptGuard.duplicateSendMessage(attempt))
+        .put("next_step_hint", SendAttemptGuard.duplicateSendHint(attempt))
+
+    private fun clarifyNeededResponse(decision: ClarificationPolicy.SendDecision, text: String): JSONObject = JSONObject()
+        .put("status", ToolStatus.SKIPPED)
+        .put("ok", false)
+        .put("action_performed", false)
+        .put("executed_now", false)
+        .put("completed_action", false)
+        .put("not_done_yet", true)
+        .put("retryable", true)
+        .put("clarify_required", true)
+        .put("clarify_reason", decision.reason)
+        .put("clarify_text", text.take(60))
+        .put("clarify_question", decision.questionKo)
+        .put("reason_code", "CLARIFY_SEND_TEXT")
+        .put("reason", "clarify_send_text")
+        .put(
+            "message",
+            "발화가 정확하지 않아 글자를 입력하지 않았어요. 사용자에게 딱 한 번 짧게 확인하세요: \"${decision.questionKo}\""
+        )
+        .put("next_step_hint", ClarificationPolicy.clarifyNextStepHint(decision))
+        .put("next_action_hint", decision.questionKo)
+
+    /**
+     * v1.2.9-test (code 68): 방금 전송으로 입력창이 접힌 뒤(같은 사용자 턴) 전송 버튼이 사라진 자리의
+     * 첨부·카메라·마이크·스티커·`+` 같은 컴포저 보조 버튼을 누르려는지 판정한다.
+     */
+    private fun composerMisclickBlock(tool: String, args: JSONObject, turnId: Long, nowMs: Long): JSONObject? {
+        val attempt = sendGuard.lastClearedAttemptSameTurn(turnId, nowMs) ?: return null
+        val info: JSONObject? = when (tool) {
+            "tap_text" -> {
+                val q = args.optString("text", "").trim()
+                if (q.isEmpty()) null
+                else JSONObject().put("label", q).put("desc", "").put("res_id", "").put("icon_hint", "").put("action_kind", "")
+            }
+            "tap_id" -> {
+                val raw = args.opt("id") ?: args.opt("tap_id")
+                val id = when (raw) {
+                    is Number -> raw.toInt()
+                    is String -> raw.trim().toIntOrNull() ?: -1
+                    else -> -1
+                }
+                if (id <= 0) null else SkyAccessibilityService.instance?.somTargetInfo(id)
+            }
+            "tap" -> {
+                val nx = args.optDouble("x", Double.NaN)
+                val ny = args.optDouble("y", Double.NaN)
+                if (nx.isNaN() || ny.isNaN()) null
+                else SkyAccessibilityService.instance?.targetInfoAtNormalized(nx.toFloat(), ny.toFloat())
+            }
+            else -> null
+        } ?: return null
+        val actionKind = info.optString("action_kind", "")
+        val label = info.optString("label", "")
+        val desc = info.optString("desc", "")
+        val resId = info.optString("res_id", "")
+        val iconHint = info.optString("icon_hint", "")
+        // 전송 버튼이거나 전송 라벨이면 차단하지 않는다(정상 재탭 경로).
+        if (actionKind == "send" || iconHint == "send") return null
+        if (UiReadPolicy.sendScore(label, desc) > 0) return null
+        if (!SendAttemptGuard.isComposerExtra(label, desc, resId, iconHint)) return null
+        return JSONObject()
+            .put("status", ToolStatus.SKIPPED)
+            .put("ok", false)
+            .put("action_performed", false)
+            .put("executed_now", false)
+            .put("completed_action", false)
+            .put("not_done_yet", true)
+            .put("retryable", false)
+            .put("duplicate_suppressed", true)
+            .put("send_just_completed", true)
+            .put("blocked_target", label.take(60))
+            .put("reason_code", "SEND_JUST_COMPLETED_COMPOSER_BUTTON")
+            .put("reason", SendAttemptGuard.REASON_COMPOSER_AFTER_SEND)
+            .put("message", SendAttemptGuard.composerAfterSendMessage(label))
+            .put("next_step_hint", SendAttemptGuard.composerAfterSendHint(attempt))
+    }
+
+    /** v1.2.9-test (code 68): send_checked=true 응답을 중복 전송 가드에 기록한다. */
+    private fun recordSendAttempt(response: JSONObject) {
+        try {
+            if (!response.optBoolean("send_checked", false)) return
+            val status = response.optString("status", "")
+            if (ToolStatus.normalize(status) == ToolStatus.TYPED_NOT_SENT) return
+            var text = response.optString("send_text", "")
+            if (text.isBlank()) text = response.optString("text", "")
+            if (text.isBlank()) return
+            val cleared = if (response.has("field_cleared")) response.optBoolean("field_cleared", false) else null
+            val verified = response.optBoolean("sent_verified", false)
+            val resendAllowed = response.optBoolean("resend_allowed", false) || (cleared == false && !verified)
+            sendGuard.record(
+                SendAttemptGuard.Attempt(
+                    text = text,
+                    packageName = response.optString("foreground_package", ""),
+                    atMs = clock(),
+                    fieldCleared = cleared,
+                    sentVerified = verified,
+                    resendAllowed = resendAllowed,
+                    turnId = deduplicator.currentTurnId()
+                )
+            )
+        } catch (_: Throwable) {
         }
     }
 
@@ -360,6 +539,8 @@ class ToolExecutor(
                 noteScopeGuardResult(name, response)
             } catch (_: Throwable) {
             }
+            // v1.2.9-test (code 68): 전송 시도(send_checked)를 중복 전송·오클릭 하드 가드에 기록.
+            recordSendAttempt(response)
             // v1.2.5: 응답을 보내기 전에 완료 캐시에 저장해, 곧바로 같은 id 가 다시 와도 재실행 없이 같은 응답을 재사용한다.
             //  실패(status=error)면 같은 명령 기록을 지워 모델이 바로 재시도할 수 있게 한다.
             //  v1.2.6 (code 47): ToolStatus 호환 헬퍼로 판정한다(ok·typed_not_sent 만 실행 성공으로 기록).
@@ -459,6 +640,8 @@ class ToolExecutor(
     /** v1.2.9-test (code 65): 도구별 응답 타임아웃 예산 — 정상 실행 중 오탐으로 timeout 응답이 나가지 않게 도구 특성을 반영한다. */
     private fun responseTimeoutMs(tool: String, args: JSONObject): Long = when (tool) {
         "open_app" -> 6_000L
+        // v1.2.9-test (code 68): 전송 탭·제출은 말풍선 반영을 최대 1.2초 폴링하므로 예산을 넓힌다.
+        "tap", "tap_id", "tap_text", "input_text" -> 6_000L
         "wait" -> {
             val ms = args.optLong("duration_ms", 800L).coerceIn(0L, 5_000L)
             ms + 3_000L
@@ -686,6 +869,10 @@ class ToolExecutor(
         startedIds.clear()
         executedIds.clear()
         staleResponseIds.clear()
+        try {
+            sendGuard.clear()
+        } catch (_: Throwable) {
+        }
         for (w in responseWatchdogs.values) {
             try {
                 w.cancel()
@@ -1503,6 +1690,17 @@ class ToolExecutor(
         val searchContext = if (tool == "input_text" && submitFlag) {
             looksLikeSearchContext(args, response, preActionSnapshot, afterSnap)
         } else false
+        // v1.2.9-test (code 68): 도구 응답이 미확인이어도 최신 스냅샷의 비입력창 글자(말풍선)에 보낸 문구가 보이면
+        //  실제 전송 성공으로 구제한다(트리 지연으로 인한 False Negative).
+        val fieldClearedVal = if (response.has("field_cleared")) response.optBoolean("field_cleared", false) else null
+        val normStatus = ToolStatus.normalize(status)
+        val sendPath = (submitFlag && normStatus != ToolStatus.TYPED_NOT_SENT) ||
+            (sendChecked && normStatus != ToolStatus.TYPED_NOT_SENT) || tool == "send"
+        val sendTextForCheck = response.optString("send_text", "")
+            .ifBlank { if (tool == "input_text") args.optString("text", "") else "" }
+        val sentTextSeenVal = if (sendPath) {
+            PostActionVerification.sentTextSeen(preActionSnapshot, afterSnap, sendTextForCheck, fieldClearedVal)
+        } else null
         val inputs = PostActionVerification.Inputs(
             tool = tool,
             ok = response.optBoolean("ok", false),
@@ -1522,9 +1720,10 @@ class ToolExecutor(
             textVerified = if (response.has("text_verified")) response.optBoolean("text_verified", false) else null,
             sentVerified = if (response.has("sent_verified")) response.optBoolean("sent_verified", false) else null,
             sendChecked = sendChecked,
-            fieldCleared = if (response.has("field_cleared")) response.optBoolean("field_cleared", false) else null,
+            fieldCleared = fieldClearedVal,
             errorShown = response.optBoolean("send_error_shown", false),
             failedChecks = stringList(response.optJSONArray("failed_checks")),
+            sentTextSeen = sentTextSeenVal,
             scrollDirection = scrollDir,
             sameDirectionUnchangedStreak = if (sameDir) scrollUnchangedStreak + 1 else 1,
             found = response.optBoolean("found", false),
@@ -1558,6 +1757,9 @@ class ToolExecutor(
                                     preActionSnapshot?.foregroundPackage.orEmpty(),
                                     after2.foregroundPackage
                                 ),
+                                sentTextSeen = if (sendPath) {
+                                    PostActionVerification.sentTextSeen(preActionSnapshot, after2, sendTextForCheck, fieldClearedVal)
+                                } else null,
                                 uiFingerprintChanged = null,
                                 screenChanged = false
                             )
@@ -1812,6 +2014,13 @@ class ToolExecutor(
             "tap_id" -> if (tappedFound) ActionVerificationReport.EXACT else ActionVerificationReport.UNVERIFIED
             else -> ""
         }
+        val bFieldCleared = if (res.has("field_cleared")) res.optBoolean("field_cleared", false) else null
+        val bStatus = ToolStatus.normalize(res.optString("status", ""))
+        val bSendPath = (stepArgs.optBoolean("submit", false) && bStatus != ToolStatus.TYPED_NOT_SENT) ||
+            (res.optBoolean("send_checked", false) && bStatus != ToolStatus.TYPED_NOT_SENT) || tool == "send"
+        val bSendText = res.optString("send_text", "")
+            .ifBlank { if (tool == "input_text") stepArgs.optString("text", "") else "" }
+        val bSentTextSeen = if (bSendPath) PostActionVerification.sentTextSeen(before, afterSnap, bSendText, bFieldCleared) else null
         val inputs = PostActionVerification.Inputs(
             tool = tool,
             ok = res.optBoolean("ok", false),
@@ -1831,9 +2040,10 @@ class ToolExecutor(
             textVerified = if (res.has("text_verified")) res.optBoolean("text_verified", false) else null,
             sentVerified = if (res.has("sent_verified")) res.optBoolean("sent_verified", false) else null,
             sendChecked = res.optBoolean("send_checked", false),
-            fieldCleared = if (res.has("field_cleared")) res.optBoolean("field_cleared", false) else null,
+            fieldCleared = bFieldCleared,
             errorShown = res.optBoolean("send_error_shown", false),
             failedChecks = stringList(res.optJSONArray("failed_checks")),
+            sentTextSeen = bSentTextSeen,
             scrollDirection = stepArgs.optString("direction", "").trim().lowercase(),
             sameDirectionUnchangedStreak = 1,
             found = res.optBoolean("found", false),
@@ -1863,6 +2073,7 @@ class ToolExecutor(
                                 before?.foregroundPackage.orEmpty(),
                                 after2.foregroundPackage
                             ),
+                            sentTextSeen = if (bSendPath) PostActionVerification.sentTextSeen(before, after2, bSendText, bFieldCleared) else null,
                             uiFingerprintChanged = null,
                             screenChanged = false
                         )
@@ -2086,6 +2297,22 @@ class ToolExecutor(
                 }
             }
             val stepArgs = stepArgsOf(step)
+            // v1.2.9-test (code 68): 배치 스텝의 input_text 에도 전송 전 하드 가드(중복 재입력·깨진 STT 1회 확인)를 적용한다.
+            if (stepName == "input_text") {
+                val preBlock = try {
+                    preExecutionSendGate(stepName, stepArgs, clock())
+                } catch (_: Throwable) {
+                    null
+                }
+                if (preBlock != null) {
+                    failedStep = i
+                    failedAction = stepName
+                    failureReason = preBlock.optString("reason", "pre_gate_blocked")
+                    failureResult = preBlock
+                    checklist.markFailed(i, failureReason)
+                    break
+                }
+            }
             // v1.2.7-test (code 51): 배치 스텝도 같은 의도-범위 가드·턴 예산·스톨 검사를 거친다.
             val stepBlock = try {
                 scopeGuard.checkTool(
@@ -2130,6 +2357,11 @@ class ToolExecutor(
                     scopeGuard.recordInputText(res.optString("foreground_package", ""))
                 } catch (_: Throwable) {
                 }
+            }
+            // v1.2.9-test (code 68): 배치 스텝의 전송 시도도 중복 전송 가드에 기록한다.
+            try {
+                recordSendAttempt(res)
+            } catch (_: Throwable) {
             }
             if (res.optBoolean("scope_blocked", false)) {
                 try {

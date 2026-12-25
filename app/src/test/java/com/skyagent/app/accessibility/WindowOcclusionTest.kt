@@ -84,8 +84,11 @@ class WindowOcclusionTest {
         // 아래 앱 창 후보: 대화상자에 완전히 덮인 사각형은 보이지 않음, 밖은 보임.
         assertFalse(WindowOcclusion.isCandidateVisible(Box(300, 900, 600, 1100), 1, ordered))
         assertTrue(WindowOcclusion.isCandidateVisible(Box(300, 200, 600, 400), 1, ordered))
-        // 절반만 가려진 사각형: 가시 면적 50% ≥ 40% 이지만 중심이 덮였으면 제외.
-        assertFalse(WindowOcclusion.isCandidateVisible(Box(300, 700, 600, 900), 1, ordered))
+        // 절반만 가려진 사각형: v1.2.9-test (code 68) 부터는 가시 면적 50% ≥ 40% 라 보이는 것으로 본다
+        //  (중심 1점이 스치기만 해도 가려짐으로 판정하던 False Occlusion 제거).
+        assertTrue(WindowOcclusion.isCandidateVisible(Box(300, 700, 600, 900), 1, ordered))
+        // 60% 이상 덮이면 가림(불가시 잔여 40% 미만) — 대화상자 y≥800 이 박스 y 750~900 의 2/3 를 덮는다.
+        assertFalse(WindowOcclusion.isCandidateVisible(Box(300, 750, 600, 900), 1, ordered))
     }
 
     @Test
@@ -123,16 +126,20 @@ class WindowOcclusionTest {
         val own = win(4, 50, Kind.OTHER, Box(0, 0, 200, 200), own = true, region = listOf(Box(0, 0, 200, 200)))
         val ordered = WindowOcclusion.order(listOf(app, statusBar, ime, own))
         val occ = WindowOcclusion.occludersAbove(ordered)
-        // 앱 창 위에는 상태바·IME 영역이 있고 자기 오버레이는 빠진다.
+        // 앱 창 위에는 상태바 영역이 있고, 자기 오버레이는 빠진다.
         val appOcc = occ[1] ?: emptyList()
         assertTrue(appOcc.any { it == Box(0, 0, dw, 90) })
-        assertTrue(appOcc.any { it == Box(0, 1500, dw, dh) })
         assertFalse(appOcc.any { it == Box(0, 0, 200, 200) })
+        // v1.2.9-test (code 68): IME 영역은 차폐 목록에 넣지 않는다 — 키보드 판정은 imeTop 하나로만 한다.
+        //  (낮은 클립보드·제안·손글씨 보조 IME 창이 후보를 가려 "가려짐" 오판을 만들던 문제)
+        assertFalse(appOcc.any { it == Box(0, 1500, dw, dh) })
         // 최상단 창은 위에 아무것도 없다.
         assertTrue((occ[4] ?: emptyList()).isEmpty())
-        // 앱 창 밖(상태바 밖·IME 밖)의 사각형은 보인다.
+        // 앱 창 밖(상태바 밖)의 사각형은 보인다.
         assertTrue(WindowOcclusion.isBoxVisible(Box(100, 300, 500, 600), appOcc))
-        assertFalse(WindowOcclusion.isBoxVisible(Box(100, 1520, 500, 1700), appOcc))
+        // IME 영역도 이제 창 차폐로는 보이지 않음(키보드는 imeTop 판정에서 막힌다)
+        assertTrue(WindowOcclusion.isBoxVisible(Box(100, 1520, 500, 1700), appOcc))
+        assertFalse(WindowOcclusion.isBoxVisible(Box(100, 10, 500, 80), appOcc))
     }
 
     // ---------------------------------------------------------------- v1.2.8-test (code 58)

@@ -1031,18 +1031,54 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * v1.2.6 (code 47): tap/tap_id/tap_text 로 전송 버튼을 누른 뒤의 3중 전송 검증.
-     * 실패해도 탭 결과는 그대로 돌려준다(검증은 보조 신호일 뿐 탭을 먹지 않는다).
+     * v1.2.6 (code 47): tap/tap_id/tap_text 로 전송 버튼을 누른 뒤의 전송 검증.
+     * v1.2.9-test (code 68): 한 번만 샘플링하던 것을 [SEND_VERIFY_MAX_WAIT_MS] 동안 다중 성공 신호 폴링으로 바꿨다.
+     *  - 입력창이 비워진 직후 말풍선이 트리에 올라오기 전에 샘플링해 "전송 안 됨"으로 오판(False Negative) →
+     *    재입력·재전송 루프·중복 발송·`+` 오클릭까지 가던 문제의 직접 원인.
+     *  - 검증되면 즉시 종료하므로 평소 지연은 늘지 않는다.
      */
     private suspend fun verifyAndApplySendTap(r: JSONObject, pre: SendPreState) {
         try {
-            val cleared = awaitDraftFieldCleared(pre.draft, SEND_TAP_VERIFY_WAIT_MS)
-            val evidence = buildSendEvidence(pre.draft.text, cleared, pre.beforeTexts, pre.beforeButtons)
-            val verdict = SendVerificationPolicy.verify(evidence)
+            val verdict = pollSendVerdict(pre.draft.text, pre.beforeTexts, pre.beforeButtons) {
+                draftClearedOrNull(pre.draft)
+            }
             applySendVerdict(r, pre.draft.text, verdict)
             if (verdict.sentVerified) clearDraftIfCurrent(pre.draft)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
         }
+    }
+
+    /**
+     * v1.2.9-test (code 68): 전송 직후 다중 성공 신호를 [SEND_VERIFY_MAX_WAIT_MS] 까지 폴링한다.
+     *  - `clearReader()` 는 초안 입력창 글자가 비었는지(true/false/읽지못함=null)를 돌려준다.
+     *  - verified 또는 오류 표시가 보이면 즉시 종료. 아니면 deadline 까지 재샘플(말풍선·화면 반영 대기).
+     */
+    private suspend fun pollSendVerdict(
+        sentText: String,
+        beforeTexts: List<String>,
+        beforeButtons: List<Boolean>,
+        clearReader: () -> Boolean?
+    ): SendVerificationPolicy.Verdict {
+        val deadline = SystemClock.uptimeMillis() + SEND_VERIFY_MAX_WAIT_MS
+        var verdict: SendVerificationPolicy.Verdict? = null
+        while (true) {
+            val cleared = clearReader()
+            val evidence = buildSendEvidence(sentText, cleared, beforeTexts, beforeButtons)
+            val v = SendVerificationPolicy.verify(evidence)
+            verdict = v
+            if (v.sentVerified || evidence.errorShown) break
+            if (SystemClock.uptimeMillis() >= deadline) break
+            try {
+                delay(SEND_VERIFY_POLL_MS)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                break
+            }
+        }
+        return verdict!!
     }
 
     /** v1.2.4: 스와이프·스크롤이 머물러야 하는 시스템 제스처 안전 영역. (탭·그리기에는 적용하지 않는다) */
@@ -2465,6 +2501,9 @@ class SkyAccessibilityService : AccessibilityService() {
         var method = ""
         var actionReason = ""
         var actionCovered = false
+        var occludedByIme = false
+        var occludedByWindow = false
+        var ancestorBoxCovered = false
         val clickable = scopeClickable
         if (clickable != null) {
             val cr = Rect()
@@ -2480,13 +2519,19 @@ class SkyAccessibilityService : AccessibilityService() {
             }
             val winIdx = if (target.windowIndex >= 0) target.windowIndex else freshScan?.indexOfRoot(clickable) ?: -1
             val occ = if (freshScan != null && winIdx >= 0) freshScan.occludersFor(winIdx) else emptyList()
-            val ccx = (cr.left + cr.right) / 2
-            val ccy = (cr.top + cr.bottom) / 2
-            val coveredNow = (freshScan != null && freshScan.imeTop > 0 && ccy >= freshScan.imeTop) ||
-                (occ.isNotEmpty() && !WindowOcclusion.isBoxVisible(
-                    WindowOcclusion.Box(cr.left, cr.top, cr.right, cr.bottom), occ
-                ))
-            if (coveredNow) {
+            // v1.2.9-test (code 68): False Occlusion 수정 —
+            //  · 가림 판정은 **클릭 가능한 조상의 큰 박스**가 아니라 실제로 찾은 노드(target.rect) 자신의 박스로 한다.
+            //    (우측 액션 바처럼 큰 클릭 컨테이너의 중심/면적이 다른 창과 겹친다는 이유로 훤히 보이는 버튼을 막지 않는다)
+            //  · 키보드 판정도 노드 자신의 중심 y 로만 한다.
+            val nodeCy = (rect.top + rect.bottom) / 2
+            occludedByIme = freshScan != null && freshScan.imeTop > 0 && nodeCy >= freshScan.imeTop
+            occludedByWindow = occ.isNotEmpty() && !WindowOcclusion.isBoxVisible(
+                WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom), occ
+            )
+            ancestorBoxCovered = (cr != rect) && occ.isNotEmpty() && !WindowOcclusion.isBoxVisible(
+                WindowOcclusion.Box(cr.left, cr.top, cr.right, cr.bottom), occ
+            )
+            if (occludedByIme || occludedByWindow) {
                 actionCovered = true
                 actionReason = "클릭 가능한 노드가 다른 창·키보드에 가려져 ACTION_CLICK을 건너뜀"
             } else {
@@ -2509,15 +2554,26 @@ class SkyAccessibilityService : AccessibilityService() {
         // 2) 실패 시 boundsInScreen 중심 좌표에 60ms 탭 제스처 폴백(가려진 노드였으면 제스처도 하지 않는다)
         var gestureReason = ""
         if (actionCovered) {
-            return errorJson(
-                "'$q' 항목이 다른 창이나 키보드에 가려져 있어 누르지 않았어요. 첨부된 최신 ui_elements 와 스크린샷에서 보이는 버튼을 다시 골라 주세요.",
-                retryable = true
-            )
+            val coveredHint = "'$q' 항목이 다른 창이나 키보드에 가려져 있어 누르지 않았어요. 첨부된 최신 ui_elements 와 스크린샷에서 보이는 버튼을 다시 골라 주세요. " +
+                "다만 최신 스크린샷·ui_elements 에 그 버튼이 뚜렷이 보이면 가림 오판일 수 있으니, 그 버튼의 center 좌표로 tap(x,y)를 한 번 시도하세요. " +
+                "사용자에게 '가려져 있다'고 단정하지 말고 화면에 보이는 그대로를 설명하세요."
+            return errorJson(coveredHint, retryable = true)
                 .put("query", q)
                 .put("reason", "target_covered")
                 .put("executed_now", false)
                 .put("matched", sorted.size)
                 .put("index", effectiveIdx)
+                .put("occluded_by_ime", occludedByIme)
+                .put("occluded_by_window", occludedByWindow)
+                .put("target_box_visible", !(occludedByIme || occludedByWindow))
+                .put("clickable_ancestor_box_covered", ancestorBoxCovered)
+                .put(
+                    "next_step_hint",
+                    "tap_text did NOT run: the target box looked covered (occluded_by_ime=$occludedByIme, occluded_by_window=$occludedByWindow). " +
+                        "Your own subtitle/glow/badge/cursor overlays are NOT occluders. If the latest screenshot or ui_elements clearly shows " +
+                        "'$q', this is likely a false occlusion — call tap(x,y) with that button's center once, or tap_id from the fresh ui_elements. " +
+                        "Do not tell the user it is hidden unless the screen actually shows something on top of it."
+                )
         }
         if (method.isEmpty()) {
             val outcome = tapPx(centerX, centerY, DEFAULT_TAP_MS)
@@ -2864,6 +2920,8 @@ class SkyAccessibilityService : AccessibilityService() {
                             AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
                             AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
                             AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> WindowOcclusion.Kind.OVERLAY
+                            // v1.2.9-test (code 68): TYPE_APPLICATION_OVERLAY(2038) 도 오버레이(가림 제외)로 분류한다.
+                            2038 -> WindowOcclusion.Kind.OVERLAY
                             else -> WindowOcclusion.Kind.OTHER
                         }
                         val rect = Rect()
@@ -2902,7 +2960,8 @@ class SkyAccessibilityService : AccessibilityService() {
                             null
                         }
                         // 우리 앱의 플로팅 오버레이(비-애플리케이션 창)는 후보에서 뺀다(가림 판정에도 넣지 않는다).
-                        val ownOverlay = (type != AccessibilityWindowInfo.TYPE_APPLICATION && pkg == packageName) ||
+                        // v1.2.9-test (code 68): 패키지가 우리 앱이면 종류와 무관하게 자기 창(ownPackage)으로 표시한다.
+                        val ownOverlay = pkg == packageName ||
                             (root != null && isOwnOverlayWindowRoot(root))
                         metas.add(
                             WindowOcclusion.Win(
@@ -3268,17 +3327,32 @@ class SkyAccessibilityService : AccessibilityService() {
             return response
         }
 
-        // submit=true: 3중 검증(입력창 소거 + 화면/내용 변화 + 오류 미출현)으로 전송 여부를 판정한다.
+        // submit=true: 다중 성공 신호 폴링(입력창 소거·보낸 글자 출현·화면 변화·오류 없음)으로 전송 여부를 판정한다.
+        // v1.2.9-test (code 68): 한 번만 샘플링하면 말풍선이 트리에 올라오기 전에 탈락한다 → deadline 까지 폴링.
         val beforeTexts = collectScreenTextsSnapshot()
         val beforeButtons = sendButtonStateSnapshot()
         val method = submitInput(target)
-        // v1.2.8 (code 46): 고정 260ms 대기 대신 입력창이 비는 즉시(최대 SUBMIT_VERIFY_WAIT_MS) 다음 단계로 간다.
-        val after = awaitFieldText(target, SUBMIT_VERIFY_WAIT_MS) { t -> UiReadPolicy.isFieldCleared(t) == true }
-        val cleared = UiReadPolicy.isFieldCleared(after)
-        val evidence = if (method.isNotBlank()) {
-            buildSendEvidence(text, cleared, beforeTexts, beforeButtons)
-        } else {
-            null
+        var after: String? = null
+        var cleared: Boolean? = null
+        var evidence: SendVerificationPolicy.Evidence? = null
+        if (method.isNotBlank()) {
+            val deadline = SystemClock.uptimeMillis() + SEND_VERIFY_MAX_WAIT_MS
+            while (true) {
+                after = readFieldText(target)
+                cleared = UiReadPolicy.isFieldCleared(after)
+                val e = buildSendEvidence(text, cleared, beforeTexts, beforeButtons)
+                evidence = e
+                val v = SendVerificationPolicy.verify(e)
+                if (v.sentVerified || e.errorShown) break
+                if (SystemClock.uptimeMillis() >= deadline) break
+                try {
+                    delay(SEND_VERIFY_POLL_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    break
+                }
+            }
         }
         val plan = UiReadPolicy.planInputText(
             submit = true,
@@ -3543,16 +3617,8 @@ class SkyAccessibilityService : AccessibilityService() {
         return maxOf(0, x2 - x1) * maxOf(0, y2 - y1)
     }
 
-    /** 초안 입력창이 빌 때까지 [maxWaitMs] 폴링. 읽지 못하면 null. */
-    private suspend fun awaitDraftFieldCleared(d: DraftState, maxWaitMs: Long): Boolean? {
-        val deadline = SystemClock.uptimeMillis() + maxWaitMs
-        var last: Boolean? = UiReadPolicy.isFieldCleared(readDraftFieldText(d))
-        while (last != true && SystemClock.uptimeMillis() < deadline) {
-            delay(FIELD_POLL_MS)
-            last = UiReadPolicy.isFieldCleared(readDraftFieldText(d))
-        }
-        return last
-    }
+    /** 초안 입력창 글자가 비었는지(true/false/미읽음=null). */
+    private fun draftClearedOrNull(d: DraftState): Boolean? = UiReadPolicy.isFieldCleared(readDraftFieldText(d))
 
     private fun buildSendEvidence(
         sentText: String,
@@ -3567,13 +3633,16 @@ class SkyAccessibilityService : AccessibilityService() {
         val contentChanged = appeared || newTexts.isNotEmpty()
         val screenChanged = afterTexts != beforeTexts || afterButtons != beforeButtons
         val buttonChanged = beforeButtons.isNotEmpty() && beforeButtons != afterButtons
-        val errorShown = SendVerificationPolicy.containsErrorSign(newTexts)
+        // v1.2.9-test (code 68): 보낸 문구 자신(예: "시험 실패했어")을 오류 토스트로 오인하지 않는다.
+        val errorShown = SendVerificationPolicy.containsErrorSignExcept(newTexts, sentText)
         return SendVerificationPolicy.Evidence(
             fieldCleared = fieldCleared,
             screenChanged = screenChanged,
             contentChanged = contentChanged,
             sendButtonStateChanged = buttonChanged,
-            errorShown = errorShown
+            errorShown = errorShown,
+            sentTextAppeared = appeared,
+            draftWasNonEmpty = sentText.isNotBlank()
         )
     }
 
@@ -3582,9 +3651,12 @@ class SkyAccessibilityService : AccessibilityService() {
         target.put("send_checked", true)
         target.put("sent_verified", verdict.sentVerified)
         target.put("sent", verdict.sentVerified)
+        target.put("send_text", sentText.take(120))
         if (verdict.fieldCleared != null) target.put("field_cleared", verdict.fieldCleared)
         target.put("content_changed", verdict.contentChanged)
         target.put("send_button_changed", verdict.sendButtonStateChanged)
+        target.put("sent_text_visible", verdict.sentTextAppeared)
+        target.put("resend_allowed", verdict.resendAllowed)
         target.put("send_error_shown", verdict.errorShown)
         val failed = JSONArray()
         for (f in verdict.failedChecks) failed.put(f)
@@ -3608,17 +3680,20 @@ class SkyAccessibilityService : AccessibilityService() {
             target.put("executed_now", true)
             target.put("completed_action", false)
             target.put("not_done_yet", true)
-            target.put("retryable", true)
-            target.put(
-                "message",
-                "전송 버튼으로 보이는 것을 눌렀지만 전송을 확인하지 못했어요(send_uncertain: ${verdict.failedChecks.joinToString(",")}). 아직 전송되지 않았을 수 있어요."
-            )
+            target.put("retryable", verdict.resendAllowed)
+            val msg = if (verdict.resendAllowed) {
+                "전송 버튼으로 보이는 것을 눌렀지만 아직 전송이 확인되지 않았어요(send_uncertain: ${verdict.failedChecks.joinToString(",")}). " +
+                    "입력창에 글이 남아 있으니 전송 버튼을 한 번 더 눌러 보세요(다시 입력하지 마세요)."
+            } else {
+                "전송을 눌렀지만 전송 여부를 확인하지 못했어요(send_uncertain: ${verdict.failedChecks.joinToString(",")}). " +
+                    "이미 전송됐을 수 있으니 같은 문구를 다시 입력하거나 재전송하지 마세요. 최신 화면에서 보낸 글이 보이면 그대로 보고하세요."
+            }
+            target.put("message", msg)
             target.put("next_step_hint", verdict.nextActionHint)
         }
     }
 
-    /**
-     * v1.2.6(code 44): 입력 후 전송/제출을 실행한다.
+    /** v1.2.6(code 44): 입력 후 전송/제출을 실행한다.
      *  1) 화면의 전송 버튼(보내기/전송/Send — contentDescription 포함) 클릭. DM·문자는 IME 엔터가 줄바꿈일 수 있어 먼저 본다.
      *  2) API 30+: ACTION_IME_ENTER. 눌렀는데 입력창이 그대로면 다음 단계로 넘어간다.
      *  3) 화면의 검색/제출/확인/게시 버튼 클릭.
@@ -4816,6 +4891,44 @@ class SkyAccessibilityService : AccessibilityService() {
     }
 
     /**
+     * v1.2.9-test (code 68): 전송 직후 오클릭 가드용 — 이 정규화 좌표에 있는 UI 후보의 라벨·res_id·icon_hint·action.
+     * ToolExecutor 가 "방금 전송으로 입력창이 접힌 뒤 컴포저 보조 버튼(+, 카메라, 마이크…)을 누르려는지" 판단할 때 쓴다.
+     */
+    fun targetInfoAtNormalized(nx: Float, ny: Float): JSONObject? {
+        return try {
+            val scan = scanWindows()
+            if (scan.roots.isEmpty()) return null
+            val (w, h) = screenSize()
+            if (w <= 0 || h <= 0) return null
+            val cands = collectCandidates(scan, w, h).map { it.ui }
+            val hit = UiReadPolicy.candidateAtNormalizedPoint(cands, nx.roundToInt(), ny.roundToInt(), w, h) ?: return null
+            JSONObject()
+                .put("label", UiReadPolicy.displayLabel(hit).take(60))
+                .put("desc", hit.desc.take(60))
+                .put("res_id", hit.viewId.take(60))
+                .put("icon_hint", UiReadPolicy.iconHint(hit))
+                .put("action_kind", UiReadPolicy.actionKind(hit))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** v1.2.9-test (code 68): tap_id 번호표 요소의 라벨·res_id·icon_hint·action 정보(오클릭 가드용). */
+    fun somTargetInfo(id: Int): JSONObject? {
+        return try {
+            val it = somMap.resolve(id, SystemClock.uptimeMillis()) ?: return null
+            JSONObject()
+                .put("label", it.label.take(60))
+                .put("desc", "")
+                .put("res_id", it.resId.take(60))
+                .put("icon_hint", UiReadPolicy.iconHint(it.resId))
+                .put("action_kind", it.action)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
      * v1.2.7-test (code 48): 화면 상태 키 — 패키지 + IME 상단 + 포커스된 노드 바운드 + 활성 앱 화면 지문.
      * tap_id 스냅샷 시점과 누르기 직전을 비교해, 키보드가 올라오거나 화면이 바뀐 뒤의 엉뚱한 탭을 막는다.
      */
@@ -5274,8 +5387,10 @@ class SkyAccessibilityService : AccessibilityService() {
         /** v1.2.9-test (code 66): 사후 검증용 이벤트 링버퍼 상한. */
         private const val MAX_UI_EVENT_RING = 32
         private const val MAX_MATCHES = 60
-        private const val MAX_ELEMENT_SCAN_NODES = 2400
-        private const val MAX_ELEMENT_CANDIDATES = 240
+        // v1.2.9-test (code 68): False Occlusion/Missing Element 근본 수정 — 무거운 화면(릴스·쇼츠 등)에서
+        //  스캔 한도(2400노드/240후보)에 먼저 걸려 우측 액션 바(좋아요 등)가 후보에서 통째로 빠지던 문제 → 한도 상향.
+        private const val MAX_ELEMENT_SCAN_NODES = 6000
+        private const val MAX_ELEMENT_CANDIDATES = 400
 
         /** v1.2.6(code 44): ACTION_SET_TEXT 직후 입력창 글자가 반영될 때까지 기다리는 최대 시간(ms). */
         private const val INPUT_COMMIT_WAIT_MS = 140L
@@ -5304,8 +5419,11 @@ class SkyAccessibilityService : AccessibilityService() {
         private const val ROW_CONTEXT_MAX_NODES = 48
         private const val ROW_CONTEXT_MAX_TEXT_DEPTH = 2
 
-        /** v1.2.6 (code 47): tap 으로 전송 버튼을 누른 뒤 입력창 소거·화면 변화를 확인하는 최대 대기(ms). */
-        private const val SEND_TAP_VERIFY_WAIT_MS = 500L
+        /** v1.2.9-test (code 68): 전송 직후 다중 성공 신호(말풍선·화면 반응)를 폴링하는 전체 최대 시간(ms). */
+        private const val SEND_VERIFY_MAX_WAIT_MS = 1200L
+
+        /** v1.2.9-test (code 68): 전송 증거 폴링 간격(ms). */
+        private const val SEND_VERIFY_POLL_MS = 70L
 
         /** v1.2.6 (code 47): 화면 지문 계산 시 방문할 최대 노드 수. */
         private const val FINGERPRINT_MAX_NODES = 180

@@ -1,0 +1,182 @@
+package com.skyagent.app.tools
+
+/**
+ * v1.2.9-test (code 68): **행동 우선(Action-First)과 1회 되묻기(Clarify-Once)의 균형** — 순수 Kotlin 정책.
+ *
+ * 사용자 제보: `"시킨걸 못알아들으면 한번 물어보는거지"` — code 67 에서 되묻기를 너무 세게 조여
+ * 깨진 STT(`"사랑래라보내줘"` = "사랑해라고 보내줘")·모호한 대상·불명확한 의도에서도 추측 실행·재시도를 했다.
+ *
+ *  - 명확한 요청(대상·동작·보낼 문구가 발화에 그대로 있음): 되묻지 않는다.
+ *  - 진짜 못 알아들은 발화(깨진 STT 근접 오타, 내용 없는 "보내줘", 지시어 없이 모델이 지어낸 문구):
+ *    되돌릴 수 없는 전송(input_text/send) 전에 **딱 한 번** 짧게 확인 질문을 하도록 막는다.
+ *      예: `"사랑해"라고 보내면 될까요?`
+ *  - 사용자가 긍정(응/어/맞아)하면 같은 호출이 1회 통과한다(ActionScopeTracker 의 확인 슬롯).
+ *  - 앱·상대 이름 하드코딩 없이 일반 규칙(편집 거리·지시어·내용 토큰)으로만 판정한다.
+ *
+ * Android 의존성이 없어 JVM 단위 테스트(ClarificationPolicyCode68Test)로 검증한다.
+ */
+object ClarificationPolicy {
+
+    /** 확인이 필요한 이유 코드. */
+    const val REASON_GARBLED_STT = "garbled_stt_near_match"
+    const val REASON_CONTENT_MISSING = "send_content_missing"
+
+    data class SendDecision(
+        val needsConfirm: Boolean,
+        val reason: String = "",
+        /** 사용자에게 그대로 물어볼 짧은 한국어 질문(모델이 말로 읽는다). */
+        val questionKo: String = "",
+        val questionEn: String = ""
+    ) {
+        companion object {
+            val ALLOW = SendDecision(false)
+        }
+    }
+
+    private fun norm(s: String): String = s.trim().lowercase().replace(Regex("\\s+"), " ")
+
+    /** 소문자·공백 제거 + 문장부호·이모지 제거(글자·숫자만 비교). "사랑해!" 와 "사랑해" 를 같게 본다. */
+    private fun compact(s: String): String =
+        norm(UtteranceNormalizer.normalize(s)).replace(" ", "").replace(Regex("[^\\p{L}\\p{N}]"), "")
+
+    /** 보낼 문구가 발화에 그대로 들어 있으면 사용자가 직접 말한 것 → 되묻지 않는다. */
+    fun dictatedExplicitly(utterance: String, text: String): Boolean {
+        val u = compact(utterance)
+        val t = compact(text)
+        if (u.isEmpty() || t.length < 1) return false
+        return u.contains(t)
+    }
+
+    /** 같은 길이 부근의 부분문자열 중 편집 거리가 허용치 이하인 것이 있으면 STT 근접 오인식으로 본다. */
+    fun nearMatchInUtterance(text: String, utterance: String): Boolean {
+        val t = compact(text)
+        val u = compact(utterance)
+        if (t.length < 2 || u.isEmpty()) return false
+        // 어미 변화(생일축하한다고→생일축하해요) 같은 정상적인 말끝 변화를 STT 오인식으로 과잉 판정하지 않도록
+        //  편집 거이는 항상 1 이하로만 본다(한 글자 음절 오인식: 사랑해↔사랑래·안녕↔안녕…).
+        val maxDist = 1
+        val lo = maxOf(2, t.length - 1)
+        val hi = minOf(u.length, t.length + 1)
+        if (lo > hi) return false
+        for (len in lo..hi) {
+            var i = 0
+            while (i + len <= u.length) {
+                val sub = u.substring(i, i + len)
+                if (editDistanceAtMost(t, sub, maxDist)) return true
+                i++
+            }
+        }
+        return false
+    }
+
+    /** 편집 거리가 [max] 이하인가(밴드 계산, 길이 차가 max 를 넘으면 즉시 false). */
+    fun editDistanceAtMost(a: String, b: String, max: Int): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > max) return false
+        if (a == b) return true
+        val prev = IntArray(b.length + 1) { it }
+        val cur = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            cur[0] = i
+            var rowMin = cur[0]
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                if (cur[j] < rowMin) rowMin = cur[j]
+            }
+            if (rowMin > max) return false
+            System.arraycopy(cur, 0, prev, 0, cur.size)
+        }
+        return prev[b.length] <= max
+    }
+
+    /** "그거/아까/방금/위에/전에 말한" 같은 문맥 지시어 — 모델이 문맥에서 문구를 가져온 경우. */
+    private val CONTEXT_REFERENCES: List<String> = listOf(
+        "그거", "그것", "그걸", "그문자", "그메시지", "그말", "그내용", "아까", "방금", "전에", "위에", "저거", "이거",
+        "그대로", "답장", "대답", "아까그", "전에보낸", "아까말한", "방금말한", "아까한", "그사람", "걔한테", "걔",
+        "that", "this one", "the one", "above", "earlier", "same message", "same text", "reply"
+    )
+
+    fun isContextReference(utterance: String): Boolean {
+        val u = compact(utterance)
+        if (u.isEmpty()) return false
+        return CONTEXT_REFERENCES.any { u.contains(it) }
+    }
+
+    /** 보내기 동사·조사·앱/매체 이름 같은 "내용 없는 명령 토큰". 남는 내용 음절이 2개 미만이면 내용 누락. */
+    private val COMMAND_FILLERS: List<String> = listOf(
+        "보내줘", "보내줘요", "보내주세요", "보내라", "보내봐", "전송해줘", "전송해", "전송", "발송해", "발송",
+        "문자", "문자해", "메시지", "메세지", "메시지해", "디엠", "dm", "카톡", "카톡해", "인스타", "인스타그램",
+        "좀", "빨리", "지금", "그냥", "한번", "다시", "라고", "하고", "한테", "에게", "께", "로", "으로", "에", "만",
+        "해줘", "해줘요", "해주세요", "줘", "해", "요", "please", "send", "message", "text", "to", "it", "the"
+    )
+
+    /** 명령·수신자 이름을 뺀 "보낼 내용"이 사실상 비어 있는가. */
+    fun looksContentless(utterance: String): Boolean {
+        var u = compact(utterance)
+        if (u.isEmpty()) return false
+        // 긴 토큰부터 지워 짧은 토큰이 긴 단어를 망가뜨리지 않게 한다.
+        for (tok in COMMAND_FILLERS.sortedByDescending { it.length }) {
+            val c = compact(tok)
+            if (c.isNotEmpty()) u = u.replace(c, "")
+        }
+        // 조사·어미 잔여물(1글자 이하)만 남으면 내용 없음으로 본다. 수신자 이름(2글자 이상)은 내용으로 취급하지 않는다.
+        return u.length < 2
+    }
+
+    /**
+     * `input_text`(또는 전송 직전 입력)로 보낼 문구 [text] 를 실행하기 전에 1회 확인이 필요한가.
+     * @param utterance 이번 사용자 턴의 발화(음성 자막 또는 채팅 명령)
+     * @param alreadyConfirmed 이번 요청에 대해 이미 확인 질문을 하고 긍정 답을 받았는가
+     */
+    fun evaluateSendText(utterance: String, text: String, alreadyConfirmed: Boolean = false): SendDecision {
+        val t = text.trim()
+        if (t.isEmpty() || alreadyConfirmed) return SendDecision.ALLOW
+        val u = compact(utterance)
+        if (u.isEmpty()) return SendDecision.ALLOW
+        if (dictatedExplicitly(utterance, t)) return SendDecision.ALLOW
+        if (isContextReference(utterance)) return SendDecision.ALLOW
+        if (nearMatchInUtterance(t, utterance)) {
+            return SendDecision(
+                needsConfirm = true,
+                reason = REASON_GARBLED_STT,
+                questionKo = "\u201c${t.take(40)}\u201d라고 보내면 될까요?",
+                questionEn = "Should I send \u201c${t.take(40)}\u201d?"
+            )
+        }
+        if (looksContentless(utterance)) {
+            return SendDecision(
+                needsConfirm = true,
+                reason = REASON_CONTENT_MISSING,
+                questionKo = "\u201c${t.take(40)}\u201d라고 보낼까요?",
+                questionEn = "Should I send \u201c${t.take(40)}\u201d?"
+            )
+        }
+        return SendDecision.ALLOW
+    }
+
+    /** 사용자의 답변이 확인 질문에 대한 긍정인가(기존 1회 확인 정책의 수락 판정을 재사용). */
+    fun isConfirmReply(text: String): Boolean = PendingConfirmationPolicy.isAffirmative(text)
+
+    /** 사용자의 답변이 부정인가. */
+    fun isDenyReply(text: String): Boolean = PendingConfirmationPolicy.isDenial(text)
+
+    /** 확인 대기 슬롯에 저장할 정규화 키. */
+    fun normalizedForConfirm(text: String): String = compact(text)
+
+    /** 확인된 문구와 다시 호출된 문구가 같은 말인가. */
+    fun sameText(a: String, b: String): Boolean {
+        val x = compact(a)
+        val y = compact(b)
+        return x.isNotEmpty() && x == y
+    }
+
+    /** 확인 대기 TTL(ms) — 사용자가 답하기 전까지 기억한다. */
+    const val CONFIRM_TTL_MS = 45_000L
+
+    /** 확인 질문을 던질 때 모델에 주는 다음 단계 힌트(영문). */
+    fun clarifyNextStepHint(decision: SendDecision): String =
+        "Nothing was typed or sent yet. The user's words look unclear/garbled, so ask the user ONE short yes/no question first " +
+            "(Korean: ${decision.questionKo} / English: ${decision.questionEn}). Do not call other tools or guess. " +
+            "When the user replies yes (응/어/맞아/보내), call input_text again with the same text — it will run. " +
+            "If they correct the wording, use the corrected wording."
+}

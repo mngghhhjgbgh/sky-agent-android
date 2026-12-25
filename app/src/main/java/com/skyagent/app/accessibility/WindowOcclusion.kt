@@ -102,7 +102,15 @@ object WindowOcclusion {
 
     /** v1.2.8-test (code 58): 이 창이 차폐(occluder)로 쓰이지 않아야 하는 종류인가. */
     private fun neverOccludes(w: Win): Boolean =
-        w.ownPackage || w.kind == Kind.OVERLAY || w.kind == Kind.OTHER
+        w.ownPackage || w.kind == Kind.OVERLAY || w.kind == Kind.OTHER || w.kind == Kind.IME
+
+    // v1.2.9-test (code 68) — False Occlusion 근본 수정(제보: 인스타 릴스에서 훤히 보이는 "좋아요" 버튼이
+    //  "가려져 있어 바로 누를 수 없다"고 오판).
+    //  1) IME 창의 region 은 차폐 목록에 넣지 않는다 — 키보드는 imeTop(실제 키보드 높이 기준) 하나로만 판정한다.
+    //     클립보드·제안·손글씨 패드·플로팅 키보드처럼 낮은(화면 15% 미만) TYPE_INPUT_METHOD 보조 창이
+    //     imeTop 이 -1 인데도 region 으로 후보를 가려 화면 한가운데 버튼이 "가려짐"이 되던 문제.
+    //  2) 비활성 SYSTEM 창 중 디스플레이의 [SUSPICIOUS_SYSTEM_COVER_FRACTION] 이상을 덮는 창은 투명 시스템 컨테이너로 보고
+    //     차폐에서 제외(기존 유지).
 
     /**
      * v1.2.8-test (code 58): 비활성 TYPE_SYSTEM 창이 화면의 큰 부분을 덮으면 투명 시스템 컨테이너로 본다.
@@ -157,7 +165,8 @@ object WindowOcclusion {
 
     /**
      * 점 (x, y)가 selfIndex 창보다 위에 있는 다른 창(터치 영역)에 가려지는가.
-     * 위쪽 창은 자기 앱 오버레이(ownPackage) · OVERLAY · 비활성 대형 SYSTEM 컨테이너를 빼고 전부 가림 판정에 쓴다.
+     * 위쪽 창은 자기 앱 오버레이(ownPackage) · OVERLAY · OTHER · IME · 비활성 대형 SYSTEM 컨테이너를 빼고 전부 가림 판정에 쓴다.
+     * (v1.2.9-test code 68: IME 보조 창은 점 판정에서도 제외 — 키보드 판정은 imeTop 이 담당한다)
      */
     fun isPointCovered(
         x: Int,
@@ -215,7 +224,8 @@ object WindowOcclusion {
     }
 
     /**
-     * 후보 사각형이 보이는가: 중심이 위쪽 창에 덮이지 않고, 가시 잔여 면적 비율이 기준 이상.
+     * 후보 사각형이 보이는가: 가시 잔여 면적 비율이 기준 이상(상위 창 터치영역으로 60% 이상 덮이면 가림).
+     * v1.2.9-test (code 68): 중심 1점 판정 제거 — [isBoxVisible] 과 같은 면적 기준으로 통일.
      */
     fun isCandidateVisible(
         candidate: Box,
@@ -225,9 +235,6 @@ object WindowOcclusion {
         displayH: Int = 0
     ): Boolean {
         if (candidate.isEmpty) return false
-        val cx = (candidate.left + candidate.right) / 2
-        val cy = (candidate.top + candidate.bottom) / 2
-        if (isPointCovered(cx, cy, selfIndex, ordered, displayW, displayH)) return false
         return visibleAreaFraction(candidate, selfIndex, ordered, displayW, displayH) >= MIN_VISIBLE_AREA_FRACTION
     }
 
@@ -246,7 +253,7 @@ object WindowOcclusion {
 
     /**
      * 창 index → 그 창보다 **위에 있는** 다른 창들의 터치 영역 사각형 목록.
-     * 자기 앱 오버레이(ownPackage) · OVERLAY · OTHER · 비활성 대형 SYSTEM 컨테이너는 넣지 않는다.
+     * 자기 앱 오버레이(ownPackage) · OVERLAY · OTHER · IME · 비활성 대형 SYSTEM 컨테이너는 넣지 않는다.
      */
     fun occludersAbove(
         ordered: List<Win>,
@@ -268,14 +275,15 @@ object WindowOcclusion {
 
     /**
      * 상위 창 터치 영역 목록(occluders)이 주어졌을 때 사각형 box 가 보이는가:
-     * 중심이 상위 창에 덮이지 않고, 가려지지 않은 잔여 면적 비율이 [minFraction] 이상.
+     * **가려지지 않고 남은 면적 비율이 [minFraction] 이상**이면 보이는 것으로 본다.
+     *
+     * v1.2.9-test (code 68): 예전에는 "중심이 하나라도 덮이면 즉시 숨김"이었다. 얇은 스트립·모서리 글로우·
+     * 가장자리 시스템 바가 버튼의 중심 1px 에 스치기만 해도(가시 면적이 80% 여도) 가려짐으로 판정돼,
+     * 훤히 보이는 버튼을 누르지 못했다. 이제 면적 비율만으로 판정한다 — 60% 이상 덮였을 때만 가림.
      */
     fun isBoxVisible(box: Box, occluders: List<Box>, minFraction: Float = MIN_VISIBLE_AREA_FRACTION): Boolean {
         if (box.isEmpty) return false
         if (occluders.isEmpty()) return true
-        val cx = (box.left + box.right) / 2
-        val cy = (box.top + box.bottom) / 2
-        for (o in occluders) if (o.contains(cx, cy)) return false
         var pieces: List<Box> = listOf(box)
         for (c in occluders) {
             if (c.isEmpty) continue

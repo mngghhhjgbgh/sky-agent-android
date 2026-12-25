@@ -32,30 +32,30 @@ class SendVerificationPolicyTest {
 
     @Test
     fun anyMissingCheckIsSendUncertain() {
-        // ① 입력창이 안 비었음
+        // ① 입력창에 글이 그대로 남음(보낸 글이 안 보임) → 미검증 + 재전송 탭 허용
         val notCleared = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(fieldCleared = false, contentChanged = true)
         )
         assertFalse(notCleared.sentVerified)
         assertEquals(ToolStatus.SEND_UNCERTAIN, notCleared.status)
         assertTrue(notCleared.failedChecks.contains("field_not_cleared"))
+        assertTrue(notCleared.resendAllowed)
 
-        // ① 입력창을 읽을 수 없음(null)
+        // ① 입력창을 읽을 수 없음(null), 보낸 글도 안 보임 → 미검증, 재전송 금지(이미 전송됐을 수 있음)
         val unreadable = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(fieldCleared = null, contentChanged = true)
         )
         assertFalse(unreadable.sentVerified)
         assertTrue(unreadable.failedChecks.contains("field_unreadable"))
+        assertFalse(unreadable.resendAllowed)
+        assertTrue(unreadable.nextActionHint.contains("Do NOT type or send the same message again"))
 
-        // ② 변화 신호 없음(입력창만 비었음)
-        val noChange = SendVerificationPolicy.verify(
+        // v1.2.9-test (code 68): 입력창이 비었다(fieldCleared=true) → 다른 신호가 아직 없어도 전송 성공으로 본다
+        //  (code 47 의 엄격한 AND 가 말풍선 지연을 실패로 오판해 중복 발송을 만들었다)
+        val clearedOnly = SendVerificationPolicy.verify(
             SendVerificationPolicy.Evidence(fieldCleared = true, contentChanged = false, screenChanged = false, sendButtonStateChanged = false)
         )
-        assertFalse(noChange.sentVerified)
-        assertEquals(ToolStatus.SEND_UNCERTAIN, noChange.status)
-        assertTrue(noChange.failedChecks.contains("no_screen_or_content_change"))
-        assertTrue(noChange.nextActionHint.contains("NOT verified"))
-        assertTrue(noChange.nextActionHint.contains("Do NOT say it was sent"))
+        assertTrue(clearedOnly.sentVerified)
 
         // ③ 오류 표시
         val errored = SendVerificationPolicy.verify(

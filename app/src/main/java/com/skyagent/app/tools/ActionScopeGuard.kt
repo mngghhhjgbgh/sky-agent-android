@@ -842,6 +842,62 @@ class ActionScopeTracker(
     /** SEND 를 직접 발화("보내/전송…")로 허용한 마지막 턴 — "응/어" 이어가기에서도 1턴만 유지한다(Round 3). */
     private var sendRequestTurnId: Long = -1L
 
+    /** v1.2.9-test (code 68): 못 알아들은 전송 문구 1회 확인 질문 대기 슬롯 / 확정된 문구. */
+    private var clarifyPending: ClarifyRequest? = null
+    private var clarifyConfirmedText: String = ""
+    private var clarifyConfirmedTurnId: Long = -1L
+
+    /** v1.2.9-test (code 68): 전송 전 1회 확인을 기다리는 문구(단일 슬롯). */
+    data class ClarifyRequest(
+        val text: String,
+        val createdAtMs: Long,
+        val turnId: Long
+    )
+
+    /** v1.2.9-test (code 68): 발화가 불명확해 모델이 확인 질문을 하도록 막을 때 호출 — 대기 슬롯을 연다. */
+    @Synchronized
+    fun requestSendClarify(text: String, nowMs: Long) {
+        clarifyPending = ClarifyRequest(text = text.trim().take(80), createdAtMs = nowMs, turnId = turnCounter)
+        clarifyConfirmedText = ""
+        clarifyConfirmedTurnId = -1L
+    }
+
+    /** v1.2.9-test (code 68): 이 문구로의 전송 호출이 이미 확인 질문으로 허락됐는가(대기 중이면 false). */
+    @Synchronized
+    fun isSendTextConfirmed(text: String): Boolean {
+        if (clarifyPending != null) return false
+        if (clarifyConfirmedText.isEmpty()) return false
+        if (clarifyConfirmedTurnId >= 0L && turnCounter - clarifyConfirmedTurnId > 1L) return false
+        return ClarificationPolicy.sameText(clarifyConfirmedText, text)
+    }
+
+    @Synchronized
+    fun pendingClarifyValue(): ClarifyRequest? = clarifyPending
+
+    private fun applyClarifyConfirmed(cq: ClarifyRequest, t: String) {
+        clarifyPending = null
+        clarifyConfirmedText = cq.text
+        clarifyConfirmedTurnId = turnCounter
+        locked = false
+        actionsUsed = 0
+        noProgressStreak = 0
+        blockedStreak = 0
+        val base = if (profile.empty) ActionScopeGuard.analyze("") else profile
+        val wasObserve = base.observeOnly || base.intent == ActionScopeGuard.Intent.OBSERVE_ONLY
+        var kept = base.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4
+        val keepSend = sendContextNow() || (turnCounter - sendRequestTurnId) <= 1L
+        if (!keepSend) kept = kept - ActionScopeGuard.SideEffect.SEND
+        val next = if (wasObserve) allAllowed(base) else base
+        profile = next.copy(
+            raw = t,
+            normalized = ActionScopeGuard.normalize(t),
+            allowedSideEffects = kept,
+            sendContextUnlocked = true
+        )
+        inheritedProfile = true
+        ackInherited = false
+    }
+
     private fun sendContextNow(): Boolean = (turnCounter - lastInputTurnId) in 0L..1L
 
     /** v1.2.9-test (code 67): input_text 성공 기록 — 같은/직전 턴의 SEND(전송 버튼)를 전송 맥락으로 허용한다. */
@@ -850,6 +906,9 @@ class ActionScopeTracker(
         lastInputTurnId = turnCounter
         if (packageName.isNotBlank()) lastInputPackage = packageName.trim()
         profile = profile.copy(sendContextUnlocked = true)
+        // v1.2.9-test (code 68): 확인 문구 1회 허용은 한 번 쓰면 소모된다.
+        clarifyConfirmedText = ""
+        clarifyPending = null
     }
 
     @Synchronized
@@ -934,6 +993,38 @@ class ActionScopeTracker(
             ackInherited = false
             return
         }
+        // 1.5) v1.2.9-test (code 68): 못 알아들은 전송 문구에 대한 1회 확인 질문의 답변 처리.
+        val cq = clarifyPending
+        if (cq != null) {
+            val expired = cq.createdAtMs > 0L && clock() - cq.createdAtMs > ClarificationPolicy.CONFIRM_TTL_MS
+            if (!expired) {
+                val clarifyMentions = ActionScopeGuard.sideEffectsMentioned(ActionScopeGuard.normalize(t))
+                val otherSideEffect = clarifyMentions.any { it != ActionScopeGuard.SideEffect.SEND }
+                if (!otherSideEffect && ClarificationPolicy.isConfirmReply(t)) {
+                    applyClarifyConfirmed(cq, t)
+                    return
+                }
+                if (ClarificationPolicy.isDenyReply(t) &&
+                    !ActionScopeGuard.isExplicitActionRequest(ActionScopeGuard.normalize(t))
+                ) {
+                    clarifyPending = null
+                    clarifyConfirmedText = ""
+                    utterance = t
+                    actionsUsed = 0
+                    noProgressStreak = 0
+                    blockedStreak = 0
+                    locked = false
+                    profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
+                    inheritedProfile = false
+                    ackInherited = false
+                    lastGoal = t
+                    return
+                }
+            }
+            // 만료됐거나 무관한 새 발화 → 대기 슬롯만 해제하고 일반 분류로 진행.
+            clarifyPending = null
+            clarifyConfirmedText = ""
+        }
         // 3) 능동 긍정·이어가기 — 이전 프로파일을 이어받되 observeOnly 는 EXECUTE 로 승격, 고위험 4종은 제거.
         //    SEND 는 전송 맥락(input_text 직후) 또는 SEND 발화 직후 1턴까지만 유지한다(Round 3: 무기한 상속 방지).
         if (ActionScopeGuard.isActiveAffirmative(t) || ActionScopeGuard.isContinuationRequest(t) || ActionScopeGuard.isPureAck(t)) {
@@ -1001,6 +1092,32 @@ class ActionScopeTracker(
     fun onUtterance(text: String) {
         val t = text.trim()
         if (t.isEmpty() || ActionScopeGuard.isPureAck(t) || ActionScopeGuard.isPassiveBackchannel(t)) return
+        // v1.2.9-test (code 68): 확인 질문 대기 중 누적 자막이 이어지면 여기서 답을 판정한다("음" 첫 조각 뒤 "음, 응").
+        val cq = clarifyPending
+        if (cq != null) {
+            val expired = cq.createdAtMs > 0L && clock() - cq.createdAtMs > ClarificationPolicy.CONFIRM_TTL_MS
+            if (!expired) {
+                val clarifyMentions = ActionScopeGuard.sideEffectsMentioned(ActionScopeGuard.normalize(t))
+                val otherSideEffect = clarifyMentions.any { it != ActionScopeGuard.SideEffect.SEND }
+                if (!otherSideEffect && ClarificationPolicy.isConfirmReply(t)) {
+                    applyClarifyConfirmed(cq, t)
+                    return
+                }
+                if (ClarificationPolicy.isDenyReply(t) &&
+                    !ActionScopeGuard.isExplicitActionRequest(ActionScopeGuard.normalize(t))
+                ) {
+                    clarifyPending = null
+                    clarifyConfirmedText = ""
+                    utterance = t
+                    profile = ActionScopeGuard.observeOnlyProfile(t)
+                    inheritedProfile = false
+                    ackInherited = false
+                    return
+                }
+            }
+            clarifyPending = null
+            clarifyConfirmedText = ""
+        }
         // Round 3: 확인 대기 중 누적 자막이 이어지면 여기서 다시 판정한다("음" 첫 조각으로 슬롯이 살아남은 뒤 "음, 응 눌러").
         val pend = pendingConfirmation
         if (pend != null) {
@@ -1081,6 +1198,9 @@ class ActionScopeTracker(
         lastInputTurnId = -1L
         lastInputPackage = ""
         sendRequestTurnId = -1L
+        clarifyPending = null
+        clarifyConfirmedText = ""
+        clarifyConfirmedTurnId = -1L
     }
 
     /**

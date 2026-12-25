@@ -221,11 +221,13 @@ class UiReadPolicyTest {
         assertTrue(stuck.notDoneYet)
         assertEquals(false, stuck.fieldCleared)
         assertTrue(stuck.failedChecks.contains("field_not_cleared"))
-        assertTrue(stuck.message.contains("아직 전송되지 않았어요"))
+        assertTrue(stuck.message.contains("아직 확인되지 않았어요"))
+        assertTrue(stuck.message.contains("전송 버튼을 한 번 더"))
         assertTrue(stuck.nextStepHint.contains("NOT verified"))
-        assertTrue(stuck.nextStepHint.contains("NOT sent"))
+        assertTrue(stuck.nextStepHint.contains("sent=false"))
 
-        // 입력창만 비고 화면·내용 변화 증거가 없음 → 3중 검증 미충족 → send_uncertain
+        // v1.2.9-test (code 68): 입력창만 비고 다른 변화 신호가 아직 없어도 — 전송 버튼을 누른 뒤 초안이 비었다면
+        //  전송 성공으로 인정한다(말풍선 트리 반영 지연을 실패로 오판하던 False Negative 수정).
         val clearedOnly = UiReadPolicy.planInputText(
             submit = true,
             requested = "안녕",
@@ -236,9 +238,25 @@ class UiReadPolicyTest {
                 fieldCleared = true, screenChanged = false, contentChanged = false, errorShown = false
             )
         )
-        assertFalse(clearedOnly.sentVerified)
-        assertEquals(ToolStatus.SEND_UNCERTAIN, clearedOnly.status)
-        assertTrue(clearedOnly.failedChecks.contains("no_screen_or_content_change"))
+        assertTrue(clearedOnly.sentVerified)
+        assertEquals(ToolStatus.OK, clearedOnly.status)
+
+        // 입력창을 다시 읽지 못하고 보낸 글도 안 보임 → 미확인. 이때는 재전송을 유도하지 않는다.
+        val unreadable = UiReadPolicy.planInputText(
+            submit = true,
+            requested = "안녕",
+            fieldText = "안녕",
+            submitMethod = "전송 버튼 클릭: 보내기",
+            fieldCleared = null,
+            evidence = SendVerificationPolicy.Evidence(
+                fieldCleared = null, screenChanged = true, contentChanged = true, errorShown = false
+            )
+        )
+        assertFalse(unreadable.sentVerified)
+        assertEquals(ToolStatus.SEND_UNCERTAIN, unreadable.status)
+        assertTrue(unreadable.failedChecks.contains("field_unreadable"))
+        assertTrue(unreadable.message.contains("재입력·재전송하지 말고"))
+        assertTrue(unreadable.nextStepHint.contains("do NOT type or send the same message again"))
 
         // 오류 토스트가 뜸 → send_uncertain
         val errored = UiReadPolicy.planInputText(

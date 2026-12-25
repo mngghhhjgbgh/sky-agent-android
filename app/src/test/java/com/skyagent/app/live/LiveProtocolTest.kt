@@ -31,8 +31,8 @@ class LiveProtocolTest {
         assertTrue(ko.contains("\"보냈어요.\""))
         assertTrue(ko.contains("\"열었어요.\""))
         assertTrue(ko.contains("클릭마다 중계하지 마라"))
-        assertTrue(ko.contains("좌표(x, y)"))
-        assertTrue(ko.contains("픽셀/정규화 좌표"))
+        assertTrue(ko.contains("좌표·픽셀/정규화 위치"))
+        assertTrue(ko.contains("배지 번호/tap_id"))
         assertTrue(ko.contains("tap_id"))
         assertTrue(ko.contains("res_id"))
         assertTrue(ko.contains("zone"))
@@ -51,7 +51,7 @@ class LiveProtocolTest {
         assertTrue(en.contains("\"Opened your DMs.\""))
         assertTrue(en.contains("\"Sent it.\""))
         assertTrue(en.contains("No tap-by-tap narration"))
-        assertTrue(en.contains("Never say coordinates (x, y)"))
+        assertTrue(en.contains("Never say coordinates, pixels"))
         assertTrue(en.contains("tap_id"))
         assertTrue(en.contains("res_id"))
         assertTrue(en.contains("zone"))
@@ -146,11 +146,11 @@ class LiveProtocolTest {
         assertTrue(en.contains("Minimal confirmation"))
         assertTrue(en.contains("Should I proceed?"))
         assertTrue(en.contains("paper plane"))
-        assertTrue(en.contains("Direct, Messages, Inbox, Chat"))
-        assertTrue(en.contains("one normal scroll/back for the requested view is allowed"))
+        assertTrue(en.contains("Direct, Messages, Inbox, paper plane"))
+        assertTrue(en.contains("one normal scroll/back is allowed"))
         // 시키지 않은 소셜 동작 금지·완료 보고 검증
-        assertTrue(ko.contains("요청한 목표와 무관한 좋아요·리포스트·팔로우·공유·삭제 버튼은 추측으로 누르지 마라"))
-        assertTrue(en.contains("Never guess-tap like/repost/follow/share/delete buttons unrelated to the requested goal"))
+        assertTrue(ko.contains("요청과 무관한 좋아요·리포스트·팔로우·공유·삭제 버튼은 추측으로 누르지 마라"))
+        assertTrue(en.contains("Never guess-tap like/repost/follow/share/delete buttons unrelated to the goal"))
         assertTrue(ko.contains("허위 완료 보고 금지"))
         assertTrue(ko.contains("sent_verified=true"))
         assertTrue(en.contains("Verify before claiming done"))
@@ -166,5 +166,36 @@ class LiveProtocolTest {
         assertFalse(en.contains("do NOT guess by swiping, scrolling, tapping nearby buttons, Back/Home"))
         // code 67: 홈·실행형 "보여줘/알려"를 관찰전용으로 묶던 문구가 사라졌다
         assertFalse(ko.contains("질문·관찰(\"어디 있어?\", \"뭐야?\", \"알려줘\", \"보여줘\")"))
+    }
+
+    @Test
+    fun code68ClarifyBalanceAndFalseNegativeGuidance() {
+        // ② 행동 우선 vs 1회 확인의 균형 — 명확하면 즉시, 깨진 STT·불명확하면 딱 한 번 짧게 되묻는다
+        assertTrue(ko.contains("행동 우선 + 못 알아들으면 1회 확인"))
+        assertTrue(ko.contains("딱 한 번 짧고 자연스럽게 되묻는다"))
+        assertTrue(ko.contains("사랑해라고 보내면 될까요?"))
+        assertTrue(ko.contains("긍정(응/어/맞아)이 오면 곧바로 실행"))
+        assertTrue(en.contains("Action-first + ask once when truly unclear"))
+        assertTrue(en.contains("ask ONE short question"))
+        assertTrue(en.contains("never ask again"))
+        // ① 전송 False Negative — 재입력·재전송 금지·이미 보낸 글이 보이면 보고하고 멈춤
+        assertTrue(ko.contains("전송 직후 같은 문구를 재입력·재전송하거나 사라진 전송 버튼 자리의 +(첨부)·카메라·마이크·스티커를 누르지 마라"))
+        assertTrue(ko.contains("입력창이 비었거나 못 읽었으면 재입력·재전송하지 말고"))
+        assertTrue(ko.contains("전송 미확인이어도 보낸 글이 대화에 보이면 보냈다고 보고하고 멈춰라"))
+        assertTrue(en.contains("never retype or resend"))
+        assertTrue(en.contains("Even if send is unverified, if the sent text is visible in the conversation report it as sent and stop"))
+        assertTrue(en.contains("Never tap + / camera / mic / sticker buttons where Send used to be"))
+        // ③ False Occlusion — 가려짐 오류여도 스크린샷에 뚜렷이 보이면 center로 tap(x,y) 1회
+        assertTrue(ko.contains("가려짐/없음\" 오류가 났어도 최신 스크린샷에 버튼이 뚜렷이 보이면 그 버튼의 center로 tap(x,y)를 한 번 시도하라"))
+        assertTrue(en.contains("try tap(x,y) on its center once"))
+        assertTrue(ko.contains("화면에 뚜렷이 보이는 버튼을 \"가려져 있다\"고 말하지 마라"))
+        assertTrue(en.contains("Never say a clearly visible button is hidden"))
+        // 가이드(ManipulationGuide)도 같은 균형·가림 규칙을 유지한다
+        val gko = ManipulationGuide.forLanguage(false)
+        val gen = ManipulationGuide.forLanguage(true)
+        assertTrue(gko.contains("딱 한 번 짧게 되묻는다"))
+        assertTrue(gko.contains("가려져 있어\" 오류가 났어도"))
+        assertTrue(gen.contains("ask ONE short question"))
+        assertTrue(gen.contains("try tap(x,y) on its center once"))
     }
 }

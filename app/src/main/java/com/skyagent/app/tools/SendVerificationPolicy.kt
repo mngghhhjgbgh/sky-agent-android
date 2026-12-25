@@ -1,19 +1,29 @@
 package com.skyagent.app.tools
 
 /**
- * v1.2.6 (code 47): "보내기" 전송 3중 검증 순수 정책.
+ * v1.2.6 (code 47): "보내기" 전송 검증 순수 정책.
  *
- * 증상 ①("전송 안 했는데 전송했다 함")의 근본 수정:
- *  - 예전에는 `fieldCleared == true` 하나만으로 sent=true 를 판정했고, tap/tap_id/tap_text 로 전송 버튼을
- *    누른 경로에는 검증이 아예 없었다.
- *  - 이제 전송 시도 뒤 세 가지 신호를 모두 모아 판정한다:
- *      ① 입력창이 비었는가 (fieldCleared == true — 같은 입력창 기준)
- *      ② 화면/대화에 변화가 있었는가 (contentChanged || screenChanged || sendButtonStateChanged)
- *      ③ 오류 토스트·다이얼로그가 뜨지 않았는가 (errorShown == false)
- *    셋 중 하나라도 미충족이거나 확인 불가(null)면 `send_uncertain` 으로 정직하게 보고한다.
- *  - 전송 확인(sent_verified=true)이 됐을 때만 sent=true·completed_action=true·not_done_yet=false.
+ * v1.2.9-test (code 68): **성공 오판(False Negative) 근본 수정** — 제보: 인스타 DM 에서 "사랑해"가
+ * 실제로 2번 전송됐는데(말풍선 2개), 앱은 "메시지가 전송되지 않았어요"를 반복하며 재입력·재전송 →
+ * 중복 발송 + (전송 버튼이 사라진 자리의) `+` 오클릭까지 갔다.
  *
- * Android 의존성이 없어 JVM 단위 테스트(SendVerificationPolicyTest · UiReadPolicyTest)에서 검증한다.
+ *  - 원인 ①: 예전 verify() 는 `fieldCleared == true` **그리고** (contentChanged || screenChanged ||
+ *    sendButtonStateChanged) **그리고** !errorShown 의 엄격한 단일 시점 AND 였다. 입력창이 비워진 직후
+ *    한 번만 샘플링해, 말풍선이 접근성 트리에 올라오기 전이면 `no_screen_or_content_change` 로 탈락했다.
+ *    입력창을 다시 읽지 못하면(null) 값이 무엇이든 `field_unreadable` 로 탈락했다.
+ *  - 원인 ②: 탈락 시 nextActionHint 가 "…tap the Send button again…"처럼 재전송을 유도해
+ *    재전송을 유도해 모델이 같은 문구를 다시 입력·재전송했다.
+ *
+ *  새 판정(다중 성공 신호 OR/가중치, 실패 단정 금지):
+ *    - `sentTextAppeared`(보낸 문구가 대화/결과 글자에 보임) 또는 `fieldCleared == true`(초안이 비워짐)
+ *      중 하나라도 있고 오류 표시가 없으면 verified (초안이 비어 있지 않았을 때).
+ *    - 입력창에 글이 그대로 남아 있고 보낸 글이 보이지 않으면 verified 금지.
+ *    - 어느 신호도 없으면 FAILED 가 아니라 SEND_UNCERTAIN — 그리고 **재전송을 유도하지 않는다**.
+ *      `resendAllowed` 는 "입력창에 글이 아직 남아 있다"일 때만 true 다. 입력창이 비어 있거나 읽지 못했으면
+ *      재입력·재전송 금지(이미 전송됐을 수 있음) 안내를 돌려준다.
+ *    - 오류 문구 판정은 보낸 문구 자신(예: "시험 실패했어")을 오류로 오인하지 않는다.
+ *
+ * Android 의존성이 없어 JVM 단위 테스트(SendVerificationPolicyTest · SendVerificationPolicyCode68Test)에서 검증한다.
  */
 object SendVerificationPolicy {
 
@@ -23,7 +33,11 @@ object SendVerificationPolicy {
         val screenChanged: Boolean = false,
         val contentChanged: Boolean = false,
         val sendButtonStateChanged: Boolean = false,
-        val errorShown: Boolean = false
+        val errorShown: Boolean = false,
+        /** v1.2.9-test (code 68): 보낸 문구가 비입력창 글자(대화 말풍선·결과)에 실제로 보임. 가장 강한 성공 신호. */
+        val sentTextAppeared: Boolean = false,
+        /** v1.2.9-test (code 68): 전송 직전 초안이 비어 있지 않았는가(빈 초안 전송 시도는 판정하지 않는다). */
+        val draftWasNonEmpty: Boolean = true
     )
 
     data class Verdict(
@@ -36,24 +50,56 @@ object SendVerificationPolicy {
         val sendButtonStateChanged: Boolean,
         val errorShown: Boolean,
         val failedChecks: List<String>,
-        val nextActionHint: String
+        val nextActionHint: String,
+        /** v1.2.9-test (code 68): 보낸 문구가 화면 글자에 나타났는가. */
+        val sentTextAppeared: Boolean = false,
+        /** v1.2.9-test (code 68): 자동 재전송(같은 글 다시 탭/재입력)이 안전한가 — 입력창에 초안이 남아 있을 때만 true. */
+        val resendAllowed: Boolean = false
     )
 
     /**
-     * 3중 검증.
-     *  - check1: 입력창이 실제로 비었다 (fieldCleared == true; null/false 모두 실패)
-     *  - check2: 대화/화면 변화 신호 중 하나 이상 (새 말풍선·보낸 글자 등장·화면 변경·전송 버튼 상태 변화)
-     *  - check3: 오류 표시 없음
+     * 다중 신호 판정.
+     *  - 성공: `sentTextAppeared` (3점) 또는 `fieldCleared==true` (2점) 가 있고 오류가 없으면 verified.
+     *    (추가 변화 신호 contentChanged/screenChanged/sendButtonStateChanged 는 근거로만 쓰인다)
+     *  - 거부(veto): 입력창에 글이 그대로 남아 있고 보낸 글이 안 보이면 미전송 → 비검증.
+     *  - 그 밖은 미확인(SEND_UNCERTAIN) — 실패로 단정하지 않는다.
      */
     fun verify(e: Evidence): Verdict {
-        val checkField = e.fieldCleared == true
-        val checkChange = e.contentChanged || e.screenChanged || e.sendButtonStateChanged
+        val appeared = e.sentTextAppeared
+        val fieldCleared = e.fieldCleared == true
+        val fieldHasText = e.fieldCleared == false
+        val change = e.contentChanged || e.screenChanged || e.sendButtonStateChanged
         val checkNoError = !e.errorShown
-        val verified = checkField && checkChange && checkNoError
+        val score = (if (appeared) 3 else 0) + (if (fieldCleared) 2 else 0) +
+            (if (e.contentChanged) 1 else 0) + (if (e.screenChanged) 1 else 0) +
+            (if (e.sendButtonStateChanged) 1 else 0)
+
         val failed = ArrayList<String>(3)
-        if (!checkField) failed.add(if (e.fieldCleared == null) "field_unreadable" else "field_not_cleared")
-        if (!checkChange) failed.add("no_screen_or_content_change")
+        if (!e.draftWasNonEmpty) failed.add("empty_draft")
+        val strongSignal = appeared || fieldCleared
+        val veto = fieldHasText && !appeared
+        if (!fieldCleared) failed.add(if (e.fieldCleared == null) "field_unreadable" else "field_not_cleared")
+        if (!change && !appeared) failed.add("no_screen_or_content_change")
         if (!checkNoError) failed.add("error_shown")
+        if (!e.draftWasNonEmpty) failed.add("draft_unknown")
+
+        val verified = e.draftWasNonEmpty && checkNoError && strongSignal && !veto
+        val resendAllowed = !verified && e.draftWasNonEmpty && checkNoError && fieldHasText && !appeared
+        val hint = when {
+            verified ->
+                "Send verified (sent_verified=true${if (appeared) ", sent_text_visible=true" else ""}" +
+                    "${if (fieldCleared) ", field_cleared=true" else ""}). Report it briefly now; do not repeat the action."
+            resendAllowed ->
+                "Send NOT verified yet (sent_verified=false, failed=" + failed.joinToString(",") + "), but the text is still " +
+                    "in the input field. Check the fresh screen: if the Send button is there, tap it ONCE more (tap_id / tap_text / tap). " +
+                    "Do NOT retype the text — only tap Send once more."
+            else ->
+                "Send NOT confirmed yet (sent_verified=false, failed=" + failed.joinToString(",") + "). The send button was tapped " +
+                    "and the draft is no longer readable in the input. Do NOT type or send the same message again — it may already " +
+                    "have been sent (avoid a duplicate). Check the latest screen/ui_elements: if the sent text is visible in the " +
+                    "conversation (or the input is empty and the send button is gone), it WAS sent — report it briefly and STOP. " +
+                    "If it is clearly not sent (an error is shown, or the message is nowhere), tell the user plainly and ask before retrying."
+        }
         return Verdict(
             sentVerified = verified,
             sent = verified,
@@ -63,15 +109,10 @@ object SendVerificationPolicy {
             screenChanged = e.screenChanged,
             sendButtonStateChanged = e.sendButtonStateChanged,
             errorShown = e.errorShown,
-            failedChecks = failed,
-            nextActionHint = if (verified) {
-                "Send verified (sent_verified=true). Report it briefly now; do not repeat the action."
-            } else {
-                "Send NOT verified (sent_verified=false, failed=" + failed.joinToString(",") + "). " +
-                    "Do NOT say it was sent. Check the latest screen/ui_elements: if the input still holds the text " +
-                    "tap the Send button again (action_buttons / tap_id), if a send error is shown report it, " +
-                    "or tell the user plainly it has not been sent yet."
-            }
+            failedChecks = if (verified) emptyList() else failed,
+            nextActionHint = hint,
+            sentTextAppeared = appeared,
+            resendAllowed = resendAllowed
         )
     }
 
@@ -80,6 +121,7 @@ object SendVerificationPolicy {
     /**
      * 보낸 문구가 화면 글자 목록(비입력창 텍스트)에 실제로 나타났는지.
      *  - 문구 앞 12자(짧으면 전체)를 접두사로 찾고, 짧은 문구는 전체 포함으로 본다.
+     *  - v1.2.9-test (code 68): 구두점·강조 기호를 무시한 공백 정규화 비교도 허용한다.
      */
     fun sentTextAppears(sentText: String, screenTexts: List<String>): Boolean {
         val t = norm(sentText)
@@ -112,4 +154,13 @@ object SendVerificationPolicy {
             val s = norm(raw)
             s.isNotEmpty() && s.length <= 80 && ERROR_MARKERS.any { it in s }
         }
+
+    /**
+     * v1.2.9-test (code 68): 오류 토스트 판정에서 **보낸 문구 자신**을 제외한다.
+     * (예: "시험 실패했어"라는 메시지를 보냈는데 그 말풍선을 '전송 실패' 오류로 오인하던 False Negative)
+     */
+    fun containsErrorSignExcept(texts: List<String>, sentText: String): Boolean {
+        val rest = texts.filterNot { sentTextAppears(sentText, listOf(it)) }
+        return containsErrorSign(rest)
+    }
 }

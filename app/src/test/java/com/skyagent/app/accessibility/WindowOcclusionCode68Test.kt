@@ -1,0 +1,99 @@
+package com.skyagent.app.accessibility
+
+import com.skyagent.app.accessibility.WindowOcclusion.Box
+import com.skyagent.app.accessibility.WindowOcclusion.Kind
+import com.skyagent.app.accessibility.WindowOcclusion.Win
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.2.9-test (code 68): False Occlusion 회귀 테스트.
+ *
+ * 제보: 인스타그램 릴스 화면에서 우측 하트(좋아요 374)가 **훤히 보이는데** 앱이
+ * "좋아요 버튼이 가려져 있어 바로 누를 수 없다"고 오판했다.
+ *  - IME 보조 창(클립보드·제안·플로팅 키보드)이 차폐로 들어오지 않는다.
+ *  - 얇은 스트립·일부만 겹친 오버레이가 버튼 중심을 스쳐도 가시 면적이 40% 이상이면 보이는 것으로 본다.
+ *  - 자기 패키지 창은 종류와 무관하게 차폐하지 않는다.
+ */
+class WindowOcclusionCode68Test {
+
+    private val dw = 1080
+    private val dh = 2400
+    private val full = Box(0, 0, dw, dh)
+
+    // 인스타 릴스 우측 하트 위치(정규화 920, 470 → 픽셀 약 994, 1128), 크기 약 90x90
+    private val heartBox = Box(949, 1083, 1039, 1173)
+
+    private fun win(
+        index: Int,
+        layer: Int,
+        kind: Kind,
+        bounds: Box,
+        active: Boolean = false,
+        focused: Boolean = false,
+        region: List<Box> = emptyList(),
+        own: Boolean = false
+    ) = Win(index, layer, kind, active, focused, bounds, region, own)
+
+    @Test
+    fun imeAuxiliaryWindowsNeverOccludeTheMiddleOfTheScreen() {
+        // 삼성 키보드 클립보드/제안/손글씨 패드 같은 낮은 TYPE_INPUT_METHOD 보조 창이
+        // 화면 중앙을 덮는 region 을 들고 있어도 후보를 가리지 않는다(키보드는 imeTop 이 판단).
+        val app = win(1, 10, Kind.APP, full, active = true, focused = true)
+        val imeStrip = win(
+            2, 30, Kind.IME, Box(0, 900, dw, 1400),
+            active = true, region = listOf(Box(0, 900, dw, 1400))
+        )
+        val ordered = WindowOcclusion.order(listOf(app, imeStrip))
+        val occ = WindowOcclusion.occludersAbove(ordered, dw, dh)
+        assertTrue((occ[1] ?: emptyList()).isEmpty())
+        assertTrue(WindowOcclusion.isCandidateVisible(heartBox, 1, ordered, dw, dh))
+        assertFalse(WindowOcclusion.isPointCovered(994, 1128, 1, ordered, dw, dh))
+        assertTrue(WindowOcclusion.isBoxVisible(heartBox, occ[1] ?: emptyList()))
+    }
+
+    @Test
+    fun thinStripTouchingBoxCenterDoesNotHideTheButton() {
+        // 화면을 가로지르는 얇은 시스템 스트립(높이 16px)이 하트 박스 중심(994, 1128)을 스친다.
+        //  → 예전에는 중심이 덮였다는 이유만으로 "가려짐"이었다(가시 면적은 80%+).
+        val app = win(1, 10, Kind.APP, full, active = true)
+        val hairline = win(
+            2, 20, Kind.SYSTEM, Box(0, 1120, dw, 1136),
+            active = true, region = listOf(Box(0, 1120, dw, 1136))
+        )
+        val ordered = WindowOcclusion.order(listOf(app, hairline))
+        assertTrue(WindowOcclusion.isPointCovered(994, 1128, 1, ordered, dw, dh)) // 스트립이 중심을 실제로 덮음
+        assertTrue(WindowOcclusion.isCandidateVisible(heartBox, 1, ordered, dw, dh)) // 그러나 80% 이상 보임
+        assertTrue(WindowOcclusion.isBoxVisible(heartBox, WindowOcclusion.occludersAbove(ordered, dw, dh)[1] ?: emptyList()))
+        // 진짜로 60% 이상 덮는 다른 앱 창은 여전히 가림
+        val cover = win(3, 20, Kind.APP, full, active = true, region = listOf(Box(900, 1083, 1039, 1141)))
+        val ordered2 = WindowOcclusion.order(listOf(app, cover))
+        assertFalse(WindowOcclusion.isCandidateVisible(heartBox, 1, ordered2, dw, dh))
+    }
+
+    @Test
+    fun ownPackageWindowNeverOccludesEvenIfClassifiedAsApp() {
+        // 자기 패키지 창은 kind 가 무엇이든(예: 창 타입 판정이 어긋난 경우) 차폐하지 않는다.
+        val app = win(1, 10, Kind.APP, full, active = true)
+        val ownOverlay = win(
+            2, 50, Kind.OTHER, full,
+            active = false, region = listOf(full), own = true
+        )
+        val ownAsApp = win(3, 50, Kind.APP, full, active = false, region = listOf(full), own = true)
+        val ordered = WindowOcclusion.order(listOf(app, ownOverlay, ownAsApp))
+        val occ = WindowOcclusion.occludersAbove(ordered, dw, dh)
+        assertTrue((occ[1] ?: emptyList()).isEmpty())
+        assertTrue(WindowOcclusion.isCandidateVisible(heartBox, 1, ordered, dw, dh))
+    }
+
+    @Test
+    fun visibleAreaFractionBoundaryAtFortyPercent() {
+        // 하트 박스의 약 64%를 덮으면 가림(잔여 <40%), 55%를 덮으면 보임
+        val app = win(1, 10, Kind.APP, full, active = true)
+        val sixty = win(2, 20, Kind.APP, Box(949, 1000, 1039, 1141), active = true, region = listOf(Box(949, 1000, 1039, 1141)))
+        val fiftyFive = win(3, 20, Kind.APP, Box(949, 1000, 1039, 1133), active = true, region = listOf(Box(949, 1000, 1039, 1133)))
+        assertFalse(WindowOcclusion.isCandidateVisible(heartBox, 1, WindowOcclusion.order(listOf(app, sixty)), dw, dh))
+        assertTrue(WindowOcclusion.isCandidateVisible(heartBox, 1, WindowOcclusion.order(listOf(app, fiftyFive)), dw, dh))
+    }
+}
