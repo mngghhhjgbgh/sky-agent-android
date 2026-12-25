@@ -124,7 +124,8 @@ object SendVerificationPolicy {
      *  - v1.2.9-test (code 68): 구두점·강조 기호를 무시한 공백 정규화 비교도 허용한다.
      */
     fun sentTextAppears(sentText: String, screenTexts: List<String>): Boolean {
-        val t = norm(sentText)
+        // v1.2.9-test (code 68.1): 보낸 문구의 문장부호·말줄임표를 무시한다("사랑해!" → "사랑해").
+        val t = norm(sentText).replace(Regex("[\\p{Punct}\\u2026]"), " ").replace(Regex("\\s+"), " ").trim()
         if (t.isEmpty()) return false
         val prefixLen = minOf(t.length, 12)
         val prefix = t.substring(0, prefixLen).trim()

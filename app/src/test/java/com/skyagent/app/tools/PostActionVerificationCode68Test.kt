@@ -117,7 +117,7 @@ class PostActionVerificationCode68Test {
         assertEquals(PostActionVerification.UNVERIFIED, v.result)
         assertTrue(v.nextStepHint.contains("still in the input field"))
         assertTrue(v.nextStepHint.contains("Tap the Send/Submit button once more"))
-        assertTrue(v.nextStepHint.contains("Do NOT retype it"))
+        assertTrue(v.nextStepHint.contains("do NOT retype it"))
     }
 
     @Test
