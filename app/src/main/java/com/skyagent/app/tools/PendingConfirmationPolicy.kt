@@ -166,7 +166,8 @@ object PendingConfirmationPolicy {
         val t = stripTailPunct(text)
         if (t.isEmpty()) return Decision(Outcome.NONE)
         if (isDenial(t)) return Decision(Outcome.DENIED)
-        if (isAffirmative(t)) {
+        // 원문(물음표 포함)을 넘겨 질문형 답변("이거 진짜 결제야?")이 긍정으로 오인되지 않게 한다.
+        if (isAffirmative(text)) {
             // Round 3: 다른 부작용(게이트 여부 무관)을 언급한 발화는 확인이 아니라 새 요청으로 본다.
             //  ("유튜브 검색해", "좋아요 눌러" 가 대기 중 결제·삭제를 승인하지 않게)
             val mentioned = ActionScopeGuard.sideEffectsMentioned(t)
