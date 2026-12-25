@@ -81,9 +81,11 @@ class ClarificationPolicyCode68Test {
         assertEquals(ClarificationPolicy.REASON_GARBLED_STT, bareRa.reason)
         val abbrev = ClarificationPolicy.evaluateSendText("사랑래라보내줘", "사랑래")
         assertTrue(abbrev.needsConfirm)
-        // 정상 인용(~라고 보내줘)은 통과
+        // 정상 인용(~라고 보내줘)이나 정상 명사 + 보내줘는 통과
         assertFalse(ClarificationPolicy.evaluateSendText("사랑해라고 보내줘", "사랑해").needsConfirm)
         assertFalse(ClarificationPolicy.evaluateSendText("사랑해라고 보내줘", "사랑해라고").needsConfirm)
+        assertFalse(ClarificationPolicy.evaluateSendText("콜라 보내줘", "콜라").needsConfirm)
+        assertFalse(ClarificationPolicy.evaluateSendText("카메라 보내줘", "카메라").needsConfirm)
     }
 
     @Test

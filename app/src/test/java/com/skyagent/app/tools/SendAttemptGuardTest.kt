@@ -61,6 +61,18 @@ class SendAttemptGuardTest {
         val r = SendAttemptGuard()
         r.record(attempt(fieldCleared = false, resendAllowed = true, sentVerified = false, turnId = 7L, atMs = 1_000L))
         assertNull(r.blockerForResendTap(turnId = 7L, nowMs = 2_000L))
+        // 다른 앱이면 막지 않는다
+        assertNull(g.blockerForResendTap(turnId = 7L, packageName = "com.kakao.talk", nowMs = 3_000L))
+    }
+
+    @Test
+    fun newDifferentMessageSameTurnOrAfterAmbiguousAllowsSendTap() {
+        // R3-03: 새 문구를 입력하면 이전 문구의 전송 잠금이 풀려 두 번째 메시지의 Send 탭이 허용된다.
+        val g = SendAttemptGuard()
+        g.record(attempt(fieldCleared = null, sentVerified = false, turnId = 7L, atMs = 1_000L))
+        assertNotNull(g.blockerForResendTap(turnId = 7L, packageName = "com.instagram.android", nowMs = 2_000L))
+        g.onNewInputText("잘 자", 3_000L)
+        assertNull(g.blockerForResendTap(turnId = 7L, packageName = "com.instagram.android", nowMs = 4_000L))
     }
 
     @Test

@@ -1069,20 +1069,27 @@ class SkyAccessibilityService : AccessibilityService() {
     ): SendPollOutcome {
         val deadline = SystemClock.uptimeMillis() + SEND_VERIFY_MAX_WAIT_MS
         var lastCleared: Boolean? = null
+        var lastScanCleared: Boolean? = null
         var outcome: SendPollOutcome? = null
         var scans = 0
-        var nextScanAt = 0L
+        var nextScanAt = SystemClock.uptimeMillis() + SEND_EVIDENCE_FIRST_DELAY_MS
         while (true) {
             lastCleared = clearReader()
             val now = SystemClock.uptimeMillis()
-            val wantScan = outcome == null || (now >= nextScanAt && scans < SEND_EVIDENCE_MAX_SCANS)
+            // v1.2.9-test (code 68.5): 0ms 첫 스캔(UI 갱신 전) 낭비 제거 — 150ms 후 첫 스캔,
+            //  입력창이 false→true 로 바뀌는 순간은 대기 없이 즉시 스캔(R3-04).
+            val clearedJustNow = lastCleared == true && lastScanCleared != true
+            val wantScan = (outcome == null && now >= nextScanAt) || clearedJustNow ||
+                (outcome != null && now >= nextScanAt && scans < SEND_EVIDENCE_MAX_SCANS)
             if (wantScan) {
                 val evidence = buildSendEvidence(sentText, lastCleared, beforeTexts, beforeButtons)
                 val v = SendVerificationPolicy.verify(evidence)
                 outcome = SendPollOutcome(v, evidence)
+                lastScanCleared = lastCleared
                 scans++
                 nextScanAt = SystemClock.uptimeMillis() + SEND_EVIDENCE_INTERVAL_MS
                 if (v.sentVerified || evidence.errorShown) break
+                if (scans >= SEND_EVIDENCE_MAX_SCANS) nextScanAt = Long.MAX_VALUE
             }
             if (now >= deadline) {
                 // 입력창 상태가 마지막 스캔 이후 바뀌었으면 한 번 더 반영한다(추가 스캔 1회 한도).
@@ -4029,10 +4036,9 @@ class SkyAccessibilityService : AccessibilityService() {
                     rect.width().toLong() * rect.height().toLong() >
                     (screenW.toLong() * screenH.toLong() * UiReadPolicy.MAX_UNLABELED_AREA_FRACTION).toLong()
                 // v1.2.7-test (code 50): 상위 창(대화상자·팝업·알림창·IME 등)에 가려진 노드는 후보에서 뺀다.
-                val coveredByHigherWindow = occluders.isNotEmpty() &&
-                    !WindowOcclusion.isBoxVisible(
-                        WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom), occluders
-                    )
+                val candidateBox = WindowOcclusion.Box(rect.left, rect.top, rect.right, rect.bottom)
+                val safeTap = if (occluders.isEmpty()) null else WindowOcclusion.safeTapPoint(candidateBox, occluders)
+                val coveredByHigherWindow = occluders.isNotEmpty() && safeTap == null
                 if (rect.width() > 0 && rect.height() > 0 &&
                     rect.right > 0 && rect.bottom > 0 && rect.left < screenW && rect.top < screenH &&
                     !tooBigUnlabeled && !coveredByHigherWindow
@@ -4149,7 +4155,9 @@ class SkyAccessibilityService : AccessibilityService() {
                                 neighborLabel = neighborLabel,
                                 childCount = childCount,
                                 childClickable = childClickable,
-                                windowIndex = windowIndex
+                                windowIndex = windowIndex,
+                                tapCenterX = if (safeTap != null && !safeTap.fromCenter) safeTap.x else -1,
+                                tapCenterY = if (safeTap != null && !safeTap.fromCenter) safeTap.y else -1
                             )
                         )
                     )
@@ -4316,8 +4324,8 @@ class SkyAccessibilityService : AccessibilityService() {
             if (c.duplicateGroup.isNotEmpty()) o.put("duplicate_group", c.duplicateGroup.take(24))
             if (c.ordinal.isNotEmpty()) o.put("ordinal", c.ordinal)
         }
-        val cx = (c.left + c.width / 2f).coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
-        val cy = (c.top + c.height / 2f).coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
+        val cx = c.centerX.toFloat().coerceIn(0f, (screenW - 1).coerceAtLeast(0).toFloat())
+        val cy = c.centerY.toFloat().coerceIn(0f, (screenH - 1).coerceAtLeast(0).toFloat())
         val nx = pxToNormX(cx, mp)
         val ny = pxToNormY(cy, mp)
         o.put("center", JSONArray().put(nx).put(ny))
@@ -4488,8 +4496,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val inputs = ArrayList<SomElementMap.Input>(annotated.size)
         for (i in annotated.indices) {
             val c = annotated[i]
-            val cx = (c.left + c.width / 2f).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
-            val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+            val cx = c.centerX.toFloat().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+            val cy = c.centerY.toFloat().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
             val kind = when {
                 c.editable -> "input"
                 c.clickableSelf || c.clickableAncestor || c.checkable || c.longClickable -> "button"
@@ -5137,8 +5145,8 @@ class SkyAccessibilityService : AccessibilityService() {
             o.put("kind", UiReadPolicy.actionKind(c))
             o.put("clickable", true)
             if (!c.enabled) o.put("enabled", false)
-            val cx = (c.left + c.width / 2f).coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
-            val cy = (c.top + c.height / 2f).coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
+            val cx = c.centerX.toFloat().coerceIn(0f, (w - 1).coerceAtLeast(0).toFloat())
+            val cy = c.centerY.toFloat().coerceIn(0f, (h - 1).coerceAtLeast(0).toFloat())
             val nx = pxToNormX(cx, mp)
             val ny = pxToNormY(cy, mp)
             o.put("center", JSONArray().put(nx).put(ny))
@@ -5509,6 +5517,9 @@ class SkyAccessibilityService : AccessibilityService() {
         /** v1.2.9-test (code 68.4): 전체 트리 증거 스캔 간격(ms)과 최대 횟수(R2-05 IPC 제한). */
         private const val SEND_EVIDENCE_INTERVAL_MS = 300L
         private const val SEND_EVIDENCE_MAX_SCANS = 4
+
+        /** v1.2.9-test (code 68.5): 첫 전체 스캔 지연(ms) — UI 갱신 전 0ms 스캔 낭비 제거(R3-04). */
+        private const val SEND_EVIDENCE_FIRST_DELAY_MS = 150L
 
         /** v1.2.6 (code 47): 화면 지문 계산 시 방문할 최대 노드 수. */
         private const val FINGERPRINT_MAX_NODES = 180

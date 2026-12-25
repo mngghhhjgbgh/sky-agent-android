@@ -239,14 +239,18 @@ object UiReadPolicy {
         /** v1.2.7-test (code 52): 같은 모양 키 그룹 이름(2개 이상일 때만). */
         val duplicateGroup: String = "",
         /** v1.2.7-test (code 52): "#2 of 5" 형태의 사람이 읽는 순번(2개 이상일 때만). */
-        val ordinal: String = ""
+        val ordinal: String = "",
+        /** v1.2.9-test (code 68.5): 중심이 차폐된 경우의 안전 탭 좌표(px). -1 이면 미설정(rect 중심 사용). */
+        val tapCenterX: Int = -1,
+        val tapCenterY: Int = -1
     ) {
         /** v1.2.7-test (code 52): 화면에 같은 모양 키 요소가 2개 이상인가. */
         val duplicate: Boolean get() = sameKeyCount >= 2
         val width: Int get() = right - left
         val height: Int get() = bottom - top
-        val centerX: Int get() = (left + right) / 2
-        val centerY: Int get() = (top + bottom) / 2
+        /** v1.2.9-test (code 68.5): 중심이 실제 모달에 덮이면 잔여 가시 영역 안의 안전 좌표를 돌려준다(R2-02). */
+        val centerX: Int get() = if (tapCenterX >= 0) tapCenterX else (left + right) / 2
+        val centerY: Int get() = if (tapCenterY >= 0) tapCenterY else (top + bottom) / 2
         val interactive: Boolean get() = editable || clickableSelf || clickableAncestor
     }
 

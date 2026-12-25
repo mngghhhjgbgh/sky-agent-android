@@ -3,6 +3,7 @@ package com.skyagent.app.accessibility
 import com.skyagent.app.accessibility.WindowOcclusion.Box
 import com.skyagent.app.accessibility.WindowOcclusion.Kind
 import com.skyagent.app.accessibility.WindowOcclusion.Win
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -132,6 +133,19 @@ class WindowOcclusionCode68Test {
         // 차폐가 없으면 중심 그대로
         val center = WindowOcclusion.safeTapPoint(button, emptyList())
         assertTrue(center != null && center.fromCenter && center.x == 200 && center.y == 200)
+    }
+
+    @Test
+    fun safeTapPointOverridesCandidateCenterUsedForTapCoordinates() {
+        // R3-02: 중심이 모달에 덮인 후보의 center 는 잔여 가시 영역의 안전 좌표를 쓴다.
+        val plain = UiReadPolicy.UiCandidate(left = 100, top = 100, right = 300, bottom = 300)
+        assertEquals(200, plain.centerX)
+        assertEquals(200, plain.centerY)
+        val shifted = UiReadPolicy.UiCandidate(
+            left = 100, top = 100, right = 300, bottom = 300, tapCenterX = 200, tapCenterY = 145
+        )
+        assertEquals(200, shifted.centerX)
+        assertEquals(145, shifted.centerY)
     }
 
     @Test

@@ -509,12 +509,21 @@ object ActionScopeGuard {
         "그게아니라", "그게아니야", "아니야", "아니고", "아니", "아냐", "말고", "틀려", "그거말고"
     )
 
+    /** v1.2.9-test (code 68.5): 부정어 뒤에 남은 내용이 "취소·거절" 표현이면 정정이 아니라 중단이다(R3-01). */
+    private val CANCEL_MARKERS: List<String> = listOf(
+        "취소", "그만", "됐어", "됐다", "괜찮아", "괜찮", "하지마", "하지말", "보내지마", "보내지말", "안보내",
+        "안할래", "안해", "필요없어", "필요없", "놔둬", "놔", "멈춰", "멈춰줘", "스톱", "안돼", "안되", "안돼요", "중지"
+    )
+
     fun isCorrectionPayload(text: String): Boolean {
         var c = normalize(UtteranceNormalizer.normalize(text))
             .replace(Regex("[\\s\\p{Punct}~…]"), "")
         if (c.isEmpty()) return false
         for (d in CORRECTION_DENIALS.sortedByDescending { it.length }) c = c.replace(d, "")
-        return c.length >= 2
+        if (c.length < 2) return false
+        // "아니 보내지 마", "아니야 취소해", "아니 됐어" → 정정이 아니라 중단
+        if (CANCEL_MARKERS.any { c.contains(it) } && c.length <= 8) return false
+        return true
     }
 
     // ------------------------------------------------------------------ 의도 분석 (code 67: 3분류)

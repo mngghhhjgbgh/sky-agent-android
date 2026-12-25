@@ -74,6 +74,22 @@ class ActionScopeGuardCode68ClarifyTest {
     }
 
     @Test
+    fun negativeReplyWithCancelPhraseStopsNotCorrects() {
+        // R3-01: 부정어 + 취소·거절 표현은 정정이 아니라 중단이다.
+        assertFalse(ActionScopeGuard.isCorrectionPayload("아니 보내지 마"))
+        assertFalse(ActionScopeGuard.isCorrectionPayload("아니야 취소해"))
+        assertFalse(ActionScopeGuard.isCorrectionPayload("아니 됐어"))
+        assertFalse(ActionScopeGuard.isCorrectionPayload("아니 안 보낼래"))
+        val t = ActionScopeTracker(clock = { 1_000L })
+        t.onNewTurn("사랑래라보내줘")
+        t.requestSendClarify("사랑해", 1_000L)
+        t.onNewTurn("아니 보내지 마")
+        assertNull(t.pendingClarifyValue())
+        assertTrue(t.currentProfile().observeOnly)
+        assertFalse(t.currentProfile().sendContextUnlocked)
+    }
+
+    @Test
     fun negativeReplyWithNewPayloadIsCorrectionNotStop() {
         // R2-04: "아니 보고 싶어" 처럼 부정어 뒤에 새 내용이 있으면 작업 종료가 아니라 SEND 맥락을 유지한 정정으로 처리한다.
         val t = ActionScopeTracker(clock = { 1_000L })

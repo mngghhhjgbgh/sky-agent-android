@@ -88,17 +88,27 @@ object ClarificationPolicy {
      * v1.2.9-test (code 68.4): 모델이 STT 를 복원하지 않고 "사랑래라" 같은 깨진 인용 꼬리를 그대로 보내려는 경우
      *  — 발화에 그대로 포함돼 있어도 "'고'가 탈락한 축약 인용 꼬리(…라 + 보내/전송)"면 1회 확인한다(R2-04).
      */
+    /**
+     * v1.2.9-test (code 68.4): 모델이 STT 를 복원하지 않고 "사랑래라" 같은 깨진 인용 꼬리를 그대로 보내려는 경우
+     *  — 발화에 그대로 포함돼 있어도 1회 확인한다.
+     * v1.2.9-test (code 68.5 — R3-04): 원문에서 **공백 없이 붙여 쓴 "라보내/라전송"** 바로 앞부분과 이어질 때만 감지한다.
+     *  ("콜라 보내줘"·"카메라 보내줘" 같은 정상 명사 + 보내줘 오탐 방지)
+     */
     fun looksTruncatedQuoteTail(utterance: String, text: String): Boolean {
         val t = compact(text)
-        val u = compact(utterance)
-        if (t.length < 2 || u.isEmpty()) return false
-        val idx = u.indexOf(t)
+        if (t.length < 2) return false
+        val raw = utterance.trim()
+        if (raw.isEmpty()) return false
+        val idx = when {
+            raw.contains("라보내") -> raw.indexOf("라보내")
+            raw.contains("라전송") -> raw.indexOf("라전송")
+            else -> -1
+        }
         if (idx < 0) return false
-        val after = u.substring(idx + t.length)
-        // "사랑래" + "라보내줘" 처럼 '고'가 탈락한 축약 인용 꼬리, 또는 t 가 "…라" 로 끝나며 바로 보내 동사가 붙는 형태
-        val abbrevQuoteTail = after.startsWith("라보내") || after.startsWith("라전송")
-        val bareRaTail = t.endsWith("라") && !t.endsWith("라고") && (after.startsWith("보내") || after.startsWith("전송"))
-        return abbrevQuoteTail || bareRaTail
+        val head = raw.substring(0, idx + 1).replace(Regex("\\s+"), "")
+        if (head.endsWith(t)) return true
+        if (head.endsWith(t + "라")) return true
+        return false
     }
 
     /** 편집 거리가 [max] 이하인가(밴드 계산, 길이 차가 max 를 넘으면 즉시 false). */

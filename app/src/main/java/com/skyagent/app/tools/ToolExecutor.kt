@@ -325,6 +325,8 @@ class ToolExecutor(
                     scopeGuard.requestSendClarify(text, System.currentTimeMillis())
                     return clarifyNeededResponse(decision, text)
                 }
+                // v1.2.9-test (code 68.5): 새 문구 입력 → 이전 문구 전송 시도 잠금 해제(R3-03).
+                sendGuard.onNewInputText(text, nowMs)
                 return null
             }
             "tap", "tap_id", "tap_text" -> {
@@ -337,7 +339,12 @@ class ToolExecutor(
                 val iconHint = info.optString("icon_hint", "")
                 val isSendTarget = actionKind == "send" || iconHint == "send" || UiReadPolicy.sendScore(label, desc) > 0
                 if (isSendTarget) {
-                    val prior = sendGuard.blockerForResendTap(turnId, nowMs, lastRepeatAllowed)
+                    val pkg = try {
+                        SkyAccessibilityService.instance?.foregroundAppInfo()?.first.orEmpty()
+                    } catch (_: Throwable) {
+                        ""
+                    }
+                    val prior = sendGuard.blockerForResendTap(turnId, pkg, nowMs, lastRepeatAllowed)
                     return if (prior != null) resendTapBlockedResponse(prior) else null
                 }
                 return composerMisclickBlock(tool, args, turnId, nowMs, info)

@@ -84,13 +84,16 @@ class SendAttemptGuard(
     }
 
     /**
-     * v1.2.9-test (code 68.4): 전송 버튼이 사라지지 않고 유지되는 메신저에서, 전송 시도 직후
+     * v1.2.9-test (code 68.5): 전송 버튼이 사라지지 않고 유지되는 메신저에서, 전송 시도 직후
      * (검증됨 또는 모호) **전송 버튼을 다시 누르려는 탭**을 막는다(R2-03).
      *  - 같은 턴이거나 검증되지 않은 시도면 12초 이내 차단, repeatAllowed 면 해제.
+     *  - v1.2.9-test (code 68.5 — R3-03): 다른 앱·다른 문구의 정당한 전송을 막지 않도록,
+     *    패키지가 다르면 통과하고, 새 문구가 input_text 로 새로 입력되면(onNewInputText) 이전 시도를 잠금 해제한다.
      */
     @Synchronized
     fun blockerForResendTap(
         turnId: Long,
+        packageName: String = "",
         nowMs: Long,
         repeatAllowed: Boolean = false
     ): Attempt? {
@@ -99,12 +102,26 @@ class SendAttemptGuard(
             val a = attempts[i]
             val age = nowMs - a.atMs
             if (age < 0 || age > composerTtlMs) continue
+            if (packageName.isNotBlank() && a.packageName.isNotBlank() &&
+                !a.packageName.equals(packageName, ignoreCase = true)
+            ) continue
             if (!(a.sentVerified || a.fieldCleared != false)) continue
             val sameTurn = turnId < 0L || a.turnId < 0L || a.turnId == turnId
             if (!sameTurn && a.sentVerified) continue
             return a
         }
         return null
+    }
+
+    /**
+     * v1.2.9-test (code 68.5 — R3-03): 다른 문구를 새로 입력했으면 그 이전 문구의 전송 시도 잠금을 풀어
+     * 두 번째 메시지의 전송 버튼 탭을 허용한다(같은 문구 재입력은 blockerForRetype 이 먼저 막는다).
+     */
+    @Synchronized
+    fun onNewInputText(text: String, nowMs: Long) {
+        val key = normalizeText(text)
+        if (key.isEmpty()) return
+        attempts.removeAll { it.key != key && nowMs - it.atMs <= retypeTtlMs }
     }
 
     /**
