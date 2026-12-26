@@ -169,7 +169,10 @@ class PreToolSpeechGate(
      */
     fun onToolCall(nowMs: Long): Dropped {
         if (state != State.HOLDING) {
-            // ARMED/PASS_THROUGH/BYPASS — 다음 세그먼트는 toolResponse 뒤 재장전에서 정한다.
+            // PASS_THROUGH 에서 늦게 toolCall 이 온 경우에도 세그먼트를 닫고, 다음 세그먼트는
+            // toolResponse 뒤 재장전(armAfterToolResponse)에서 정한다.
+            if (state == State.PASS_THROUGH) state = if (eligible) State.ARMED else State.BYPASS
+            // ARMED/BYPASS — 그대로 둔다.
             return Dropped(0, 0)
         }
         val dropped = Dropped(heldPcmBytes, heldTranscript.length)

@@ -81,7 +81,7 @@ class PreToolSpeechGateTest {
         // 2단계: 중간 중계 → toolCall → 폐기
         assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("디엠 찾을게요.", 300L))
         g.onToolCall(400L)
-        assertEquals("디엠 찾을게요.".length, g.droppedTranscriptCharsTotal)
+        assertEquals("인스타 열어볼게요.".length + "디엠 찾을게요.".length, g.droppedTranscriptCharsTotal)
         assertNull(g.drainFlush())
         g.armAfterToolResponse(terminalVisual = false)
 
@@ -210,6 +210,25 @@ class PreToolSpeechGateTest {
         g.onTurnCompleteIdle()
         assertNull("cancelled buffer must never surface", g.drainFlush())
         assertEquals(0, g.flushedSegments)
+    }
+
+    @Test
+    fun lateToolCallAfterPassThroughReArmsForTheNextSegment() {
+        val g = gate()
+        g.beginUserTurn()
+        g.updateEligibility(true)
+        assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("길게 설명", 0L))
+        g.poll(PreToolSpeechGate.HOLD_TIMEOUT_MS)
+        assertNotNull(g.drainFlush())
+        assertEquals(PreToolSpeechGate.State.PASS_THROUGH, g.state)
+        // 1.1초 상한으로 풀린 뒤 뒤늦게 toolCall 이 와도 다음 세그먼트를 위해 ARMED 로 돌아간다.
+        val dropped = g.onToolCall(1_200L)
+        assertTrue(dropped.isEmpty)
+        assertEquals(PreToolSpeechGate.State.ARMED, g.state)
+        g.armAfterToolResponse(terminalVisual = false)
+        assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("누를게요", 1_300L))
+        g.onToolCall(1_400L)
+        assertEquals(1, g.droppedSegments)
     }
 
     @Test

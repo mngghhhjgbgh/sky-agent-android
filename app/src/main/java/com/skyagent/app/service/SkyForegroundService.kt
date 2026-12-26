@@ -243,6 +243,26 @@ class SkyForegroundService : Service() {
     private var pendingStallNudgeAt: Long = 0L
     private val stallNudgeFlushRunnable = Runnable { flushPendingStallNudge() }
 
+    /** v1.2.9-test (code 71): HOLDING 중 다음 청크가 없어도 1100ms 상한에 풀리게 하는 서비스 측 타이머 플래그. */
+    @Volatile
+    private var speechGateHoldTimerScheduled: Boolean = false
+    private val speechGateHoldTimeoutRunnable = Runnable {
+        speechGateHoldTimerScheduled = false
+        if (running) {
+            try {
+                speechGate.poll(SystemClock.uptimeMillis())
+                drainSpeechGateFlush()
+                if (speechGate.isHolding) {
+                    // 아직 상한 미달이면 50ms 뒤 다시 확인한다(연속 예약 없음).
+                    speechGateHoldTimerScheduled = true
+                    mainHandler.removeCallbacks(speechGateHoldTimeoutRunnable)
+                    mainHandler.postDelayed(speechGateHoldTimeoutRunnable, 50L)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS(배경 추론 모드의 중간 발화 세그먼트) 보류 중인지. */
     @Volatile
     private var interactionInProgress: Boolean = false
@@ -2625,7 +2645,10 @@ class SkyForegroundService : Service() {
                     PreToolSpeechGate.Feed.PASS
                 }
                 drainSpeechGateFlush()
-                if (feed == PreToolSpeechGate.Feed.HELD) return
+                if (feed == PreToolSpeechGate.Feed.HELD) {
+                    syncSpeechGateHoldTimer()
+                    return
+                }
                 selfHeardFilter.recordModelAudio(nowMs)
                 audioPlayer?.enqueue(pcm)
                 if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
@@ -2850,7 +2873,10 @@ class SkyForegroundService : Service() {
                     PreToolSpeechGate.Feed.PASS
                 }
                 drainSpeechGateFlush()
-                if (feed == PreToolSpeechGate.Feed.HELD) return
+                if (feed == PreToolSpeechGate.Feed.HELD) {
+                    syncSpeechGateHoldTimer()
+                    return
+                }
                 if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
                 deliverOutputTranscript(clean, nowMs)
             }
@@ -2902,6 +2928,7 @@ class SkyForegroundService : Service() {
                     }
                 } catch (_: Throwable) {
                 }
+                syncSpeechGateHoldTimer()
                 liveGotResponse = true
                 modelGenerating = true
                 modelRespondedInTurn = true
@@ -2940,6 +2967,7 @@ class SkyForegroundService : Service() {
                     speechGate.cancel()
                 } catch (_: Throwable) {
                 }
+                syncSpeechGateHoldTimer()
                 pendingStallNudge = false
                 mainHandler.removeCallbacks(stallNudgeFlushRunnable)
                 setActivity(AgentActivityState.LISTENING)
@@ -3143,6 +3171,7 @@ class SkyForegroundService : Service() {
         } catch (_: Throwable) {
         }
         drainSpeechGateFlush()
+        syncSpeechGateHoldTimer()
         // v1.2.9-test (code 66.2): 완성된 턴 자막으로 허위 완료 클레임을 1회 판정하고, 필요하면 짧은 사실 정정을 보류한다.
         var claimCorrectionIssuedNow = false
         try {
@@ -3240,6 +3269,25 @@ class SkyForegroundService : Service() {
         Log.i(TAG, "speech gate flushed (${f.pcmBytes}B, ${f.transcript.length} chars)")
     }
 
+    /**
+     * v1.2.9-test (code 71): 게이트가 HOLDING 이면 1100ms 상한 타이머를 걸고, HOLDING 이 아니면 내린다.
+     *  - poll(nowMs) 는 청크가 들어올 때만 돌므로, 청크 1개 뒤 조용해져도 타이머가 상한을 풀어 준다.
+     */
+    private fun syncSpeechGateHoldTimer() {
+        try {
+            val holding = speechGate.isHolding
+            if (holding && !speechGateHoldTimerScheduled) {
+                speechGateHoldTimerScheduled = true
+                mainHandler.removeCallbacks(speechGateHoldTimeoutRunnable)
+                mainHandler.postDelayed(speechGateHoldTimeoutRunnable, PreToolSpeechGate.HOLD_TIMEOUT_MS)
+            } else if (!holding && speechGateHoldTimerScheduled) {
+                speechGateHoldTimerScheduled = false
+                mainHandler.removeCallbacks(speechGateHoldTimeoutRunnable)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     /** v1.2.9-test (code 71): 게이트를 통과해 실제로 재생·표시되는 출력 전사만 자막·가드·기억으로 보낸다. */
     private fun deliverOutputTranscript(clean: String, nowMs: Long) {
         try {
@@ -3322,6 +3370,13 @@ class SkyForegroundService : Service() {
             Log.i(TAG, "action stall nudge injected=$injected (waited=${waited}ms)")
             if (injected) {
                 completionCorrectionVideoPauseUntil = SystemClock.elapsedRealtime() + STALL_NUDGE_VIDEO_PAUSE_MS
+                // v1.2.9-test (code 71): 넛지 응답에서 다시 예고하며 도구를 부르는 경우까지 걸러내도록 게이트를 재장전한다.
+                try {
+                    speechGate.beginUserTurn()
+                    updateSpeechGateEligibility(userTurnTracker.currentUtterance())
+                    syncSpeechGateHoldTimer()
+                } catch (_: Throwable) {
+                }
             }
         } catch (_: Throwable) {
         }
@@ -3357,6 +3412,7 @@ class SkyForegroundService : Service() {
             speechGate.cancel()
         } catch (_: Throwable) {
         }
+        syncSpeechGateHoldTimer()
         pendingStallNudge = false
         pendingStallNudgeAt = 0L
         mainHandler.removeCallbacks(stallNudgeFlushRunnable)
@@ -3463,6 +3519,7 @@ class SkyForegroundService : Service() {
                 speechGate.cancel()
             } catch (_: Throwable) {
             }
+            syncSpeechGateHoldTimer()
             pendingStallNudge = false
             mainHandler.removeCallbacks(stallNudgeFlushRunnable)
             fillerSuppressedAt = SystemClock.uptimeMillis()
@@ -4328,6 +4385,7 @@ class SkyForegroundService : Service() {
             speechGate.cancel()
         } catch (_: Throwable) {
         }
+        speechGateHoldTimerScheduled = false
         cancelStallTimers()
         liveUsingWebRtc = false
         try {
