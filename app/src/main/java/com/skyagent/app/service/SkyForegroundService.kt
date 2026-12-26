@@ -246,7 +246,7 @@ class SkyForegroundService : Service() {
     /** v1.2.9-test (code 71): HOLDING 중 다음 청크가 없어도 1100ms 상한에 풀리게 하는 서비스 측 타이머 플래그. */
     @Volatile
     private var speechGateHoldTimerScheduled: Boolean = false
-    private val speechGateHoldTimeoutRunnable = Runnable {
+    private val speechGateHoldTimeoutRunnable: Runnable = Runnable {
         speechGateHoldTimerScheduled = false
         if (running) {
             try {
