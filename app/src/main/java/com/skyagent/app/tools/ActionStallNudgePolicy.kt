@@ -42,14 +42,24 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
     var nudgesSentThisTurn: Int = 0
         private set
 
+    /** v1.2.10 (code 73): 마지막 넛지를 보낸 시점의 이번 턴 도구 호출 수 — 이후 홈 진전(도구 호출)이 없으면 다시 넛지하지 않는다. */
+    private var lastNudgeToolCalls: Int = -1
+
+    /** decide() 가 마지막으로 판정한 입력의 도구 호출 수( markSent 기본값용). */
+    private var lastDecidedToolCalls: Int = -1
+
     fun onNewUserTurn() {
         sentThisTurn = false
         nudgesSentThisTurn = 0
+        lastNudgeToolCalls = -1
+        lastDecidedToolCalls = -1
     }
 
     fun reset() {
         sentThisTurn = false
         nudgesSentThisTurn = 0
+        lastNudgeToolCalls = -1
+        lastDecidedToolCalls = -1
     }
 
     /**
@@ -65,6 +75,10 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         if (hasQuestionMarker(text)) return null
         if (hasUnavailableMarker(text)) return null
         if (nudgesSentThisTurn >= maxNudgesPerTurn) return null
+        // v1.2.10 (code 73): 넛지 뒤에 도구 호출이 한 번도 없이 또 턴이 끝났으면(연속 무도구) 잔소리 루프 방지 — 중단.
+        //  넛지 뒤에 새 도구 호출이 있었다면(진전) 다음 체크포인트에서 다시 깨울 수 있다.
+        if (nudgesSentThisTurn > 0 && input.toolCallsThisTurn <= lastNudgeToolCalls) return null
+        lastDecidedToolCalls = input.toolCallsThisTurn
 
         // A) Intent-Only Stall — toolCall 0회 + 예고 표지 (턴당 1회)
         if (input.toolCallsThisTurn <= 0) {
@@ -89,10 +103,11 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
     /** 기존 호환: 넛지 대상이면 true. */
     fun shouldNudge(input: Input): Boolean = decide(input) != null
 
-    /** 실제로 넛지를 주입했을 때 호출한다(Intent-Only 락 + 총 횟수 증가). */
-    fun markSent(kind: String = KIND_INTENT_ONLY) {
+    /** 실제로 넛지를 주입했을 때 호출한다(Intent-Only 락 + 총 횟수 증가 + 무도구 연속 캡 기준 갱신). */
+    fun markSent(kind: String = KIND_INTENT_ONLY, toolCallsAtNudge: Int = lastDecidedToolCalls) {
         if (kind == KIND_INTENT_ONLY) sentThisTurn = true
         nudgesSentThisTurn += 1
+        lastNudgeToolCalls = toolCallsAtNudge
     }
 
     /** v1.2.9-test (code 71) 호환 오버로드. */

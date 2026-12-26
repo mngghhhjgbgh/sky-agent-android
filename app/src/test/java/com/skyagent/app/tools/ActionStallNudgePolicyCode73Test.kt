@@ -40,16 +40,33 @@ class ActionStallNudgePolicyCode73Test {
         assertEquals(ActionStallNudgePolicy.KIND_UNFINISHED_WORK, d!!.kind)
         assertEquals(ActionStallNudgePolicy.UNFINISHED_NUDGE_TEXT, d.text)
         p.markSent(d.kind)
-        // 다단계에서 또 멈추면 다시 깨울 수 있다(턴당 상한 3회).
-        assertTrue(p.decide(i) != null)
-        p.markSent(ActionStallNudgePolicy.KIND_UNFINISHED_WORK)
-        assertTrue(p.decide(i) != null)
-        p.markSent(ActionStallNudgePolicy.KIND_UNFINISHED_WORK)
+        // 넛지 뒤에 새 도구 호출이 없는 채 또 멈추면 재넛지 금지(연속 무도구 캡 = 1)
+        assertNull("no new tool call since nudge", p.decide(input(transcript = "인스타는 열었어요.", tools = 3, unfinished = true)))
+        // 새 도구 호출로 진전했는데 또 멈추면 다시 깨울 수 있다(턴당 상한 3회).
+        val second = p.decide(input(transcript = "인스타는 열었어요.", tools = 4, unfinished = true))
+        assertTrue(second != null)
+        p.markSent(second!!.kind)
+        val third = p.decide(input(transcript = "유튜브 열었어요.", tools = 5, unfinished = true))
+        assertTrue(third != null)
+        p.markSent(third!!.kind)
         assertEquals(3, p.nudgesSentThisTurn)
-        assertNull("cap reached", p.decide(i))
+        assertNull("cap reached", p.decide(input(transcript = "유튜브 열었어요.", tools = 6, unfinished = true)))
         p.onNewUserTurn()
         assertEquals(0, p.nudgesSentThisTurn)
-        assertTrue("next user turn resets cap", p.decide(i) != null)
+        assertTrue("next user turn resets cap", p.decide(input(transcript = "유튜브 열었어요.", tools = 1, unfinished = true)) != null)
+    }
+
+    @Test
+    fun repeatedNudgesRequireNewToolCallInBetween() {
+        val p = ActionStallNudgePolicy()
+        val first = p.decide(input(transcript = "인스타는 열었어요.", tools = 2, unfinished = true))
+        assertTrue(first != null)
+        p.markSent(first!!.kind)
+        // 같은 도구 호출 수로 또 IDLE → 즉시 중단(무한 잔소리 봉쇄)
+        assertNull(p.decide(input(transcript = "인스타는 열었어요.", tools = 2, unfinished = true)))
+        assertNull(p.decide(input(transcript = "", tools = 2, multiTask = true)))
+        // 도구 호출이 늘면 다시 허용
+        assertTrue(p.decide(input(transcript = "", tools = 3, multiTask = true)) != null)
     }
 
     @Test

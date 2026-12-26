@@ -2738,19 +2738,25 @@ class ToolExecutor(
                 "최신 ui_elements의 새 tap_id/center 로 남은 스텝을 이어가세요."
         }
         val hint = if (isSend) {
-            "The batch paused because a send could NOT be verified (status=send_uncertain, sent_verified=false). " +
-                "Read the latest ui_elements/action_buttons on the attached screen: if the text is still in the input field, " +
+            "The batch paused because a send could NOT be verified (status=send_uncertain, sent_verified=false) — a checkpoint, NOT completion. " +
+                "Do not speak a pause message or end the turn. Read the latest ui_elements/action_buttons on the attached screen: if the text is still in the input field, " +
                 "tap the Send button (tap_id / tap_text / tap) and check sent_verified=true; or tell the user plainly it is not sent yet. " +
                 "remaining_steps lists what is left."
         } else if (isUnverified) {
             "The batch paused because step $pausedStep ($pausedAction) could NOT be verified on the fresh screen " +
-                "(status=paused_unverified, verification.result=unverified). Do NOT say the whole request is done. " +
-                "Check the latest screen/ui_elements: if it took effect, continue with remaining_steps; if not, retry with a fresh target; " +
+                "(status=paused_unverified, verification.result=unverified) — a checkpoint, NOT completion. Do NOT say the whole request is done and do not speak a pause line. " +
+                "Check the latest screen/ui_elements: if it took effect, immediately continue with remaining_steps; if not, retry with a fresh target; " +
                 "otherwise tell the user honestly what is not done yet. remaining_steps lists what is left."
         } else {
             "The screen changed after an earlier step, so this step stopped safely before using a stale tap_id/tap coordinate " +
-                "(status=paused_screen_changed). Use the fresh ui_elements tap_id / center on the attached screen to continue with remaining_steps. " +
+                "(status=paused_screen_changed) — a checkpoint, NOT completion. Do not stop or speak a pause line: the remaining steps were NOT executed. " +
+                "Immediately call the next tool using the fresh ui_elements tap_id / center on the attached screen for remaining_steps. " +
                 "Do not reuse old ids or coordinates."
+        }
+        val nextInstruction = if (isSend || isUnverified) {
+            "Checkpoint only — the user's request is NOT finished. Do not speak; inspect the fresh screen and immediately invoke the next tool to finish the remaining_steps."
+        } else {
+            "Checkpoint only — the user's request is NOT finished and remaining_steps were NOT executed. Do not speak; inspect fresh ui_elements and immediately invoke the next tool for the remaining_steps."
         }
         return JSONObject()
             .put("status", reason)
@@ -2759,6 +2765,9 @@ class ToolExecutor(
             .put("completed_action", false)
             .put("not_done_yet", true)
             .put("retryable", true)
+            .put("continuation_required", true)
+            .put("stop_turn_allowed", false)
+            .put("next_instruction", nextInstruction)
             .put("completed_steps", completedCount)
             .put("total_steps", total)
             .put("paused_step", pausedStep)
