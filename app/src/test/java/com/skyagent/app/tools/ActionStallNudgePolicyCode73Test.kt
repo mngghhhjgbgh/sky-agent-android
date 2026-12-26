@@ -27,7 +27,7 @@ class ActionStallNudgePolicyCode73Test {
         goalStatus = status,
         toolCallsThisTurn = tools,
         claimCorrectionIssuedThisTurn = correction,
-        outputTranscript: String = transcript,
+        outputTranscript = transcript,
         unfinishedWork = unfinished,
         multiTaskTurn = multiTask,
         userInterrupted = interrupted
