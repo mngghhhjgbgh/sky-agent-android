@@ -104,7 +104,10 @@ class ActionStallNudgePolicyCode73Test {
         assertNull("intent-only hard lock once per turn", p.decide(intentOnly))
         // 같은 턴에서 도구 호출 뒤 중간 멈춤이 나면 unfinished 모드로는 깨울 수 있다.
         val unfinished = input(transcript = "인스타 열었어요.", tools = 1, unfinished = true)
-        assertNotNullDecision(p.decide(unfinished))
+        val second = p.decide(unfinished)
+        assertNotNullDecision(second)
+        assertEquals(ActionStallNudgePolicy.KIND_UNFINISHED_WORK, second!!.kind)
+        p.markSent(second.kind)
         assertEquals(2, p.nudgesSentThisTurn)
     }
 
