@@ -81,7 +81,7 @@ class PreToolSpeechGateTest {
         // 2단계: 중간 중계 → toolCall → 폐기
         assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("디엠 찾을게요.", 300L))
         g.onToolCall(400L)
-        assertEquals("인스타 열어볼게요.".length + "디엠 찾을게요.".length, g.droppedTranscriptCharsTotal)
+        assertEquals("인스타 열어볼게요.".length.toLong() + "디엠 찾을게요.".length.toLong(), g.droppedTranscriptCharsTotal)
         assertNull(g.drainFlush())
         g.armAfterToolResponse(terminalVisual = false)
 
