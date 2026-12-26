@@ -2559,11 +2559,9 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 cr.set(rect)
             }
-            val freshScan = try {
-                scanWindows()
-            } catch (_: Throwable) {
-                null
-            }
+            // v1.2.10 (code 73): 직전에 이 호출이 방금 읽은 창 스캔(scan)을 그대로 재사용한다 — 같은 호출 안에서
+            //  수천 ms도 안 지났는데 scanWindows() 를 한 번 더 돌리는 것은 중복 순회였다(오괄릭 판정 로직은 그대로 유지).
+            val freshScan: WindowScan? = scan
             val winIdx = if (target.windowIndex >= 0) target.windowIndex else freshScan?.indexOfRoot(clickable) ?: -1
             val occ = if (freshScan != null && winIdx >= 0) freshScan.occludersFor(winIdx) else emptyList()
             // v1.2.9-test (code 68): False Occlusion 수정 —
@@ -3402,8 +3400,9 @@ class SkyAccessibilityService : AccessibilityService() {
 
         // submit=true: 다중 성공 신호 폴링(입력창 소거·보낸 글자 출현·화면 변화·오류 없음)으로 전송 여부를 판정한다.
         // v1.2.9-test (code 68): 한 번만 샘플링하면 말풍선이 트리에 올라오기 전에 탈락한다 → deadline 까지 폴링.
-        val beforeTexts = collectScreenTextsSnapshot()
-        val beforeButtons = sendButtonStateSnapshot()
+        val beforeSurface = collectSendSurfaceSnapshot()
+        val beforeTexts = beforeSurface.first
+        val beforeButtons = beforeSurface.second
         val method = submitInput(target)
         var after: String? = null
         var cleared: Boolean? = null
@@ -3654,6 +3653,19 @@ class SkyAccessibilityService : AccessibilityService() {
         return extractScreenTexts(collectCandidates(scan, w, h).map { it.ui })
     }
 
+    /**
+     * v1.2.10 (code 73): 전송 검증용 화면 스냅샷(글자·전송 버튼 상태)을 **한 번의 창 스캔**으로 함께 만든다.
+     * 예전에는 글자 목록과 버튼 상태를 각각 스캔해 증거 1회당 전체 트리 순회가 2회였다.
+     */
+    private fun collectSendSurfaceSnapshot(): Pair<List<String>, List<Boolean>> {
+        val scan = scanWindows()
+        if (scan.roots.isEmpty()) return emptyList<String>() to emptyList()
+        val (w, h) = screenSize()
+        if (w <= 0 || h <= 0) return emptyList<String>() to emptyList()
+        val cands = collectCandidates(scan, w, h).map { it.ui }
+        return extractScreenTexts(cands) to extractSendButtonStates(cands, w, h)
+    }
+
     /** 화면의 send 버튼 활성 상태 목록(전후 비교용). */
     private fun sendButtonStateSnapshot(): List<Boolean> {
         val scan = scanWindows()
@@ -3706,8 +3718,9 @@ class SkyAccessibilityService : AccessibilityService() {
         beforeTexts: List<String>,
         beforeButtons: List<Boolean>
     ): SendVerificationPolicy.Evidence {
-        val afterTexts = collectScreenTextsSnapshot()
-        val afterButtons = sendButtonStateSnapshot()
+        val afterSurface = collectSendSurfaceSnapshot()
+        val afterTexts = afterSurface.first
+        val afterButtons = afterSurface.second
         val newTexts = SendVerificationPolicy.newScreenTexts(beforeTexts, afterTexts)
         // v1.2.9-test (code 68.4): 단순 '포함'이 아니라 **멀티셋 빈도 증가**를 새 말풍선 신호로 쓴다.
         //  (대화방에 이미 "사랑해"가 있고 이번 전송이 실패해 입력창이 빈 경우와 구분 — R2-01)
@@ -4531,7 +4544,8 @@ class SkyAccessibilityService : AccessibilityService() {
         val assigned = if (mp.reliable) {
             // v1.2.7-test (code 48): 이 스냅샷을 만든 화면 상태 키를 함께 저장한다(tap_id 실행 직전 비교용).
             val stateKey = try {
-                somStateKey()
+                // v1.2.10 (code 73): 이미 읽은 창 스캔을 넘겨 내부 scanWindows() 재호출을 없엤다.
+                somStateKey(scan)
             } catch (_: Throwable) {
                 ""
             }
@@ -4674,8 +4688,14 @@ class SkyAccessibilityService : AccessibilityService() {
         // v1.2.7-test (code 51): 의도-범위 가드 — 번호표 대상이 요청하지 않은 부작용 버튼이면 누르지 않는다.
         scopeBlockJson(scopeProfile, item.label, "", item.resId, zone = item.zone, rowContext = item.rowContext)
             ?.let { return it }
+        // v1.2.10 (code 73): 상태 키(somStateKey)와 라이브 이동 검사(liveMoveVerdict)가 같은 순간의 창 스캔을 공유한다.
+        val preScanForId = try {
+            scanWindows()
+        } catch (_: Throwable) {
+            null
+        }
         val currentKey = try {
-            somStateKey()
+            somStateKey(preScanForId)
         } catch (_: Throwable) {
             ""
         }
@@ -4692,7 +4712,7 @@ class SkyAccessibilityService : AccessibilityService() {
         // v1.2.7-test (code 49): 라이브 이동 검사 — 누르기 직전 실제 화면에서 같은 요소의 현재 중심을 찾는다.
         val mp = mapping()
         val verdict = try {
-            liveMoveVerdict(item, mp)
+            liveMoveVerdict(item, mp, preScanForId)
         } catch (_: Throwable) {
             null
         }
@@ -4809,9 +4829,10 @@ class SkyAccessibilityService : AccessibilityService() {
     /** v1.2.7-test (code 49): tap_id 대상의 라이브 위치를 현재 화면 후보에서 다시 찾아 이동 여부를 판정한다. */
     private fun liveMoveVerdict(
         item: SomElementMap.SomItem,
-        mp: CoordinateSpace.Mapping
+        mp: CoordinateSpace.Mapping,
+        preScan: WindowScan? = null
     ): TapTargetSnap.MoveVerdict? {
-        val scan = scanWindows()
+        val scan = preScan ?: scanWindows()
         if (scan.roots.isEmpty()) return null
         val (w, h) = screenSize()
         if (w <= 0 || h <= 0) return null
@@ -5020,10 +5041,11 @@ class SkyAccessibilityService : AccessibilityService() {
     /**
      * v1.2.7-test (code 48): 화면 상태 키 — 패키지 + IME 상단 + 포커스된 노드 바운드 + 활성 앱 화면 지문.
      * tap_id 스냅샷 시점과 누르기 직전을 비교해, 키보드가 올라오거나 화면이 바뀐 뒤의 엉뚱한 탭을 막는다.
+     * v1.2.10 (code 73): 이미 캐처한 창 스캔(preScan)을 넘기면 내부 scanWindows() 를 생략한다(도구 1회당 중복 스캔 제거).
      */
-    private fun somStateKey(): String {
+    private fun somStateKey(preScan: WindowScan? = null, activeRoot: AccessibilityNodeInfo? = null): String {
         val active = try {
-            rootInActiveWindow
+            activeRoot ?: rootInActiveWindow
         } catch (_: Throwable) {
             null
         }
@@ -5033,7 +5055,7 @@ class SkyAccessibilityService : AccessibilityService() {
             ""
         }
         val scan = try {
-            scanWindows()
+            preScan ?: scanWindows()
         } catch (_: Throwable) {
             null
         }

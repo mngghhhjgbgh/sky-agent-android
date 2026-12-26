@@ -1,0 +1,136 @@
+package com.skyagent.app.tools
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * v1.2.10 (code 73): ActionStallNudgePolicy — 멀티태스크 중간 멈춤(Unfinished-Work Stall) 확장 테스트.
+ */
+class ActionStallNudgePolicyCode73Test {
+
+    private fun input(
+        transcript: String = "",
+        tools: Int = 2,
+        unfinished: Boolean = false,
+        multiTask: Boolean = false,
+        status: String = "EXECUTING",
+        correction: Boolean = false,
+        action: Boolean = true,
+        observe: Boolean = false
+    ) = ActionStallNudgePolicy.Input(
+        actionRequestTurn = action,
+        observeOnly = observe,
+        goalStatus = status,
+        toolCallsThisTurn = tools,
+        claimCorrectionIssuedThisTurn = correction,
+        outputTranscript = transcript,
+        unfinishedWork = unfinished,
+        multiTaskTurn = multiTask
+    )
+
+    @Test
+    fun unfinishedChecklistAfterToolsFiresAndIsCappedPerTurn() {
+        val p = ActionStallNudgePolicy()
+        val i = input(transcript = "인스타는 열었어요.", tools = 3, unfinished = true)
+        val d = p.decide(i)
+        assertTrue(d != null)
+        assertEquals(ActionStallNudgePolicy.KIND_UNFINISHED_WORK, d!!.kind)
+        assertEquals(ActionStallNudgePolicy.UNFINISHED_NUDGE_TEXT, d.text)
+        p.markSent(d.kind)
+        // 다단계에서 또 멈추면 다시 깨울 수 있다(턴당 상한 3회).
+        assertTrue(p.decide(i) != null)
+        p.markSent(ActionStallNudgePolicy.KIND_UNFINISHED_WORK)
+        assertTrue(p.decide(i) != null)
+        p.markSent(ActionStallNudgePolicy.KIND_UNFINISHED_WORK)
+        assertEquals(3, p.nudgesSentThisTurn)
+        assertNull("cap reached", p.decide(i))
+        p.onNewUserTurn()
+        assertEquals(0, p.nudgesSentThisTurn)
+        assertTrue("next user turn resets cap", p.decide(i) != null)
+    }
+
+    @Test
+    fun unfinishedWorkNudgesEvenWhenTranscriptIsEmpty() {
+        val p = ActionStallNudgePolicy()
+        val d = p.decide(input(transcript = "   ", tools = 1, unfinished = true))
+        assertTrue(d != null)
+        assertEquals(ActionStallNudgePolicy.KIND_UNFINISHED_WORK, d!!.kind)
+    }
+
+    @Test
+    fun multiTaskTurnMidStopWithContinuationMarkerFiresWithoutChecklist() {
+        val p = ActionStallNudgePolicy()
+        assertTrue(
+            p.decide(input(transcript = "인스타는 열었어요. 이제 유튜브 열게요.", tools = 2, multiTask = true)) != null
+        )
+        assertTrue(
+            p.decide(input(transcript = "Opened Instagram. Now I'll search YouTube.", tools = 2, multiTask = true)) != null
+        )
+        // 빈 출력으로 조용히 턴을 끝낸 멀티태스크도 깨운다.
+        assertTrue(p.decide(input(transcript = "", tools = 2, multiTask = true)) != null)
+    }
+
+    @Test
+    fun singleTaskPlainSentenceAndFinalReportsAreNeverNudged() {
+        val p = ActionStallNudgePolicy()
+        assertNull("single-task plain sentence (no multi-task cue)", p.decide(input(transcript = "인스타 열었어요.", tools = 1, multiTask = false)))
+        assertNull("final report marker", p.decide(input(transcript = "다 됐어요. 이제 다 했어요.", tools = 2, multiTask = true)))
+        assertNull("final report en", p.decide(input(transcript = "All done. Both are finished.", tools = 2, multiTask = true)))
+        assertNull("unfinished but final report", p.decide(input(transcript = "모두 완료했어요.", tools = 2, unfinished = true)))
+    }
+
+    @Test
+    fun questionUnavailableAwaitingCorrectionObserveNeverNudgeMidTask() {
+        val p = ActionStallNudgePolicy()
+        assertNull(p.decide(input(transcript = "유튜브에서 뭐라고 검색할까요?", tools = 2, unfinished = true)))
+        assertNull(p.decide(input(transcript = "유튜브는 못 찾았어요.", tools = 2, unfinished = true)))
+        assertNull(p.decide(input(transcript = "I can't find it.", tools = 2, unfinished = true)))
+        assertNull(p.decide(input(tools = 2, unfinished = true, status = "AWAITING_CLARIFY")))
+        assertNull(p.decide(input(tools = 2, unfinished = true, status = "AWAITING_CONFIRM")))
+        assertNull(p.decide(input(tools = 2, unfinished = true, correction = true)))
+        assertNull(p.decide(input(tools = 2, unfinished = true, observe = true)))
+        assertNull(p.decide(input(tools = 2, unfinished = true, action = false)))
+    }
+
+    @Test
+    fun intentOnlyLegacyLockRemainsOnePerTurnWhileUnfinishedCapIsSeparate() {
+        val p = ActionStallNudgePolicy()
+        val intentOnly = input(transcript = "인스타그램 열어볼게요.", tools = 0, multiTask = true)
+        assertEquals(ActionStallNudgePolicy.KIND_INTENT_ONLY, p.decide(intentOnly)!!.kind)
+        p.markSent() // default kind = intent_only
+        assertNull("intent-only hard lock once per turn", p.decide(intentOnly))
+        // 같은 턴에서 도구 호출 뒤 중간 멈춤이 나면 unfinished 모드로는 깨울 수 있다.
+        val unfinished = input(transcript = "인스타 열었어요.", tools = 1, unfinished = true)
+        assertNotNullDecision(p.decide(unfinished))
+        assertEquals(2, p.nudgesSentThisTurn)
+    }
+
+    @Test
+    fun multiTaskUtteranceDetection() {
+        assertTrue(ActionStallNudgePolicy.isMultiTaskUtterance("인스타 열고 수연한테 메시지 보내줘"))
+        assertTrue(ActionStallNudgePolicy.isMultiTaskUtterance("유튜브 열어서 노래 검색하고 첫 번째 틀어줘"))
+        assertTrue(ActionStallNudgePolicy.isMultiTaskUtterance("먼저 설정 열고 배터리 확인해줘"))
+        assertTrue(ActionStallNudgePolicy.isMultiTaskUtterance("open Instagram then send a DM to Suyeon"))
+        assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance("인스타 열어"))
+        assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance("설정 열어줘"))
+        assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance(""))
+    }
+
+    @Test
+    fun unfinishedNudgeTextIsPlainEnglishWithoutTagsOrHangul() {
+        val text = ActionStallNudgePolicy.UNFINISHED_NUDGE_TEXT
+        assertTrue(text.contains("not finished yet"))
+        assertTrue(text.contains("Do not speak"))
+        assertTrue(text.contains("call the next required tool"))
+        assertFalse("no bracket tags (read-aloud risk)", text.contains("["))
+        val hangul = Regex("[\\uac00-\\ud7a3\\u1100-\\u11ff\\u3130-\\u318f]")
+        assertFalse(hangul.containsMatchIn(text))
+    }
+
+    private fun assertNotNullDecision(d: ActionStallNudgePolicy.Decision?) {
+        assertTrue("expected a nudge decision", d != null)
+    }
+}

@@ -104,6 +104,14 @@ class ToolExecutor(
     /** v1.2.9-test (code 66): 동작 직전에 읽어 둔 검증용 스냅샷(전/후 비교 — somMap·tap 스냅샷 불변). */
     private var preActionSnapshot: PostActionVerification.Snapshot? = null
 
+    /**
+     * v1.2.10 (code 73): 직전 도구 응답에서 만든 화면 스냅샷 캐시(캡처 시각 = uptimeMillis).
+     * 그 뒤로 접근성 UI 이벤트가 없고 신선하면 다음 도구의 '동작 전' 스냅샷으로 재사용해
+     * 도구 1회당 전체 트리 스캔(captureVerificationElements)을 한 번은 통째로 줄인다.
+     */
+    private var cachedScreenSnapshot: PostActionVerification.Snapshot? = null
+    private var cachedScreenSnapshotAtMs: Long = 0L
+
     /** v1.2.9-test (code 66): 같은 방향 스크롤 연속 무변화 횟수(목록 바닥 도달 힌트용). */
     private var lastScrollDirection: String = ""
     private var scrollUnchangedStreak: Int = 0
@@ -194,6 +202,20 @@ class ToolExecutor(
         checklist.currentStepLabel()
     } catch (_: Throwable) {
         ""
+    }
+
+    /** v1.2.10 (code 73): 배치 체크리스트에 아직 끝나지 않은 단계가 남아 있는가(중간 멈춤 감지용). */
+    fun hasRemainingChecklistWork(): Boolean = try {
+        checklist.hasRemainingWork()
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** v1.2.10 (code 73): 의도-범위 가드가 이번 턴의 행동 도구를 잠갔는가(예산·스톨·반복 차단) — 잠겼으면 넛지로 깨우지 않는다. */
+    fun isActionLocked(): Boolean = try {
+        scopeGuard.isLocked()
+    } catch (_: Throwable) {
+        false
     }
 
     /**
@@ -367,6 +389,9 @@ class ToolExecutor(
                 return null
             }
             "tap", "tap_id", "tap_text" -> {
+                // v1.2.10 (code 73): 최근 전송 시도가 없으면 재전송·컴포저 오클릭 하드 가드는 절대 발동하지 않는다.
+                //  tap 좌표의 전체 트리 스캔(resolveTapTargetInfo)을 건너뛰어 클릭 지연을 줄인다(전송 흐름에서만 스캔).
+                if (!sendGuard.hasRecentAttempt(nowMs)) return null
                 // v1.2.9-test (code 68.4): 전송 버튼 재탭이면 재전송 가드, 아니면 컴포저 보조 버튼 오클릭 가드(R2-03).
                 val info = resolveTapTargetInfo(tool, args) ?: return null
                 val actionKind = info.optString("action_kind", "")
@@ -1757,6 +1782,7 @@ class ToolExecutor(
         // ---- v1.2.9-test (code 66): 도구별 사후 완료 검증(Post-Action Verification) ----
         if (tool == "execute_actions" || !PostActionVerification.isSupported(tool)) return
         val afterSnap = verificationSnapshotOf(snapshot)
+        rememberScreenSnapshot(afterSnap)
         val status = response.optString("status", "")
         val sendChecked = response.optBoolean("send_checked", false)
         val submitFlag = args.optBoolean("submit", false) || tool == "send"
@@ -1826,8 +1852,9 @@ class ToolExecutor(
             val elapsed = SystemClock.elapsedRealtime() - toolStartAtElapsed
             val remainingWatchdogMs = budgetMs - elapsed
             if (remainingWatchdogMs >= waitMs + 500L) {
-                val after2 = recheckSnapshotOnce(waitMs)
+                val after2 = recheckSnapshotOnce(waitMs, eventBaselineUptime)
                 if (after2 != null) {
+                    rememberScreenSnapshot(after2)
                     try {
                         verdict = PostActionVerification.evaluate(
                             inputs.copy(
@@ -1881,6 +1908,20 @@ class ToolExecutor(
     private fun capturePreActionSnapshot(name: String): PostActionVerification.Snapshot? {
         val tool = CommandDeduplicator.canonicalToolName(name)
         if (!PostActionVerification.isSupported(tool) || tool == "execute_actions") return null
+        // v1.2.10 (code 73): 직전 응답 스냅샷 이후 접근성 UI 이벤트가 없고 신선하면(≤ SNAPSHOT_REUSE_MAX_AGE_MS)
+        //  화면이 그대로이므로 전체 트리 재스캔을 생략하고 그대로 쓴다(정확도 동일, 스캔 1회 절약).
+        try {
+            val svc0 = SkyAccessibilityService.instance
+            val cached = cachedScreenSnapshot
+            if (svc0 != null && cached != null) {
+                val nowUp = SystemClock.uptimeMillis()
+                val age = nowUp - cachedScreenSnapshotAtMs
+                if (age in 0..SNAPSHOT_REUSE_MAX_AGE_MS && svc0.lastUiEventAt() <= cachedScreenSnapshotAtMs) {
+                    return cached
+                }
+            }
+        } catch (_: Throwable) {
+        }
         return try {
             val svc = SkyAccessibilityService.instance ?: return null
             val elements = svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT)
@@ -1894,6 +1935,13 @@ class ToolExecutor(
         } catch (_: Throwable) {
             null
         }
+    }
+
+    /** v1.2.10 (code 73): 방금 읽은 화면 스냅샷을 다음 도구의 '동작 전' 스냅샷 재사용용으로 보관한다. */
+    private fun rememberScreenSnapshot(snap: PostActionVerification.Snapshot?) {
+        if (snap == null) return
+        cachedScreenSnapshot = snap
+        cachedScreenSnapshotAtMs = snap.capturedAtMs
     }
 
     /** v1.2.9-test (code 66): postProcess 스냅샷 → 검증용 Snapshot. */
@@ -1929,9 +1977,18 @@ class ToolExecutor(
      * v1.2.9-test (code 66.2): 1회 제한 재확인(bounded recheck) — [waitMs] 대기 후 경량 트리만 다시 읽는다.
      *  취소되면 CancellationException 을 그대로 전파한다.
      */
-    private suspend fun recheckSnapshotOnce(waitMs: Long): PostActionVerification.Snapshot? {
+    private suspend fun recheckSnapshotOnce(waitMs: Long, @Suppress("UNUSED_PARAMETER") eventBaselineUptime: Long = 0L): PostActionVerification.Snapshot? {
+        // v1.2.10 (code 73): 고정 sleep 대신 이벤트 기반 early-exit — 재확인 시작 시각 이후 UI 이벤트가 오면
+        //  짧은 정착(RECHECK_EVENT_SETTLE_MS)만 두고 바로 다시 읽는다(이벤트가 없으면 waitMs 상한까지 잔다).
+        //  기준 시각은 반드시 '지금'이어야 한다 — 액션 직후의 이벤트(과거)를 새 변화로 오인하면 안 된다.
         try {
-            kotlinx.coroutines.delay(waitMs)
+            val baseline = SystemClock.uptimeMillis()
+            val woke = safeAwaitUiEvent(baseline, waitMs)
+            if (woke > 0L) {
+                kotlinx.coroutines.delay(RECHECK_EVENT_SETTLE_MS)
+            } else {
+                kotlinx.coroutines.delay(waitMs)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -2083,6 +2140,7 @@ class ToolExecutor(
         } catch (_: Throwable) {
             null
         }
+        rememberScreenSnapshot(afterSnap)
         val tt = res.optJSONObject("tapped_target")
         val tappedFound = tt?.optBoolean("found", false) == true
         val label = tt?.optString("label", "").orEmpty()
@@ -2142,8 +2200,9 @@ class ToolExecutor(
         // v1.2.9-test (code 66.2/66.3): 호출자가 넘긴 예산·횟수 상한(배치 경과 9s 미만, 배치 전체 최대 2회) 안에서만 재확인.
         if (PostActionVerification.shouldRecheck(verdict) && canRecheck()) {
             val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
-            val after2 = recheckSnapshotOnce(waitMs)
+            val after2 = recheckSnapshotOnce(waitMs, eventBaselineUptime)
             if (after2 != null) {
+                rememberScreenSnapshot(after2)
                 try {
                     verdict = PostActionVerification.evaluate(
                         inputs.copy(
@@ -2335,6 +2394,12 @@ class ToolExecutor(
         val batchStartElapsed = SystemClock.elapsedRealtime()
         // v1.2.9-test (code 66.3): 배치 전체 재확인 횟수 상한(2회) — 반응 없는 화면에서 스텝마다 지연 누적 방지.
         var batchRecheckLeft = 2
+        // v1.2.10 (code 73): 스텝 직후 지문을 기억해 (a) 다음 스텝의 stale 검사·(b) 스텝별 진행 판정에 재사용한다.
+        //  (code 59~72 는 진행 판정도 batchInitialFp 와 비교해, 첫 화면 변화 뒤에는 모든 스텝을 '변화 있음'으로 셌다)
+        var prevStepFp = batchInitialFp
+        var settledFpKnown = false
+        var settledFp = -1L
+        var settledFpAtUptime = 0L
         for (i in 0 until steps.length()) {
             // v1.2.8-test (code 61): 바지인·수동 정지로 job 이 취소되면 다음 스텝으로 넘어가지 않는다.
             coroutineContext.ensureActive()
@@ -2364,7 +2429,10 @@ class ToolExecutor(
             // v1.2.6 (code 47): 앞 스텝이 화면을 바꿨는데 이 스텝이 tap_id/tap(x,y) 라면 stale 위험 → 안전 일시정지.
             if (ActionBatchPolicy.requiresFreshScreen(stepName)) {
                 val curFp = try {
-                    service?.screenFingerprint() ?: -1L
+                    // v1.2.10 (code 73): 직전 스텝 정착 뒤 UI 이벤트가 없으면 그 지문을 그대로 쓴다(전체 해시 순회 1회 절약).
+                    val evSince = SkyAccessibilityService.instance?.lastUiEventAt() ?: 0L
+                    if (settledFpKnown && evSince <= settledFpAtUptime) settledFp
+                    else service?.screenFingerprint() ?: -1L
                 } catch (_: Throwable) {
                     -1L
                 }
@@ -2497,6 +2565,9 @@ class ToolExecutor(
                     } catch (_: Throwable) {
                         -1L
                     }
+                    settledFpKnown = true
+                    settledFp = curFp
+                    settledFpAtUptime = SystemClock.uptimeMillis()
                     // v1.2.9-test (code 66): 스텝별 사후 검증 — 미확인이면 일시정지, 실패면 중단하고 정직하게 보고한다.
                     val stepVerdict = evaluateBatchStep(
                         stepName, stepArgs, res, stepBefore, stepStartUptime,
@@ -2551,8 +2622,9 @@ class ToolExecutor(
                     checklist.markStepDone(i, res.optString("status", "ok"), TaskChecklist.VerifyState.VERIFIED)
                     lastCompletedAction = stepName
                     try {
-                        val stepChanged = ActionBatchPolicy.screenChanged(batchInitialFp, curFp)
+                        val stepChanged = ActionBatchPolicy.screenChanged(prevStepFp, curFp)
                         scopeGuard.noteExecuted(ToolStatus.isExecSucceeded(res.optString("status", "ok")), stepChanged)
+                        prevStepFp = curFp
                     } catch (_: Throwable) {
                     }
                 }
@@ -2779,6 +2851,12 @@ class ToolExecutor(
         private const val RECHECK_WAIT_MS_DEFAULT = 350L
         private const val RECHECK_WAIT_MS_APP = 500L
         private const val BATCH_SOFT_DEADLINE_MS = 11_000L
+
+        /** v1.2.10 (code 73): 재확인 이벤트 기반 early-exit — 이벤트가 온 뒤 정착 대기(ms). */
+        private const val RECHECK_EVENT_SETTLE_MS = 48L
+
+        /** v1.2.10 (code 73): 직전 응답 스냅샷을 '동작 전' 스냅샷으로 재사용하는 최대 나이(ms). */
+        private const val SNAPSHOT_REUSE_MAX_AGE_MS = 4_000L
 
     }
 }

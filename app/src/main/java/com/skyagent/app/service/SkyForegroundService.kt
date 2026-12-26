@@ -241,6 +241,10 @@ class SkyForegroundService : Service() {
     private var pendingStallNudge: Boolean = false
     @Volatile
     private var pendingStallNudgeAt: Long = 0L
+
+    /** v1.2.10 (code 73): 보낼 넛지 문구(Intent-Only / Unfinished-Work) — 예약 시점에 결정해 둔다. */
+    @Volatile
+    private var pendingStallNudgeText: String = ""
     private val stallNudgeFlushRunnable = Runnable { flushPendingStallNudge() }
 
     /** v1.2.9-test (code 71): HOLDING 중 다음 청크가 없어도 1100ms 상한에 풀리게 하는 서비스 측 타이머 플래그. */
@@ -3337,6 +3341,13 @@ class SkyForegroundService : Service() {
     private fun maybeScheduleActionStallNudge(claimCorrectionIssuedNow: Boolean) {
         if (!running) return
         if (pendingClaimCorrection.isNotEmpty() || claimCorrectionIssuedNow || claimCorrectionIssuedThisTurn) return
+        // v1.2.10 (code 73): 의도-범위 가드가 턴을 잠갔으면(예산·스톨·반복 차단) 정상 종료다 — 넛지 금지.
+        val locked = try {
+            toolExecutor?.isActionLocked() ?: false
+        } catch (_: Throwable) {
+            false
+        }
+        if (locked) return
         val utterance = try {
             userTurnTracker.currentUtterance()
         } catch (_: Throwable) {
@@ -3348,22 +3359,34 @@ class SkyForegroundService : Service() {
             ""
         }
         val intent = PreToolSpeechGate.analyzeActionRequestTurn(utterance)
+        val unfinished = try {
+            toolExecutor?.hasRemainingChecklistWork() ?: false
+        } catch (_: Throwable) {
+            false
+        }
         val input = ActionStallNudgePolicy.Input(
             actionRequestTurn = intent.actionRequest,
             observeOnly = intent.observeOnly,
             goalStatus = status,
             toolCallsThisTurn = toolCallsThisUserTurn,
             claimCorrectionIssuedThisTurn = claimCorrectionIssuedThisTurn,
-            outputTranscript = userTurnOutputTranscript.toString()
+            outputTranscript = userTurnOutputTranscript.toString(),
+            // v1.2.10 (code 73): 배치 체크리스트 잔여 · 멀티태스크 발화 신호 — 도구 호출 뒤 중간 멈춤도 깨운다.
+            unfinishedWork = unfinished,
+            multiTaskTurn = ActionStallNudgePolicy.isMultiTaskUtterance(utterance)
         )
-        if (!actionStallNudge.shouldNudge(input)) return
-        actionStallNudge.markSent()
+        val decision = actionStallNudge.decide(input) ?: return
+        actionStallNudge.markSent(decision.kind)
         pendingStallNudge = true
+        pendingStallNudgeText = decision.text
         pendingStallNudgeAt = SystemClock.uptimeMillis()
         stallNudgeToken = stallNudgeEpoch
         mainHandler.removeCallbacks(stallNudgeFlushRunnable)
         mainHandler.postDelayed(stallNudgeFlushRunnable, STALL_NUDGE_RETRY_MS)
-        Log.i(TAG, "action stall nudge scheduled (toolCalls=0, transcript=${input.outputTranscript.take(60)})")
+        Log.i(
+            TAG,
+            "action stall nudge scheduled (kind=${decision.kind}, toolCalls=$toolCallsThisUserTurn, unfinished=$unfinished, transcript=${input.outputTranscript.take(60)})"
+        )
     }
 
     /** v1.2.9-test (code 71): 예약된 예고-멈춤 넛지를 모델·오디오가 잔잔해진 뒤 1회 주입한다. */
@@ -3399,7 +3422,9 @@ class SkyForegroundService : Service() {
         }
         pendingStallNudge = false
         try {
-            val injected = liveClient?.sendClientContent(ActionStallNudgePolicy.NUDGE_TEXT, turnComplete = true) ?: false
+            val nudgeText = pendingStallNudgeText.ifBlank { ActionStallNudgePolicy.NUDGE_TEXT }
+            pendingStallNudgeText = ""
+            val injected = liveClient?.sendClientContent(nudgeText, turnComplete = true) ?: false
             Log.i(TAG, "action stall nudge injected=$injected (waited=${waited}ms)")
             if (injected) {
                 completionCorrectionVideoPauseUntil = SystemClock.elapsedRealtime() + STALL_NUDGE_VIDEO_PAUSE_MS

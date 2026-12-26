@@ -20,8 +20,13 @@ import com.skyagent.app.accessibility.UiReadPolicy
  */
 object ActionScopeGuard {
 
-    /** 한 사용자 턴에서 실제로 실행할 수 있는 행동 도구 호출 수(execute_actions 각 스텝도 1회로 센다). */
-    const val MAX_ACTIONS_PER_TURN = 12
+    /**
+     * 한 사용자 턴에서 실제로 실행할 수 있는 행동 도구 호출 수(execute_actions 각 스텝도 1회로 센다).
+     * v1.2.10 (code 73): 12 → 36. 사용자가 한 발화에 여러 일을 시키면(“A 하고 B 하고 C”) 12회 예산이
+     *  중간에 소진되어 정상적인 멀티태스크가 TURN_BUDGET_EXCEEDED 로 멈췄다. 하위 작업 3개분(12×3)을
+     *  기본으로 주고, 상한은 그대로 두어 폭주 루프는 막는다.
+     */
+    const val MAX_ACTIONS_PER_TURN = 36
 
     /** 화면 변화가 없는 실행이 이만큼 연속되면 턴을 잠그고 보고만 하게 한다. (code 67: 2 → 3) */
     const val MAX_NO_PROGRESS_STREAK = 3

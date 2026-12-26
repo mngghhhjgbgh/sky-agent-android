@@ -63,6 +63,19 @@ class TaskChecklist(private val maxSteps: Int = 16) {
 
     fun size(): Int = items.size
 
+    /**
+     * v1.2.10 (code 73): 아직 끝나지 않은 단계(대기·진행·일시정지)가 남아 있는가 —
+     * 배치가 paused_* 로 멈춘 뒤 모델이 말로만 턴을 끝낼 때 '남은 일 있음' 신호로 쓴다.
+     */
+    fun hasRemainingWork(): Boolean = items.any {
+        it.status == Status.PENDING || it.status == Status.CURRENT || it.status == Status.PAUSED
+    }
+
+    /** v1.2.10 (code 73): 남은(대기·진행·일시정지) 단계 수. */
+    fun remainingWorkCount(): Int = items.count {
+        it.status == Status.PENDING || it.status == Status.CURRENT || it.status == Status.PAUSED
+    }
+
     /** v1.2.8-test (code 57): 재연결 컨텍스트에 붙일 현재(또는 다음) 남은 단계 라벨. 상태를 바꾸지 않는다. */
     fun currentStepLabel(): String {
         val it = items.firstOrNull { it.status == Status.CURRENT || it.status == Status.PAUSED }

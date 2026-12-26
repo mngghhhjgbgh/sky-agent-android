@@ -3,22 +3,21 @@ package com.skyagent.app.tools
 /**
  * v1.2.9-test (code 71): "예고만 하고 멈춘 턴"(Intent-Only Stall) 전용 1회 넛지 정책 — 순수 Kotlin.
  *
- * 사용자 제보: `"행동을 먼저하고 말을하면 좋겠어"`.
- *  - 행동 요청 턴인데 모델이 도구를 한 번도 부르지 않고("toolCall 0회") 예고·대기 멘트만 남긴 채
- *    turnComplete(IDLE) 로 턴을 끝내면, 사용자는 아무 일도 일어나지 않은 채 기다리게 된다.
- *  - 이때 code 66 의 허위 완료 정정처럼 숨은 `clientContent` 1회 넛지로 "말 없이 지금 바로 도구를 호출하라"고 깨운다.
- *
- * 오탐을 막기 위해 다음 6가지가 **모두 참일 때만** 발동한다(턴당 1회 하드 락):
- *  1) 이번 사용자 발화가 행동 요청 턴(강한 실행 동사)이고, 순수 화면 읽기(OBSERVE_ONLY)가 아니며,
- *     진행 중 목표가 확인 질문(AWAITING_CLARIFY)·승인 대기(AWAITING_CONFIRM) 상태가 아님.
- *  2) 이번 사용자 턴의 toolCall 이 0회.
- *  3) CompletionClaimGuard 가 이번 턴에 허위 완료 정정(pendingClaimCorrection)을 발행하지 않음(상호 배타 — 정정이 우선).
- *  4) 출력 전사에 질문 표지("?", 까요, 나요, 누구, 어느, 맞나요, 할까요 / ?, which, who, should I, shall I)가 없음.
- *  5) 출력 전사에 "이미 / 없어요 / 못 찾 / 안 보여 / 불가능 / 할 수 없 / 실패"(EN: already, cannot, can't find, unable, failed)가 없음.
- *  6) 출력 전사에 미실행 예고 표지(할게요, 하겠습니다, 드릴게요, 볼게요, 눌러볼, 열어볼, 찾아볼, 잠시만 / I'll, I will, Let me, Going to, one moment)가 있음.
- *  + 턴당 1회 하드 락 — 다음 사용자 발화·인터럽트·재연결에서 리셋.
+ * v1.2.10 (code 73): **다단계 중간 멈춤(Unfinished-Work Stall)** 대응 확장.
+ *  - code 71 규칙은 `toolCall == 0회`인 턴만 봤다. 그래서 한 발화에 여러 일을 시킨 뒤
+ *    1~2단계를 수행하고 말로만 마무리하거나(예: "이제 다음 거 할게요…" 후 턴 종료) 배치가
+ *    일시정지(paused_*)된 채 턴이 끝나면 아무도 이어서 진행시키지 않아 사용자 눈에는 "중간에 멈춤"이 됐다.
+ *  - 이제 두 갈래로 판정한다.
+ *    A) Intent-Only Stall(기존): toolCall 0회 + 예고 표지 + 질문/미발견 아님 → 턴당 1회.
+ *    B) Unfinished-Work Stall(신규): toolCall ≥1회여도 ① 체크리스트에 남은 단계가 있거나
+ *       (일시정지된 execute_actions), ② 여러 일 요청(multiTaskTurn)인데 턴이 끝났고 출력이 비었거나
+ *       이어가기·예고 표지("이제/다음으로/할게요…")가 있으며 최종 완료·질문·미발견 표지가 없을 때
+ *       "남은 단계가 있으니 말 없이 다음 도구를 호출하라"는 숨은 clientContent 넛지를 보낸다.
+ *    - B 는 턴당 최대 [MAX_NUDGES_PER_TURN]회까지(다단계에서 한 번 깨워도 또 멈추는 경우가 있어 1회 제한을 풀었다).
+ *    - CompletionClaimGuard 정정이 발행된 턴·확인/승인 대기(AWAITING_*)·관찰 전용·질문/미발견/최종보고 표지에서는 절대 발동하지 않는다.
+ *  - 넛지 문구는 대괄호 태그 없는 영문 자연어(낭독 금지·EN 한글 0자).
  */
-class ActionStallNudgePolicy {
+class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_TURN) {
 
     data class Input(
         val actionRequestTurn: Boolean,
@@ -26,44 +25,93 @@ class ActionStallNudgePolicy {
         val goalStatus: String = "",
         val toolCallsThisTurn: Int = 0,
         val claimCorrectionIssuedThisTurn: Boolean = false,
-        val outputTranscript: String = ""
+        val outputTranscript: String = "",
+        /** v1.2.10 (code 73): TaskChecklist 에 아직 끝나지 않은 단계(대기·진행·일시정지)가 남아 있는가. */
+        val unfinishedWork: Boolean = false,
+        /** v1.2.10 (code 73): 이번 사용자 발화가 여러 일(순차 연결어·여러 동작)을 한 번에 요청했는가. */
+        val multiTaskTurn: Boolean = false
     )
 
+    data class Decision(val text: String, val kind: String)
+
+    /** v1.2.9-test (code 71): Intent-Only(예고만 하고 도구 0회) 넛지를 이미 보냈는가 — 턴당 1회 하드 락. */
     var sentThisTurn: Boolean = false
+        private set
+
+    /** v1.2.10 (code 73): 이번 사용자 턴에서 보낸 넛지 총 횟수(두 갈래 합산, 상한 [maxNudgesPerTurn]). */
+    var nudgesSentThisTurn: Int = 0
         private set
 
     fun onNewUserTurn() {
         sentThisTurn = false
+        nudgesSentThisTurn = 0
     }
 
     fun reset() {
         sentThisTurn = false
+        nudgesSentThisTurn = 0
     }
 
-    /** 조건을 모두 만족하면 true (아직 발동 전 상태 표시는 호출자가 [markSent] 로 확정). */
-    fun shouldNudge(input: Input): Boolean {
-        if (sentThisTurn) return false
-        if (!input.actionRequestTurn || input.observeOnly) return false
+    /**
+     * 지금 넛지를 보내야 하는지 판정한다. 보내야 하면 문구·종류를 돌려주고, 아니면 null.
+     * 호출자는 실제 전송에 성공한 뒤 [markSent] 를 부른다.
+     */
+    fun decide(input: Input): Decision? {
+        if (!input.actionRequestTurn || input.observeOnly) return null
         val st = input.goalStatus.trim().uppercase()
-        if (st == "AWAITING_CLARIFY" || st == "AWAITING_CONFIRM") return false
-        if (input.toolCallsThisTurn > 0) return false
-        if (input.claimCorrectionIssuedThisTurn) return false
+        if (st == "AWAITING_CLARIFY" || st == "AWAITING_CONFIRM") return null
+        if (input.claimCorrectionIssuedThisTurn) return null
         val text = input.outputTranscript.trim()
-        if (text.isEmpty()) return false
-        if (hasQuestionMarker(text)) return false
-        if (hasUnavailableMarker(text)) return false
-        if (!hasStallPreambleMarker(text)) return false
-        return true
+        if (hasQuestionMarker(text)) return null
+        if (hasUnavailableMarker(text)) return null
+        if (nudgesSentThisTurn >= maxNudgesPerTurn) return null
+
+        // A) Intent-Only Stall — toolCall 0회 + 예고 표지 (턴당 1회)
+        if (input.toolCallsThisTurn <= 0) {
+            if (sentThisTurn) return null
+            if (text.isEmpty()) return null
+            if (!hasStallPreambleMarker(text)) return null
+            return Decision(NUDGE_TEXT, KIND_INTENT_ONLY)
+        }
+
+        // B) Unfinished-Work Stall — 도구는 호출했지만 남은 일이 있는데 턴이 끝남
+        if (hasFinalReportMarker(text)) return null
+        if (input.unfinishedWork) {
+            // 남은 단계가 체크리스트에 있다 — 출력이 비었어도 깨운다(일시정지 응답 뒤 침묵 종료 포함).
+            return Decision(UNFINISHED_NUDGE_TEXT, KIND_UNFINISHED_WORK)
+        }
+        if (input.multiTaskTurn && (text.isEmpty() || hasStallPreambleMarker(text) || hasContinuationMarker(text))) {
+            return Decision(UNFINISHED_NUDGE_TEXT, KIND_UNFINISHED_WORK)
+        }
+        return null
     }
 
-    fun markSent() {
-        sentThisTurn = true
+    /** 기존 호환: 넛지 대상이면 true. */
+    fun shouldNudge(input: Input): Boolean = decide(input) != null
+
+    /** 실제로 넛지를 주입했을 때 호출한다(Intent-Only 락 + 총 횟수 증가). */
+    fun markSent(kind: String = KIND_INTENT_ONLY) {
+        if (kind == KIND_INTENT_ONLY) sentThisTurn = true
+        nudgesSentThisTurn += 1
     }
+
+    /** v1.2.9-test (code 71) 호환 오버로드. */
+    fun markSent() = markSent(KIND_INTENT_ONLY)
 
     companion object {
         /** `sendClientContent` 로 보낼 1회 넛지(대괄호 태그 없이 자연어 — 낭독 방지). */
         const val NUDGE_TEXT =
             "You only spoke without calling any tool. Do not speak; call the required tool immediately now."
+
+        /** v1.2.10 (code 73): 남은 단계가 있는데 턴을 끝낸 경우의 넛지. */
+        const val UNFINISHED_NUDGE_TEXT =
+            "The user's request is not finished yet — steps are still remaining. Do not speak; call the next required tool now and continue until the whole request is done."
+
+        const val KIND_INTENT_ONLY = "intent_only"
+        const val KIND_UNFINISHED_WORK = "unfinished_work"
+
+        /** v1.2.10 (code 73): 다단계 작업에서 한 턴에 허용하는 총 넛지 횟수. */
+        const val MAX_NUDGES_PER_TURN = 3
 
         private val QUESTION_MARKERS_KO: List<String> = listOf(
             "까요", "나요", "누구", "어느", "맞나요", "할까요", "될까요", "있나요", "뭐예요", "뭐야", "일까요", "ㄹ까요"
@@ -78,11 +126,37 @@ class ActionStallNudgePolicy {
         )
 
         private val STALL_MARKERS_KO: List<String> = listOf(
-            "할게요", "하겠습니다", "하겠어요", "드릴게요", "볼게요", "눌러볼", "열어볼", "찾아볼", "해볼게", "잠시만", "잠깐만"
+            "할게요", "하겠습니다", "하겠어요", "드릴게요", "볼게요", "눌러볼", "열어볼", "찾아볼", "해볼게", "잠시만", "잠깐만",
+            "열게요", "보낼게요", "할 거예요", "할거예요", "할 건데요"
         )
         private val STALL_MARKERS_EN: List<String> = listOf(
             "i'll", "i will", "let me", "going to", "one moment", "just a moment", "hold on"
         )
+
+        /** v1.2.10 (code 73): "이제 다음 단계로" 뉘앙스 — 멀티태스크 중간 중단 감지용. */
+        private val CONTINUATION_MARKERS_KO: List<String> = listOf(
+            "다음으로", "그다음", "그 다음", "다음은", "이제", "이어서", "계속해서", "그리고 나서", "그리고나서", "다음 단계"
+        )
+        private val CONTINUATION_MARKERS_EN: List<String> = listOf(
+            "next,", "next step", "next i", "then i", "after that", "now i", "now let", "moving on", "next up"
+        )
+
+        /** v1.2.10 (code 73): 최종 완료 보고로 보이는 표현 — 남은 일이 있어도 이 말 뒤엔 넛지를 보내지 않는다(허위 완료는 CompletionClaimGuard 담당). */
+        private val FINAL_REPORT_MARKERS_KO: List<String> = listOf(
+            "다 됐", "다됐", "모두 완료", "모두 했", "모두했", "다 했어", "다했어", "끝났", "완료했", "전부 했", "전부했", "작업 완료", "요청 완료"
+        )
+        private val FINAL_REPORT_MARKERS_EN: List<String> = listOf(
+            "all done", "all finished", "is done", "are done", "completed", "finished", "task complete"
+        )
+
+        /** v1.2.10 (code 73): 한 발화에 여러 일을 시켰다고 볼 수 있는 순차·병렬 연결 표지. */
+        private val MULTITASK_MARKERS: List<String> = listOf(
+            "그리고", "그다음", "그 다음", "하고 나서", "하고나서", "하고서", "또 ", "먼저", "다음에", "이따", "후에",
+            "하고 ", "해서", "갔다가", "and then", "after that", "also ", "first ", "then "
+        )
+
+        /** v1.2.10 (code 73): 한국어 연결어미("열고 ", "검색하며 ")로 두 가지 일을 이은 발화. */
+        private val MULTITASK_CONNECTIVE_REGEX = Regex("[가-힣](고|며)\\s")
 
         fun hasQuestionMarker(text: String): Boolean {
             if (text.contains("?")) return true
@@ -101,6 +175,26 @@ class ActionStallNudgePolicy {
             if (STALL_MARKERS_KO.any { text.contains(it) }) return true
             val lower = text.lowercase()
             return STALL_MARKERS_EN.any { lower.contains(it) }
+        }
+
+        fun hasContinuationMarker(text: String): Boolean {
+            if (CONTINUATION_MARKERS_KO.any { text.contains(it) }) return true
+            val lower = text.lowercase()
+            return CONTINUATION_MARKERS_EN.any { lower.contains(it) }
+        }
+
+        fun hasFinalReportMarker(text: String): Boolean {
+            if (FINAL_REPORT_MARKERS_KO.any { text.contains(it) }) return true
+            val lower = text.lowercase()
+            return FINAL_REPORT_MARKERS_EN.any { lower.contains(it) }
+        }
+
+        /** v1.2.10 (code 73): 사용자 발화가 여러 일을 한 번에 요청한 멀티태스크인가(보수적 표지 기반). */
+        fun isMultiTaskUtterance(text: String): Boolean {
+            val lower = text.trim().lowercase()
+            if (lower.isEmpty()) return false
+            if (MULTITASK_MARKERS.any { lower.contains(it) }) return true
+            return MULTITASK_CONNECTIVE_REGEX.containsMatchIn(text.trim())
         }
     }
 }

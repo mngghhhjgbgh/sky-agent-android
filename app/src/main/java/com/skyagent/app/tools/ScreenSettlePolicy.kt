@@ -18,7 +18,7 @@ package com.skyagent.app.tools
 object ScreenSettlePolicy {
 
     /** revision 확인 간격(ms) — 한 번의 확인 주기마다 서비스가 화면을 즉시 1장 캡처해 revision 을 갱신한다. */
-    const val POLL_MS = 200L
+    const val POLL_MS = 120L
 
     /** 자리 잡음으로 판정하기 위한 연속 무변화 확인 횟수(2회 = 400ms). */
     const val STABLE_CHECKS = 2
@@ -36,7 +36,7 @@ object ScreenSettlePolicy {
      * v1.2.7-test (code 49): 캡처↔UI 스캔 일관성 재시도 — 캡처 전 화면 상태 키와 스캔 스냅샷 키가
      * 다르면(애니메이션·스크롤 중) 이 간격만큼 쉬고 다시 캡처·스캔한다.
      */
-    const val CAPTURE_RETRY_DELAY_MS = 140L
+    const val CAPTURE_RETRY_DELAY_MS = 100L
 
     /** v1.2.7-test (code 49): 캡처↔스캔 일관성 재시도 최대 횟수. */
     const val CAPTURE_MAX_RETRIES = 2
@@ -75,10 +75,12 @@ object ScreenSettlePolicy {
      */
     fun specFor(toolName: String, submit: Boolean = false, waitMs: Long = 800L): Spec = when (canonical(toolName)) {
         "open_app" -> Spec(500L, 2000L, eventMinMs = 500L, requireContentReady = true)
-        "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(250L, 1200L)
-        "swipe", "scroll" -> Spec(250L, 900L)
-        "input_text" -> if (submit) Spec(150L, 900L) else Spec(120L, 500L)
-        "draw_path", "draw_shape" -> Spec(120L, 600L)
+        // v1.2.10 (code 73): 고정 최소 대기 축소(250→120ms) — 이벤트가 오면 이벤트 판정이 먼저이고,
+        //  이벤트가 없는 화면(게임·캔버스)의 revision 폴백도 POLL_MS 120ms 라 약 0.36초에 정착한다.
+        "tap", "tap_id", "tap_text", "press_back", "press_home" -> Spec(120L, 1200L)
+        "swipe", "scroll" -> Spec(120L, 900L)
+        "input_text" -> if (submit) Spec(100L, 900L) else Spec(80L, 500L)
+        "draw_path", "draw_shape" -> Spec(80L, 600L)
         "wait" -> {
             val ms = waitMs.coerceIn(100L, 5000L)
             Spec(ms, ms, pollMs = 0L, stableChecks = 0)

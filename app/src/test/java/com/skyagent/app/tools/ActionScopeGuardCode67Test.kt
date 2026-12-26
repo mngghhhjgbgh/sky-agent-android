@@ -46,7 +46,8 @@ class ActionScopeGuardCode67Test {
             assertTrue("${b.reasonCode} hints one short report", b.nextStepHint.contains("do not ask follow-up questions"))
             assertFalse("${b.reasonCode} must not encourage asking", b.nextStepHint.contains("Ask the user"))
         }
-        assertEquals(ActionScopeGuard.MAX_ACTIONS_PER_TURN, 12)
+        // v1.2.10 (code 73): 12 → 36 (멀티태스크 한 발화가 중간에 예산으로 멈추지 않게 — 하위 작업 3개분)
+        assertEquals(ActionScopeGuard.MAX_ACTIONS_PER_TURN, 36)
         assertEquals(ActionScopeGuard.MAX_NO_PROGRESS_STREAK, 3)
         assertEquals(ActionScopeGuard.NEXT_CONFIRM_ONCE, ActionScopeGuard.NEXT_CONFIRM_ONCE)
     }

@@ -50,6 +50,20 @@ class SendAttemptGuard(
     fun lastAttempt(): Attempt? = attempts.lastOrNull()
 
     /**
+     * v1.2.10 (code 73): 최근 [windowMs] 안에 전송 시도 기록이 하나라도 있는가 —
+     * 오클릭·재전송 하드 가드가 발동할 수 없는 흐름에서 tap 좌표의 전체 트리 스캔(resolveTapTargetInfo)을
+     * 건너뛰기 위한 저비용 선검사다.
+     */
+    @Synchronized
+    fun hasRecentAttempt(nowMs: Long, windowMs: Long = maxOf(retypeTtlMs, composerTtlMs)): Boolean {
+        for (i in attempts.indices.reversed()) {
+            val age = nowMs - attempts[i].atMs
+            if (age in 0..windowMs) return true
+        }
+        return false
+    }
+
+    /**
      * 같은 사용자 턴에서 방금 전송 시도(초안 비움 또는 검증)한 **같은 문구**를 다시 `input_text` 하려는가.
      * 막아야 하면 그 attempt 를, 아니면 null 을 돌려준다.
      */

@@ -20,12 +20,13 @@ class ScreenSettlePolicyTest {
         assertEquals(2000L, open.maxMs)
 
         val tap = ScreenSettlePolicy.specFor("tap")
-        assertEquals(250L, tap.minMs)
+        // v1.2.10 (code 73): 고정 최소 대기 250→120ms(이벤트 판정 우선·revision 폴백 POLL_MS 120ms)
+        assertEquals(120L, tap.minMs)
         assertEquals(1200L, tap.maxMs)
 
         // v1.2.8 (code 46): tap_id 는 tap 과 같은 규격.
         val tapId = ScreenSettlePolicy.specFor("tap_id")
-        assertEquals(250L, tapId.minMs)
+        assertEquals(120L, tapId.minMs)
         assertEquals(1200L, tapId.maxMs)
 
         val swipe = ScreenSettlePolicy.specFor("swipe")
@@ -34,13 +35,13 @@ class ScreenSettlePolicyTest {
         // v1.2.8 (code 46): input_text 는 자체 검증(text_verified/field_cleared)이 있어 뒤따르는 안정화 대기를 줄였다.
         val typeOnly = ScreenSettlePolicy.specFor("input_text", submit = false)
         val submit = ScreenSettlePolicy.specFor("input_text", submit = true)
-        assertEquals(120L, typeOnly.minMs)
+        assertEquals(80L, typeOnly.minMs)
         assertEquals(500L, typeOnly.maxMs)
-        assertEquals(150L, submit.minMs)
+        assertEquals(100L, submit.minMs)
         assertEquals(900L, submit.maxMs)
 
         val draw = ScreenSettlePolicy.specFor("draw_path")
-        assertEquals(120L, draw.minMs)
+        assertEquals(80L, draw.minMs)
         assertEquals(600L, draw.maxMs)
 
         val wait = ScreenSettlePolicy.specFor("wait", waitMs = 1234L)
@@ -139,7 +140,7 @@ class ScreenSettlePolicyTest {
 
     @Test
     fun captureConsistencyRetriesOnlyWhenStateKeyDiffers() {
-        assertEquals(140L, ScreenSettlePolicy.CAPTURE_RETRY_DELAY_MS)
+        assertEquals(100L, ScreenSettlePolicy.CAPTURE_RETRY_DELAY_MS)
         assertEquals(2, ScreenSettlePolicy.CAPTURE_MAX_RETRIES)
         // 같은 화면 상태 키면 한 번에 통과.
         assertTrue(ScreenSettlePolicy.captureConsistent("pkg|ime|focus|123", "pkg|ime|focus|123"))
