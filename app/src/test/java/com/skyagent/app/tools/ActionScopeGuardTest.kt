@@ -265,7 +265,8 @@ class ActionScopeGuardTest {
     @Test
     fun turnBudgetBlocksAfterMaxActionsAndLocks() {
         val t = ActionScopeTracker()
-        t.onNewTurn("인스타에서 디엠 눌러")
+        // v1.2.10 (code 73): 2단 상한 — 멀티태스크 발화만 36회(단일 작업은 16회)
+        t.onNewTurn("인스타 열고 디엠 보내줘")
         for (i in 1..ActionScopeGuard.MAX_ACTIONS_PER_TURN) {
             assertNull("action $i allowed", t.checkTool("tap_text"))
         }
@@ -286,6 +287,24 @@ class ActionScopeGuardTest {
         assertFalse(t.isLocked())
         assertEquals(0, t.actionsUsed())
         assertNull(t.checkTool("tap_text"))
+    }
+
+    @Test
+    fun singleTaskTurnStopsAtSixteenActionsWhileMultiTaskGetsThirtySix() {
+        val single = ActionScopeTracker()
+        single.onNewTurn("설정 열어")
+        for (i in 1..ActionScopeGuard.SINGLE_TASK_ACTIONS_PER_TURN) {
+            assertNull("single action $i allowed", single.checkTool("tap_text"))
+        }
+        val over = single.checkTool("tap_text")
+        assertNotNull(over)
+        assertEquals(ActionScopeGuard.REASON_BUDGET, over!!.reasonCode)
+        assertTrue(over.nextStepHint.contains("16 actions"))
+        val multi = ActionScopeTracker()
+        multi.onNewTurn("유튜브 열어서 노래 검색하고 첫 번째 틀어줘")
+        for (i in 1..ActionScopeGuard.SINGLE_TASK_ACTIONS_PER_TURN + 5) {
+            assertNull("multi action $i allowed", multi.checkTool("tap_text"))
+        }
     }
 
     @Test

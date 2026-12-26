@@ -10,9 +10,11 @@ package com.skyagent.app.tools
  *  - 이제 두 갈래로 판정한다.
  *    A) Intent-Only Stall(기존): toolCall 0회 + 예고 표지 + 질문/미발견 아님 → 턴당 1회.
  *    B) Unfinished-Work Stall(신규): toolCall ≥1회여도 ① 체크리스트에 남은 단계가 있거나
- *       (일시정지된 execute_actions), ② 여러 일 요청(multiTaskTurn)인데 턴이 끝났고 출력이 비었거나
+ *       (일시정지된 execute_actions), ② 여러 일 요청(multiTaskTurn)인데 턴이 끝났고 출력에
  *       이어가기·예고 표지("이제/다음으로/할게요…")가 있으며 최종 완료·질문·미발견 표지가 없을 때
  *       "남은 단계가 있으니 말 없이 다음 도구를 호출하라"는 숨은 clientContent 넛지를 보낸다.
+ *       (v1.2.10 Gemini Round 2 P1-2: 빈 자막만으로 깨우지 않는다 — 단발 요청 오발동 방지. 사용자 바지인
+ *        턴·서버 IN_PROGRESS·모델 생성 중에도 절대 발동하지 않는다.)
  *    - B 는 턴당 최대 [MAX_NUDGES_PER_TURN]회까지(다단계에서 한 번 깨워도 또 멈추는 경우가 있어 1회 제한을 풀었다).
  *    - CompletionClaimGuard 정정이 발행된 턴·확인/승인 대기(AWAITING_*)·관찰 전용·질문/미발견/최종보고 표지에서는 절대 발동하지 않는다.
  *  - 넛지 문구는 대괄호 태그 없는 영문 자연어(낭독 금지·EN 한글 0자).
@@ -29,7 +31,9 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         /** v1.2.10 (code 73): TaskChecklist 에 아직 끝나지 않은 단계(대기·진행·일시정지)가 남아 있는가. */
         val unfinishedWork: Boolean = false,
         /** v1.2.10 (code 73): 이번 사용자 발화가 여러 일(순차 연결어·여러 동작)을 한 번에 요청했는가. */
-        val multiTaskTurn: Boolean = false
+        val multiTaskTurn: Boolean = false,
+        /** v1.2.10 (code 73): 이번 턴에 사용자 바지인·수동 정지가 있었다(그 뒤 빈 자막 종료에 넛지 금지 — Gemini R2 P1-2). */
+        val userInterrupted: Boolean = false
     )
 
     data class Decision(val text: String, val kind: String)
@@ -68,6 +72,8 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
      */
     fun decide(input: Input): Decision? {
         if (!input.actionRequestTurn || input.observeOnly) return null
+        // v1.2.10 (code 73): 사용자 바지인·수동 정지 직후의 턴 종료에는 절대 넛지하지 않는다.
+        if (input.userInterrupted) return null
         val st = input.goalStatus.trim().uppercase()
         if (st == "AWAITING_CLARIFY" || st == "AWAITING_CONFIRM") return null
         if (input.claimCorrectionIssuedThisTurn) return null
@@ -91,10 +97,11 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         // B) Unfinished-Work Stall — 도구는 호출했지만 남은 일이 있는데 턴이 끝남
         if (hasFinalReportMarker(text)) return null
         if (input.unfinishedWork) {
-            // 남은 단계가 체크리스트에 있다 — 출력이 비었어도 깨운다(일시정지 응답 뒤 침묵 종료 포함).
+            // 남은 단계가 체크리스트에 있다 — 일시정지 응답 뒤 침묵 종료 등도 깨운다(빈 자막은 멀티태스크 추측으로 깨우지 않음).
             return Decision(UNFINISHED_NUDGE_TEXT, KIND_UNFINISHED_WORK)
         }
-        if (input.multiTaskTurn && (text.isEmpty() || hasStallPreambleMarker(text) || hasContinuationMarker(text))) {
+        // v1.2.10 (code 73) Gemini R2 P1-2: 빈 자막 멀티태스크 오탐 제거 — 명시적 예고/이어가기 표지가 있을 때만.
+        if (input.multiTaskTurn && (hasStallPreambleMarker(text) || hasContinuationMarker(text))) {
             return Decision(UNFINISHED_NUDGE_TEXT, KIND_UNFINISHED_WORK)
         }
         return null
@@ -206,10 +213,45 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
 
         /** v1.2.10 (code 73): 사용자 발화가 여러 일을 한 번에 요청한 멀티태스크인가(보수적 표지 기반). */
         fun isMultiTaskUtterance(text: String): Boolean {
-            val lower = text.trim().lowercase()
+            // v1.2.10 (code 73): 인용구 내부("도착했고 곧 갈게")의 연결어미는 제외한다(Gemini R2 P1-2).
+            val unquoted = stripQuotedSegments(text).trim()
+            val lower = unquoted.lowercase()
             if (lower.isEmpty()) return false
             if (MULTITASK_MARKERS.any { lower.contains(it) }) return true
-            return MULTITASK_CONNECTIVE_REGEX.containsMatchIn(text.trim())
+            return MULTITASK_CONNECTIVE_REGEX.containsMatchIn(unquoted)
+        }
+
+        /** v1.2.10 (code 73): 따옴표로 인용한 발화 내용을 제거한다(보낼 메시지 속 연결어미 오탐 방지). */
+        fun stripQuotedSegments(text: String): String {
+            if (text.isEmpty()) return text
+            val sb = StringBuilder(text.length)
+            var quote: Char = '\u0000'
+            for (c in text) {
+                val isOpen = quote == '\u0000' && (c == '\'' || c == '"' || c == '\u2018' || c == '\u201C' || c == '\u300C' || c == '\u300E')
+                if (isOpen) {
+                    quote = c
+                    sb.append(' ')
+                    continue
+                }
+                if (quote != '\u0000') {
+                    val matchesClose = when (quote) {
+                        '\'' -> c == '\''
+                        '"' -> c == '"'
+                        '\u2018' -> c == '\u2019' || c == '\''
+                        '\u201C' -> c == '\u201D' || c == '"'
+                        '\u300C' -> c == '\u300D'
+                        '\u300E' -> c == '\u300F'
+                        else -> false
+                    }
+                    if (matchesClose) {
+                        quote = '\u0000'
+                    }
+                    sb.append(' ')
+                    continue
+                }
+                sb.append(c)
+            }
+            return sb.toString()
         }
     }
 }

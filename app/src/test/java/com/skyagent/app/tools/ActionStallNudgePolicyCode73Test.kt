@@ -19,16 +19,18 @@ class ActionStallNudgePolicyCode73Test {
         status: String = "EXECUTING",
         correction: Boolean = false,
         action: Boolean = true,
-        observe: Boolean = false
+        observe: Boolean = false,
+        interrupted: Boolean = false
     ) = ActionStallNudgePolicy.Input(
         actionRequestTurn = action,
         observeOnly = observe,
         goalStatus = status,
         toolCallsThisTurn = tools,
         claimCorrectionIssuedThisTurn = correction,
-        outputTranscript = transcript,
+        outputTranscript: String = transcript,
         unfinishedWork = unfinished,
-        multiTaskTurn = multiTask
+        multiTaskTurn = multiTask,
+        userInterrupted = interrupted
     )
 
     @Test
@@ -65,8 +67,8 @@ class ActionStallNudgePolicyCode73Test {
         // 같은 도구 호출 수로 또 IDLE → 즉시 중단(무한 잔소리 봉쇄)
         assertNull(p.decide(input(transcript = "인스타는 열었어요.", tools = 2, unfinished = true)))
         assertNull(p.decide(input(transcript = "", tools = 2, multiTask = true)))
-        // 도구 호출이 늘면 다시 허용
-        assertTrue(p.decide(input(transcript = "", tools = 3, multiTask = true)) != null)
+        // 도구 호출이 늘면 다시 허용(빈 자막이 아니라 이어가기 표지가 있는 출력)
+        assertTrue(p.decide(input(transcript = "이제 다음 거 할게요.", tools = 3, multiTask = true)) != null)
     }
 
     @Test
@@ -86,8 +88,14 @@ class ActionStallNudgePolicyCode73Test {
         assertTrue(
             p.decide(input(transcript = "Opened Instagram. Now I'll search YouTube.", tools = 2, multiTask = true)) != null
         )
-        // 빈 출력으로 조용히 턴을 끝낸 멀티태스크도 깨운다.
-        assertTrue(p.decide(input(transcript = "", tools = 2, multiTask = true)) != null)
+        // 빈 출력으로 조용히 턴을 끝낸 멀티태스크는 추측으로 깨우지 않는다(Gemini R2 P1-2: 빈 자막 오탐 제거).
+        assertNull(p.decide(input(transcript = "", tools = 2, multiTask = true)))
+    }
+
+    @Test
+    fun userInterruptedTurnIsNeverNudged() {
+        val p = ActionStallNudgePolicy()
+        assertNull(p.decide(input(transcript = "이제 다음 거 할게요.", tools = 2, unfinished = true, interrupted = true)))
     }
 
     @Test
@@ -137,6 +145,9 @@ class ActionStallNudgePolicyCode73Test {
         assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance("인스타 열어"))
         assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance("설정 열어줘"))
         assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance(""))
+        // 인용구 내부 연결어미는 멀티태스크 표지가 아니다(Gemini R2 P1-2)
+        assertFalse(ActionStallNudgePolicy.isMultiTaskUtterance("민수한테 '도착했고 곧 갈게' 보내줘"))
+        assertTrue(ActionStallNudgePolicy.isMultiTaskUtterance("와이파이 꺼주고 블루투스도 켜줘"))
     }
 
     @Test

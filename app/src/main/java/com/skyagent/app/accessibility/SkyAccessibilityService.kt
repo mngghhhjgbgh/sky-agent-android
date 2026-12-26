@@ -83,6 +83,9 @@ class SkyAccessibilityService : AccessibilityService() {
     /** v1.2.8 (code 46): 화면 안정화 판정용 — 마지막 접근성 UI 이벤트 시각(uptimeMillis). */
     private val lastUiEventMs = AtomicLong(0L)
 
+    /** v1.2.10 (code 73): 단조 증가 UI 이벤트 세대 — 스냅샷 캐시 재사용의 엄격한 무효화 비교용(Gemini Round 2 P0). */
+    private val uiEventGen = AtomicLong(0L)
+
     /**
      * v1.2.9-test (code 66): 사후 검증용 경량 이벤트 링버퍼(최근 32건).
      *  - 토스트(TYPE_NOTIFICATION_STATE_CHANGED)·시스템 오류 이벤트·스크롤/윈도우 전이를 잡아
@@ -243,6 +246,7 @@ class SkyAccessibilityService : AccessibilityService() {
         //  시각만 가볍게 기록한다. 여기서 트리 순회·노드 읽기 같은 무거운 작업은 절대 하지 않는다.
         val now = SystemClock.uptimeMillis()
         lastUiEventMs.set(now)
+        uiEventGen.incrementAndGet()
         // v1.2.9-test (code 66): 사후 검증용 경량 이벤트 링버퍼(토스트·오류·윈도우/콘텐츠 전이).
         try {
             val type = event?.eventType ?: 0
@@ -295,6 +299,9 @@ class SkyAccessibilityService : AccessibilityService() {
 
     /** v1.2.8 (code 46): 마지막 UI 이벤트 시각(uptimeMillis). 이벤트가 없었으면 0. */
     fun lastUiEventAt(): Long = lastUiEventMs.get()
+
+    /** v1.2.10 (code 73): UI 이벤트 세대(단조 증가). 스캔 전/후 값이 같을 때만 스냅샷을 캐시로 인정한다. */
+    fun uiEventGen(): Long = uiEventGen.get()
 
     /**
      * v1.2.8-test (code 59) #6: [baselineUptime] 이후의 다음 접근성 UI 이벤트를 기다린다.
@@ -4388,12 +4395,16 @@ class SkyAccessibilityService : AccessibilityService() {
         val foregroundPackage: String = "",
         val foregroundApp: String = "",
         val stateKey: String = "",
-        val somRevision: Long = 0L
+        val somRevision: Long = 0L,
+        /** v1.2.10 (code 73): 이 스냅샷을 만든 scanWindows() 시작 직전의 UI 이벤트 세대(0=미상). */
+        val scanPreGen: Long = 0L
     )
 
     fun captureUiSnapshot(maxElements: Int = UiReadPolicy.DEFAULT_ELEMENT_LIMIT): UiSnapshot {
         val elements = JSONArray()
         val actions = JSONArray()
+        // v1.2.10 (code 73): 스캔 시작 전 세대를 기록해 두고(끝까지 같은 세대면) 스냅샷을 캐시로 신뢰한다.
+        val preGen = uiEventGen.get()
         val scan = try {
             scanWindows()
         } catch (_: Throwable) {
@@ -4437,7 +4448,8 @@ class SkyAccessibilityService : AccessibilityService() {
                 somMap.revision()
             } catch (_: Throwable) {
                 0L
-            }
+            },
+            scanPreGen = if (uiEventGen.get() == preGen) preGen else 0L
         )
     }
 

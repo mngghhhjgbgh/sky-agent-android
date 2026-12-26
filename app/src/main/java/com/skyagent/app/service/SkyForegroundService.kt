@@ -245,6 +245,10 @@ class SkyForegroundService : Service() {
     /** v1.2.10 (code 73): 보낼 넛지 문구(Intent-Only / Unfinished-Work) — 예약 시점에 결정해 둔다. */
     @Volatile
     private var pendingStallNudgeText: String = ""
+
+    /** v1.2.10 (code 73): 이번 턴에 사용자 바지인·수동 정지가 있었다(Gemini R2 P1-2 — 인터럽트된 턴엔 넛지 금지). */
+    @Volatile
+    private var userInterruptedThisTurn: Boolean = false
     private val stallNudgeFlushRunnable = Runnable { flushPendingStallNudge() }
 
     /** v1.2.9-test (code 71): HOLDING 중 다음 청크가 없어도 1100ms 상한에 풀리게 하는 서비스 측 타이머 플래그. */
@@ -2682,6 +2686,7 @@ class SkyForegroundService : Service() {
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
                 // v1.2.9-test (code 71): 바지인 — 보류 중이던 사전 예고 버퍼를 즉시 폐기한다.
+                userInterruptedThisTurn = true
                 try {
                     speechGate.cancel()
                 } catch (_: Throwable) {
@@ -3239,6 +3244,7 @@ class SkyForegroundService : Service() {
         toolCallsThisUserTurn = 0
         userTurnOutputTranscript.setLength(0)
         claimCorrectionIssuedThisTurn = false
+        userInterruptedThisTurn = false
     }
 
     /**
@@ -3348,6 +3354,8 @@ class SkyForegroundService : Service() {
             false
         }
         if (locked) return
+        // v1.2.10 (code 73) Gemini R2 P1-2: 서버 진행 중(IN_PROGRESS)·모델 생성 중·사용자 바지인 턴엔 넛지 금지.
+        if (interactionInProgress || modelGenerating || userInterruptedThisTurn) return
         val utterance = try {
             userTurnTracker.currentUtterance()
         } catch (_: Throwable) {
@@ -3373,7 +3381,8 @@ class SkyForegroundService : Service() {
             outputTranscript = userTurnOutputTranscript.toString(),
             // v1.2.10 (code 73): 배치 체크리스트 잔여 · 멀티태스크 발화 신호 — 도구 호출 뒤 중간 멈춤도 깨운다.
             unfinishedWork = unfinished,
-            multiTaskTurn = ActionStallNudgePolicy.isMultiTaskUtterance(utterance)
+            multiTaskTurn = ActionStallNudgePolicy.isMultiTaskUtterance(utterance),
+            userInterrupted = userInterruptedThisTurn
         )
         val decision = actionStallNudge.decide(input) ?: return
         actionStallNudge.markSent(decision.kind)
@@ -3560,6 +3569,7 @@ class SkyForegroundService : Service() {
             }
             audioPlayer?.flush()
             audioRouter?.onInterrupted()
+            userInterruptedThisTurn = true
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
             // v1.2.9-test (code 69): 남은 응답을 끝냈으니 진행 중 작업은 중단 상태로 닫는다.
@@ -4601,6 +4611,7 @@ class SkyForegroundService : Service() {
             }
             audioPlayer?.flush()
             audioRouter?.onInterrupted()
+            userInterruptedThisTurn = true
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
             // v1.2.9-test (code 69): 사용자가 멈춘 작업 — 진행 중 목표를 INTERRUPTED 로(재연결 비주입).

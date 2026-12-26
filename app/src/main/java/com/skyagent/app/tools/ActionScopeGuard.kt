@@ -28,6 +28,9 @@ object ActionScopeGuard {
      */
     const val MAX_ACTIONS_PER_TURN = 36
 
+    /** v1.2.10 (code 73): 단일 작업(멀티태스크 발화가 아닐 때) 기본 예산 — Gemini Round 2 P1-3 2단 상한. */
+    const val SINGLE_TASK_ACTIONS_PER_TURN = 16
+
     /** 화면 변화가 없는 실행이 이만큼 연속되면 턴을 잠그고 보고만 하게 한다. (code 67: 2 → 3) */
     const val MAX_NO_PROGRESS_STREAK = 3
 
@@ -835,12 +838,12 @@ object ActionScopeGuard {
 
     // ------------------------------------------------------------------ 차단 응답 문구
 
-    fun budgetBlock(): Block = Block(
+    fun budgetBlock(limit: Int = MAX_ACTIONS_PER_TURN): Block = Block(
         reasonCode = REASON_BUDGET,
-        message = "이번 요청에서 이미 ${MAX_ACTIONS_PER_TURN}번 동작해서 더 이상 조작하지 않아요. 지금까지의 결과를 한두 문장으로 정직하게 말하세요.",
+        message = "이번 요청에서 이미 ${limit}번 동작해서 더 이상 조작하지 않아요. 지금까지의 결과를 한두 문장으로 정직하게 말하세요.",
         nextAction = NEXT_STOP_REPORT,
         stopTurn = true,
-        nextStepHint = "Turn action budget ($MAX_ACTIONS_PER_TURN actions) is exhausted. Do not call more action tools. Give the user one short honest line about what is done and what is not — do not ask follow-up questions."
+        nextStepHint = "Turn action budget ($limit actions) is exhausted. Do not call more action tools. Give the user one short honest line about what is done and what is not — do not ask follow-up questions."
     )
 
     fun stallBlock(): Block = Block(
@@ -1471,9 +1474,15 @@ class ActionScopeTracker(
         val name = CommandDeduplicator.canonicalToolName(tool)
         if (!ActionScopeGuard.isActionTool(name)) return null
         if (locked) return ActionScopeGuard.lockedBlock()
-        if (actionsUsed >= maxActionsPerTurn) {
+        // v1.2.10 (code 73): 2단 상한 — 멀티태스크 발화만 36회, 단일 작업은 16회(Gemini Round 2 P1-3).
+        val cap = if (ActionStallNudgePolicy.isMultiTaskUtterance(utterance)) {
+            maxActionsPerTurn
+        } else {
+            minOf(maxActionsPerTurn, ActionScopeGuard.SINGLE_TASK_ACTIONS_PER_TURN)
+        }
+        if (actionsUsed >= cap) {
             locked = true
-            return ActionScopeGuard.budgetBlock()
+            return ActionScopeGuard.budgetBlock(cap)
         }
         if (noProgressStreak >= maxNoProgressStreak) {
             locked = true

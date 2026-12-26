@@ -112,6 +112,12 @@ class ToolExecutor(
     private var cachedScreenSnapshot: PostActionVerification.Snapshot? = null
     private var cachedScreenSnapshotAtMs: Long = 0L
 
+    /** v1.2.10 (code 73): 캐시 스냅샷을 만든 스캔의 UI 이벤트 세대(엄격 동치 비교용, Gemini Round 2 P0). */
+    private var cachedScreenSnapshotPreGen: Long = -1L
+
+    /** v1.2.10 (code 73): recheckSnapshotOnce 가 방금 읽은 스캔의 preGen(스캔 중 이벤트가 끼면 -1). */
+    private var lastScanPreGen: Long = -1L
+
     /** v1.2.9-test (code 66): 같은 방향 스크롤 연속 무변화 횟수(목록 바닥 도달 힌트용). */
     private var lastScrollDirection: String = ""
     private var scrollUnchangedStreak: Int = 0
@@ -1782,7 +1788,9 @@ class ToolExecutor(
         // ---- v1.2.9-test (code 66): 도구별 사후 완료 검증(Post-Action Verification) ----
         if (tool == "execute_actions" || !PostActionVerification.isSupported(tool)) return
         val afterSnap = verificationSnapshotOf(snapshot)
-        rememberScreenSnapshot(afterSnap)
+        val afterSnapPreGen = snapshot?.scanPreGen ?: -1L
+        var recheckSnap: PostActionVerification.Snapshot? = null
+        var recheckPreGen: Long = -1L
         val status = response.optString("status", "")
         val sendChecked = response.optBoolean("send_checked", false)
         val submitFlag = args.optBoolean("submit", false) || tool == "send"
@@ -1852,9 +1860,10 @@ class ToolExecutor(
             val elapsed = SystemClock.elapsedRealtime() - toolStartAtElapsed
             val remainingWatchdogMs = budgetMs - elapsed
             if (remainingWatchdogMs >= waitMs + 500L) {
-                val after2 = recheckSnapshotOnce(waitMs, eventBaselineUptime)
+                val after2 = recheckSnapshotOnce(waitMs, afterSnap?.capturedAtMs ?: eventBaselineUptime)
                 if (after2 != null) {
-                    rememberScreenSnapshot(after2)
+                    recheckSnap = after2
+                    recheckPreGen = lastScanPreGen
                     try {
                         verdict = PostActionVerification.evaluate(
                             inputs.copy(
@@ -1875,6 +1884,14 @@ class ToolExecutor(
                     }
                 }
             }
+        }
+        // v1.2.10 (code 73): 검증 통과(verified)한 최종 스냅샷만 다음 도구의 '동작 전' 캐시로 보관한다(Gemini Round 2 P0/P1).
+        try {
+            val snapForCache = recheckSnap ?: afterSnap
+            val genForCache = if (recheckSnap != null) recheckPreGen else afterSnapPreGen
+            if (verdict.verified) storeScreenSnapshot(snapForCache, genForCache)
+            else if (verdict.unverified || verdict.failed) clearCachedScreenSnapshot()
+        } catch (_: Throwable) {
         }
         if (!verdict.applicable) return
         response.put("verification", verificationJson(verdict))
@@ -1908,40 +1925,71 @@ class ToolExecutor(
     private fun capturePreActionSnapshot(name: String): PostActionVerification.Snapshot? {
         val tool = CommandDeduplicator.canonicalToolName(name)
         if (!PostActionVerification.isSupported(tool) || tool == "execute_actions") return null
-        // v1.2.10 (code 73): 직전 응답 스냅샷 이후 접근성 UI 이벤트가 없고 신선하면(≤ SNAPSHOT_REUSE_MAX_AGE_MS)
-        //  화면이 그대로이므로 전체 트리 재스캔을 생략하고 그대로 쓴다(정확도 동일, 스캔 1회 절약).
-        try {
-            val svc0 = SkyAccessibilityService.instance
-            val cached = cachedScreenSnapshot
-            if (svc0 != null && cached != null) {
-                val nowUp = SystemClock.uptimeMillis()
-                val age = nowUp - cachedScreenSnapshotAtMs
-                if (age in 0..SNAPSHOT_REUSE_MAX_AGE_MS && svc0.lastUiEventAt() <= cachedScreenSnapshotAtMs) {
-                    return cached
+        // v1.2.10 (code 73): 직전 응답 스냅샷을 재사용하되, Gemini Round 2 P0 완화책을 따른다.
+        //  - 시간 비교가 아니라 UI 이벤트 세대(uiEventGen) 엄격 동치일 때만 재사용(스캔 중 이벤트·무이벤트 변화 차단)
+        //  - TTL 2000ms, 입력·전송류(input_text/send)는 강제 새 스캔, 직전 검증이 verified였을 때만 store
+        //  - 캐시 트리에 WebView/SurfaceView 등 동적 서피스가 있으면 재사용하지 않는다.
+        val forceFresh = tool == "input_text" || tool == "send"
+        if (!forceFresh) {
+            try {
+                val svc0 = SkyAccessibilityService.instance
+                val cached = cachedScreenSnapshot
+                if (svc0 != null && cached != null && cachedScreenSnapshotPreGen > 0L) {
+                    val nowUp = SystemClock.uptimeMillis()
+                    val age = nowUp - cachedScreenSnapshotAtMs
+                    if (age in 0..SNAPSHOT_REUSE_MAX_AGE_MS &&
+                        svc0.uiEventGen() == cachedScreenSnapshotPreGen &&
+                        !snapshotHasDynamicSurface(cached)
+                    ) {
+                        return cached
+                    }
                 }
+            } catch (_: Throwable) {
             }
-        } catch (_: Throwable) {
         }
         return try {
             val svc = SkyAccessibilityService.instance ?: return null
+            val preGen = svc.uiEventGen()
             val elements = svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT)
             val fg = svc.foregroundAppInfo()
-            VerificationSnapshots.fromUiElements(
+            val snap = VerificationSnapshots.fromUiElements(
                 elements = elements,
                 foregroundPackage = fg?.first.orEmpty(),
                 foregroundApp = fg?.second.orEmpty(),
                 capturedAtMs = SystemClock.uptimeMillis()
             )
+            // 스캔 중 UI 이벤트가 끼지 않았을 때만 이 스냅샷을 다음 재사용 후보로 보관한다.
+            if (svc.uiEventGen() == preGen) storeScreenSnapshot(snap, preGen) else clearCachedScreenSnapshot()
+            snap
         } catch (_: Throwable) {
             null
         }
     }
 
-    /** v1.2.10 (code 73): 방금 읽은 화면 스냅샷을 다음 도구의 '동작 전' 스냅샷 재사용용으로 보관한다. */
-    private fun rememberScreenSnapshot(snap: PostActionVerification.Snapshot?) {
-        if (snap == null) return
+    /** v1.2.10 (code 73): 스냅 대신 검증 통과한 스냅샷만, 스캔 시작 전 세대와 함께 보관한다. */
+    private fun storeScreenSnapshot(snap: PostActionVerification.Snapshot?, preGen: Long) {
+        if (snap == null || preGen <= 0L) return
         cachedScreenSnapshot = snap
         cachedScreenSnapshotAtMs = snap.capturedAtMs
+        cachedScreenSnapshotPreGen = preGen
+    }
+
+    private fun clearCachedScreenSnapshot() {
+        cachedScreenSnapshot = null
+        cachedScreenSnapshotAtMs = 0L
+        cachedScreenSnapshotPreGen = -1L
+    }
+
+    /** v1.2.10 (code 73): WebView·서피스 등 접근성 이벤트 없이 변하는 동적 서피스가 있는 스냅샷인가. */
+    private fun snapshotHasDynamicSurface(snap: PostActionVerification.Snapshot): Boolean {
+        for (el in snap.elements) {
+            val c = el.className
+            if (c.isEmpty()) continue
+            if (c.contains("WebView") || c.contains("SurfaceView") || c.contains("TextureView") ||
+                c.contains("FlutterView") || c.contains("MapView")
+            ) return true
+        }
+        return false
     }
 
     /** v1.2.9-test (code 66): postProcess 스냅샷 → 검증용 Snapshot. */
@@ -1977,15 +2025,16 @@ class ToolExecutor(
      * v1.2.9-test (code 66.2): 1회 제한 재확인(bounded recheck) — [waitMs] 대기 후 경량 트리만 다시 읽는다.
      *  취소되면 CancellationException 을 그대로 전파한다.
      */
-    private suspend fun recheckSnapshotOnce(waitMs: Long, @Suppress("UNUSED_PARAMETER") eventBaselineUptime: Long = 0L): PostActionVerification.Snapshot? {
-        // v1.2.10 (code 73): 고정 sleep 대신 이벤트 기반 early-exit — 재확인 시작 시각 이후 UI 이벤트가 오면
-        //  짧은 정착(RECHECK_EVENT_SETTLE_MS)만 두고 바로 다시 읽는다(이벤트가 없으면 waitMs 상한까지 잔다).
-        //  기준 시각은 반드시 '지금'이어야 한다 — 액션 직후의 이벤트(과거)를 새 변화로 오인하면 안 된다.
+    private suspend fun recheckSnapshotOnce(waitMs: Long, eventBaselineUptime: Long = 0L): PostActionVerification.Snapshot? {
+        // v1.2.10 (code 73): Gemini Round 2 P1-1 — 기준 시각은 '마지막 스냅샷 시각(또는 액션 시작)'이어야 한다.
+        //  (스냅샷·판정 사이에 이미 도착한 지연 이벤트를 놓치지 않도록 '지금'을 기준으로 삼지 않는다)
+        //  기온 뒤 정착은 Compose 100ms 스로틀을 피해서 100ms(RECHECK_EVENT_SETTLE_MS), 남은 waitMs 한도를 넘지 않는다.
+        lastScanPreGen = -1L
         try {
-            val baseline = SystemClock.uptimeMillis()
-            val woke = safeAwaitUiEvent(baseline, waitMs)
+            val baseline = if (eventBaselineUptime > 0L) eventBaselineUptime else 0L
+            val woke = if (baseline > 0L) safeAwaitUiEvent(baseline, waitMs) else 0L
             if (woke > 0L) {
-                kotlinx.coroutines.delay(RECHECK_EVENT_SETTLE_MS)
+                kotlinx.coroutines.delay(RECHECK_EVENT_SETTLE_MS.coerceAtMost(waitMs))
             } else {
                 kotlinx.coroutines.delay(waitMs)
             }
@@ -1996,10 +2045,12 @@ class ToolExecutor(
         }
         return try {
             val svc = SkyAccessibilityService.instance ?: return null
+            val preGen = svc.uiEventGen()
+            val elements = svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT)
             val fg = svc.foregroundAppInfo()
+            lastScanPreGen = if (svc.uiEventGen() == preGen) preGen else -1L
             VerificationSnapshots.fromUiElements(
-                svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT),
-                fg?.first.orEmpty(), fg?.second.orEmpty(), SystemClock.uptimeMillis()
+                elements, fg?.first.orEmpty(), fg?.second.orEmpty(), SystemClock.uptimeMillis()
             )
         } catch (_: Throwable) {
             null
@@ -2128,19 +2179,22 @@ class ToolExecutor(
         if (!PostActionVerification.isSupported(tool)) {
             return PostActionVerification.Verdict(PostActionVerification.NOT_APPLICABLE, tool)
         }
+        var afterSnapPreGen: Long = -1L
         val afterSnap = try {
             val svc = SkyAccessibilityService.instance
             if (svc == null) null else {
+                val preGen = svc.uiEventGen()
                 val fg = svc.foregroundAppInfo()
-                VerificationSnapshots.fromUiElements(
+                val snap = VerificationSnapshots.fromUiElements(
                     svc.captureVerificationElements(UI_ELEMENTS_IN_RESULT),
                     fg?.first.orEmpty(), fg?.second.orEmpty(), SystemClock.uptimeMillis()
                 )
+                afterSnapPreGen = if (svc.uiEventGen() == preGen) preGen else -1L
+                snap
             }
         } catch (_: Throwable) {
             null
         }
-        rememberScreenSnapshot(afterSnap)
         val tt = res.optJSONObject("tapped_target")
         val tappedFound = tt?.optBoolean("found", false) == true
         val label = tt?.optString("label", "").orEmpty()
@@ -2197,12 +2251,15 @@ class ToolExecutor(
             uiFingerprintChanged = null
         )
         var verdict = PostActionVerification.evaluate(inputs)
+        var recheckSnap: PostActionVerification.Snapshot? = null
+        var recheckPreGen: Long = -1L
         // v1.2.9-test (code 66.2/66.3): 호출자가 넘긴 예산·횟수 상한(배치 경과 9s 미만, 배치 전체 최대 2회) 안에서만 재확인.
         if (PostActionVerification.shouldRecheck(verdict) && canRecheck()) {
             val waitMs = if (tool == "open_app" || tool == "press_home") RECHECK_WAIT_MS_APP else RECHECK_WAIT_MS_DEFAULT
-            val after2 = recheckSnapshotOnce(waitMs, eventBaselineUptime)
+            val after2 = recheckSnapshotOnce(waitMs, afterSnap?.capturedAtMs ?: eventBaselineUptime)
             if (after2 != null) {
-                rememberScreenSnapshot(after2)
+                recheckSnap = after2
+                recheckPreGen = lastScanPreGen
                 try {
                     verdict = PostActionVerification.evaluate(
                         inputs.copy(
@@ -2220,6 +2277,14 @@ class ToolExecutor(
                 } catch (_: Throwable) {
                 }
             }
+        }
+        // v1.2.10 (code 73): 스텝 검증이 verified 일 때만 최종 스냅샷을 다음 스텝·도구의 '동작 전' 캐시로 보관한다.
+        try {
+            val snapForCache = recheckSnap ?: afterSnap
+            val genForCache = if (recheckSnap != null) recheckPreGen else afterSnapPreGen
+            if (verdict.verified) storeScreenSnapshot(snapForCache, genForCache)
+            else if (verdict.unverified || verdict.failed) clearCachedScreenSnapshot()
+        } catch (_: Throwable) {
         }
         return verdict
     }
@@ -2400,6 +2465,8 @@ class ToolExecutor(
         var settledFpKnown = false
         var settledFp = -1L
         var settledFpAtUptime = 0L
+        // v1.2.10 (code 73): 최근 완료 스텝 지문(최대 6개) — A→B→A→B 2스텝 핑폴 루프 감지용(Gemini Round 2 P1-3).
+        val recentStepFps = ArrayDeque<Long>()
         for (i in 0 until steps.length()) {
             // v1.2.8-test (code 61): 바지인·수동 정지로 job 이 취소되면 다음 스텝으로 넘어가지 않는다.
             coroutineContext.ensureActive()
@@ -2622,8 +2689,13 @@ class ToolExecutor(
                     checklist.markStepDone(i, res.optString("status", "ok"), TaskChecklist.VerifyState.VERIFIED)
                     lastCompletedAction = stepName
                     try {
-                        val stepChanged = ActionBatchPolicy.screenChanged(prevStepFp, curFp)
+                        // v1.2.10 (code 73): A→B→A→B 핑폴(토글 반복 등)은 '진진'으로 세지 않는다 — 36회 예산 폭주 방지.
+                        val pingPong = ActionBatchPolicy.isPingPongCycle(recentStepFps.toList(), curFp)
+                        var stepChanged = ActionBatchPolicy.screenChanged(prevStepFp, curFp)
+                        if (pingPong) stepChanged = false
                         scopeGuard.noteExecuted(ToolStatus.isExecSucceeded(res.optString("status", "ok")), stepChanged)
+                        recentStepFps.addLast(curFp)
+                        while (recentStepFps.size > 6) recentStepFps.removeFirst()
                         prevStepFp = curFp
                     } catch (_: Throwable) {
                     }
@@ -2861,11 +2933,11 @@ class ToolExecutor(
         private const val RECHECK_WAIT_MS_APP = 500L
         private const val BATCH_SOFT_DEADLINE_MS = 11_000L
 
-        /** v1.2.10 (code 73): 재확인 이벤트 기반 early-exit — 이벤트가 온 뒤 정착 대기(ms). */
-        private const val RECHECK_EVENT_SETTLE_MS = 48L
+        /** v1.2.10 (code 73): 재확인 이벤트 기반 early-exit — 이벤트가 온 뒤 정착 대기(ms, Compose 100ms 스로틀 반영). */
+        private const val RECHECK_EVENT_SETTLE_MS = 100L
 
-        /** v1.2.10 (code 73): 직전 응답 스냅샷을 '동작 전' 스냅샷으로 재사용하는 최대 나이(ms). */
-        private const val SNAPSHOT_REUSE_MAX_AGE_MS = 4_000L
+        /** v1.2.10 (code 73): 직전 응답 스냅샷을 '동작 전' 스냅샷으로 재사용하는 최대 나이(ms, Gemini Round 2 P0: 4000→2000). */
+        private const val SNAPSHOT_REUSE_MAX_AGE_MS = 2_000L
 
     }
 }

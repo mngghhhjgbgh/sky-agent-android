@@ -61,6 +61,19 @@ object ActionBatchPolicy {
         previousFingerprint >= 0L && currentFingerprint >= 0L && previousFingerprint != currentFingerprint
 
     /**
+     * v1.2.10 (code 73): 최근 스텝 지문 목록([recent], 오래된 순) 뒤에 [next] 가 오면 A→B→A→B 2스텝 핑폴인가.
+     * 토글 켜고 끄기·팝업 열기/뒤로가기처럼 화면이 계속 바뀌어 보여도 진전이 없는 왕복을 진전으로 세지 않기 위함이다.
+     */
+    fun isPingPongCycle(recent: List<Long>, next: Long): Boolean {
+        if (next < 0L || recent.size < 3) return false
+        val n = recent.size
+        val a1 = recent[n - 1]
+        val b1 = recent[n - 2]
+        val a0 = recent[n - 3]
+        return a1 >= 0L && b1 >= 0L && a0 == a1 && b1 == next
+    }
+
+    /**
      * v1.2.8-test (code 59): execute_actions 스텝 직전 안전 정지 판정.
      * 배치 시작 전에 고정 캡처한 [initialFingerprint] 와 지금 지문 [currentFingerprint] 를 비교한다.
      * (code 51~58 은 스텝이 끝날 때마다 기준 지문을 덮어써서, 앞 스텝이 화면을 바꿔도

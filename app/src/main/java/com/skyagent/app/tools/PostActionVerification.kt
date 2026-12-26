@@ -119,7 +119,9 @@ object PostActionVerification {
         val scrollable: Boolean = false,
         val rect: List<Int> = emptyList(),
         val cx: Int = 0,
-        val cy: Int = 0
+        val cy: Int = 0,
+        /** v1.2.10 (code 73): 원소 클래스명(WebView·SurfaceView 등 동적 서피스 판별용 — 스냅샷 캐시 우회). */
+        val className: String = ""
     )
 
     /** 동작 전/후 화면 상태 요약. */

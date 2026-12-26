@@ -91,6 +91,17 @@ class MultitaskSpeedCode73Test {
     }
 
     @Test
+    fun pingPongCycleDetectsAlternatingFingerprints() {
+        assertFalse(ActionBatchPolicy.isPingPongCycle(emptyList(), 1L))
+        assertFalse(ActionBatchPolicy.isPingPongCycle(listOf(1L, 2L), 1L))
+        // A B A B: 최근 [1,2,1] 뒤 2 가 오면 핑폴(토글 반복) — 진전으로 세지 않는다
+        assertTrue(ActionBatchPolicy.isPingPongCycle(listOf(1L, 2L, 1L), 2L))
+        assertFalse(ActionBatchPolicy.isPingPongCycle(listOf(1L, 2L, 1L), 3L))
+        // 알 수 없는 지문(-1)은 판정하지 않는다
+        assertFalse(ActionBatchPolicy.isPingPongCycle(listOf(-1L, 2L, -1L), 2L))
+    }
+
+    @Test
     fun settleFallbackBudgetIsFasterThanBefore() {
         // 이벤트가 없는 화면(게임·캔버스)의 revision 폴백: minMs + 2*pollMs (probe 2회) 기준.
         val tap = ScreenSettlePolicy.specFor("tap")

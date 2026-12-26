@@ -46,7 +46,8 @@ object VerificationSnapshots {
                         scrollable = o.optBoolean("scrollable", false),
                         rect = rect,
                         cx = center?.optInt(0, 0) ?: 0,
-                        cy = center?.optInt(1, 0) ?: 0
+                        cy = center?.optInt(1, 0) ?: 0,
+                        className = o.optString("class", "")
                     )
                 )
             }
