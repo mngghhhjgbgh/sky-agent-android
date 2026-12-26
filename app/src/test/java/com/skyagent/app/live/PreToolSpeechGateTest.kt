@@ -36,6 +36,7 @@ class PreToolSpeechGateTest {
         val dropped = g.onToolCall(1_100L)
         assertEquals(6, dropped.pcmBytes)
         assertEquals("인스타그램 열어볼게요. ".length, dropped.transcriptChars)
+        assertEquals("보류 시간 진단값(1000→1100)", 100L, dropped.holdMs)
         assertEquals(1, g.droppedSegments)
         assertEquals(6L, g.droppedPcmBytesTotal)
         assertNull("dropped speech must never be flushed later", g.drainFlush())
@@ -111,8 +112,46 @@ class PreToolSpeechGateTest {
         assertTrue(PreToolSpeechGate.isTerminalVisualTool("highlight_screen"))
         assertTrue(PreToolSpeechGate.isTerminalVisualTool("draw_shape"))
         assertTrue(PreToolSpeechGate.isTerminalVisualTool("draw_path"))
+        // Round 2 P2-4: clear_highlights 는 "표시 지우고 인스타 열어줘"처럼 중간 단계로 쓰이므로 종결 도구가 아니다.
+        assertFalse(PreToolSpeechGate.isTerminalVisualTool("clear_highlights"))
         assertFalse(PreToolSpeechGate.isTerminalVisualTool("tap"))
         assertFalse(PreToolSpeechGate.isTerminalVisualTool("get_screen_elements"))
+    }
+
+    @Test
+    fun awaitingUserAnswerAfterToolResponseOpensTheGateForTheAllowlistedQuestion() {
+        // Round 2 P1-4: clarify_required / SIDE_EFFECT_NOT_REQUESTED 뒤 AWAITING_* 상태면
+        // 허용된 1회 확인 질문이 1.1초 보류로 유실되지 않게 BYPASS 로 전이한다.
+        val g = gate()
+        g.beginUserTurn()
+        g.updateEligibility(true)
+        assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("누구한테 보낼지 찾아볼게요.", 100L))
+        g.onToolCall(200L)
+        g.armAfterToolResponse(terminalVisual = false, awaitingUserAnswer = true)
+        assertEquals(PreToolSpeechGate.State.BYPASS, g.state)
+        assertEquals(PreToolSpeechGate.Feed.PASS, g.feedTranscript("누구에게 보낼까요?", 300L))
+        g.onTurnCompleteIdle(400L)
+        assertNull("question was passed through, nothing to flush", g.drainFlush())
+    }
+
+    @Test
+    fun holdEpochAdvancesOnEveryHoldEntryAndExit() {
+        // Round 2 P1-1: 서비스 1100ms 타이머는 예약 시점의 holdEpoch 와 비교해 낡은 콜백을 무시한다.
+        val g = gate()
+        g.beginUserTurn()
+        g.updateEligibility(true)
+        val afterBegin = g.holdEpoch
+        assertEquals(PreToolSpeechGate.Feed.HELD, g.feedTranscript("열어볼게요.", 100L))
+        val inHold = g.holdEpoch
+        assertTrue("HOLDING 진입 시 증가", inHold > afterBegin)
+        g.onToolCall(200L)
+        val afterDrop = g.holdEpoch
+        assertTrue("폐기(ARMED 복귀) 시 증가", afterDrop > inHold)
+        g.armAfterToolResponse(terminalVisual = false)
+        assertTrue("재장전 시 증가", g.holdEpoch > afterDrop)
+        val beforeCancel = g.holdEpoch
+        g.cancel()
+        assertTrue("취소 시 증가", g.holdEpoch > beforeCancel)
     }
 
     @Test

@@ -20,8 +20,13 @@ import com.skyagent.app.tools.ActionScopeGuard
  *    시점에 버퍼를 1회 플러시(drainFlush)하고, 남은 세그먼트는 지연 없이 PASS_THROUGH.
  *  - `turnComplete(IN_PROGRESS)` 는 HOLDING 을 유지하되 타이머를 리셋하지 않는다(무한 대기 방지).
  *  - `cancel()`(인터럽트·수동 정지·필러 억제·재연결·종료)은 버퍼를 완전히 폐기하고 BYPASS.
- *  - `armAfterToolResponse(terminalVisual)` — toolResponse 실제 전송 직후 다음 생성 세그먼트를 위해 ARMED 재장전.
- *    `highlight_screen`·`draw_path`·`draw_shape` 같은 종결 시각 답변 도구 뒤에는 BYPASS(표시에 대한 설명은 그대로 통과).
+ *  - `armAfterToolResponse(...)` — toolResponse 실제 전송 직후 다음 생성 세그먼트를 위해 ARMED 재장전.
+ *    `highlight_screen`·`draw_path`·`draw_shape` 같은 종결 시각 답변 도구 뒤, 또는 도구 응답이
+ *    확인 질문·승인 대기(AWAITING_CLARIFY/AWAITING_CONFIRM)를 만들었을 때는 BYPASS.
+ *
+ * 동시성(Round 2 P1-1): WS 리스너 스레드와 서비스의 1100ms Handler 타이머가 같은 인스턴스를 동시에 만질 수 있으므로
+ *  - 모든 공개 메서드는 `@Synchronized`(원자적 drain: pendingFlush 를 꺼내며 1회만 반환),
+ *  - `holdEpoch` 는 HOLDING 진입·이탈마다 증가하며, 서비스 타이머는 예약 시점 토큰과 비교해 낡은 콜백을 무시한다.
  *
  * 순수 Kotlin — `nowMs` 는 호출자가 넘긴다(단위 테스트 결정론).
  */
@@ -35,24 +40,32 @@ class PreToolSpeechGate(
     /** 오디오·전사 청크 처리 결과 — PASS 는 즉시 하위 처리, HELD 는 게이트 버퍼에만 적재. */
     enum class Feed { PASS, HELD }
 
-    data class Flush(val pcmChunks: List<ByteArray>, val transcript: String) {
+    data class Flush(val pcmChunks: List<ByteArray>, val transcript: String, val holdMs: Long = 0L) {
         val pcmBytes: Int get() = pcmChunks.sumOf { it.size }
         val isEmpty: Boolean get() = pcmChunks.isEmpty() && transcript.isEmpty()
     }
 
-    data class Dropped(val pcmBytes: Int, val transcriptChars: Int) {
+    data class Dropped(val pcmBytes: Int, val transcriptChars: Int, val holdMs: Long = 0L) {
         val isEmpty: Boolean get() = pcmBytes == 0 && transcriptChars == 0
     }
 
+    @Volatile
     var state: State = State.BYPASS
         private set
 
     /** 이번 사용자 턴이 행동 요청 턴(=게이트 대상)인가. */
+    @Volatile
     var eligible: Boolean = false
         private set
 
     /** 이번 사용자 턴에 모델 출력이 이미 시작됐는가 — 시작 후에는 eligibility 를 바꾸지 않는다. */
+    @Volatile
     var modelOutputSeen: Boolean = false
+        private set
+
+    /** HOLDING 진입·이탈마다 증가하는 세대 토큰 — 서비스 타이머의 낡은 콜백 무시용. */
+    @Volatile
+    var holdEpoch: Long = 0L
         private set
 
     private var holdingSinceMs: Long = 0L
@@ -75,9 +88,11 @@ class PreToolSpeechGate(
     var capacityFlushes: Int = 0
         private set
 
-    val isHolding: Boolean get() = state == State.HOLDING
+    val isHolding: Boolean
+        @Synchronized get() = state == State.HOLDING
 
     /** 새 사용자 턴 시작 — 모든 상태·버퍼 초기화(대기 중 flush 도 버린다). */
+    @Synchronized
     fun beginUserTurn() {
         eligible = false
         modelOutputSeen = false
@@ -85,12 +100,14 @@ class PreToolSpeechGate(
         holdingSinceMs = 0L
         clearBuffers()
         pendingFlush = null
+        holdEpoch += 1
     }
 
     /**
      * 사용자 발화 전사가 쌓이는 동안(모델 출력 전)만 호출한다.
      * 모델 출력이 이미 시작된 뒤에는 무시한다(그 턴의 판정은 첫 출력 시점에 고정).
      */
+    @Synchronized
     fun updateEligibility(actionRequestTurn: Boolean) {
         if (modelOutputSeen) return
         eligible = actionRequestTurn
@@ -98,6 +115,7 @@ class PreToolSpeechGate(
     }
 
     /** 오디오 청크(PCM). */
+    @Synchronized
     fun feedAudio(pcm: ByteArray, nowMs: Long): Feed {
         if (!enterHoldingIfNeeded(nowMs)) {
             if (state == State.HOLDING) {
@@ -105,7 +123,7 @@ class PreToolSpeechGate(
                 heldPcmBytes += pcm.size
                 if (heldPcmBytes >= maxHoldPcmBytes) {
                     capacityFlushes += 1
-                    flushNow(State.PASS_THROUGH)
+                    flushNow(State.PASS_THROUGH, nowMs)
                 }
                 return Feed.HELD
             }
@@ -116,12 +134,13 @@ class PreToolSpeechGate(
         heldPcmBytes += pcm.size
         if (heldPcmBytes >= maxHoldPcmBytes) {
             capacityFlushes += 1
-            flushNow(State.PASS_THROUGH)
+            flushNow(State.PASS_THROUGH, nowMs)
         }
         return Feed.HELD
     }
 
     /** 출력 전사 조각. */
+    @Synchronized
     fun feedTranscript(text: String, nowMs: Long): Feed {
         if (!enterHoldingIfNeeded(nowMs)) {
             if (state == State.HOLDING) {
@@ -148,18 +167,20 @@ class PreToolSpeechGate(
                 heldPcm.clear()
                 heldTranscript.setLength(0)
                 heldPcmBytes = 0
+                holdEpoch += 1
                 true
             }
             else -> false
         }
     }
 
-    /** HOLDING 중 경과 시간이 상한을 넘었으면 플러시한다. 서비스가 청크마다 호출. */
+    /** HOLDING 중 경과 시간이 상한을 넘었으면 플러시한다. 서비스가 청크마다·타이머로 호출. */
+    @Synchronized
     fun poll(nowMs: Long) {
         if (state != State.HOLDING) return
         if (nowMs - holdingSinceMs >= holdTimeoutMs) {
             timeoutFlushes += 1
-            flushNow(State.PASS_THROUGH)
+            flushNow(State.PASS_THROUGH, nowMs)
         }
     }
 
@@ -167,15 +188,20 @@ class PreToolSpeechGate(
      * toolCall 수신 — 보류 중이던 사전 발화(오디오·전사)를 통째로 폐기한다.
      * 폐기한 오디오는 절대 나중에 재생하지 않는다(낡은 예고가 끝에 재생되는 것을 방지).
      */
+    @Synchronized
     fun onToolCall(nowMs: Long): Dropped {
         if (state != State.HOLDING) {
             // PASS_THROUGH 에서 늦게 toolCall 이 온 경우에도 세그먼트를 닫고, 다음 세그먼트는
             // toolResponse 뒤 재장전(armAfterToolResponse)에서 정한다.
-            if (state == State.PASS_THROUGH) state = if (eligible) State.ARMED else State.BYPASS
+            if (state == State.PASS_THROUGH) {
+                state = if (eligible) State.ARMED else State.BYPASS
+                holdEpoch += 1
+            }
             // ARMED/BYPASS — 그대로 둔다.
             return Dropped(0, 0)
         }
-        val dropped = Dropped(heldPcmBytes, heldTranscript.length)
+        val holdMs = if (holdingSinceMs > 0L) (nowMs - holdingSinceMs).coerceAtLeast(0L) else 0L
+        val dropped = Dropped(heldPcmBytes, heldTranscript.length, holdMs)
         if (!dropped.isEmpty) {
             droppedSegments += 1
             droppedPcmBytesTotal += dropped.pcmBytes
@@ -185,6 +211,7 @@ class PreToolSpeechGate(
         heldTranscript.setLength(0)
         heldPcmBytes = 0
         holdingSinceMs = 0L
+        holdEpoch += 1
         // toolCall 이후 모델은 toolResponse 를 기다린다. 다음 세그먼트 준비는 armAfterToolResponse 가 한다.
         state = if (eligible) State.ARMED else State.BYPASS
         return dropped
@@ -194,30 +221,37 @@ class PreToolSpeechGate(
      * toolResponse 를 실제로 전송한 직후 호출 — 다음 모델 생성 세그먼트를 위해 재장전한다.
      * @param terminalVisual `highlight_screen`·`draw_path`·`draw_shape` 처럼 시각 답변 자체가 종결인 도구면 true
      *                       (그 뒤의 설명 발화는 그대로 통과시킨다).
+     * @param awaitingUserAnswer 도구 응답이 확인 질문·승인 대기(AWAITING_CLARIFY/AWAITING_CONFIRM)를 만들었으면 true
+     *                           — 허용된 1회 확인 질문이 1.1초 보류로 유실되지 않게 BYPASS 로 전이한다(Round 2 P1-4).
      */
-    fun armAfterToolResponse(terminalVisual: Boolean) {
+    @Synchronized
+    fun armAfterToolResponse(terminalVisual: Boolean, awaitingUserAnswer: Boolean = false) {
         clearBuffers()
         pendingFlush = null
         holdingSinceMs = 0L
+        holdEpoch += 1
         state = when {
             !eligible -> State.BYPASS
             terminalVisual -> State.BYPASS
+            awaitingUserAnswer -> State.BYPASS
             else -> State.ARMED
         }
     }
 
     /** turnComplete(interactionStatus=IN_PROGRESS) — 배경 추론 중간 세그먼트. HOLDING 유지, 타이머 리셋 없음. */
+    @Synchronized
     fun onTurnCompleteInProgress() {
         // 의도적으로 아무것도 하지 않는다: HOLDING 이면 계속 보류(상한 타이머가 무한 대기 방지).
     }
 
     /**
      * turnComplete(IDLE 등 최종) — HOLDING 이면 누적분을 1회 플러시 대상으로 넘기고 턴 상태를 초기화한다.
-     * 플러시분은 `drainFlush()` 로 꺼낸다(서비스가 오디오 enqueue·자막·가드보다 먼저 처리).
+     * 플러시분은 `drainFlush()` 로 꺼낸다(서비스가 전사·오디오를 먼저 처리).
      */
-    fun onTurnCompleteIdle() {
+    @Synchronized
+    fun onTurnCompleteIdle(nowMs: Long = 0L) {
         if (state == State.HOLDING) {
-            flushNow(State.BYPASS)
+            flushNow(State.BYPASS, nowMs)
         }
         eligible = false
         modelOutputSeen = false
@@ -226,9 +260,11 @@ class PreToolSpeechGate(
         heldPcm.clear()
         heldTranscript.setLength(0)
         heldPcmBytes = 0
+        holdEpoch += 1
     }
 
     /** 인터럽트·수동 정지·필러 억제·재연결·세션 종료 — 버퍼 완전 폐기 + BYPASS. */
+    @Synchronized
     fun cancel() {
         eligible = false
         modelOutputSeen = false
@@ -236,23 +272,28 @@ class PreToolSpeechGate(
         holdingSinceMs = 0L
         clearBuffers()
         pendingFlush = null
+        holdEpoch += 1
     }
 
-    /** 플러시할 누적분이 있으면 꺼낸다(한 번 꺼내면 비워진다). */
+    /** 플러시할 누적분이 있으면 꺼낸다(한 번 꺼내면 비워진다 — 원자적 1회 반환). */
+    @Synchronized
     fun drainFlush(): Flush? {
         val f = pendingFlush ?: return null
         pendingFlush = null
         return f
     }
 
-    private fun flushNow(nextState: State) {
+    private fun flushNow(nextState: State, nowMs: Long) {
+        val holdMs = if (holdingSinceMs > 0L && nowMs > 0L) (nowMs - holdingSinceMs).coerceAtLeast(0L) else 0L
         val pcm = ArrayList<ByteArray>(heldPcm)
         val text = heldTranscript.toString()
-        pendingFlush = Flush(pcm, text)
+        pendingFlush = Flush(pcm, text, holdMs)
         flushedSegments += 1
         heldPcm.clear()
         heldTranscript.setLength(0)
         heldPcmBytes = 0
+        holdingSinceMs = 0L
+        holdEpoch += 1
         state = nextState
     }
 
@@ -269,9 +310,13 @@ class PreToolSpeechGate(
         /** PCM 보류 상한(byte, 24kHz 16bit mono ≈ 2.0초) — 메모리 보호·장문 답변 지연 방지. */
         const val MAX_HOLD_PCM_BYTES = 96_000
 
-        /** 종결 시각 답변 도구 — 응답 직후 게이트는 BYPASS(표시에 대한 설명은 통과). */
+        /**
+         * 종결 시각 답변 도구 — 응답 직후 게이트는 BYPASS(표시에 대한 설명은 통과).
+         * v1.2.9-test (code 71 Round 2): `clear_highlights` 는 "표시 지우고 인스타 열어줘"처럼 중간 단계로도
+         * 쓰이므로 ARMED 유지로 둔다(단독 "지워줘"도 IDLE 에서 0.3~0.5초 내 정상 재생).
+         */
         fun isTerminalVisualTool(toolName: String): Boolean = when (toolName.trim().lowercase()) {
-            "highlight_screen", "draw_path", "draw_shape", "clear_highlights" -> true
+            "highlight_screen", "draw_path", "draw_shape" -> true
             else -> false
         }
 

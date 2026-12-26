@@ -246,15 +246,29 @@ class SkyForegroundService : Service() {
     /** v1.2.9-test (code 71): HOLDING 중 다음 청크가 없어도 1100ms 상한에 풀리게 하는 서비스 측 타이머 플래그. */
     @Volatile
     private var speechGateHoldTimerScheduled: Boolean = false
+
+    /** v1.2.9-test (code 71 Round 2 P1-1): 타이머 예약 시점의 게이트 세대 토큰 — 낡은 콜백 무시용. */
+    @Volatile
+    private var speechGateHoldToken: Long = 0L
+
+    /** v1.2.9-test (code 71 Round 2 P1-3): 예고-멈춤 넛지 세대 토큰 — 새 발화·인터럽트·리셋 시 증가. */
+    @Volatile
+    private var stallNudgeEpoch: Long = 0L
+    @Volatile
+    private var stallNudgeToken: Long = 0L
+
     private val speechGateHoldTimeoutRunnable: Runnable = Runnable {
         speechGateHoldTimerScheduled = false
         if (running) {
             try {
-                speechGate.poll(SystemClock.uptimeMillis())
-                drainSpeechGateFlush()
+                if (speechGate.holdEpoch == speechGateHoldToken) {
+                    speechGate.poll(SystemClock.uptimeMillis())
+                    drainSpeechGateFlush()
+                }
                 if (speechGate.isHolding) {
                     // 아직 상한 미달이면 50ms 뒤 다시 확인한다(연속 예약 없음).
                     speechGateHoldTimerScheduled = true
+                    speechGateHoldToken = speechGate.holdEpoch
                     mainHandler.removeCallbacks(speechGateHoldTimeoutRunnable)
                     mainHandler.postDelayed(speechGateHoldTimeoutRunnable, 50L)
                 }
@@ -2924,7 +2938,7 @@ class SkyForegroundService : Service() {
                 try {
                     val dropped = speechGate.onToolCall(SystemClock.uptimeMillis())
                     if (!dropped.isEmpty) {
-                        Log.i(TAG, "speech gate dropped pre-tool speech (${dropped.pcmBytes}B, ${dropped.transcriptChars} chars)")
+                        Log.i(TAG, "speech gate dropped pre-tool speech (${dropped.pcmBytes}B, ${dropped.transcriptChars} chars, holdMs=${dropped.holdMs})")
                     }
                 } catch (_: Throwable) {
                 }
@@ -3167,7 +3181,7 @@ class SkyForegroundService : Service() {
         userTurnTracker.onModelTurnComplete()
         // v1.2.9-test (code 71): 턴 최종 종료 — 보류 중이던 마지막 발화(최종 결과 1문장·허용 질문 등)를 지금 재생·전달한다.
         try {
-            speechGate.onTurnCompleteIdle()
+            speechGate.onTurnCompleteIdle(SystemClock.uptimeMillis())
         } catch (_: Throwable) {
         }
         drainSpeechGateFlush()
@@ -3197,7 +3211,9 @@ class SkyForegroundService : Service() {
         // v1.1.4: 사용자 요청 + 실행된 도구 흐름을 활동 로그(ActivityLogEntry)에 자동 저장한다.
         recordMemoryTurn()
         // v1.2.9-test (code 69): 턴이 정상 종료됐다 — 진행 중 작업 수명주기를 닫는다(확인·승인 대기·배치 잔여는 유지).
-        toolExecutor?.onModelTurnComplete()
+        // v1.2.9-test (code 71 Round 2 P1-2): 허위 완료 정정·예고-멈춤 넛지를 주입할 턴이면 턴 권한(스코프)을
+        //  보존해, 넛지에 응답한 모델의 도구 호출이 범위 초기화 때문에 오차단되지 않게 한다.
+        toolExecutor?.onModelTurnComplete(keepForPendingWork = pendingStallNudge || pendingClaimCorrection.isNotEmpty())
         synchronized(memoryLock) { memoryAwaitingUser = true }
         // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
         // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
@@ -3215,6 +3231,7 @@ class SkyForegroundService : Service() {
     private fun onSpeechGateNewUserTurn() {
         speechGate.beginUserTurn()
         actionStallNudge.onNewUserTurn()
+        stallNudgeEpoch += 1
         toolCallsThisUserTurn = 0
         userTurnOutputTranscript.setLength(0)
         claimCorrectionIssuedThisTurn = false
@@ -3237,7 +3254,11 @@ class SkyForegroundService : Service() {
     private fun armSpeechGateAfterToolResponse(name: String) {
         try {
             if (suppressServerOutput || liveUsingWebRtc) return
-            speechGate.armAfterToolResponse(PreToolSpeechGate.isTerminalVisualTool(name))
+            // Round 2 P1-4: 도구 응답이 확인 질문·승인 대기를 만들었으면(BYPASS) 허용된 1회 질문이
+            //  1.1초 보류로 유실되지 않게 게이트를 열어 둔다.
+            val status = toolExecutor?.currentGoalStatusForContext().orEmpty().uppercase()
+            val awaiting = status == "AWAITING_CLARIFY" || status == "AWAITING_CONFIRM"
+            speechGate.armAfterToolResponse(PreToolSpeechGate.isTerminalVisualTool(name), awaitingUserAnswer = awaiting)
         } catch (_: Throwable) {
         }
     }
@@ -3250,6 +3271,12 @@ class SkyForegroundService : Service() {
             null
         } ?: return
         if (f.isEmpty) return
+        // Round 2 P2-2: 자가 청취 필터(SelfHeardFilter.recordModelText)를 먼저 열어야 플러시 첫 음절이
+        //  스피커 에코로 사용자 발화에 새는 것을 막는다 — 전사 전달 → 오디오 송출 → SPEAKING 순.
+        val text = f.transcript
+        if (text.isNotEmpty()) {
+            deliverOutputTranscript(text, SystemClock.uptimeMillis())
+        }
         for (chunk in f.pcmChunks) {
             try {
                 audioPlayer?.enqueue(chunk)
@@ -3262,11 +3289,7 @@ class SkyForegroundService : Service() {
             } catch (_: Throwable) {
             }
         }
-        val text = f.transcript
-        if (text.isNotEmpty()) {
-            deliverOutputTranscript(text, SystemClock.uptimeMillis())
-        }
-        Log.i(TAG, "speech gate flushed (${f.pcmBytes}B, ${f.transcript.length} chars)")
+        Log.i(TAG, "speech gate flushed (${f.pcmBytes}B, ${f.transcript.length} chars, holdMs=${f.holdMs})")
     }
 
     /**
@@ -3278,6 +3301,7 @@ class SkyForegroundService : Service() {
             val holding = speechGate.isHolding
             if (holding && !speechGateHoldTimerScheduled) {
                 speechGateHoldTimerScheduled = true
+                speechGateHoldToken = speechGate.holdEpoch
                 mainHandler.removeCallbacks(speechGateHoldTimeoutRunnable)
                 mainHandler.postDelayed(speechGateHoldTimeoutRunnable, PreToolSpeechGate.HOLD_TIMEOUT_MS)
             } else if (!holding && speechGateHoldTimerScheduled) {
@@ -3336,6 +3360,7 @@ class SkyForegroundService : Service() {
         actionStallNudge.markSent()
         pendingStallNudge = true
         pendingStallNudgeAt = SystemClock.uptimeMillis()
+        stallNudgeToken = stallNudgeEpoch
         mainHandler.removeCallbacks(stallNudgeFlushRunnable)
         mainHandler.postDelayed(stallNudgeFlushRunnable, STALL_NUDGE_RETRY_MS)
         Log.i(TAG, "action stall nudge scheduled (toolCalls=0, transcript=${input.outputTranscript.take(60)})")
@@ -3347,10 +3372,18 @@ class SkyForegroundService : Service() {
             pendingStallNudge = false
             return
         }
+        // Round 2 P1-3: 그 사이 새 사용자 발화·인터럽트·리셋이 있었으면 낡은 넛지를 주입하지 않는다.
+        if (stallNudgeToken != stallNudgeEpoch) {
+            pendingStallNudge = false
+            Log.i(TAG, "action stall nudge cancelled (turn changed)")
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val waited = now - pendingStallNudgeAt
+        // Round 2 P1-3: busy 는 모델 생성·IN_PROGRESS 만 본다. 방금 풀린 예고 발화 재생(SPEAKING/오디오)을
+        //  busy 로 세면 1800ms 안에 넛지가 폐기되므로 제외한다(그 발화는 이어지는 넛지 응답으로 끊기는 게 의도).
         val busy = try {
-            modelGenerating || interactionInProgress || (audioPlayer?.isActive() ?: false)
+            modelGenerating || interactionInProgress
         } catch (_: Throwable) {
             false
         }
@@ -3415,6 +3448,7 @@ class SkyForegroundService : Service() {
         syncSpeechGateHoldTimer()
         pendingStallNudge = false
         pendingStallNudgeAt = 0L
+        stallNudgeEpoch += 1
         mainHandler.removeCallbacks(stallNudgeFlushRunnable)
         try {
             fillerWatchdog.reset()

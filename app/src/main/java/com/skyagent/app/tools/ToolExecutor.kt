@@ -200,14 +200,16 @@ class ToolExecutor(
      * v1.2.9-test (code 69): 모델 턴이 정상 종료(turnComplete)되면 호출 — 진행 중 작업 수명주기를 닫는다.
      * 확인 질문·부작용 승인 대기 또는 배치 잔여 단계가 있으면 "진행 중"을 유지한다.
      */
-    fun onModelTurnComplete() {
+    fun onModelTurnComplete(keepForPendingWork: Boolean = false) {
         val pendingChecklist = try {
             !checklist.isEmpty()
         } catch (_: Throwable) {
             false
         }
         try {
-            scopeGuard.onTurnCompleted(keepForPendingWork = pendingChecklist)
+            // v1.2.9-test (code 71 Round 2 P1-2): 허위 완료 정정·예고-멈춤 넛지가 대기 중인 턴은
+            //  턴 권한(스코프)을 보존해, 넛지 응답의 도구 호출이 범위 초기화로 오차단되지 않게 한다.
+            scopeGuard.onTurnCompleted(keepForPendingWork = pendingChecklist || keepForPendingWork)
         } catch (_: Throwable) {
         }
     }
