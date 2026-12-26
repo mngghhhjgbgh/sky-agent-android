@@ -204,14 +204,14 @@ class SendAttemptGuard(
             "DUPLICATE SEND BLOCKED: \"" + attempt.text.take(30) + "\" was already sent and verified a moment ago, so it was NOT typed again. " +
                 "Do NOT resend it and do NOT tap the composer's extra buttons (+, camera, mic, sticker). " +
                 "If the sent text is visible in the conversation, report it briefly and STOP." +
-                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+                ToolResultPolicy.SILENT_STEP_RULE
         } else {
             // v1.2.9-test (code 68.4): 미확인 상태를 "전송됨"으로 단정하지 않는다(R2-03).
             "DUPLICATE SEND BLOCKED: \"" + attempt.text.take(30) + "\" was already attempted a moment ago and is NOT confirmed, so it was NOT typed again. " +
                 "Do NOT resend and do NOT tap the composer's extra buttons (+, camera, mic, sticker). " +
                 "Check the latest screen/ui_elements: if the sent text is visible in the conversation, report it briefly and STOP; " +
                 "if it is clearly not sent, do NOT claim it was sent — tell the user plainly or ask once before retrying." +
-                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+                ToolResultPolicy.SILENT_STEP_RULE
         }
 
         fun resendTapMessage(attempt: Attempt): String =
@@ -219,12 +219,12 @@ class SendAttemptGuard(
 
         fun resendTapHint(attempt: Attempt): String = if (attempt.sentVerified) {
             "RESEND BLOCKED: this message was just sent and verified. Do not tap Send again — report it briefly and stop." +
-                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+                ToolResultPolicy.SILENT_STEP_RULE
         } else {
             "RESEND BLOCKED: a send was just attempted for \"" + attempt.text.take(30) + "\" and is NOT confirmed. " +
                 "Do NOT tap Send again or retype it (avoid a duplicate). Check the latest screen/ui_elements: " +
                 "if the sent text is visible in the conversation, report it briefly and STOP; otherwise tell the user plainly it is unconfirmed." +
-                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+                ToolResultPolicy.SILENT_STEP_RULE
         }
 
         fun composerAfterSendMessage(label: String): String =
@@ -234,6 +234,6 @@ class SendAttemptGuard(
             "This tap did NOT run: a send just went through and the composer collapsed, so this button is an extra composer button " +
                 "(attach/camera/mic/sticker), not Send. The message \"" + attempt.text.take(30) + "\" was most likely already sent. " +
                 "Do NOT tap composer buttons. Check the screen/ui_elements for the sent message; if it is there, report it briefly and STOP." +
-                ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
+                ToolResultPolicy.SILENT_STEP_RULE
     }
 }

@@ -81,13 +81,14 @@ class ToolResultPolicyTest {
 
     @Test
     fun everyNextStepHintForbidsSpeakingInternalTerms() {
-        // v1.2.8-test (code 55): 좌표·tap_id·res_id 같은 내부 식별자는 판단용일 뿐 사용자에게 낭독하지 않는다.
-        val rule = ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE
-        assertTrue(rule.contains("never say them aloud"))
-        assertTrue(rule.contains("coordinates"))
-        assertTrue(rule.contains("tap_id"))
-        assertTrue(rule.contains("tapped_target"))
-        assertTrue(rule.contains("Opened your DMs."))
+        // v1.2.9-test (code 71): 좌표·tap_id·res_id 같은 내부 식별자는 판단용일 뿐 사용자에게 낭독하지 않고,
+        // 진행 중에는 말 없이 다음 도구를 호출하도록 공용 SILENT_STEP_RULE 로 끝낸다.
+        val rule = ToolResultPolicy.SILENT_STEP_RULE
+        assertTrue(rule.contains("never read them aloud"))
+        assertTrue(rule.contains("Internal fields"))
+        assertTrue(rule.contains("call the next tool silently with zero speech"))
+        assertFalse(rule.contains("Opened your DMs."))
+        assertFalse(rule.contains("state only the short natural outcome"))
         val hints = listOf(
             ToolResultPolicy.failure(retryable = true).nextStepHint,
             ToolResultPolicy.failure(retryable = false).nextStepHint,
@@ -98,7 +99,14 @@ class ToolResultPolicyTest {
         )
         for (h in hints) {
             assertTrue("hint must end with the speech rule: $h", h.endsWith(rule))
+            assertFalse("no 'state only the short natural outcome' speech cue: $h", h.contains("state only the short natural outcome"))
         }
+        // 정상 진행 경로(nextStepHint)에는 발화 지시(tell the user)가 없다.
+        assertFalse(ToolResultPolicy.nextStepHint().contains("tell the user"))
+        assertTrue(ToolResultPolicy.nextStepHint().contains("call the next tool silently without speaking"))
+        // 실패·중복생략은 미완료 보고 1문장은 허용한다.
+        assertTrue(ToolResultPolicy.failure(true).nextStepHint.contains("say in one short sentence that it is not done yet"))
+        assertTrue(ToolResultPolicy.suppressed(CommandDeduplicator.REASON_SAME_TURN, 1000L, 100L).nextStepHint.contains("nothing ran just now"))
     }
 
     @Test
@@ -128,7 +136,7 @@ class ToolResultPolicyTest {
         assertTrue(hint.contains("call this exact tap again right away"))
         assertTrue(hint.contains("Never say the user"))
         assertFalse(hint.contains("never asked for"))
-        assertTrue(hint.endsWith(ToolResultPolicy.NO_INTERNAL_TERMS_SPEECH_RULE))
+        assertTrue(hint.endsWith(ToolResultPolicy.SILENT_STEP_RULE))
         assertTrue(ToolResultPolicy.HINT_STALL_OR_BUDGET.contains("without asking follow-up questions"))
     }
 }

@@ -30,7 +30,7 @@ object PostActionVerification {
             "Do NOT say it opened yet; check foreground_app, wait and re-check, or call open_app again."
     const val WARNING_SCROLL_UNCHANGED =
         " WARNING: verification.result=unverified — the visible content did not move. Do NOT say you scrolled or found it; " +
-            "this may be the end of the list — try another direction or report one line."
+            "this may be the end of the list — try another direction silently first; only if the list truly ends, report one line."
     const val WARNING_ACTION_UNVERIFIED =
         " WARNING: verification.result=unverified — the effect is not confirmed yet. " +
             "Do NOT claim completion yet; inspect the latest screen/ui_elements and continue."
@@ -82,7 +82,7 @@ object PostActionVerification {
             "Report what failed in one short line and what is needed."
     const val HINT_SCROLL_UNCHANGED =
         "The visible content did not move (verification.result=unverified). Do NOT say you scrolled or found something. " +
-            "Check the fresh screen; try another direction or report one line at the end."
+            "Check the fresh screen and try another direction silently first."
     const val HINT_SCROLL_AT_EDGE =
         "The content still did not move — this is likely the end of the list (verification.result=unverified). " +
             "Do NOT keep scrolling or claim more was found; report one line that there is nothing more in that direction."

@@ -27,7 +27,6 @@ class LiveProtocolTest {
     fun koreanPromptForbidsSpeakingCoordinatesAndInternalTerms() {
         assertTrue(ko.contains("[말하기 — 내부 정보 낭독 금지]"))
         assertTrue(ko.contains("결과만 아주 짧고 자연스럽게 말한다"))
-        assertTrue(ko.contains("\"디엠창 들어갔어요.\""))
         assertTrue(ko.contains("\"보냈어요.\""))
         assertTrue(ko.contains("\"열었어요.\""))
         assertTrue(ko.contains("클릭마다 중계하지 마라"))
@@ -47,8 +46,8 @@ class LiveProtocolTest {
     @Test
     fun englishPromptForbidsSpeakingCoordinatesAndInternalTerms() {
         assertTrue(en.contains("[Speaking — no internal terms aloud]"))
-        assertTrue(en.contains("Say only the short natural outcome"))
-        assertTrue(en.contains("\"Opened your DMs.\""))
+        assertTrue(en.contains("Say only the short outcome"))
+        assertTrue(en.contains("\"Opened it.\""))
         assertTrue(en.contains("\"Sent it.\""))
         assertTrue(en.contains("No tap-by-tap narration"))
         assertTrue(en.contains("Never say coordinates, pixels"))
@@ -64,20 +63,19 @@ class LiveProtocolTest {
 
     @Test
     fun guidesForbidSpeakingCoordinatesAndInternalTerms() {
-        assertTrue(koGuide.contains("결과만 짧고 자연스럽게 말한다"))
-        assertTrue(koGuide.contains("\"디엠창 들어갔어요.\""))
+        assertTrue(koGuide.contains("말하기·침묵 규칙은 [행동 먼저 — 단계 중 침묵]·[말하기]를 따른다"))
         assertTrue(koGuide.contains("절대 말하지 말고"))
         assertTrue(koGuide.contains("tap_id"))
         assertTrue(koGuide.contains("res_id"))
         assertTrue(koGuide.contains("zone"))
         assertTrue(koGuide.contains("row_context"))
         assertTrue(koGuide.contains("JSON 필드명"))
-        assertTrue(koGuide.contains("클릭마다 중계하지 마라"))
-        assertTrue(enGuide.contains("Tell the user only the short natural outcome"))
+        assertTrue(koGuide.contains("말하지 말고"))
+        assertTrue(enGuide.contains("Follow the [Act First — No Speech Between Steps] and [Speaking] rules"))
         assertTrue(enGuide.contains("Never say coordinates (x, y)"))
         assertTrue(enGuide.contains("tap_id"))
         assertTrue(enGuide.contains("tool names or JSON fields"))
-        assertTrue(enGuide.contains("do not narrate every tap"))
+        assertTrue(enGuide.contains("Explain errors in plain words"))
     }
 
     @Test

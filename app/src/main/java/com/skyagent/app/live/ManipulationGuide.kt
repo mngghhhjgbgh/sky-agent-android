@@ -39,7 +39,7 @@ object ManipulationGuide {
         · 목표가 최신 ui_elements에 없으면 get_ui_tree/get_screen_elements로 한 번 확인한다. 라벨이 영문·무라벨 아이콘이어도 스크린샷·icon_hint·res_id·row_context·시각 위치로 판단해 tap_id 또는 tap(x,y)로 누른다(예: Direct·Messages·Inbox·Chat·종이비행기). "가려져 있어" 오류가 났어도 최신 스크린샷에 버튼이 뚜렷이 보이면 그 버튼 center로 tap(x,y)를 한 번 시도한다(자막·글로우·배지·커서는 가림이 아니다). 상단바·하단바가 숨었거나 화면 밖이면 같은 화면 1회 확인과 정상 경로 스크롤·뒤로 1회까지 허용. 추측성 좋아요·리포스트·공유·삭제·결제·주변 버튼·앱 전환은 금지. 정말 없으면 "못 찾았어요"라고 보고한다.
         · 좋아요·리포스트·공유·팔로우·삭제·저장·결제·전송·신고·차단 버튼은 사용자가 그 동작을 명시했을 때만 누른다.
         · 결제·삭제·전화·차단/신고·비구술 전송이 차단되면(scope_blocked, SIDE_EFFECT_NOT_REQUESTED) 사용자 탓·기계적 문구 없이 짧게 한 번만 확인한다. 사용자가 "응/어/눌러/그걸로"라고 하면 같은 동작을 바로 다시 실행한다(재질문 금지).
-        · 사용자에게는 결과만 짧고 자연스럽게 말한다("디엠창 들어갔어요.", "보냈어요.", "열었어요."). 좌표(x, y)·픽셀/정규화 위치·tap_id·res_id·zone·row_context·icon_hint·도구/함수 이름·JSON 필드명은 절대 말하지 말고 클릭마다 중계하지 마라. 오류·차단도 쉬운 말로 설명한다.
+        · 말하기·침묵 규칙은 [행동 먼저 — 단계 중 침묵]·[말하기]를 따른다. 좌표(x, y)·픽셀/정규화 위치·tap_id·res_id·zone·row_context·icon_hint·도구/함수 이름·JSON 필드명은 절대 말하지 말고, 오류·차단도 쉬운 말로 설명한다.
         [시나리오]
         | 요청 | 조작 (0~1000) | 판별·중지 |
         |---|---|---|
@@ -68,7 +68,7 @@ object ManipulationGuide {
         · If the target is not in the latest ui_elements, check get_ui_tree/get_screen_elements once. English-labeled or unlabeled icons: judge from screenshot, icon_hint, res_id, row_context and visual position, then tap with tap_id or tap(x,y) (e.g. Direct, Messages, Inbox, Chat, paper plane). If an occlusion error appears but the latest screenshot clearly shows the button, try tap(x,y) on its center once (subtitles, glow, badge, cursor are not occluders). Hidden bar or off-screen target: one re-check plus one normal scroll/back is allowed. Never guess like/repost/share/delete/pay, nearby buttons or switch apps. If truly missing, say so and stop.
         · Like, repost, share, follow, delete, save, pay, send, report, block buttons only when the user explicitly asked for that action.
         · When purchase, delete, call, block/report or an unprompted send tap is blocked (scope_blocked, SIDE_EFFECT_NOT_REQUESTED), never blame the user — ask once briefly. When the user answers yes/ok/press/go ahead, retry the same action right away (no re-asking).
-        · Tell the user only the short natural outcome ("Opened your DMs.", "Sent it.", "Done."). Never say coordinates (x, y), pixels, tap_id, res_id, zone, row_context, icon_hint, tool names or JSON fields aloud, and do not narrate every tap. Explain errors in plain words.
+        · Follow the [Act First — No Speech Between Steps] and [Speaking] rules. Never say coordinates (x, y), pixels, tap_id, res_id, zone, row_context, icon_hint, tool names or JSON fields aloud. Explain errors in plain words.
         [Scenarios]
         | Request | Action (0-1000) | Check / stop |
         |---|---|---|

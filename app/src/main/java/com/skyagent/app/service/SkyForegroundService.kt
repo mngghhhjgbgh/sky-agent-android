@@ -53,6 +53,7 @@ import com.skyagent.app.live.LiveInteractionsWebRtcClient
 import com.skyagent.app.live.LiveProtocol
 import com.skyagent.app.live.LiveSessionClient
 import com.skyagent.app.live.LiveTransportPolicy
+import com.skyagent.app.live.PreToolSpeechGate
 import com.skyagent.app.live.WebRtcFallbackPolicy
 import com.skyagent.app.live.SelfHeardFilter
 import com.skyagent.app.live.CompletionClaimGuard
@@ -71,6 +72,7 @@ import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.CommandDeduplicator
+import com.skyagent.app.tools.ActionStallNudgePolicy
 import com.skyagent.app.tools.PostActionVerification
 import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.TapDiagnosticLog
@@ -216,6 +218,30 @@ class SkyForegroundService : Service() {
 
     /** v1.2.9-test (code 65): 모델 자기 대기 멘트(필러) 무한 루프 감지 워치독 — 순수 Kotlin. */
     private val fillerWatchdog = FillerLoopWatchdog()
+
+    /** v1.2.9-test (code 71): 행동 요청 턴의 사전 예고·중간 중계(오디오·전사)를 붙잡는 상한 게이트. */
+    private val speechGate = PreToolSpeechGate()
+
+    /** v1.2.9-test (code 71): "예고만 하고 멈춘 턴" 1회 넛지 정책. */
+    private val actionStallNudge = ActionStallNudgePolicy()
+
+    /** v1.2.9-test (code 71): 이번 사용자 턴의 toolCall 수 — 넛지 조건(toolCall 0회) 판정용. */
+    @Volatile
+    private var toolCallsThisUserTurn: Int = 0
+
+    /** v1.2.9-test (code 71): 이번 사용자 턴의 원시 모델 출력 전사(넛지 판정용, 최대 400자). */
+    private val userTurnOutputTranscript = StringBuilder()
+
+    /** v1.2.9-test (code 71): 이번 턴에 CompletionClaimGuard 정정이 발행됐는지(넛지와 상호 배타). */
+    @Volatile
+    private var claimCorrectionIssuedThisTurn: Boolean = false
+
+    /** v1.2.9-test (code 71): 예고-멈춤 넛지 보류 여부·시각. */
+    @Volatile
+    private var pendingStallNudge: Boolean = false
+    @Volatile
+    private var pendingStallNudgeAt: Long = 0L
+    private val stallNudgeFlushRunnable = Runnable { flushPendingStallNudge() }
 
     /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS(배경 추론 모드의 중간 발화 세그먼트) 보류 중인지. */
     @Volatile
@@ -2028,6 +2054,8 @@ class SkyForegroundService : Service() {
             val shot = if (screenshot != null) screenshot.size / 1024 else 0
             lastToolDiag = "$name → ${response.optString("status", "?")} (${L.t("화면 첨부", "screenshot")} ${shot}KB)"
             refreshDiagnostics()
+            // v1.2.9-test (code 71): 다음 생성 세그먼트의 사전 예고를 다시 붙잡기 위해 게이트를 재장전한다.
+            armSpeechGateAfterToolResponse(name)
             return
         }
         synchronized(pendingToolLock) {
@@ -2236,7 +2264,10 @@ class SkyForegroundService : Service() {
                 } catch (_: Throwable) {
                     false
                 }
-                if (sent) it.remove()
+                if (sent) {
+                    it.remove()
+                    armSpeechGateAfterToolResponse(entry.name)
+                }
             }
         }
     }
@@ -2586,7 +2617,16 @@ class SkyForegroundService : Service() {
                 modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
-                selfHeardFilter.recordModelAudio(SystemClock.uptimeMillis())
+                // v1.2.9-test (code 71): 행동 요청 턴에서 toolCall 전 사전 예고 오디오는 잠시 보류한다.
+                val nowMs = SystemClock.uptimeMillis()
+                val feed = try {
+                    speechGate.feedAudio(pcm, nowMs).also { speechGate.poll(nowMs) }
+                } catch (_: Throwable) {
+                    PreToolSpeechGate.Feed.PASS
+                }
+                drainSpeechGateFlush()
+                if (feed == PreToolSpeechGate.Feed.HELD) return
+                selfHeardFilter.recordModelAudio(nowMs)
                 audioPlayer?.enqueue(pcm)
                 if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
                 if (!speakingNotified) {
@@ -2600,6 +2640,11 @@ class SkyForegroundService : Service() {
                 // v1.0.7: 사용자가 말을 시작해 서버가 interrupted:true를 보내면 재생 중이던 모델 음성을
                 // 즉시 비우고(대기 큐 + AudioTrack 버퍼 flush) 사용자의 새 발화를 듣는다.
                 audioPlayer?.flush()
+                // v1.2.9-test (code 71): 바지인 — 보류 중이던 사전 예고 버퍼를 즉시 폐기한다.
+                try {
+                    speechGate.cancel()
+                } catch (_: Throwable) {
+                }
                 // v1.2.6: 에코 윈도우를 즉시 끝내 사용자의 새 발화를 지연 없이 통과시키고,
                 //         대기 중 도구는 취소·이미 실행된 도구는 stale 응답을 보내지 않게 한다.
                 audioRouter?.onInterrupted()
@@ -2709,6 +2754,18 @@ class SkyForegroundService : Service() {
                 }
                 // v1.2.7 (code 45): 새 사용자 발화가 시작되면 최신 화면 1장을 다시 보내
                 // "말을 들은 시점의 화면"이 모델 컨텍스트 끝에 오게 한다(1 FPS 쿨다운은 페이서가 지킨다).
+                // v1.2.9-test (code 71): 새 사용자 턴이면 게이트·넛지 상태를 초기화하고, 발화가 쌓이는 동안
+                //  "행동 요청 턴" 여부를 갱신한다(모델 첫 출력 전까지만 반영).
+                if (turnEvent.newTurn) {
+                    try {
+                        onSpeechGateNewUserTurn()
+                    } catch (_: Throwable) {
+                    }
+                }
+                try {
+                    updateSpeechGateEligibility(fullUtterance)
+                } catch (_: Throwable) {
+                }
                 if (turnEvent.newTurn) requestImmediateFrame()
                 lastInputDiag = clean.take(40)
                 if (turnEvent.newTurn) refreshDiagnostics()
@@ -2782,20 +2839,20 @@ class SkyForegroundService : Service() {
                 modelRespondedInTurn = true
                 cancelStallTimers()
                 AgentState.clearInterim()
-                if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
-                selfHeardFilter.recordModelText(clean, nowMs)
-                noteMemoryOutput(clean)
-                AgentState.appendAgentText(clean)
-                overlay.updateTranscript(AgentState.turns.value)
-                // v1.2.9-test (code 66.2): 자막은 누적만 하고, 판정은 turnComplete 시점의 완성 턴 자막으로 1회 한다
-                //  (스트리밍 중간 조각의 "전송했"…이 뒤의 "나요?/는데"를 보기 전에 오탐하던 문제 방지).
-                // v1.2.9-test (code 66.3): UI 경고 배지는 스트리밍 중에도 즉시 띄운다(정정 문구·횟수는 소모하지 않음).
-                try {
-                    completionClaimGuard.append(clean)
-                    val warnOnly = completionClaimGuard.warnOnly(nowMs)
-                    if (warnOnly.shouldWarn) showCompletionClaimWarning(warnOnly.kind)
-                } catch (_: Throwable) {
+                // v1.2.9-test (code 71): 이번 사용자 턴의 원시 전사 누적(예고-멈춤 넛지 판정용 — 게이트 앞단).
+                if (userTurnOutputTranscript.length < USER_TURN_TRANSCRIPT_CAP) {
+                    userTurnOutputTranscript.append(clean)
                 }
+                // v1.2.9-test (code 71): 행동 요청 턴에서 toolCall 전 사전 예고·중간 중계는 잠시 보류한다.
+                val feed = try {
+                    speechGate.feedTranscript(clean, nowMs).also { speechGate.poll(nowMs) }
+                } catch (_: Throwable) {
+                    PreToolSpeechGate.Feed.PASS
+                }
+                drainSpeechGateFlush()
+                if (feed == PreToolSpeechGate.Feed.HELD) return
+                if (currentToolName == null) setActivity(AgentActivityState.SPEAKING)
+                deliverOutputTranscript(clean, nowMs)
             }
 
             /** v1.2.8 (code 46): serverContent.modelTurn 수신 — 조건부 Hybrid VAD 대기 상태를 즉시 취소한다. */
@@ -2836,6 +2893,15 @@ class SkyForegroundService : Service() {
                     fillerWatchdog.onToolCall()
                 } catch (_: Throwable) {
                 }
+                // v1.2.9-test (code 71): 도구 호출이 왔다 — 보류 중이던 사전 예고(오디오·전사)는 폐기한다.
+                toolCallsThisUserTurn += 1
+                try {
+                    val dropped = speechGate.onToolCall(SystemClock.uptimeMillis())
+                    if (!dropped.isEmpty) {
+                        Log.i(TAG, "speech gate dropped pre-tool speech (${dropped.pcmBytes}B, ${dropped.transcriptChars} chars)")
+                    }
+                } catch (_: Throwable) {
+                }
                 liveGotResponse = true
                 modelGenerating = true
                 modelRespondedInTurn = true
@@ -2869,6 +2935,13 @@ class SkyForegroundService : Service() {
                 AgentState.clearInterim()
                 suppressServerOutput = false
                 mainHandler.removeCallbacks(suppressTimeoutRunnable)
+                // v1.2.9-test (code 71): 세션이 끊겼다 — 게이트 버퍼·넛지 보류를 폐기한다.
+                try {
+                    speechGate.cancel()
+                } catch (_: Throwable) {
+                }
+                pendingStallNudge = false
+                mainHandler.removeCallbacks(stallNudgeFlushRunnable)
                 setActivity(AgentActivityState.LISTENING)
                 // v1.2.8-test (code 54): 재연결·모델 전환으로 이어지는 종료는 "연결 중" 유지(터미널이면 아래에서 FAILED).
                 markConnecting()
@@ -3012,6 +3085,11 @@ class SkyForegroundService : Service() {
             speakingNotified = false
             modelGenerating = true
             interactionInProgress = true
+            // v1.2.9-test (code 71): IN_PROGRESS 에서는 게이트의 HOLDING 을 유지한다(타이머 리셋 없음).
+            try {
+                speechGate.onTurnCompleteInProgress()
+            } catch (_: Throwable) {
+            }
             cancelStallTimers()
             mainHandler.removeCallbacks(interactionInProgressRunnable)
             mainHandler.postDelayed(interactionInProgressRunnable, INTERACTION_IN_PROGRESS_TIMEOUT_MS)
@@ -3059,16 +3137,30 @@ class SkyForegroundService : Service() {
         mainHandler.removeCallbacks(suppressTimeoutRunnable)
         setActivity(AgentActivityState.LISTENING)
         userTurnTracker.onModelTurnComplete()
+        // v1.2.9-test (code 71): 턴 최종 종료 — 보류 중이던 마지막 발화(최종 결과 1문장·허용 질문 등)를 지금 재생·전달한다.
+        try {
+            speechGate.onTurnCompleteIdle()
+        } catch (_: Throwable) {
+        }
+        drainSpeechGateFlush()
         // v1.2.9-test (code 66.2): 완성된 턴 자막으로 허위 완료 클레임을 1회 판정하고, 필요하면 짧은 사실 정정을 보류한다.
+        var claimCorrectionIssuedNow = false
         try {
             val outcome = completionClaimGuard.evaluateTurn(SystemClock.uptimeMillis(), L.isKo)
             if (outcome.shouldWarn) showCompletionClaimWarning(outcome.kind)
             if (outcome.correctionText != null) {
+                claimCorrectionIssuedNow = true
+                claimCorrectionIssuedThisTurn = true
                 pendingClaimCorrection = outcome.correctionText
                 pendingClaimCorrectionAt = SystemClock.uptimeMillis()
                 mainHandler.removeCallbacks(claimCorrectionFlushRunnable)
                 mainHandler.postDelayed(claimCorrectionFlushRunnable, CLAIM_CORRECTION_DELAY_MS)
             }
+        } catch (_: Throwable) {
+        }
+        // v1.2.9-test (code 71): 행동 요청 턴인데 도구 호출 0회로 예고만 하고 끝났으면 1회 넛지(정정과 상호 배타).
+        try {
+            maybeScheduleActionStallNudge(claimCorrectionIssuedNow)
         } catch (_: Throwable) {
         }
         // v1.2.6 (code 47): 응답 세그먼트가 끝나면 클레임 가드 누적 자막만 비운다(상태·정정 횟수 유지).
@@ -3086,6 +3178,153 @@ class SkyForegroundService : Service() {
             updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
         }
         maybeRunPendingGoAway()
+    }
+
+    /**
+     * v1.2.9-test (code 71): 새 사용자 턴 시작 — 사전 발화 게이트·예고-멈춤 넛지 상태를 초기화한다.
+     */
+    private fun onSpeechGateNewUserTurn() {
+        speechGate.beginUserTurn()
+        actionStallNudge.onNewUserTurn()
+        toolCallsThisUserTurn = 0
+        userTurnOutputTranscript.setLength(0)
+        claimCorrectionIssuedThisTurn = false
+    }
+
+    /**
+     * v1.2.9-test (code 71): 사용자 발화(델타 누적분)로 "행동 요청 턴" 여부를 갱신한다(모델 첫 출력 전까지만 반영).
+     *  - WS 계열 전송 && 강한 실행 동사 && 관찰 질문(OBSERVE_ONLY) 아님 && 확인/승인 대기 상태 아님 → 게이트 대상.
+     */
+    private fun updateSpeechGateEligibility(utterance: String) {
+        try {
+            val ws = !liveUsingWebRtc
+            val status = toolExecutor?.currentGoalStatusForContext().orEmpty()
+            speechGate.updateEligibility(PreToolSpeechGate.isActionRequestTurn(utterance, status, ws))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.9-test (code 71): toolResponse 실제 전송 직후 게이트를 재장전한다(종결 시각 답변 도구 뒤에는 BYPASS). */
+    private fun armSpeechGateAfterToolResponse(name: String) {
+        try {
+            if (suppressServerOutput || liveUsingWebRtc) return
+            speechGate.armAfterToolResponse(PreToolSpeechGate.isTerminalVisualTool(name))
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.9-test (code 71): 보류 중이던 사전 발화(오디오·전사)를 1회 플러시한다. */
+    private fun drainSpeechGateFlush() {
+        val f = try {
+            speechGate.drainFlush()
+        } catch (_: Throwable) {
+            null
+        } ?: return
+        if (f.isEmpty) return
+        for (chunk in f.pcmChunks) {
+            try {
+                audioPlayer?.enqueue(chunk)
+            } catch (_: Throwable) {
+            }
+        }
+        if (f.pcmChunks.isNotEmpty() && currentToolName == null) {
+            try {
+                setActivity(AgentActivityState.SPEAKING)
+            } catch (_: Throwable) {
+            }
+        }
+        val text = f.transcript
+        if (text.isNotEmpty()) {
+            deliverOutputTranscript(text, SystemClock.uptimeMillis())
+        }
+        Log.i(TAG, "speech gate flushed (${f.pcmBytes}B, ${f.transcript.length} chars)")
+    }
+
+    /** v1.2.9-test (code 71): 게이트를 통과해 실제로 재생·표시되는 출력 전사만 자막·가드·기억으로 보낸다. */
+    private fun deliverOutputTranscript(clean: String, nowMs: Long) {
+        try {
+            selfHeardFilter.recordModelText(clean, nowMs)
+            noteMemoryOutput(clean)
+            AgentState.appendAgentText(clean)
+            overlay.updateTranscript(AgentState.turns.value)
+            // v1.2.9-test (code 66.2): 자막은 누적만 하고, 판정은 turnComplete 시점의 완성 턴 자막으로 1회 한다
+            //  (스트리밍 중간 조각의 "전송했"…이 뒤의 "나요?/는데"를 보기 전에 오탐하던 문제 방지).
+            // v1.2.9-test (code 66.3): UI 경고 배지는 스트리밍 중에도 즉시 띄운다(정정 문구·횟수는 소모하지 않음).
+            completionClaimGuard.append(clean)
+            val warnOnly = completionClaimGuard.warnOnly(nowMs)
+            if (warnOnly.shouldWarn) showCompletionClaimWarning(warnOnly.kind)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.9-test (code 71): 행동 요청 턴인데 도구 호출 0회로 예고만 남기고 끝난(예고-멈춤) 경우,
+     * 말 없이 바로 도구를 호출하도록 숨은 clientContent 1회 넛지를 예약한다(ActionStallNudgePolicy 6중 조건).
+     *  - CompletionClaimGuard 정정이 발행된 턴에는 넛지를 넣지 않는다(상호 배타 — 정정 우선).
+     */
+    private fun maybeScheduleActionStallNudge(claimCorrectionIssuedNow: Boolean) {
+        if (!running) return
+        if (pendingClaimCorrection.isNotEmpty() || claimCorrectionIssuedNow || claimCorrectionIssuedThisTurn) return
+        val utterance = try {
+            userTurnTracker.currentUtterance()
+        } catch (_: Throwable) {
+            ""
+        }
+        val status = try {
+            toolExecutor?.currentGoalStatusForContext().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val intent = PreToolSpeechGate.analyzeActionRequestTurn(utterance)
+        val input = ActionStallNudgePolicy.Input(
+            actionRequestTurn = intent.actionRequest,
+            observeOnly = intent.observeOnly,
+            goalStatus = status,
+            toolCallsThisTurn = toolCallsThisUserTurn,
+            claimCorrectionIssuedThisTurn = claimCorrectionIssuedThisTurn,
+            outputTranscript = userTurnOutputTranscript.toString()
+        )
+        if (!actionStallNudge.shouldNudge(input)) return
+        actionStallNudge.markSent()
+        pendingStallNudge = true
+        pendingStallNudgeAt = SystemClock.uptimeMillis()
+        mainHandler.removeCallbacks(stallNudgeFlushRunnable)
+        mainHandler.postDelayed(stallNudgeFlushRunnable, STALL_NUDGE_RETRY_MS)
+        Log.i(TAG, "action stall nudge scheduled (toolCalls=0, transcript=${input.outputTranscript.take(60)})")
+    }
+
+    /** v1.2.9-test (code 71): 예약된 예고-멈춤 넛지를 모델·오디오가 잔잔해진 뒤 1회 주입한다. */
+    private fun flushPendingStallNudge() {
+        if (!running || !pendingStallNudge) {
+            pendingStallNudge = false
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        val waited = now - pendingStallNudgeAt
+        val busy = try {
+            modelGenerating || interactionInProgress || (audioPlayer?.isActive() ?: false)
+        } catch (_: Throwable) {
+            false
+        }
+        if (busy) {
+            if (waited < STALL_NUDGE_MAX_WAIT_MS) {
+                mainHandler.removeCallbacks(stallNudgeFlushRunnable)
+                mainHandler.postDelayed(stallNudgeFlushRunnable, STALL_NUDGE_RETRY_MS)
+                return
+            }
+            pendingStallNudge = false
+            Log.i(TAG, "action stall nudge dropped after ${waited}ms (model/audio busy)")
+            return
+        }
+        pendingStallNudge = false
+        try {
+            val injected = liveClient?.sendClientContent(ActionStallNudgePolicy.NUDGE_TEXT, turnComplete = true) ?: false
+            Log.i(TAG, "action stall nudge injected=$injected (waited=${waited}ms)")
+            if (injected) {
+                completionCorrectionVideoPauseUntil = SystemClock.elapsedRealtime() + STALL_NUDGE_VIDEO_PAUSE_MS
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     /** v1.2.9-test (code 65): 모델 응답이 시작됐을 때 채팅 폴백 예약·화면 프레임 일시정지를 해제한다. */
@@ -3113,6 +3352,14 @@ class SkyForegroundService : Service() {
         mainHandler.removeCallbacks(listeningStatusRestoreRunnable)
         fillerSuppressedAt = 0L
         fillerReconnectScheduled = false
+        // v1.2.9-test (code 71): 인터럽트·재연결·새 턴 — 사전 발화 게이트 버퍼·예고-멈춤 넛지 보류를 폐기한다.
+        try {
+            speechGate.cancel()
+        } catch (_: Throwable) {
+        }
+        pendingStallNudge = false
+        pendingStallNudgeAt = 0L
+        mainHandler.removeCallbacks(stallNudgeFlushRunnable)
         try {
             fillerWatchdog.reset()
         } catch (_: Throwable) {
@@ -3211,6 +3458,13 @@ class SkyForegroundService : Service() {
             pendingChatText = ""
             mainHandler.removeCallbacks(chatFallbackRunnable)
             suppressServerOutput = true
+            // v1.2.9-test (code 71): 필러 억제 — 보류 중이던 사전 발화 버퍼를 폐기한다(고스트 오디오 방지).
+            try {
+                speechGate.cancel()
+            } catch (_: Throwable) {
+            }
+            pendingStallNudge = false
+            mainHandler.removeCallbacks(stallNudgeFlushRunnable)
             fillerSuppressedAt = SystemClock.uptimeMillis()
             fillerReconnectScheduled = false
             mainHandler.removeCallbacks(suppressTimeoutRunnable)
@@ -3996,6 +4250,12 @@ class SkyForegroundService : Service() {
                 completionClaimGuard.onNewUserTurn()
                 // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
                 toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true)
+                // v1.2.9-test (code 71): 채팅 명령도 새 사용자 턴 — 게이트·넛지 초기화 후 행동 요청 여부를 판정한다.
+                try {
+                    onSpeechGateNewUserTurn()
+                    updateSpeechGateEligibility(t)
+                } catch (_: Throwable) {
+                }
                 // v1.2.9-test (code 65): 필러 워치독 새 턴 + 첫 서버 반응까지 화면 프레임 일시정지.
                 val nowUptime = SystemClock.uptimeMillis()
                 try {
@@ -4063,6 +4323,11 @@ class SkyForegroundService : Service() {
         suppressServerOutput = false
         mainHandler.removeCallbacks(suppressTimeoutRunnable)
         resetTurnGuardsForNewSession()
+        // v1.2.9-test (code 71): 세션 정지 — 사전 발화 게이트 버퍼를 폐기한다.
+        try {
+            speechGate.cancel()
+        } catch (_: Throwable) {
+        }
         cancelStallTimers()
         liveUsingWebRtc = false
         try {
@@ -4515,6 +4780,14 @@ class SkyForegroundService : Service() {
         private const val CLAIM_CORRECTION_DELAY_MS = 250L
         private const val CLAIM_CORRECTION_RETRY_MS = 250L
         private const val CLAIM_CORRECTION_MAX_WAIT_MS = 9000L
+
+        /** v1.2.9-test (code 71): 예고-멈춤 넛지 주입 재확인 간격·최대 대기·주입 뒤 영상 프레임 일시정지(ms). */
+        private const val STALL_NUDGE_RETRY_MS = 200L
+        private const val STALL_NUDGE_MAX_WAIT_MS = 1_800L
+        private const val STALL_NUDGE_VIDEO_PAUSE_MS = 400L
+
+        /** v1.2.9-test (code 71): 예고-멈춤 넛지 판정용 사용자 턴 출력 전사 누적 상한(자). */
+        private const val USER_TURN_TRANSCRIPT_CAP = 400
 
         /** v1.2.9-test (code 65): interactionStatus=IN_PROGRESS 보류 뒤 새 출력이 없으면 턴을 강제 종료하는 시간. */
         private const val INTERACTION_IN_PROGRESS_TIMEOUT_MS = 13_000L
