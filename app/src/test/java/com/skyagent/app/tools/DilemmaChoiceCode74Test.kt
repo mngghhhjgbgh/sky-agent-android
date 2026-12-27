@@ -70,22 +70,30 @@ class DilemmaChoiceCode74Test {
 
     @Test
     fun photoRequestIsExplicitActionRequestButObservationStaysObserveOnly() {
-        for (u in listOf("사진 찍어줘", "사진 좀 찍어줘", "셀카 찍어줘", "사진 찍어", "촬영해줘", "take a photo", "take a picture")) {
+        // Gemini Round 1 P1: 요청·명령형 어미가 닫힌 큐만 행동 요청으로 인식한다.
+        for (u in listOf("사진 찍어줘", "사진 좀 찍어줘", "셀카 찍어줘", "촬영해줘", "찍어봐", "사진 찍어 봐", "take a photo", "take a picture", "take a selfie")) {
             val profile = ActionScopeGuard.analyze(u)
             assertTrue("$u explicit action", ActionScopeGuard.isExplicitActionRequest(profile.normalized))
             assertFalse("$u not observe", profile.observeOnly)
             // code 71: 행동 요청 턴으로 인식 → PreToolSpeechGate 사전 발화 억제 대상
             assertTrue("$u gated action turn", PreToolSpeechGate.isActionRequestTurn(u, "", true))
         }
-        // 관찰 질문은 사진 단어가 있어도 OBSERVE_ONLY 로 남는다(PHOTO_ACTION_CUES 는 analyze 의 강한 동사에 넣지 않음).
-        for (q in listOf("이 사진 뭐야?", "사진 찍어놓은 거 뭐야?", "이 화면 뭐야?")) {
+        // 자유 부분문자열("찍어"·"사진 찍")은 뺐다 — 과거·관찰 발화가 행동 요청으로 오분류되지 않는다.
+        val bare = ActionScopeGuard.analyze("사진 찍어")
+        assertFalse("bare '사진 찍어' must not be gated", ActionScopeGuard.isExplicitActionRequest(bare.normalized))
+        assertFalse(PreToolSpeechGate.isActionRequestTurn("사진 찍어", "", true))
+        // 관찰 질문은 OBSERVE_ONLY 이고, isExplicitActionRequest 도 false 를 돌려준다(Gemini Round 1 가드).
+        for (q in listOf("이 사진 뭐야?", "사진 찍어놓은 거 뭐야?", "아까 찍어둔 영수증 읽어줘", "이 화면 뭐야?")) {
             val profile = ActionScopeGuard.analyze(q)
             assertTrue("$q observeOnly", profile.observeOnly)
+            assertFalse("$q not explicit action (OBSERVE_ONLY guard)", ActionScopeGuard.isExplicitActionRequest(profile.normalized))
             assertFalse("$q not action turn", PreToolSpeechGate.isActionRequestTurn(q, "", true))
         }
-        // 선택지 답변은 강한 동사가 없어 게이트 대상이 아니다(과잉 게이트로 답변 지연 없음).
+        // 선택지 답변("일반 카메라")은 강한 동사가 없어 게이트 대상이 아니다(답변 턴 승격은 code 74 에서 하지 않음 — Gemini Q6).
         assertFalse(PreToolSpeechGate.isActionRequestTurn("일반 카메라", "", true))
-        assertTrue(PreToolSpeechGate.isActionRequestTurn("일반 카메라로 찍어", "", true))
+        assertFalse(PreToolSpeechGate.isActionRequestTurn("일반 카메라로 찍어", "", true))
+        // 경로를 명시한 발화("인스타에서 사진 찍어줘")도 행동 요청으로 잡힌다(즉시 실행 대상, 질문 아님).
+        assertTrue(PreToolSpeechGate.isActionRequestTurn("인스타에서 사진 찍어줘", "", true))
     }
 
     @Test
@@ -122,11 +130,21 @@ class DilemmaChoiceCode74Test {
         )
         // 같은 앱·같은 턴 → 종전대로 차단(전송 직후 컴포저 보조 버튼 오클릭 방지 본래 목적 유지).
         assertNotNull(g.lastClearedAttemptSameTurn(7L, 3_000L, "com.instagram.android"))
-        // 패키지 미지정 호출은 이전과 동일하게 동작(하위 호환).
+        // 패키지 미지정 호출은 이전과 동일하게 동작(하위 호환) — 빈 패키지는 Fail-Closed(종전처럼 차단).
         assertNotNull(g.lastClearedAttemptSameTurn(7L, 3_000L))
+        assertNotNull(g.lastClearedAttemptSameTurn(7L, 3_000L, ""))
         // 다른 앱(카메라) 같은 턴 → 차단하지 않는다(셔터 "사진 찍기" 오차단 방지).
         assertNull(g.lastClearedAttemptSameTurn(7L, 3_000L, "com.sec.android.app.camera"))
         assertNull(g.lastClearedAttemptSameTurn(7L, 3_000L, "com.android.camera2"))
+        // 기록 당시 패키지가 비어 있으면(Fail-Closed) 다른 앱이라도 종전처럼 차단한다.
+        val gBlank = SendAttemptGuard()
+        gBlank.record(
+            SendAttemptGuard.Attempt(
+                text = "사랑해", packageName = "", atMs = 1_000L,
+                fieldCleared = true, sentVerified = true, turnId = 7L
+            )
+        )
+        assertNotNull(gBlank.lastClearedAttemptSameTurn(7L, 3_000L, "com.sec.android.app.camera"))
         // 다음 턴(새 사진 요청) → 같은 앱이어도 차단하지 않는다.
         assertNull(g.lastClearedAttemptSameTurn(8L, 3_000L, "com.instagram.android"))
         // TTL(12s) 경과 → 차단하지 않는다.

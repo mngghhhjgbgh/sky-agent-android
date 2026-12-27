@@ -14,10 +14,11 @@ import org.junit.Test
  *  3. "이런 딜레마 상황이 나올때는 어떤걸로할지 선택지를 물어보게해"
  *  4. "이런 상황 말고도 다른 딜레마 상황에서도 작동되게하는거지"
  *
- *  - 질문 허용 목록의 4번째 ④ "경로 딜레마"(카메라 전용이 아닌 일반 원칙): 인앱 기능(카메라·검색·공유·메모 등)과
- *    기본 앱, 또는 서로 다른 앱·계정·방식 중 둘 다 가능하고 발화가 정하지 않았을 때만 두 선택지를 1회 묻는다.
- *    대상이 명시됐거나 한쪽만 명백하면 즉시 실행, 답이 오면 다시 묻지 말고 실행한다.
- *  - 사진·촬영 요청은 CAMERA 권한/전용 도구 부재를 이유로 거절하지 않는다.
+ *  - 질문 허용 목록의 4번째 ④ "경로 딜레마"(카메라 전용이 아닌 일반 원칙): 경로가 미지정이고 실행 수단이
+ *    2개 이상 실제로 경합할 때(열린 앱 인앱 기능 대 기본 앱, 복수 앱·채널·계정·방식)만 선택지 이름만 짧게 1회 묻는다.
+ *    경로가 명시됐거나 한쪽만 명백하면 즉시 실행, 답이 오면 재질문 없이 바로 실행한다.
+ *    Gemini Round 1 반영: 따옴표 질문 예문(few-shot 질문 앵커)은 넣지 않고 구조·경계만 둔다.
+ *  - 사진 촬영·알람처럼 전용 도구·권한이 없는 작업은 거절하지 않고 해당 앱을 열어 화면 조작으로 수행한다(실행 루프 1줄).
  *  - code 70/71 과잉 질문 금지 자산(금지 질문 템플릿 부재·"셋뿐" 말하기 규칙·닫힌 허용 목록)은 보존한다.
  */
 class LiveProtocolCode74Test {
@@ -33,16 +34,19 @@ class LiveProtocolCode74Test {
         assertTrue(ko.contains("질문 허용 목록(아래 4가지 경우에만 묻는다)"))
         assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 4가지뿐이다"))
         assertTrue(ko.contains("④ 경로 딜레마"))
-        // 일반 원칙: 인앱 기능 vs 기본 앱, 서로 다른 앱·계정·방식
-        assertTrue(ko.contains("인앱 기능(카메라·검색·공유·메모 등)과 기본 앱"))
-        assertTrue(ko.contains("다른 앱·계정·방식 중 둘 다 가능한 경우"))
-        // 선택지 질문 예시(A·B 선택형 — "~할까요?" 권한 템플릿 아님)
-        assertTrue(ko.contains("\"기본 카메라로 찍을까요, 인스타 카메라로 찍을까요?\""))
+        // 일반 원칙(카메라 전용 아님): 인앱 기능 vs 기본 앱, 복수 앱·채널·계정·방식
+        assertTrue(ko.contains("경로가 미지정이고 실행 수단이 2개 이상 실제로 경합할 때"))
+        assertTrue(ko.contains("열린 앱 인앱 기능 대 기본 앱, 복수 앱·채널·계정·방식"))
+        assertTrue(ko.contains("선택지 이름만 짧게 1회 묻는다"))
         // 명시·단일 경로면 즉시 실행, 답이 오면 재질문 금지
-        assertTrue(ko.contains("대상이 명시됐거나(\"일반 카메라로\", \"인스타로\") 한쪽만 명백하면 바로 실행"))
-        assertTrue(ko.contains("답이 오면 다시 묻지 말고 실행한다"))
-        // 사진·촬영 거절 방지
-        assertTrue(ko.contains("사진·촬영은 권한·도구가 없다는 이유로 거절하지 말고 카메라를 열어 셔터를 누른다"))
+        assertTrue(ko.contains("경로가 명시됐거나 한쪽만 명백하면 즉시 실행"))
+        assertTrue(ko.contains("답이 오면 재질문 없이 바로 실행한다"))
+        // Gemini Round 1: 따옴표 질문 예문(few-shot 질문 앵커) 부재 — 카메라 전용으로 좁히지 않는다
+        assertFalse(ko.contains("찍을까요?"))
+        assertFalse(ko.contains("\"기본 카메라로"))
+        assertFalse(ko.contains("인스타 카메라로 찍을까요"))
+        // 전용 도구·권한이 없는 작업도 거절하지 않는다(일반화 1줄 — 실행 루프 안)
+        assertTrue(ko.contains("전용 도구·권한이 없는 작업(사진 촬영·알람 등)도 거절하지 말고 해당 앱을 열어 화면 조작으로 수행한다"))
         // 같은 턴 해석 규칙(질문 허용 4가지)도 일관되게 갱신
         assertTrue(ko.contains("질문 허용 4가지면 그때만 한 번 묻는다"))
     }
@@ -52,12 +56,14 @@ class LiveProtocolCode74Test {
         assertTrue(en.contains("closed question allowlist (ask ONLY in these 4 cases)"))
         assertTrue(en.contains("Ask ONLY in these 4 cases"))
         assertTrue(en.contains("(4) Route dilemma"))
-        assertTrue(en.contains("the open app's in-app feature (camera, search, share, notes…)"))
-        assertTrue(en.contains("or two apps/accounts/methods that both fit"))
-        assertTrue(en.contains("\"Default camera or the Instagram camera?\""))
-        assertTrue(en.contains("A named side or one obvious route: run at once"))
-        assertTrue(en.contains("on the answer run immediately, never re-ask"))
-        assertTrue(en.contains("Never refuse photo/capture for missing permission or tool"))
+        assertTrue(en.contains("ONLY when no route is named and 2+ real paths compete"))
+        assertTrue(en.contains("open app's in-app feature vs default app, or competing apps/channels/accounts/methods"))
+        assertTrue(en.contains("briefly name the choices once"))
+        assertTrue(en.contains("Named or obvious route → act immediately; once answered, never re-ask."))
+        assertTrue(en.contains("Never refuse tasks lacking a dedicated tool/permission (photo capture, alarms, etc.); open the relevant app and use UI controls."))
+        // Gemini Round 1: 따옴표 질문 예문 부재
+        assertFalse(en.contains("Default camera or the Instagram camera?"))
+        assertFalse(en.contains("which one ("))
         assertTrue(en.contains("under the 4-case allowlist, ask once"))
         assertEquals(0, hangul.findAll(en).count())
         assertEquals(0, hangul.findAll(enGuide).count())
@@ -77,6 +83,8 @@ class LiveProtocolCode74Test {
         assertFalse(ko.contains("해도 될까요?"))
         assertFalse(en.contains("Should I proceed?"))
         assertFalse(en.contains("Shall I...?"))
+        // ④에 따옴표 질문 예문을 다시 넣지 않는다(code 70 few-shot 앵커 회귀 방지)
+        assertFalse(Regex("[\"'].*찍을까요").containsMatchIn(ko))
         // 허락·재확인 없이 즉시 실행 원칙 유지
         assertTrue(ko.contains("명확한 요청은 허락·재확인 없이 즉시 실행하고"))
         assertTrue(en.contains("never ask permission or reconfirm"))
@@ -93,14 +101,22 @@ class LiveProtocolCode74Test {
     @Test
     fun guidesCarryGeneralDilemmaAndPhotoRow() {
         assertTrue(koGuide.contains("4가지 허용 목록(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED·경로 딜레마)"))
-        assertTrue(koGuide.contains("경로 딜레마: 발화가 어느 쪽인지 정하지 않았고 인앱 기능과 기본 앱, 또는 서로 다른 앱·계정·방식 중 둘 다 가능할 때만"))
+        assertTrue(koGuide.contains("경로 딜레마: 경로가 미지정이고 인앱 기능과 기본 앱, 또는 서로 다른 앱·채널·계정·방식 중 둘 이상이 실제로 경합할 때만"))
+        assertTrue(koGuide.contains("경로가 명시됐거나(\"인스타에서 사진 찍어줘\"처럼 앱 이름만 있어도 포함)"))
+        assertTrue(koGuide.contains("① 이미 그 기능 화면 안(카메라 뷰파인더·검색창·채팅 입력창)"))
+        assertTrue(koGuide.contains("② 홈·무관한 앱 위라 기본 앱 하나만 명백"))
+        assertTrue(koGuide.contains("③ 열린 앱에 인앱 기능이 없거나 가능한 앱·계정이 하나뿐"))
         assertTrue(koGuide.contains("| 사진 찍기·촬영 요청 |"))
         assertTrue(koGuide.contains("권한·전용 도구가 없다는 이유로 거절하지 마라"))
         assertTrue(koGuide.contains("새 촬영은 카메라 화면의 셔터를 누른다"))
         assertTrue(koGuide.contains("| 검색·공유·메모 등 경로 딜레마 |"))
         assertTrue(koGuide.contains("답을 들은 뒤 다시 묻지 마라"))
         assertTrue(enGuide.contains("4 allowlisted cases (missing recipient, clarify_required, SIDE_EFFECT_NOT_REQUESTED, route dilemma)"))
-        assertTrue(enGuide.contains("Route dilemma: only when the utterance names no side"))
+        assertTrue(enGuide.contains("Route dilemma: only when no route is named and an in-app feature and the default app, or two apps/channels/accounts/methods, truly compete"))
+        assertTrue(enGuide.contains("even an app name like \"take a photo in Instagram\""))
+        assertTrue(enGuide.contains("(1) already inside that feature screen (camera viewfinder, search field, chat composer)"))
+        assertTrue(enGuide.contains("(2) on Home or an unrelated app, so only the default app is obvious"))
+        assertTrue(enGuide.contains("(3) the open app has no in-app feature or only one app/account can do it"))
         assertTrue(enGuide.contains("| Photo / capture request |"))
         assertTrue(enGuide.contains("Never refuse for missing permission or tool"))
         assertTrue(enGuide.contains("| Search/share/notes route dilemma |"))

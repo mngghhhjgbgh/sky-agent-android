@@ -279,9 +279,13 @@ object ActionScopeGuard {
      *  - isExplicitActionRequest() 에만 합쳐, 사진·촬영 요청을 행동 요청 턴으로 취급한다.
      */
     private val PHOTO_ACTION_CUES: List<String> = listOf(
-        "찍어", "찍어줘", "찍어 줘", "찍어봐", "찍어라", "찍을래", "촬영해", "촬영해줘", "촬영해 줘",
-        "사진찍", "사진 찍", "셀카찍", "셀카 찍",
-        "take a photo", "take photo", "take a picture", "take picture", "take a selfie", "take selfie"
+        // v1.2.10 (code 74, Gemini Round 1 P1): "찍어"·"사진 찍" 같은 자유 부분문자열은
+        // "사진 찍어놓은 거 뭐야"·"아까 찍어둔 영수증 읽어줘" 같은 과거·관찰 발화에도 매칭되므로
+        // 요청·명령형 어미가 닫힌 표현만 둔다. (OBSERVE_ONLY 우선 차단은 isExplicitActionRequest 참고)
+        "찍어줘", "찍어 줘", "찍어봐", "찍어 봐", "찍어라", "찍어주세요", "찍을래", "찍자",
+        "촬영해", "촬영해줘", "촬영해 줘",
+        "take a photo", "take photo", "take a picture", "take picture", "take a selfie", "take selfie",
+        "snap a photo", "capture a photo"
     )
 
     /** 강한 실행 동사 — 이게 있으면 질문 표지가 있어도 OBSERVE_ONLY 로 보지 않는다. */
@@ -609,9 +613,13 @@ object ActionScopeGuard {
     /**
      * 이 (정규화된) 발화에 명시적 실행 동사가 있는가(거부·취소 뒤 폴스루 판정 등).
      * v1.2.10 (code 74): 사진·촬영 요청(PHOTO_ACTION_CUES)도 행동 요청으로 포함한다.
+     * v1.2.10 (code 74, Gemini Round 1 P1): 관찰 질문(OBSERVE_ONLY)이면 강한 동사가 들어 있어도
+     * 행동 요청으로 보지 않는다 — PreToolSpeechGate 묵음 보류·ActionStallNudge 오발동 방지.
      */
-    fun isExplicitActionRequest(normalized: String): Boolean =
-        hasAny(normalized, STRONG_ACTION_CUES) || hasAny(normalized, PHOTO_ACTION_CUES)
+    fun isExplicitActionRequest(normalized: String): Boolean {
+        if (analyze(normalized).observeOnly) return false
+        return hasAny(normalized, STRONG_ACTION_CUES) || hasAny(normalized, PHOTO_ACTION_CUES)
+    }
 
     /** 취소·중지·뒤로 같은 멈춤 발화인가. */
     fun isCancelOrStopRequest(normalized: String): Boolean = hasAny(normalized, BACK_CUES)
