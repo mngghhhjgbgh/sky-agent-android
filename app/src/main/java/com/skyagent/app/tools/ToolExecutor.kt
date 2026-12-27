@@ -512,7 +512,13 @@ class ToolExecutor(
         nowMs: Long,
         info: JSONObject
     ): JSONObject? {
-        val attempt = sendGuard.lastClearedAttemptSameTurn(turnId, nowMs) ?: return null
+        // v1.2.10 (code 74): 전송 직후 오클릭 가드는 같은 앱(같은 패키지) 안에서만 — 다른 앱(카메라 셔터 등)은 차단하지 않는다.
+        val pkg = try {
+            SkyAccessibilityService.instance?.foregroundAppInfo()?.first.orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val attempt = sendGuard.lastClearedAttemptSameTurn(turnId, nowMs, pkg) ?: return null
         val label = info.optString("label", "")
         val desc = info.optString("desc", "")
         val resId = info.optString("res_id", "")

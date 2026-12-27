@@ -129,7 +129,7 @@ class LiveProtocolTest {
 
     @Test
     fun earlierActionFirstAndScopeGuidanceIsKept() {
-        // code 67 Action-First — code 70 에서 질문 허용 목록(3경우) 중심으로 재정리
+        // code 67 Action-First — code 70 질문 허용 목록 중심 재정리 → code 74 에서 4경우(경로 딜레마 추가)로 갱신
         assertTrue(ko.contains("행동 우선"))
         assertTrue(ko.contains("허락·재확인 없이 즉시 실행"))
         assertTrue(ko.contains("순수 화면 읽기"))
@@ -166,10 +166,10 @@ class LiveProtocolTest {
 
     @Test
     fun code68ClarifyBalanceAndFalseNegativeGuidance() {
-        // ② code 70: 질문 허용 목록 3경우(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED)만 묻고,
+        // ② code 70→74: 질문 허용 목록 4경우(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED·경로 딜레마)만 묻고,
         //    "~할까요?" 질문 템플릿은 시스템 프롬프트에서 제거됐다(과잉 질문 재발 방지).
-        assertTrue(ko.contains("질문 허용 목록(아래 3가지 경우에만 묻는다)"))
-        assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 3가지뿐이다"))
+        assertTrue(ko.contains("질문 허용 목록(아래 4가지 경우에만 묻는다)"))
+        assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 4가지뿐이다"))
         assertTrue(ko.contains("검색·열린 탐색에는 적용하지 않는다"))
         assertTrue(ko.contains("clarify_required"))
         assertTrue(ko.contains("긍정(응/어/맞아/보내)이 오면 곧바로 실행하고 두 번 다시 묻지 마라"))
@@ -177,7 +177,7 @@ class LiveProtocolTest {
         assertFalse(ko.contains("진행할까요?"))
         assertFalse(ko.contains("누를까요?"))
         assertFalse(ko.contains("해도 될까요?"))
-        assertTrue(en.contains("closed question allowlist (ask ONLY in these 3 cases)"))
+        assertTrue(en.contains("closed question allowlist (ask ONLY in these 4 cases)"))
         assertTrue(en.contains("clarify_required"))
         assertTrue(en.contains("never ask twice"))
         assertFalse(en.contains("Should I send 'I love you'?"))
@@ -198,11 +198,11 @@ class LiveProtocolTest {
         // 가이드(ManipulationGuide)도 같은 균형·가림 규칙을 유지한다
         val gko = ManipulationGuide.forLanguage(false)
         val gen = ManipulationGuide.forLanguage(true)
-        assertTrue(gko.contains("3가지 허용 목록"))
+        assertTrue(gko.contains("4가지 허용 목록"))
         assertTrue(gko.contains("가려져 있어\" 오류가 났어도"))
         assertFalse(gko.contains("진행할까요?"))
         assertFalse(gko.contains("사랑해라고 보내면 될까요?"))
-        assertTrue(gen.contains("3 allowlisted cases"))
+        assertTrue(gen.contains("4 allowlisted cases"))
         assertTrue(gen.contains("try tap(x,y) on its center once"))
         assertFalse(gen.contains("Should I proceed?"))
     }

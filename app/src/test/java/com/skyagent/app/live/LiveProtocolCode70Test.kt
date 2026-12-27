@@ -7,7 +7,7 @@ import org.junit.Test
 
 /**
  * v1.2.9-test (code 70): "AI가 ~할까요? 같은 질문이 다시 많아졌다" 제보 대응 계약.
- *  - 시스템 프롬프트는 **질문 허용 목록 3가지 경우에만** 묻는다고 못 박는다(받는 사람 미지정 · clarify_required · SIDE_EFFECT_NOT_REQUESTED).
+ *  - (code 74 갱신) 시스템 프롬프트는 **질문 허용 목록 4가지 경우에만** 묻는다고 못 박는다(받는 사람 미지정 · clarify_required · SIDE_EFFECT_NOT_REQUESTED · 경로 딜레마).
  *  - "~할까요?" 질문 문구 예시(사랑해라고 보내면 될까요? / 진행할까요? / 누를까요? / 해도 될까요?)를 시스템 프롬프트·가이드에서 제거했다
  *    (few-shot 앵커로 작용해 정상 요청에서도 질문을 유발하던 템플릿).
  *  - 대상 미지정 원칙(code 69)은 유지하되 검색에는 적용하지 않고, 같은 대화에서 앞서 물었다는 이유로 새 요청에서 다시 묻지 않는다.
@@ -23,8 +23,8 @@ class LiveProtocolCode70Test {
 
     @Test
     fun koreanPromptClosesTheQuestionAllowlist() {
-        assertTrue(ko.contains("질문 허용 목록(아래 3가지 경우에만 묻는다)"))
-        assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 3가지뿐이다"))
+        assertTrue(ko.contains("질문 허용 목록(아래 4가지 경우에만 묻는다)"))
+        assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 4가지뿐이다"))
         assertTrue(ko.contains("① 받는 사람 미지정"))
         assertTrue(ko.contains("② 해석 불가·전송 오인식"))
         assertTrue(ko.contains("③ 부작용 차단"))
@@ -51,8 +51,8 @@ class LiveProtocolCode70Test {
 
     @Test
     fun englishPromptClosesTheQuestionAllowlistWithoutHangul() {
-        assertTrue(en.contains("closed question allowlist (ask ONLY in these 3 cases)"))
-        assertTrue(en.contains("Ask ONLY in these 3 cases"))
+        assertTrue(en.contains("closed question allowlist (ask ONLY in these 4 cases)"))
+        assertTrue(en.contains("Ask ONLY in these 4 cases"))
         assertTrue(en.contains("(1) Missing recipient"))
         assertTrue(en.contains("(2) Unintelligible / clarify_required"))
         assertTrue(en.contains("(3) Side-effect gate"))
@@ -68,13 +68,13 @@ class LiveProtocolCode70Test {
 
     @Test
     fun guideStopsDuplicatingQuestionTemplates() {
-        assertTrue(koGuide.contains("3가지 허용 목록(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED)"))
+        assertTrue(koGuide.contains("4가지 허용 목록(받는 사람 미지정·clarify_required·SIDE_EFFECT_NOT_REQUESTED·경로 딜레마)"))
         assertTrue(koGuide.contains("검색에는 적용하지 않는다"))
         assertFalse(koGuide.contains("진행할까요?"))
         assertFalse(koGuide.contains("사랑해라고 보내면 될까요?"))
         assertFalse(koGuide.contains("해도 될까요?"))
         assertFalse(koGuide.contains("누구에게 보낼까요?"))
-        assertTrue(enGuide.contains("3 allowlisted cases (missing recipient, clarify_required, SIDE_EFFECT_NOT_REQUESTED)"))
+        assertTrue(enGuide.contains("4 allowlisted cases (missing recipient, clarify_required, SIDE_EFFECT_NOT_REQUESTED, route dilemma)"))
         assertFalse(enGuide.contains("Should I proceed?"))
         assertFalse(enGuide.contains("Should I send 'I love you'?"))
         assertFalse(enGuide.contains("Who should I send it to?"))

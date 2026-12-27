@@ -270,6 +270,20 @@ object ActionScopeGuard {
         "search for", "call him", "call her", "call now", "pay now", "buy it", "buy now", "order it"
     )
 
+    /**
+     * v1.2.10 (code 74): 사진·촬영 요청 큐 — "사진 찍어줘"가 강한 실행 동사 목록에 없어서
+     * PreToolSpeechGate(행동 요청 턴)와 ActionStallNudge(예고-멈춤)가 작동하지 않았고,
+     * 모델이 "카메라 권한/도구가 없다"며 거절·정지하면 아무도 깨우지 못했다.
+     *  - analyze()의 관찰 질문 판정(hasStrongAction)에는 넣지 않는다: "사진 찍어놓은 거 뭐야?" 같은
+     *    순수 관찰 질문은 그대로 OBSERVE_ONLY 로 남긴다.
+     *  - isExplicitActionRequest() 에만 합쳐, 사진·촬영 요청을 행동 요청 턴으로 취급한다.
+     */
+    private val PHOTO_ACTION_CUES: List<String> = listOf(
+        "찍어", "찍어줘", "찍어 줘", "찍어봐", "찍어라", "찍을래", "촬영해", "촬영해줘", "촬영해 줘",
+        "사진찍", "사진 찍", "셀카찍", "셀카 찍",
+        "take a photo", "take photo", "take a picture", "take picture", "take a selfie", "take selfie"
+    )
+
     /** 강한 실행 동사 — 이게 있으면 질문 표지가 있어도 OBSERVE_ONLY 로 보지 않는다. */
     private val STRONG_ACTION_CUES: List<String> get() =
         TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS
@@ -592,8 +606,12 @@ object ActionScopeGuard {
 
     // ------------------------------------------------------------------ 보조 판정/프로파일
 
-    /** 이 (정규화된) 발화에 명시적 실행 동사가 있는가(거부·취소 뒤 폴스루 판정 등). */
-    fun isExplicitActionRequest(normalized: String): Boolean = hasAny(normalized, STRONG_ACTION_CUES)
+    /**
+     * 이 (정규화된) 발화에 명시적 실행 동사가 있는가(거부·취소 뒤 폴스루 판정 등).
+     * v1.2.10 (code 74): 사진·촬영 요청(PHOTO_ACTION_CUES)도 행동 요청으로 포함한다.
+     */
+    fun isExplicitActionRequest(normalized: String): Boolean =
+        hasAny(normalized, STRONG_ACTION_CUES) || hasAny(normalized, PHOTO_ACTION_CUES)
 
     /** 취소·중지·뒤로 같은 멈춤 발화인가. */
     fun isCancelOrStopRequest(normalized: String): Boolean = hasAny(normalized, BACK_CUES)

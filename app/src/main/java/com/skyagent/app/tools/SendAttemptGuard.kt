@@ -143,12 +143,17 @@ class SendAttemptGuard(
      * null 이 아니면 그 attempt(최근).
      */
     @Synchronized
-    fun lastClearedAttemptSameTurn(turnId: Long, nowMs: Long): Attempt? {
+    fun lastClearedAttemptSameTurn(turnId: Long, nowMs: Long, packageName: String = ""): Attempt? {
         for (i in attempts.indices.reversed()) {
             val a = attempts[i]
             val age = nowMs - a.atMs
             if (age < 0 || age > composerTtlMs) continue
             if (turnId >= 0L && a.turnId >= 0L && a.turnId != turnId) continue
+            // v1.2.10 (code 74): 패키지가 다르면 다른 앱 화면이다 — 카메라 앱 셔터("사진 찍기")처럼
+            // 컴포저 보조 버튼과 이름이 비슷한 다른 앱 버튼을 오차단하지 않는다.
+            if (packageName.isNotBlank() && a.packageName.isNotBlank() &&
+                !a.packageName.equals(packageName, ignoreCase = true)
+            ) continue
             if (a.sentVerified || a.fieldCleared != false) return a
         }
         return null

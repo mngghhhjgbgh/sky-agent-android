@@ -10,7 +10,7 @@ import org.junit.Test
  *  - 시스템 프롬프트 최상단(실행 루프 직전)에 `[행동 먼저 — 단계 중 침묵]` / `[Act First — No Speech Between Steps]` 를 두고,
  *    "동작 요청이면 첫 출력은 도구 호출", "도구 호출 전·사이에는 말하지 마라", "발화는 셋뿐(최종 1문장·허용 질문·실패 1문장)"을 못 박는다.
  *  - 중간 단계 퓨샷 오염 예시("디엠창 들어갔어요." / "Opened your DMs.")와 부정 앵커용 따옴표 예문을 프롬프트·가이드에서 제거했다.
- *  - code 68~70 자산(질문 허용 목록 3경우·대상 미지정·전송 3중 검증 등)은 그대로 보존한다.
+ *  - code 68~70 자산(질문 허용 목록·대상 미지정·전송 3중 검증 등)은 그대로 보존한다. (code 74: 질문 허용 목록은 4경우로 확장)
  */
 class LiveProtocolCode71Test {
 
@@ -78,8 +78,8 @@ class LiveProtocolCode71Test {
     @Test
     fun previousCode68To70ProtectionsRemain() {
         for (phrase in listOf(
-            "행동 우선", "질문 허용 목록(아래 3가지 경우에만 묻는다)", "허락·재확인 없이 즉시 실행",
-            "사용자에게 물을 수 있는 경우는 다음 3가지뿐이다", "① 받는 사람 미지정", "② 해석 불가·전송 오인식",
+            "행동 우선", "질문 허용 목록(아래 4가지 경우에만 묻는다)", "허락·재확인 없이 즉시 실행",
+            "사용자에게 물을 수 있는 경우는 다음 4가지뿐이다", "① 받는 사람 미지정", "② 해석 불가·전송 오인식",
             "③ 부작용 차단", "검색·열린 탐색에는 적용하지 않는다", "누구에게 보낼까요?", "누구에게 어떤 내용을 보낼까요?",
             "clarify_required", "SIDE_EFFECT_NOT_REQUESTED", "긍정(응/어/맞아/보내)이 오면 곧바로 실행하고 두 번 다시 묻지 마라",
             "순수 화면 읽기", "이번 발화가 지목한 대상이 이미 ui_elements에 있으면",
@@ -97,7 +97,7 @@ class LiveProtocolCode71Test {
             assertTrue("KO prompt lost code68-70 protection: $phrase", ko.contains(phrase))
         }
         for (phrase in listOf(
-            "Action-first", "closed question allowlist (ask ONLY in these 3 cases)", "Ask ONLY in these 3 cases",
+            "Action-first", "closed question allowlist (ask ONLY in these 4 cases)", "Ask ONLY in these 4 cases",
             "(1) Missing recipient", "(2) Unintelligible / clarify_required", "(3) Side-effect gate",
             "Not for search/browsing", "never re-ask just because you asked earlier", "never ask twice",
             "verify on screen instead of asking", "SIDE_EFFECT_NOT_REQUESTED", "clarify_required",

@@ -149,7 +149,9 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
 
         private val STALL_MARKERS_KO: List<String> = listOf(
             "할게요", "하겠습니다", "하겠어요", "드릴게요", "볼게요", "눌러볼", "열어볼", "찾아볼", "해볼게", "잠시만", "잠깐만",
-            "열게요", "보낼게요", "할 거예요", "할거예요", "할 건데요"
+            "열게요", "보낼게요", "할 거예요", "할거예요", "할 건데요",
+            // v1.2.10 (code 74): 사진·촬영 예고("사진 찍을게요")도 예고-멈춤으로 잡는다.
+            "찍을게요", "촬영할게요"
         )
         private val STALL_MARKERS_EN: List<String> = listOf(
             "i'll", "i will", "let me", "going to", "one moment", "just a moment", "hold on"
