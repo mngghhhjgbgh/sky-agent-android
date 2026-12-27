@@ -3893,13 +3893,26 @@ class SkyAccessibilityService : AccessibilityService() {
             } catch (_: Throwable) {
                 null
             }
+            // v1.2.10 (code 74, Gemini Round 2 P1): 자기 패키지·기본 IME·시스템 UI 는 "포그라운드 앱"이 아니다.
+            //  - SendAttemptGuard 가 이 값으로 다른 앱 면제를 판단하므로, IME/시스템 UI 패키지가 새면 같은 앱
+            //    컴포저 오클릭 가드가 Fail-Open 으로 뚫린다. 비앱 패키지는 빈 값으로 두고(최종 null → 호출부 ""),
+            //    호출부(SendAttemptGuard)는 빈 값을 Fail-Closed 로 처리한다.
+            val imePkg = try {
+                android.provider.Settings.Secure.getString(
+                    contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD
+                )?.substringBefore('/').orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            fun isNonAppPkg(p: String): Boolean =
+                p.isEmpty() || p == packageName || p == imePkg || p == "com.android.systemui" || p == "android"
             var pkg = try {
                 activeRoot?.packageName?.toString().orEmpty()
             } catch (_: Throwable) {
                 ""
             }
             recycleNodeCompat(activeRoot)
-            if (pkg.isEmpty() || pkg == packageName) {
+            if (isNonAppPkg(pkg)) {
                 val wins = windows
                 if (wins != null) {
                     for (w in wins) {
@@ -3908,7 +3921,7 @@ class SkyAccessibilityService : AccessibilityService() {
                             if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive) {
                                 wr = w.root
                                 val p = wr?.packageName?.toString().orEmpty()
-                                if (p.isNotEmpty() && p != packageName) {
+                                if (!isNonAppPkg(p)) {
                                     pkg = p
                                     break
                                 }
@@ -3921,7 +3934,7 @@ class SkyAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            if (pkg.isEmpty() || pkg == packageName) return null
+            if (isNonAppPkg(pkg)) return null
             val label = try {
                 val pm = packageManager
                 pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()

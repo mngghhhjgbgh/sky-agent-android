@@ -82,12 +82,20 @@ class DilemmaChoiceCode74Test {
         val bare = ActionScopeGuard.analyze("사진 찍어")
         assertFalse("bare '사진 찍어' must not be gated", ActionScopeGuard.isExplicitActionRequest(bare.normalized))
         assertFalse(PreToolSpeechGate.isActionRequestTurn("사진 찍어", "", true))
-        // 관찰 질문은 OBSERVE_ONLY 이고, isExplicitActionRequest 도 false 를 돌려준다(Gemini Round 1 가드).
-        for (q in listOf("이 사진 뭐야?", "사진 찍어놓은 거 뭐야?", "아까 찍어둔 영수증 읽어줘", "이 화면 뭐야?")) {
+        // 관찰 질문은 OBSERVE_ONLY 이고, isExplicitActionRequest 도 false 다(닫힌 명령형 큐 + strong-action 공유).
+        for (q in listOf("이 사진 뭐야?", "사진 찍어놓은 거 뭐야?", "아까 찍어둔 영수증 읽어줘", "아까 촬영해둔 거 뭐야?", "이 화면 뭐야?")) {
             val profile = ActionScopeGuard.analyze(q)
             assertTrue("$q observeOnly", profile.observeOnly)
-            assertFalse("$q not explicit action (OBSERVE_ONLY guard)", ActionScopeGuard.isExplicitActionRequest(profile.normalized))
+            assertFalse("$q not explicit action", ActionScopeGuard.isExplicitActionRequest(profile.normalized))
             assertFalse("$q not action turn", PreToolSpeechGate.isActionRequestTurn(q, "", true))
+        }
+        // Gemini Round 2 P1: 관찰어 + 촬영 명령 복합 발화는 OBSERVE_ONLY 로 오차단되지 않는다(EXECUTE·행동 요청).
+        for (u in listOf("화면에 뭐가 있는지 설명해주고 사진 찍어줘", "이 화면 읽어주고 사진 찍어줘")) {
+            val profile = ActionScopeGuard.analyze(u)
+            assertFalse("$u not observeOnly", profile.observeOnly)
+            assertEquals("$u EXECUTE", ActionScopeGuard.Intent.EXECUTE, profile.intent)
+            assertTrue("$u explicit action", ActionScopeGuard.isExplicitActionRequest(profile.normalized))
+            assertTrue("$u gated action turn", PreToolSpeechGate.isActionRequestTurn(u, "", true))
         }
         // 선택지 답변("일반 카메라")은 강한 동사가 없어 게이트 대상이 아니다(답변 턴 승격은 code 74 에서 하지 않음 — Gemini Q6).
         assertFalse(PreToolSpeechGate.isActionRequestTurn("일반 카메라", "", true))
@@ -113,6 +121,18 @@ class DilemmaChoiceCode74Test {
         // 3) "거절/할 수 없음" 문구는 질문·미발견 표지로 넛지하지 않는다(기존 동작 보존).
         val p2 = ActionStallNudgePolicy()
         assertNull(p2.decide(ActionStallNudgePolicy.Input(actionRequestTurn = true, toolCallsThisTurn = 0, outputTranscript = "카메라 권한이 없어서 찍을 수 없어요.")))
+        // 3.5) Gemini Round 2: 멀티태스크(code 73 Mode B) × 딜레마 질문 교차 — 1차 작업 뒤 딜레마 질문으로 끝나면 넛지 0회.
+        val p4 = ActionStallNudgePolicy()
+        assertNull(
+            "multi-task Mode B must not nudge a dilemma question",
+            p4.decide(
+                ActionStallNudgePolicy.Input(
+                    actionRequestTurn = true, toolCallsThisTurn = 1,
+                    outputTranscript = "기본 카메라로 할까요, 인스타 카메라로 할까요?",
+                    unfinishedWork = false, multiTaskTurn = true
+                )
+            )
+        )
         // 4) 일반 요청의 조용한 완료(예고·질문·미완료 없음)는 넛지하지 않는다(과잉 질문·잔소리 회귀 방지).
         val p3 = ActionStallNudgePolicy()
         assertNull(p3.decide(ActionStallNudgePolicy.Input(actionRequestTurn = true, toolCallsThisTurn = 2, outputTranscript = "사진 찍었어요.", unfinishedWork = false, multiTaskTurn = false)))

@@ -281,16 +281,19 @@ object ActionScopeGuard {
     private val PHOTO_ACTION_CUES: List<String> = listOf(
         // v1.2.10 (code 74, Gemini Round 1 P1): "찍어"·"사진 찍" 같은 자유 부분문자열은
         // "사진 찍어놓은 거 뭐야"·"아까 찍어둔 영수증 읽어줘" 같은 과거·관찰 발화에도 매칭되므로
-        // 요청·명령형 어미가 닫힌 표현만 둔다. (OBSERVE_ONLY 우선 차단은 isExplicitActionRequest 참고)
+        // 요청·명령형 어미가 닫힌 표현만 둔다.
+        // v1.2.10 (code 74, Gemini Round 2 P1): "촬영해" 단독은 "아까 촬영해둔 거 뭐야?"에 접두사로 걸려
+        // "촬영해줘/촬영해 봐/촬영해라/촬영해주세요"로 닫았다. STRONG_ACTION_CUES 에 합쳐
+        // 관찰어+촬영 명령 복합 발화("설명해주고 사진 찍어줘")가 OBSERVE_ONLY 로 오차단되지 않게 한다.
         "찍어줘", "찍어 줘", "찍어봐", "찍어 봐", "찍어라", "찍어주세요", "찍을래", "찍자",
-        "촬영해", "촬영해줘", "촬영해 줘",
+        "촬영해줘", "촬영해 줘", "촬영해봐", "촬영해 봐", "촬영해라", "촬영해주세요", "촬영할래",
         "take a photo", "take photo", "take a picture", "take picture", "take a selfie", "take selfie",
         "snap a photo", "capture a photo"
     )
 
     /** 강한 실행 동사 — 이게 있으면 질문 표지가 있어도 OBSERVE_ONLY 로 보지 않는다. */
     private val STRONG_ACTION_CUES: List<String> get() =
-        TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS
+        TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS + PHOTO_ACTION_CUES
 
     /** 문장 끝이 명령형이면 "?"가 붙어도 질문(관찰)으로 보지 않는다. */
     private val IMPERATIVE_TAILS: List<String> = listOf(
@@ -612,14 +615,12 @@ object ActionScopeGuard {
 
     /**
      * 이 (정규화된) 발화에 명시적 실행 동사가 있는가(거부·취소 뒤 폴스루 판정 등).
-     * v1.2.10 (code 74): 사진·촬영 요청(PHOTO_ACTION_CUES)도 행동 요청으로 포함한다.
-     * v1.2.10 (code 74, Gemini Round 1 P1): 관찰 질문(OBSERVE_ONLY)이면 강한 동사가 들어 있어도
-     * 행동 요청으로 보지 않는다 — PreToolSpeechGate 묵음 보류·ActionStallNudge 오발동 방지.
+     * v1.2.10 (code 74): PHOTO_ACTION_CUES 가 STRONG_ACTION_CUES 에 포함되므로 사진·촬영 요청도 행동 요청이다.
+     * v1.2.10 (code 74, Gemini Round 2 P1): analyze() 를 다시 부르지 않는다(순환 의존 제거).
+     * 관찰 질문("사진 찍어놓은 거 뭐야?")은 닫힌 명령형 큐에 걸리지 않고, analyze() 의 hasStrongAction 이
+     * STRONG_ACTION_CUES 를 그대로 보므로 복합 발화("설명해주고 사진 찍어줘")는 EXECUTE 로 남는다.
      */
-    fun isExplicitActionRequest(normalized: String): Boolean {
-        if (analyze(normalized).observeOnly) return false
-        return hasAny(normalized, STRONG_ACTION_CUES) || hasAny(normalized, PHOTO_ACTION_CUES)
-    }
+    fun isExplicitActionRequest(normalized: String): Boolean = hasAny(normalized, STRONG_ACTION_CUES)
 
     /** 취소·중지·뒤로 같은 멈춤 발화인가. */
     fun isCancelOrStopRequest(normalized: String): Boolean = hasAny(normalized, BACK_CUES)

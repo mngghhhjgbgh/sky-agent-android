@@ -513,8 +513,8 @@ class ToolExecutor(
         info: JSONObject
     ): JSONObject? {
         // v1.2.10 (code 74): 전송 직후 오클릭 가드는 같은 앱(같은 패키지) 안에서만 — 다른 앱(카메라 셔터 등)은 차단하지 않는다.
-        // foregroundAppInfo() 는 TYPE_APPLICATION 활성 창의 패키지(자기 패키지 제외 — IME 는 TYPE_INPUT_METHOD, 오버레이는 자기 패키지)
-        // 이고, 기록(foreground_package)과 같은 출처다. null 이면 "" → SendAttemptGuard 가 Fail-Closed(종전처럼 차단)로 처리한다.
+        // foregroundAppInfo() 는 자기 패키지·기본 IME 패키지·시스템 UI(com.android.systemui/android)를 제외한 활성 앱 패키지만 돌려주고(그 외엔 null),
+        // 기록(foreground_package)과 같은 출처다. null·공백이면 SendAttemptGuard 가 Fail-Closed(종전처럼 차단)로 처리한다.
         val pkg = try {
             SkyAccessibilityService.instance?.foregroundAppInfo()?.first.orEmpty()
         } catch (_: Throwable) {
