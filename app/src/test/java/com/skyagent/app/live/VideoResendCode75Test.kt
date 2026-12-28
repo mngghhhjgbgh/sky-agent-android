@@ -117,6 +117,9 @@ class VideoResendCode75Test {
         assertTrue("FORCE 우선순위 보존", forced.force)
         assertEquals("FORCE 는 보관 시각을 새로 잡는다", 10_300L, forced.queuedAtMs)
         assertEquals(0, forced.rateRetries)
+        // FORCE 보관 뒤 같은 화면의 정기 프레임이 와도 FORCE 우선순위는 유지된다(같은 digest 라도 쿨다운 후 보낸다).
+        val afterPeriodic = slot.offer(byteArrayOf(1), 576, 1280, 100L, false, 10_900L)
+        assertTrue("FORCE flag survives later periodic capture of the same screen", afterPeriodic.force)
         slot.clear()
         assertFalse(slot.hasPending())
     }

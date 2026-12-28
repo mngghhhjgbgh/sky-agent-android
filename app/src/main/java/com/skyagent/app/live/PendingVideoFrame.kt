@@ -55,13 +55,18 @@ class PendingVideoFrame(
     @Synchronized
     fun offer(jpeg: ByteArray, cw: Int, ch: Int, digest: Long, force: Boolean, nowMs: Long): Frame {
         val cur = current
-        val next = if (cur != null && cur.digest == digest && !force && !cur.force) {
-            Frame(jpeg, cw, ch, digest, false, cur.queuedAtMs, cur.rateRetries, cur.socketRetries)
-        } else if (cur != null && cur.digest == digest && force) {
-            // 같은 화면이라도 FORCE 는 우선순위를 보존하고, 보관 시각·재시도 카운터를 새로 잡는다.
-            Frame(jpeg, cw, ch, digest, true, nowMs, 0, 0)
-        } else {
-            Frame(jpeg, cw, ch, digest, force, nowMs, 0, 0)
+        val next = when {
+            cur != null && cur.digest == digest -> {
+                if (force || cur.force) {
+                    // 같은 화면이라도 FORCE 우선순위를 보존하고(FORCE 뒤 정기 프레임이 와도 유지),
+                    // 보관 시각·재시도 카운터를 새로 잡는다.
+                    Frame(jpeg, cw, ch, digest, true, nowMs, 0, 0)
+                } else {
+                    // 같은 화면 반복 캡처 — TTL 기준 시각·재시도 카운터를 유지해 TTL 을 무한 연장하지 않는다.
+                    Frame(jpeg, cw, ch, digest, false, cur.queuedAtMs, cur.rateRetries, cur.socketRetries)
+                }
+            }
+            else -> Frame(jpeg, cw, ch, digest, force, nowMs, 0, 0)
         }
         current = next
         seqCounter += 1L

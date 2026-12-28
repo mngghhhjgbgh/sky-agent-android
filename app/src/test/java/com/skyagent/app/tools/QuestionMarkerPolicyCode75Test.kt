@@ -166,6 +166,6 @@ class QuestionMarkerPolicyCode75Test {
     fun existingQuestionMarkersStillSuppressNudge() {
         assertFalse(ActionStallNudgePolicy.hasQuestionMarker("누구에게 보낼까요?"))
         assertFalse(ActionStallNudgePolicy.hasQuestionMarker("어느 앱으로 열어볼게요?"))
-        assertTrue(ActionStallNudgePolicy.hasQuestionMarker("인스타그램 열어볼게요.").not())
+        assertFalse(ActionStallNudgePolicy.hasQuestionMarker("인스타그램 열어볼게요."))
     }
 }
