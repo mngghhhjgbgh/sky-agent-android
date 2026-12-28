@@ -1891,6 +1891,7 @@ class ActionScopeTracker(
      */
     @Synchronized
     fun shouldHoldForTranscript(reasonCode: String, nowMs: Long = clock()): Boolean {
+        if (isTurnOpenForAction()) return false
         val speech = lastUserSpeechAtMs
         if (speech <= 0L || nowMs - speech > 3_000L) return false
         return when (reasonCode) {

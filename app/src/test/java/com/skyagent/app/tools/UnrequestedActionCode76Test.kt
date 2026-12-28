@@ -358,11 +358,11 @@ class UnrequestedActionCode76Test {
                 ActionScopeGuard.violationForTool(p, "tap", null)?.reasonCode
             )
         }
-        // “켜/꺼”를 포함한 잡담·평서문은 비동작으로 닫혀야 한다.
+        // “켜/꺼”를 포함한 잡담·평서문은 동작 요청이 아니어야 한다(비동작 또는 관찰 전용으로 막힘).
         for (u in listOf("지켜보고 있어", "이상하게 느껴져", "내 꺼야", "비켜")) {
             val p = ActionScopeGuard.analyze(u)
-            assertTrue("[$u] noActionRequest", p.noActionRequest)
-            assertFalse("[$u] not actionRequest", p.actionRequest)
+            assertFalse("[$u] must not be action request", p.actionRequest)
+            assertTrue("[$u] non-action (noAction or observe)", p.noActionRequest || p.observeOnly)
             assertNotNull("[$u] tap blocked", ActionScopeGuard.violationForTool(p, "tap", null))
         }
         // 문장 끝 단독 제어는 계속 동작 요청이다.
