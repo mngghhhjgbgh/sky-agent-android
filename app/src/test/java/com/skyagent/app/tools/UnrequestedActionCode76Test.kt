@@ -207,7 +207,7 @@ class UnrequestedActionCode76Test {
         // 같은 턴 자막이 잡담으로 바뀌어도 마찬가지다.
         val t2 = ActionScopeTracker(clock = { 1_000L })
         t2.onNewTurn("인스타에서")
-        t2.onUtterance("배터리 몇이야?")
+        t2.onUtterance("배터리가 부족하네")
         assertEquals(ActionScopeGuard.REASON_NO_ACTION_REQUEST, t2.checkTool("tap")?.reasonCode)
     }
 
@@ -246,7 +246,7 @@ class UnrequestedActionCode76Test {
         t.onModelAskedQuestion()
         // 20초 TTL 경과 뒤의 발화는 답변이 아니라 새 발화로 처리한다.
         now += ActionScopeTracker.AWAITING_GOAL_TTL_MS + 1L
-        t.onNewTurn("기본 카메라로")
+        t.onNewTurn("일반")
         assertEquals("", t.currentGoal())
         assertEquals(ActionScopeGuard.REASON_NO_ACTION_REQUEST, t.checkTool("tap")?.reasonCode)
 

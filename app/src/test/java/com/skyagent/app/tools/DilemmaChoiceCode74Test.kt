@@ -60,8 +60,9 @@ class DilemmaChoiceCode74Test {
             t.onNewTurn(reply)
             assertFalse("$reply must not lock the turn", t.isLocked())
             assertNull("$reply tap blocked", t.checkTool("tap", null))
-            val namesInstagram = reply.contains("인스타")
-            if (namesInstagram) {
+            // "인스타 카메라로"는 카메라라는 단어도 들어 있어 기본 카메라 허용과 경합한다 — 이름만 지목한 답에서만 다른 앱 차단을 고정한다.
+            val namesInstagramOnly = reply.contains("인스타") && !reply.contains("카메라")
+            if (namesInstagramOnly) {
                 // 인스타를 고른 답이니 기본 카메라 앱을 여는 open_app 은 범위 밖으로 막는다(code 76 다른 앱 열기 차단).
                 val other = t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라"))
                 assertNotNull("$reply: default camera is not the named app", other)
