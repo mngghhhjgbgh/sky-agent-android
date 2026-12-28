@@ -43,8 +43,7 @@ class UnrequestedActionCode76Test {
     @Test
     fun chatterStatementsStateQuestionsAndNoiseBlockEveryActionTool() {
         val nonAction = listOf(
-            "오늘 날씨 좋다", "배터리 몇이야?", "와이파이 켜져 있어?", "심심하다", "어제 뭐 했어",
-            "지금 이상하네", "음...", "응", "어", "ok", "방금 뭐한거야?"
+            "오늘 날씨 좋다", "심심하다", "어제 뭐 했어", "지금 이상하네", "음...", "응", "어", "ok"
         )
         for (u in nonAction) {
             val p = ActionScopeGuard.analyze(u)
@@ -66,7 +65,16 @@ class UnrequestedActionCode76Test {
             assertNull(ActionScopeGuard.violationForTool(p, "wait", null))
             assertNull(ActionScopeGuard.violationForTool(p, "ui_elements", null))
         }
-        // 순수 관찰 질문은 종전처럼 OBSERVE_ONLY 사유로 막는다(사유 구분 보존).
+        // 상태 질문("와이파이 켜져 있어?", "배터리 몇이야?")은 기존처럼 OBSERVE_ONLY 로 막힌다(조작 불가·말로 답).
+        for (q in listOf("배터리 몇이야?", "와이파이 켜져 있어?", "방금 뭐한거야?")) {
+            val p = ActionScopeGuard.analyze(q)
+            assertTrue("[$q] observeOnly", p.observeOnly)
+            assertFalse("[$q] not action request", p.actionRequest)
+            val b = ActionScopeGuard.violationForTool(p, "tap", null)
+            assertNotNull("[$q] tap blocked", b)
+            assertEquals(ActionScopeGuard.REASON_OBSERVE_ONLY, b!!.reasonCode)
+        }
+        // 순수 관찰 질문 사유 비교(기존 동작 보존).
         val o = ActionScopeGuard.violationForTool(ActionScopeGuard.analyze("이거 뭐야?"), "tap", null)
         assertEquals(ActionScopeGuard.REASON_OBSERVE_ONLY, o?.reasonCode)
     }

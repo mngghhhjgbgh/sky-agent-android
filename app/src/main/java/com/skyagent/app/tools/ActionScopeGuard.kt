@@ -1570,7 +1570,7 @@ class ActionScopeTracker(
         // 4-pre) v1.2.10-test (code 76): 모델이 던진 질문(AWAITING_CLARIFY, clarifyPending 없음)의 답이면
         //        원래 요청·허용을 유지한 채 그 요청을 이어서 실행한다("기본 카메라", "인스타", "지금 거" …).
         val awaitingModelQuestion = goalStatus == GoalStatus.AWAITING_CLARIFY && clarifyPending == null && lastGoal.isNotBlank()
-        if (awaitingModelQuestion && !p.observeOnly && !p.cancelStop && !ActionScopeGuard.isHardCancelRequest(t)) {
+        if (!clarifyCorrection && awaitingModelQuestion && !p.observeOnly && !p.cancelStop && !ActionScopeGuard.isHardCancelRequest(t)) {
             val fresh = clock()
             val within = goalUpdatedAtMs <= 0L || fresh - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS
             if (within) {
@@ -1600,7 +1600,7 @@ class ActionScopeTracker(
         utterance = t
         val keepEffects = !prev.empty && repeatAllowed && p.actionRequest && p.allowedSideEffects.isEmpty() && prev.allowedSideEffects.isNotEmpty()
         profile = when {
-            clarifyCorrection -> p.copy(
+            clarifyCorrection -> allAllowed(p).copy(
                 allowedSideEffects = (p.allowedSideEffects + prev.allowedSideEffects) - ActionScopeGuard.GATED_HIGH_RISK_4,
                 sendContextUnlocked = true
             )
@@ -1609,8 +1609,8 @@ class ActionScopeTracker(
         }.copy(sendContextUnlocked = sendContextNow() || clarifyCorrection)
         if (clarifyCorrection || ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
         inheritedProfile = keepEffects || clarifyCorrection
-        // v1.2.10-test (code 76): 발화가 비어 있으면(전사 없음) 권한을 열지 않는다.
-        turnClosed = !p.empty
+        // v1.2.10-test (code 76): 발화가 비어 있으면(전사 없음 → empty 프로파일) 권한을 열지 않는다.
+        turnClosed = p.empty
         // v1.2.9-test (code 69): 새 독립 요청은 지금 진행 중인 작업으로 등록(이전 작업은 대체).
         //  - 반복 요청(keepEffects)은 직전 목표 텍스트를 유지하고 TTL 만 갱신.
         //  - 순수 취소("그만/취소/하지마")·비동작 발화·관찰 질문은 진행 중 작업을 닫는다(권한은 profile 이 막는다).
@@ -1675,7 +1675,7 @@ class ActionScopeTracker(
                         utterance = t
                         val prevEffects = profile.allowedSideEffects
                         val p = ActionScopeGuard.analyze(t)
-                        profile = p.copy(
+                        profile = allAllowed(p).copy(
                             allowedSideEffects = (p.allowedSideEffects + prevEffects) - ActionScopeGuard.GATED_HIGH_RISK_4,
                             sendContextUnlocked = true
                         )
@@ -1779,7 +1779,7 @@ class ActionScopeTracker(
             analyzed.copy(sendContextUnlocked = hadSendCtx)
         }
         inheritedProfile = false
-        turnClosed = !analyzed.empty
+        turnClosed = analyzed.empty
         if (analyzed.actionRequest && !analyzed.observeOnly && !analyzed.cancelStop && !analyzed.noActionRequest) {
             // v1.2.10-test (code 76): 같은 턴 누적 자막이 실제 동작 요청으로 확정되면, 앞선 비동작·관찰 차단으로
             //  잠긴 잠금을 풀고 질문-답변 턴 표시를 지운다(요청은 정상 실행되게).
