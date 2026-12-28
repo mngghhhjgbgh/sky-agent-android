@@ -207,6 +207,8 @@ object ActionScopeGuard {
     private val OBSERVE_CUES = listOf(
         "뭐야", "뭐지", "뭐임", "뭔데", "뭐라고", "무슨 뜻", "무슨 의미", "무슨 소리", "무슨소리",
         "설명해", "설명", "읽어줘", "읽어 줘", "읽어", "뭔지", "궁금",
+        // v1.2.10-test (code 76, Gemini Round 2 P1-2): 물음표 없는 상태 질문도 관찰 전용으로 선차단한다.
+        "켜져 있", "꺼져 있", "몇이야", "몇 시야", "몇시야", "왜 이래",
         "what is", "what's", "what does", "read this", "read the", "read it", "read aloud", "explain"
     )
 
@@ -331,7 +333,9 @@ object ActionScopeGuard {
      *  - 관찰 질문 판정(hasStrongAction)에는 넣지 않는다 — "와이파이 켜져 있어?" 같은 상태 질문은 그대로 OBSERVE_ONLY.
      */
     private val EXTRA_REQUEST_CUES: List<String> = listOf(
-        "켜줘", "켜 줘", "켜라", "꺼줘", "꺼 줘", "꺼라", "켜", "꺼", "틀어줘", "틀어 줘", "세워", "멈춰줘",
+        // v1.2.10-test (code 76, Gemini Round 2 P1-2): 단일 음절 "켜"/"꺼"는 부분문자열 오탐("지켜보고 있어"·"내 꺼야")이
+        //  커서 여기서 빼고 SHORT_PRIMITIVE_CUES(문장 끝 앵커)로 옮겼다. 요청 어미 결합형만 여기 둔다.
+        "켜줘", "켜 줘", "켜라", "켜봐", "꺼줘", "꺼 줘", "꺼라", "꺼봐", "틀어줘", "틀어 줘", "세워", "멈춰줘",
         "일시정지", "재생해", "다음 곡", "이전 곡", "음소거", "잠가", "올려", "내려", "줄여", "늘려", "낮춰", "높여",
         "바꿔", "맞춰", "캡처", "스크린샷", "녹화해", "녹음해",
         // Gemini Round 1 F1: 교정·전환 구문·기억 지시
@@ -343,10 +347,11 @@ object ActionScopeGuard {
     /**
      * v1.2.10-test (code 76, Gemini Round 1 F1): 짧은 UI 제어·탐색 명령 — **문장 끝**에 올 때만 요청으로 본다
      *  ("재생 중이야"·"설정이 어렵다" 같은 상태·잡담 부분문자열 오탐 방지).
+     *  v1.2.10-test (code 76, Gemini Round 2 P1-2): "불 켜"·"와이파이 꺼" 같은 단독 제어도 여기(끝 앵커)로 받는다.
      */
     private val SHORT_PRIMITIVE_CUES: List<String> = listOf(
         "열어", "닫아", "뒤로", "홈으로", "위로", "아래로", "넘겨", "새로고침", "복사", "붙여넣기", "지워", "삭제", "재생",
-        "첫 번째", "두 번째", "세 번째", "맨 위", "맨 아래", "스크롤", "스와이프"
+        "첫 번째", "두 번째", "세 번째", "맨 위", "맨 아래", "스크롤", "스와이프", "켜", "꺼"
     )
 
     /** v1.2.10-test (code 76): 제어 대상 명사 — **짧은 발화**(compact ≤ 8자)의 단독 호출("와이파이", "알람 꺼")만 요청으로 본다. */
@@ -403,10 +408,9 @@ object ActionScopeGuard {
         if (tokens.isEmpty()) return false
         return group.any { alias ->
             val ca = compact(alias)
-            ca.length >= 2 && tokens.any { tok ->
-                tok == ca || tok.contains(ca) || ca.contains(tok) ||
-                    (ca.length >= 3 && tok.startsWith(ca.take(3))) || (tok.length >= 3 && ca.startsWith(tok.take(3)))
-            }
+            // v1.2.10-test (code 76, Gemini Round 2): 3자 stem 매칭을 빼서 "카카오톡" 그룹이 "카카오맵"을,
+            //  "네이버"가 "네이버지도"를 통과시키는 패밀리 교차 매칭을 막는다.
+            ca.length >= 2 && tokens.any { tok -> tok == ca || tok.contains(ca) || ca.contains(tok) }
         }
     }
 
@@ -414,6 +418,8 @@ object ActionScopeGuard {
     fun isActionRequestUtterance(normalized: String): Boolean {
         val norm = normalize(normalized)
         if (norm.isBlank()) return false
+        // v1.2.10-test (code 76, Gemini Round 2 P1-2): "비켜"처럼 "켜"로 끝나는 잡담 단어는 단독 제어 명령이 아니다.
+        if (compact(norm) == "비켜") return false
         if (hasAny(norm, STRONG_ACTION_CUES)) return true
         if (hasAny(norm, REQUEST_QUESTION_CUES)) return true
         if (endsWithAnyCompact(norm, IMPERATIVE_TAILS)) return true
@@ -448,7 +454,7 @@ object ActionScopeGuard {
         "눌러주세요", "눌러줘", "눌러봐", "눌러라", "눌러", "누르세요", "누르", "클릭해", "클릭", "탭해", "탭", "터치해", "터치",
         "선택해", "선택", "골라줘", "골라", "그거", "이거", "저거", "그것", "이것", "저것", "그걸로", "이걸로", "저걸로",
         "그걸", "그건", "이건", "저건", "그부분", "여기", "저기", "부분", "버튼", "두번째", "첫번째", "세번째", "마지막",
-        "응", "어", "그래", "그래그래", "맞아", "좋아", "오케이", "네", "예", "굿", "ㅇㅋ", "ㅇㅇ", "해줘요", "해주세요",
+        "응", "어", "그래", "그래그래", "맞아", "오케이", "네", "예", "굿", "ㅇㅋ", "ㅇㅇ", "해줘요", "해주세요",
         "해줘", "해봐", "해라", "해요", "하세요", "해", "줘", "줘요", "주세요", "그럼", "그리고", "좀", "빨리", "얼른",
         "ok", "okay", "yes", "go", "please", "it", "that", "this"
     )
@@ -1201,6 +1207,10 @@ class ActionScopeTracker(
     private var answerTurn: Boolean = false
     /** v1.2.10-test (code 76): 답변 턴이 이어서 처리할 원래 요청 텍스트. */
     private var answerGoalText: String = ""
+    /** v1.2.10-test (code 76, Gemini Round 2 P1-1): 최근 실제 사용자 음성/전사 활동 시각(지연 전사 보류 판정용). */
+    @Volatile private var lastUserSpeechAtMs: Long = 0L
+    /** v1.2.10-test (code 76): 이번 턴 첫 전사가 들어온 시각. */
+    @Volatile private var turnFirstTranscriptAtMs: Long = 0L
     /** 부작용 차단 뒤 대기 중인 확인 요청(단일 슬롯, TTL 45초). */
     private var pendingConfirmation: PendingConfirmationPolicy.Pending? = null
     /** 확인으로 1회 허용된 카테고리(그 턴 동안만 유지). */
@@ -1281,10 +1291,13 @@ class ActionScopeTracker(
      *  - v1.2.10-test (code 76): 되살렸으면 true — true 일 때만 그 턴의 조작 권한을 연다.
      */
     private fun maybeResumeGoalLocked(t: String): Boolean {
+        val explicit = ActionScopeGuard.isExplicitResumeRequest(t)
         return when (goalStatus) {
-            GoalStatus.EXECUTING, GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM, GoalStatus.INTERRUPTED ->
-                resumeGoalLocked()
-            GoalStatus.IDLE -> if (ActionScopeGuard.isExplicitResumeRequest(t)) resumeGoalLocked() else false
+            GoalStatus.EXECUTING -> resumeGoalLocked()
+            GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM -> resumeGoalLocked()
+            // v1.2.10-test (code 76, Gemini Round 2 P2): 바지인(INTERRUPTED) 직후 우발적 "어/응" 추임새로는 되살리지 않는다.
+            GoalStatus.INTERRUPTED -> if (explicit) resumeGoalLocked() else false
+            GoalStatus.IDLE -> if (explicit) resumeGoalLocked() else false
         }
     }
 
@@ -1399,7 +1412,10 @@ class ActionScopeTracker(
 
     private fun allAllowed(p: ActionScopeGuard.Profile): ActionScopeGuard.Profile = p.copy(
         intent = ActionScopeGuard.Intent.EXECUTE, observeOnly = false,
-        noActionRequest = false, cancelStop = false, actionRequest = true, genericTapApproval = true,
+        noActionRequest = false, cancelStop = false, actionRequest = true,
+        // v1.2.10-test (code 76, Gemini Round 2 P0-1): 승인·이어가기에서 genericTapApproval 을 열지 않는다 —
+        //  열면 F6(소셜 4종 차단)이 통째로 무력화된다. 순수 지시 탭("그거 눌러줘") 판정만 true.
+        genericTapApproval = false,
         allowsTap = true, allowsScroll = true, allowsSwipe = true, allowsOpenApp = true,
         allowsBack = true, allowsHome = true, allowsInput = true, allowsDraw = true
     )
@@ -1416,6 +1432,11 @@ class ActionScopeTracker(
     fun onNewTurn(text: String, repeatAllowed: Boolean = false) {
         val t = text.trim()
         turnCounter += 1L
+        if (t.isNotEmpty()) {
+            val nowSpeech = clock()
+            lastUserSpeechAtMs = nowSpeech
+            turnFirstTranscriptAtMs = nowSpeech
+        }
         val pending = pendingConfirmation
         if (pending != null) {
             // Round 3: STT 첫 조각이 "음/아" 같은 수동 추임새만이면 대기 슬롯을 보존한다(뒤 조각이 "음, 응 눌러" 로 이어진다).
@@ -1577,11 +1598,14 @@ class ActionScopeTracker(
                 val base = if (profile.empty) ActionScopeGuard.analyze(lastGoal) else profile
                 val opened = allAllowed(base)
                 val merged = (opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4) + p.allowedSideEffects
+                val combined = (lastGoal + " " + t).trim().take(240)
                 answerGoalText = lastGoal
-                utterance = (lastGoal + " " + t).trim().take(240)
+                utterance = combined
+                // v1.2.10-test (code 76, Gemini Round 2 P0-1): 답변 문자열만이 아니라 원 요청+답변을 힙쳐 정규화해
+                //  F7(다른 앱 열기) 이 원 요청의 앱·대상 문맥을 그대로 보게 한다("사진 찍어줘 인스타").
                 profile = opened.copy(
                     raw = t,
-                    normalized = p.normalized,
+                    normalized = ActionScopeGuard.normalize(combined),
                     allowedSideEffects = merged,
                     sendContextUnlocked = sendContextNow() || p.sendContextUnlocked
                 )
@@ -1656,6 +1680,7 @@ class ActionScopeTracker(
     fun onUtterance(text: String) {
         val t = text.trim()
         if (t.isEmpty() || ActionScopeGuard.isPureAck(t) || ActionScopeGuard.isPassiveBackchannel(t)) return
+        lastUserSpeechAtMs = clock()
         // v1.2.9-test (code 68): 확인 질문 대기 중 누적 자막이 이어지면 여기서 답을 판정한다("음" 첫 조각 뒤 "음, 응").
         val cq = clarifyPending
         if (cq != null) {
@@ -1732,14 +1757,15 @@ class ActionScopeTracker(
             if (!analyzedAnswer.observeOnly) {
                 val opened = allAllowed(profile)
                 val merged = (opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4) + analyzedAnswer.allowedSideEffects
+                val combined = (answerGoalText + " " + t).trim().take(240)
+                utterance = combined
                 profile = opened.copy(
                     raw = t,
-                    normalized = analyzedAnswer.normalized,
+                    normalized = ActionScopeGuard.normalize(combined),
                     allowedSideEffects = merged,
                     sendContextUnlocked = sendContextNow() || profile.sendContextUnlocked,
                     genericTapApproval = ActionScopeGuard.isGenericTapApproval(analyzedAnswer.normalized)
                 )
-                utterance = (answerGoalText + " " + t).trim().take(240)
                 turnClosed = false
                 inheritedProfile = true
                 return
@@ -1840,6 +1866,40 @@ class ActionScopeTracker(
             turnClosed = true
             answerTurn = false
             answerGoalText = ""
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 76, Gemini Round 2 P1-1): 마이크에서 실제 사용자 음성이 감지됐을 때 서비스가 알린다.
+     *  - 지연/부분 전사 레이스에서 toolCall 이 먼저 와도 잠시(최대 [ActionScopeGuard] 보류 창) 기다릴 수 있게 한다.
+     */
+    fun noteUserSpeechActivity() {
+        lastUserSpeechAtMs = clock()
+    }
+
+    /** v1.2.10-test (code 76, Gemini Round 2 P1-1): 지금 동작 요청 턴이 열려 있는가(보류된 toolCall 재검사용). */
+    @Synchronized
+    fun isTurnOpenForAction(): Boolean =
+        !turnClosed && profile.actionRequest && !profile.observeOnly && !profile.noActionRequest && !profile.cancelStop
+
+    /**
+     * v1.2.10-test (code 76, Gemini Round 2 P1-1): scope 차단을 잠시 보류할지 판정한다.
+     *  - 최근 3초 내 실제 사용자 음성/전사 활동이 있고
+     *  - TURN_CLOSED(소리·전사가 먼저 왔는데 턴은 아직 안 열림) 이거나
+     *  - NO_ACTION_REQUEST 인데 첫 전사 후 400ms 미만(부분 전사 한 조각만 먼저 들어온 상태) 이면 true.
+     *  - 재연결·유휴·SelfHeardFilter 로 전사가 안 들어오면 lastUserSpeechAtMs 가 오래돼 false (지연 없이 바로 차단).
+     */
+    @Synchronized
+    fun shouldHoldForTranscript(reasonCode: String, nowMs: Long = clock()): Boolean {
+        val speech = lastUserSpeechAtMs
+        if (speech <= 0L || nowMs - speech > 3_000L) return false
+        return when (reasonCode) {
+            ActionScopeGuard.REASON_TURN_CLOSED -> true
+            ActionScopeGuard.REASON_NO_ACTION_REQUEST -> {
+                val first = turnFirstTranscriptAtMs
+                first > 0L && nowMs - first < 400L
+            }
+            else -> false
         }
     }
 

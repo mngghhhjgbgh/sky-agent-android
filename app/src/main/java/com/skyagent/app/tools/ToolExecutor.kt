@@ -328,6 +328,19 @@ class ToolExecutor(
                     null
                 }
                 if (scopeBlock != null) {
+                    // v1.2.10-test (code 76, Gemini Round 2 P1-1): 지연/부분 전사 레이스 — 최근 사용자 음성/전사 활동이 있고
+                    //  아직 턴이 열리지 않았거나(TURN_CLOSED) 첫 전사 한 조각(NO_ACTION)만 온 상태면,
+                    //  최대 [TRANSCRIPT_HOLD_MS] 동안 비동기로 전사 도착을 기다렸다가 다시 검사한다.
+                    val shouldHold = try {
+                        ActionScopeGuard.isActionTool(CommandDeduplicator.canonicalToolName(name)) &&
+                            scopeGuard.shouldHoldForTranscript(scopeBlock.reasonCode)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (shouldHold) {
+                        holdToolCallForTranscript(id, name, args, canonicalArgs, stateToken, instanceKey, intentArgs, scopeBlock)
+                        return
+                    }
                     Log.i(TAG, "toolCall scope-blocked id=$id name=$name reason=${scopeBlock.reasonCode}")
                     deduplicator.cancel(listOf(id))
                     val synth = scopeBlockedResponse(scopeBlock)
@@ -640,6 +653,86 @@ class ToolExecutor(
             }
         } catch (_: Throwable) {
             ""
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 76, Gemini Round 2 P1-1): scope 차단이 지연/부분 전사 때문일 수 있을 때,
+     * 메인·WS 스레드를 막지 않고 코루틴에서 최대 [TRANSCRIPT_HOLD_MS] 동안 턴이 열리기를 기다렸다가
+     * 다시 검사한다. 열리면 정상 실행하고, 아니면 원래 차단 응답을 보낸다.
+     */
+    private fun holdToolCallForTranscript(
+        id: String,
+        name: String,
+        args: JSONObject,
+        canonicalArgs: String,
+        stateToken: Long,
+        instanceKey: String,
+        intentArgs: ActionScopeGuard.ToolIntentArgs,
+        initialBlock: ActionScopeGuard.Block
+    ) {
+        val canonical = CommandDeduplicator.canonicalToolName(name)
+        val job = scope.launch {
+            val deadline = SystemClock.uptimeMillis() + TRANSCRIPT_HOLD_MS
+            var opened = false
+            while (!opened && SystemClock.uptimeMillis() < deadline) {
+                try {
+                    delay(TRANSCRIPT_HOLD_POLL_MS)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
+                opened = try {
+                    scopeGuard.isTurnOpenForAction()
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            if (opened) {
+                val recheck = try {
+                    scopeGuard.checkTool(canonical, intentArgs)
+                } catch (_: Throwable) {
+                    initialBlock
+                }
+                if (recheck == null) {
+                    Log.i(TAG, "toolCall transcript-hold released id=$id name=$name (turn opened)")
+                    if (!jobs.containsKey(id) || jobs[id] === coroutineContext[Job]) {
+                        launchToolCall(id, name, args, canonicalArgs, stateToken, instanceKey)
+                    }
+                    return@launch
+                }
+                deliverScopeBlock(id, name, recheck, clock())
+                return@launch
+            }
+            Log.i(TAG, "toolCall transcript-hold expired id=$id name=$name reason=${initialBlock.reasonCode}")
+            deliverScopeBlock(id, name, initialBlock, clock())
+        }
+        if (id.isNotBlank()) {
+            jobNames[id] = name
+            jobs[id] = job
+            job.invokeOnCompletion {
+                if (jobs[id] === job) jobs.remove(id)
+                if (jobNames[id] == name && jobs[id] == null) jobNames.remove(id)
+            }
+        }
+    }
+
+    private fun deliverScopeBlock(id: String, name: String, block: ActionScopeGuard.Block, nowMs: Long) {
+        try {
+            deduplicator.cancel(listOf(id))
+            val synth = scopeBlockedResponse(block)
+            deduplicator.rememberSuppressed(id, synth.toString(), nowMs)
+            deliverToolResult(id, name, attachTaskProgress(synth, ToolStatus.SKIPPED))
+            onToolFinished(name, "blocked · " + block.reasonCode)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.10-test (code 76): 사용자 음성/전사 활동 신호 — 서비스 마이크·전사 경로가 호출한다. */
+    fun noteUserSpeechActivity() {
+        try {
+            scopeGuard.noteUserSpeechActivity()
+        } catch (_: Throwable) {
         }
     }
 
@@ -2957,6 +3050,9 @@ class ToolExecutor(
         /** v1.2.9-test (code 65): 응답 완료 id 기억 상한. */
         private const val MAX_TRACKED_RESPONSE_IDS = 512
         private const val TAG = "SkyToolExecutor"
+        /** v1.2.10-test (code 76, Gemini Round 2 P1-1): 지연·부분 전사 보류 창(ms)과 재검사 주기. */
+        private const val TRANSCRIPT_HOLD_MS = 280L
+        private const val TRANSCRIPT_HOLD_POLL_MS = 20L
         /** v1.2.8 (code 46): 단계별 ms 계측 로그 태그. */
         private const val PERF_TAG = "SkyPerf"
         /** v1.2.8-test (code 60): code 59 의 16 → 24 복원 — 배지 상한(20) 전체가 ui_elements 에 매핑되게 한다. */

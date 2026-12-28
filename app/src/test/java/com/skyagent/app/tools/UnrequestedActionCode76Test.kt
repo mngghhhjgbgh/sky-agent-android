@@ -343,4 +343,111 @@ class UnrequestedActionCode76Test {
         assertTrue(hint.contains("call the next tool silently without speaking"))
         assertFalse(hint.contains("tell the user"))
     }
+
+    // ------------------------------------------------------------ Gemini Round 2 보강 (P0-1 / P1-1 / P1-2 / P2)
+
+    @Test
+    fun stateQuestionsWithoutQuestionMarkStayObserveAndSingleSyllableChatterStaysNoAction() {
+        // P1-2: “켜/꺼”가 일반 부분문자열 큐에서 빠졌고, 상태 질문은 물음표 없어도 OBSERVE_ONLY 로 선차단된다.
+        for (q in listOf("와이파이 켜져 있어", "불 꺼져 있어", "배터리 몇이야", "지금 왜 이래")) {
+            val p = ActionScopeGuard.analyze(q)
+            assertTrue("[$q] observeOnly", p.observeOnly)
+            assertFalse("[$q] not actionRequest", p.actionRequest)
+            assertEquals(
+                ActionScopeGuard.REASON_OBSERVE_ONLY,
+                ActionScopeGuard.violationForTool(p, "tap", null)?.reasonCode
+            )
+        }
+        // “켜/꺼”를 포함한 잡담·평서문은 비동작으로 닫혀야 한다.
+        for (u in listOf("지켜보고 있어", "이상하게 느껴져", "내 꺼야", "비켜")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertTrue("[$u] noActionRequest", p.noActionRequest)
+            assertFalse("[$u] not actionRequest", p.actionRequest)
+            assertNotNull("[$u] tap blocked", ActionScopeGuard.violationForTool(p, "tap", null))
+        }
+        // 문장 끝 단독 제어는 계속 동작 요청이다.
+        for (u in listOf("불 켜", "와이파이 꺼", "켜줘", "꺼봐")) {
+            val p = ActionScopeGuard.analyze(u)
+            assertFalse("[$u] actionRequest", p.noActionRequest)
+            assertTrue("[$u] actionRequest flag", p.actionRequest)
+        }
+    }
+
+    @Test
+    fun approvalAndContinuationDoNotOpenGenericTapOrSocialBlocks() {
+        // P0-1: allAllowed(승인·이어가기)가 genericTapApproval 을 열지 않는다 — 좋아요·공유 등이 여전히 막힌다.
+        var now = 10_000L
+        val t = ActionScopeTracker(clock = { now })
+        t.onNewTurn("인스타에서 디엠 눌러")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        t.onNewTurn("응")
+        assertFalse("approval must not open genericTapApproval", t.currentProfile().genericTapApproval)
+        assertEquals(
+            ActionScopeGuard.REASON_UNREQUESTED_SIDE_EFFECT,
+            ActionScopeGuard.evaluateTargetTap(t.currentProfile(), likeTarget)?.reasonCode
+        )
+        // 이어가기도 마찬가지다.
+        val c = ActionScopeTracker(clock = { now })
+        c.onNewTurn("디엠 보내")
+        c.onNewTurn("계속해")
+        assertFalse("continuation must not open genericTapApproval", c.currentProfile().genericTapApproval)
+        assertEquals(
+            ActionScopeGuard.REASON_UNREQUESTED_SIDE_EFFECT,
+            ActionScopeGuard.evaluateTargetTap(c.currentProfile(), shareTarget)?.reasonCode
+        )
+        // 정직히 그 동작을 말한 경우만 허용된다.
+        assertNull(ActionScopeGuard.evaluateTargetTap(ActionScopeGuard.analyze("이거 좋아요 눌러"), likeTarget))
+    }
+
+    @Test
+    fun interruptedGoalNeedsExplicitResumeWord() {
+        // P2-1: 바지인(INTERRUPTED) 뒤 우발적 "어/응" 추임새로는 턴이 열리지 않는다.
+        var now = 10_000L
+        val t = ActionScopeTracker(clock = { now })
+        t.onNewTurn("유튜브 열어줘")
+        t.onInterrupted()
+        now += 1_000L
+        t.onNewTurn("어")
+        assertEquals(ActionScopeGuard.REASON_TURN_CLOSED, t.checkTool("tap")?.reasonCode)
+        // 명시 재개어면 40초 안에 열린다.
+        now += 1_000L
+        t.onNewTurn("계속해")
+        assertNull(t.checkTool("tap"))
+    }
+
+    @Test
+    fun transcriptHoldWindowOnlyWhenRecentSpeechOrPartialChunk() {
+        // P1-1: 최근 음성/전사 활동이 있을 때만(지연·부분 전사 레이스) 비동기 보류를 허용한다.
+        var now = 50_000L
+        val fresh = ActionScopeTracker(clock = { now })
+        assertFalse("no speech activity → no hold", fresh.shouldHoldForTranscript(ActionScopeGuard.REASON_TURN_CLOSED))
+        fresh.noteUserSpeechActivity()
+        now += 120L
+        assertTrue("recent speech + TURN_CLOSED → hold", fresh.shouldHoldForTranscript(ActionScopeGuard.REASON_TURN_CLOSED))
+        assertFalse("other blocks are never held", fresh.shouldHoldForTranscript(ActionScopeGuard.REASON_CANCEL_STOP))
+        now += 3_001L
+        assertFalse("stale speech activity → no hold", fresh.shouldHoldForTranscript(ActionScopeGuard.REASON_TURN_CLOSED))
+
+        // 부분 전사 한 조각(“방금 보낸”)으로 noAction 이 된 직후 400ms 미만만 보류한다.
+        now = 80_000L
+        val p = ActionScopeTracker(clock = { now })
+        p.onNewTurn("방금 보낸")
+        now += 50L
+        assertTrue(p.shouldHoldForTranscript(ActionScopeGuard.REASON_NO_ACTION_REQUEST))
+        now += 400L
+        p.onNewTurn("방금 보낸 메시지 지워줘")
+        assertTrue(p.isTurnOpenForAction())
+        assertFalse(p.shouldHoldForTranscript(ActionScopeGuard.REASON_NO_ACTION_REQUEST))
+    }
+
+    @Test
+    fun kakaoFamilyAndNaverAppsDoNotCrossMatch() {
+        // P2 F7: 3자 stem 매칭을 빼서 카카오톡 그룹이 카카오맵을 통과시키지 않는다.
+        val k = ActionScopeGuard.analyze("카톡으로 보내줘")
+        assertNull(ActionScopeGuard.violationForTool(k, "open_app", args("KakaoTalk", "com.kakao.talk")))
+        val map = ActionScopeGuard.violationForTool(k, "open_app", args("카카오맵", "net.daum.android.map"))
+        assertNotNull("카카오맵 is not 카카오톡", map)
+        assertEquals(ActionScopeGuard.REASON_OTHER_APP, map!!.reasonCode)
+    }
 }
+

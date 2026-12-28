@@ -541,6 +541,9 @@ class SkyForegroundService : Service() {
     /** v1.2.10-test (code 76): 마지막 도구 호출 이후 모델이 오디오를 냈는가 — 빈 전사 넛지(Mode B) 오발동 방지. */
     @Volatile
     private var modelSpokeAudioSinceLastTool: Boolean = false
+    /** v1.2.10-test (code 76, Gemini Round 2 P1-1): 마이크에서 마지막으로 사용자 음성급 RMS 가 잡힌 uptimeMillis. */
+    @Volatile
+    private var lastMicSpeechMarkAt: Long = 0L
 
     // ---- v1.2.0: 세션 끊김 없이 이어가기 (컨텍스트 압축 + 세션 재개 핸들)
     /** 서버가 sessionResumptionUpdate 로 준 최신 재개 핸들. 재연결 시 setup.sessionResumption.handle 로 보낸다. */
@@ -1166,6 +1169,35 @@ class SkyForegroundService : Service() {
      * v1.2.8-test (code 53): 서비스의 자체 마이크 입력 경로(AudioStreamer + FullDuplexAudioRouter + BluetoothMicRouter)를
      * 준비한다. 이미 있으면 그대로 두고 true. WebRTC 협상 중에는 멈췄다가 WebSocket 폴백 시 다시 켜는 데도 쓴다.
      */
+    /**
+     * v1.2.10-test (code 76, Gemini Round 2 P1-1): 마이크 PCM 한 조각에서 사용자 음성급 RMS 를 감지하면
+     *  ActionScopeTracker 에 음성 활동을 알린다(지연/부분 전사 레이스에서 toolCall 보류 판정용).
+     *  - 모델이 말하거나(에코 우려) 출력을 억제 중일 때는 세지 않는다(왕복 에코로 보류가 발동하지 않게).
+     */
+    private fun noteMicChunkForSpeechActivity(chunk: ByteArray) {
+        try {
+            if (modelGenerating || suppressServerOutput) return
+            val now = SystemClock.uptimeMillis()
+            if (now - lastMicSpeechMarkAt < 150L) return
+            var acc = 0.0
+            var n = 0
+            var i = 0
+            while (i + 1 < chunk.size) {
+                val v = ((chunk[i + 1].toInt() shl 8) or (chunk[i].toInt() and 0xFF)).toShort().toInt()
+                acc += v.toDouble() * v
+                n++
+                i += 8
+            }
+            if (n == 0) return
+            val rms = kotlin.math.sqrt(acc / n)
+            if (rms >= MIC_SPEECH_RMS) {
+                lastMicSpeechMarkAt = now
+                toolExecutor?.noteUserSpeechActivity()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun ensureAudioInput(): Boolean {
         if (audioRouter == null) {
             val router = FullDuplexAudioRouter(
@@ -1211,7 +1243,11 @@ class SkyForegroundService : Service() {
         }
         if (audioStreamer == null) {
             val streamer = AudioStreamer(
-                onAudioChunk = { chunk -> audioRouter?.onAudioChunkFromMic(chunk) },
+                onAudioChunk = { chunk ->
+                    // v1.2.10-test (code 76, Gemini Round 2 P1-1): 지연 전사 보류 창용 로컬 음성 활동 신호.
+                    noteMicChunkForSpeechActivity(chunk)
+                    audioRouter?.onAudioChunkFromMic(chunk)
+                },
                 bluetoothMicActive = { btMicRouter?.isRouted == true },
                 // v1.2.8-test (code 59): reopen 재시도 소진으로 마이크 읽기를 포기하면 상태를 알린다(먹통 방지).
                 onMicStopped = { reason ->
@@ -5171,6 +5207,8 @@ class SkyForegroundService : Service() {
 
         /** v1.2.9-test (code 71): 예고-멈춤 넛지 주입 재확인 간격·최대 대기·주입 뒤 영상 프레임 일시정지(ms). */
         private const val STALL_NUDGE_RETRY_MS = 200L
+        /** v1.2.10-test (code 76, Gemini Round 2 P1-1): 마이크 사용자 음성 활동으로 보는 16-bit PCM RMS 기준. */
+        private const val MIC_SPEECH_RMS = 1500.0
         private const val STALL_NUDGE_MAX_WAIT_MS = 1_800L
         private const val STALL_NUDGE_VIDEO_PAUSE_MS = 400L
 
