@@ -115,11 +115,24 @@ class ActionScopeGuardTest {
     @Test
     fun sideEffectGateAllowsReversibleSocialActionsByDefault() {
         val u = "인스타에서 디엠 눌러"
-        // 게이트 밖 7종(좋아요·리포스트·공유·팔로우·저장·검색)은 발화에 없어도 기본 허용.
-        for (t in listOf(repostTarget, likeTarget, saveTarget, followTarget, shareTarget,
-            target(label = "검색", resId = "search_button", iconHint = "search"))) {
+        // v1.2.10-test (code 76): 요청하지 않은 좋아요·리포스트·공유·팔로우 4종은 질문 없이 차단한다(비요청 작업 금지).
+        for (t in listOf(repostTarget, likeTarget, followTarget, shareTarget)) {
+            val b = ActionScopeGuard.evaluateTargetTap(u, t)
+            assertNotNull("should block unrequested ${t.label}", b)
+            assertEquals(ActionScopeGuard.REASON_UNREQUESTED_SIDE_EFFECT, b!!.reasonCode)
+            assertEquals(ActionScopeGuard.NEXT_DO_REQUESTED_ONLY, b.nextAction)
+            assertFalse("unrequested side effect must not lock the whole turn", b.stopTurn)
+            assertFalse("never ask the user about it", b.message.contains("?"))
+        }
+        // 저장·검색은 설정 화면의 저장 버튼·탐색이라 발화에 없어도 허용한다(보수적으로 4종만 차단).
+        for (t in listOf(saveTarget, target(label = "검색", resId = "search_button", iconHint = "search"))) {
             assertNull("should allow ${t.label}", ActionScopeGuard.evaluateTargetTap(u, t))
         }
+        // 대상 없는 순수 탭·승인("그거 눌러줘", "눌러줘")은 눌러달라는 승인으로 보고 허용한다.
+        assertNull(ActionScopeGuard.evaluateTargetTap("그거 눌러줘", likeTarget))
+        assertNull(ActionScopeGuard.evaluateTargetTap("눌러줘", shareTarget))
+        // 반대로 대상을 지목한 탭("인스타에서 두 번째 눌러")은 승인이 아니라서 좋아요는 막힌다.
+        assertNotNull(ActionScopeGuard.evaluateTargetTap("인스타에서 두 번째 눌러", likeTarget))
         // 게이트 5종(결제·삭제·전화·차단/신고 + 비구술 SEND)은 1회 확인을 위해 차단.
         for (t in listOf(deleteTarget, buyTarget, callTarget, reportTarget)) {
             val b = ActionScopeGuard.evaluateTargetTap(u, t)
@@ -420,12 +433,11 @@ class ActionScopeGuardTest {
         t.onNewTurn("아")
         assertFalse(t.isLocked())
         assertTrue(t.currentProfile().observeOnly)
-        // 반대로 "어/응" 같은 능동 긍정은 observeOnly 를 EXECUTE 로 승격한다.
+        // v1.2.10-test (code 76): 관찰 질문에 답한 턴은 이미 끝난 턴이다 — 맨 "어/응" 맞장구로는 조작 권한이 열리지 않는다.
         t.onNewTurn("어")
         assertFalse(t.isLocked())
-        assertFalse(t.currentProfile().observeOnly)
-        assertEquals(ActionScopeGuard.Intent.EXECUTE, t.currentProfile().intent)
-        assertTrue(t.currentProfile().allowsTap)
+        assertTrue(t.currentProfile().observeOnly)
+        assertNotNull("관찰 질문 턴 뒤 맞장구로는 조작 권한이 열리지 않는다", t.checkTool("tap"))
     }
 
     @Test
@@ -437,11 +449,18 @@ class ActionScopeGuardTest {
         assertTrue(t.currentProfile().observeOnly)
         t.noteBlocked(ActionScopeGuard.REASON_OBSERVE_ONLY, stopTurn = true)
         assertTrue(t.isLocked())
-        // 사용자 "어" → 잠금 해제 + EXECUTE 승격.
+        // v1.2.10-test (code 76): 완료된 관찰 턴 뒤의 "어"는 맞장구다 — 잠금만 풀리고 권한은 열리지 않는다.
         t.onNewTurn("어")
         assertFalse(t.isLocked())
-        assertFalse(t.currentProfile().observeOnly)
-        assertNull(t.checkTool("tap"))
+        assertNotNull(t.checkTool("tap"))
+        // 모델이 말로 질문해 답을 기다리는 상태(AWAITING_CLARIFY)에서만 "어/응"이 실행 턴을 연다.
+        val q = ActionScopeTracker()
+        q.onNewTurn("사진 찍어줘")
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, q.currentProfile().intent)
+        q.onModelAskedQuestion()
+        q.onNewTurn("어")
+        assertNull("answer turn opens actions", q.checkTool("tap"))
+        assertEquals("사진 찍어줘", q.currentGoal())
     }
 
     @Test
@@ -565,7 +584,8 @@ class ActionScopeGuardTest {
         assertTrue(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
         t.onNewTurn("지금 몇 시야?")
         assertFalse(ActionScopeGuard.SideEffect.SHARE in t.currentProfile().allowedSideEffects)
-        assertEquals("지금 몇 시야?", t.currentGoal())
+        // v1.2.10-test (code 76): 동작 요청이 아닌 질문은 진행 중 목표를 남기지 않는다(권한·목표 모두 닫힘).
+        assertEquals("", t.currentGoal())
     }
 
     @Test

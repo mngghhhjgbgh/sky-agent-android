@@ -106,4 +106,26 @@ object QuestionMarkerPolicy {
         val lower = t.lowercase()
         return STRICT_QUESTION_PHRASES_EN.any { lower.contains(it) }
     }
+
+    /**
+     * v1.2.10-test (code 76, Gemini Round 1 F4): 작업 완료·잡담 뒤의 마무리 의례 질문
+     *  ("더 도와드릴까요?", "다른 필요한 거 있나요?", "Anything else?", "How can I help?")은
+     *  사용자 답을 기다리는 딜레마·확인 질문이 아니다 — onModelAskedQuestion() 발동에서 제외한다.
+     */
+    private val COURTESY_CLOSING_KO: List<String> = listOf(
+        "더 도와", "도와드릴까요", "도와 드릴까요", "필요한 게 있", "필요한 거 있", "필요한 것 있",
+        "또 필요한", "다른 것도 필요", "다른 거 필요", "더 필요한", "추가로 필요한", "더 해드릴", "또 도와"
+    )
+    private val COURTESY_CLOSING_EN: List<String> = listOf(
+        "anything else", "anything more", "how can i help", "can i help you", "is there anything",
+        "need anything else", "what else can i", "may i help"
+    )
+
+    fun isCourtesyClosingQuestion(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (COURTESY_CLOSING_KO.any { t.contains(it) }) return true
+        val lower = t.lowercase()
+        return COURTESY_CLOSING_EN.any { lower.contains(it) }
+    }
 }

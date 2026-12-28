@@ -77,10 +77,17 @@ class ActionScopeGuardCode67Test {
         assertTrue(t.currentProfile().observeOnly)
         t.onNewTurn("아") // 수동 추임새 → observeOnly 유지
         assertTrue(t.currentProfile().observeOnly)
-        t.onNewTurn("어") // 능동 긍정 → EXECUTE 승격
-        assertFalse(t.currentProfile().observeOnly)
-        assertEquals(ActionScopeGuard.Intent.EXECUTE, t.currentProfile().intent)
-        assertNull(t.checkTool("tap"))
+        // v1.2.10-test (code 76): 관찰 질문 턴은 이미 끝났다 — 맨 "어" 맞장구로는 조작 권한이 열리지 않는다.
+        t.onNewTurn("어")
+        assertEquals(ActionScopeGuard.Intent.OBSERVE_ONLY, t.currentProfile().intent)
+        assertNotNull("bare ack must not open actions after a completed turn", t.checkTool("tap"))
+        // 모델이 말로 질문해 답을 기다리는 상태(AWAITING_CLARIFY)에서만 "어"가 실행 턴을 연다.
+        val q = ActionScopeTracker()
+        q.onNewTurn("사진 찍어줘")
+        q.onModelAskedQuestion()
+        q.onNewTurn("어")
+        assertEquals(ActionScopeGuard.Intent.EXECUTE, q.currentProfile().intent)
+        assertNull(q.checkTool("tap"))
     }
 
     @Test

@@ -74,6 +74,7 @@ import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.CommandDeduplicator
 import com.skyagent.app.tools.ActionStallNudgePolicy
+import com.skyagent.app.tools.QuestionMarkerPolicy
 import com.skyagent.app.tools.PostActionVerification
 import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.TapDiagnosticLog
@@ -537,6 +538,9 @@ class SkyForegroundService : Service() {
     private var liveGotResponse: Boolean = false
     @Volatile
     private var liveConnectStartedAt: Long = 0L
+    /** v1.2.10-test (code 76): 마지막 도구 호출 이후 모델이 오디오를 냈는가 — 빈 전사 넛지(Mode B) 오발동 방지. */
+    @Volatile
+    private var modelSpokeAudioSinceLastTool: Boolean = false
 
     // ---- v1.2.0: 세션 끊김 없이 이어가기 (컨텍스트 압축 + 세션 재개 핸들)
     /** 서버가 sessionResumptionUpdate 로 준 최신 재개 핸들. 재연결 시 setup.sessionResumption.handle 로 보낸다. */
@@ -2801,6 +2805,11 @@ class SkyForegroundService : Service() {
                 mainHandler.removeCallbacks(suppressTimeoutRunnable)
                 resetTurnGuardsForNewSession()
                 modelGenerating = false
+                // v1.2.10-test (code 76): 세션 시작·재개 직후 — 이전 턴 권한과 남은 배치를 닫는다(사용자 발화 없이 자발 호출 금지).
+                try {
+                    toolExecutor?.onSessionConnected()
+                } catch (_: Throwable) {
+                }
                 // v1.2.6: 소켓이 없을 때 보관해 둔 toolResponse 가 있으면 재개 세션에 다시 보낸다.
                 flushPendingToolResponses(connectingWithHandle)
                 // v1.2.0: 재개 핸들로 연결됐으면 "세션을 이어서 연결했어요" 를 자막·상태로 짧게 알린다.
@@ -2852,6 +2861,8 @@ class SkyForegroundService : Service() {
                 }
                 // v1.2.9-test (code 65): 모델 응답이 시작됐다 — 채팅 폴백·화면 프레임 일시정지를 해제한다.
                 noteServerResponseStarted()
+                // v1.2.10-test (code 76): 모델이 실제로 말했다 — 전사가 아직 비어 있어도 질문·보고일 수 있으므로 넛지 금지 근거.
+                modelSpokeAudioSinceLastTool = true
                 liveGotResponse = true
                 modelGenerating = true
                 // v1.2.8-test (code 61): 이번 턴에 모델 응답이 시작됐다 — 늦게 온 WS 사용자 전사의 잔정 되돌림 방지.
@@ -3137,6 +3148,8 @@ class SkyForegroundService : Service() {
                 }
                 // v1.2.9-test (code 65): 이번 턴은 도구 호출이 왔다 — 필러 루프 워치독 조건 해제 + 응답 시작 표시.
                 noteServerResponseStarted()
+                // v1.2.10-test (code 76): 도구 호출 뒤 모델 발화 여부를 새로 센다.
+                modelSpokeAudioSinceLastTool = false
                 try {
                     fillerWatchdog.onToolCall()
                 } catch (_: Throwable) {
@@ -3408,9 +3421,20 @@ class SkyForegroundService : Service() {
         drainSpeechGateFlush()
         syncSpeechGateHoldTimer()
         // v1.2.9-test (code 66.2): 완성된 턴 자막으로 허위 완료 클레임을 1회 판정하고, 필요하면 짧은 사실 정정을 보류한다.
+        // v1.2.10-test (code 76): 동작 요청 턴에서만 판정한다 — 잡담·상태 질문·관찰·중지 턴의 "끝났어요"류 문장에
+        //  CompletionClaimGuard 가 정정 clientContent 를 넣어 모델을 강제로 도구 호출하게 만드는 경로를 막는다.
         var claimCorrectionIssuedNow = false
         try {
-            val outcome = completionClaimGuard.evaluateTurn(SystemClock.uptimeMillis(), L.isKo)
+            val claimGuardEligible = try {
+                toolExecutor?.isActionRequestTurn() ?: true
+            } catch (_: Throwable) {
+                false
+            }
+            val outcome = if (claimGuardEligible) {
+                completionClaimGuard.evaluateTurn(SystemClock.uptimeMillis(), L.isKo)
+            } else {
+                CompletionClaimGuard.Outcome(unverifiedClaim = false, shouldWarn = false, correctionText = null, matched = "")
+            }
             if (outcome.shouldWarn) showCompletionClaimWarning(outcome.kind)
             if (outcome.correctionText != null) {
                 claimCorrectionIssuedNow = true
@@ -3435,6 +3459,25 @@ class SkyForegroundService : Service() {
         // v1.2.9-test (code 71 Round 2 P1-2): 허위 완료 정정·예고-멈춤 넛지를 주입할 턴이면 턴 권한(스코프)을
         //  보존해, 넛지에 응답한 모델의 도구 호출이 범위 초기화 때문에 오차단되지 않게 한다.
         toolExecutor?.onModelTurnComplete(keepForPendingWork = pendingStallNudge || pendingClaimCorrection.isNotEmpty())
+        // v1.2.10-test (code 76): 도구 없이 말로 질문만 하고 턴을 끝냈으면(④ 경로 딜레마·받는 사람 확인 등)
+        //  "답변 대기" 상태로 둔다 — 넛지 금지 + 다음 답변 턴("기본 카메라", "인스타", "지금 거" …)이 원래 요청을
+        //  이어서 실행한다(비동작 발화 게이트에 답변이 막히지 않게).
+        try {
+            val turnOutput = userTurnOutputTranscript.toString()
+            val actionTurn = try {
+                toolExecutor?.isActionRequestTurn() ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            if (!userInterruptedThisTurn && actionTurn && turnOutput.isNotBlank() &&
+                QuestionMarkerPolicy.isStrictDirectQuestion(turnOutput) &&
+                !QuestionMarkerPolicy.isCourtesyClosingQuestion(turnOutput)
+            ) {
+                toolExecutor?.onModelAskedQuestion()
+                Log.i(TAG, "model asked a question and ended turn → awaiting answer (${turnOutput.take(60)})")
+            }
+        } catch (_: Throwable) {
+        }
         synchronized(memoryLock) { memoryAwaitingUser = true }
         // 턴을 닫아 다음 자막이 새 턴으로 구분되게 한다.
         // 오버레이 자막 버블은 turnComplete + 재생 완료 후 약 2.0초 뒤 자동으로 사라진다.
@@ -3457,6 +3500,7 @@ class SkyForegroundService : Service() {
         userTurnOutputTranscript.setLength(0)
         claimCorrectionIssuedThisTurn = false
         userInterruptedThisTurn = false
+        modelSpokeAudioSinceLastTool = false
     }
 
     /**
@@ -3594,7 +3638,9 @@ class SkyForegroundService : Service() {
             // v1.2.10 (code 73): 배치 체크리스트 잔여 · 멀티태스크 발화 신호 — 도구 호출 뒤 중간 멈춤도 깨운다.
             unfinishedWork = unfinished,
             multiTaskTurn = ActionStallNudgePolicy.isMultiTaskUtterance(utterance),
-            userInterrupted = userInterruptedThisTurn
+            userInterrupted = userInterruptedThisTurn,
+            // v1.2.10-test (code 76): 모델이 말은 했는데 전사가 비어 있으면(질문·보고일 수 있음) 넛지 금지.
+            modelSpokeAudioSinceLastTool = modelSpokeAudioSinceLastTool
         )
         val decision = actionStallNudge.decide(input) ?: return
         actionStallNudge.markSent(decision.kind)
@@ -4258,10 +4304,10 @@ class SkyForegroundService : Service() {
             return L.t(
                 "[진행 중인 작업]\n" +
                     "- 남은 단계: $safeStep\n" +
-                    "- 연결이 끊겼다가 다시 이어진 것뿐이니 이 작업만 이어서 마무리하라.",
+                    "- 연결이 끊겼다가 다시 이어졌다. 사용자가 말하기 전에는 스스로 도구를 호출하지 마라. 사용자가 \"계속해\"라고 하거나 같은 요청을 다시 말하면 이 작업만 이어서 마무리하라.",
                 "[Work in progress]\n" +
                     "- Remaining step: $safeStep\n" +
-                    "- The connection only dropped and resumed — finish only this work."
+                    "- The connection only dropped and resumed. Do NOT call tools on your own before the user speaks. When the user says \"continue\" or repeats the request, finish only this work."
             )
         }
         val status = try {
@@ -4290,11 +4336,11 @@ class SkyForegroundService : Service() {
                 "[진행 중인 작업]\n" +
                     "- 지금 처리하던 요청: \"$safeGoal\"\n" +
                     (if (safeStep.isNotEmpty()) "- 남은 단계: $safeStep\n" else "") +
-                    "- 연결이 끊겼다가 다시 이어진 것뿐이니 이 작업만 이어서 마무리하라. 사용자가 \"계속해\", \"하던 거 다시 해\"라고 하면 이 요청을 그대로 이어가라. 다른 새 요청이 오면 그 요청만 처리하라.",
+                    "- 연결이 끊겼다가 다시 이어진 것이다. **사용자가 말하기 전에는 스스로 도구를 호출하지 마라.** 사용자가 \"계속해\", \"하던 거 다시 해\"라고 하거나 같은 요청을 다시 말하면 이 요청만 이어서 마무리하라. 다른 새 요청이 오면 그 요청만 처리하라.",
                 "[Work in progress]\n" +
                     "- Request being handled right now: \"$safeGoal\"\n" +
                     (if (safeStep.isNotEmpty()) "- Remaining step: $safeStep\n" else "") +
-                    "- The connection only dropped and resumed — finish only this work. If the user says \"continue\" or \"do it again\", continue this request. If they make a different new request, handle only that."
+                    "- The connection only dropped and resumed. Do NOT call tools on your own before the user speaks. If the user says \"continue\" or repeats the request, continue only this request. If they make a different new request, handle only that."
             )
         }
     }

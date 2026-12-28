@@ -43,25 +43,34 @@ class DilemmaChoiceCode74Test {
     @Test
     fun choiceRepliesPassScopeGuardAndTrackerWithoutBlockingCameraActions() {
         for (reply in choiceReplies) {
+            // v1.2.10-test (code 76): 단독 발화로는 동작 요청이 아니므로 analyze() 는 조작 금지 프로파일 —
+            //  원래 요청("사진 찍어줘")과 권한은 트래커가 질문-답변 상태기계로 유지한다.
             val p = ActionScopeGuard.analyze(reply)
-            assertEquals("$reply must stay EXECUTE", ActionScopeGuard.Intent.EXECUTE, p.intent)
             assertFalse("$reply must not be OBSERVE_ONLY", p.observeOnly)
-            assertNull(ActionScopeGuard.violationForTool(p, "open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라")))
-            assertNull(ActionScopeGuard.violationForTool(p, "tap", null))
-            assertNull(ActionScopeGuard.violationForTool(p, "execute_actions", null))
 
             val t = ActionScopeTracker(clock = { 10_000L })
             t.onNewTurn("사진 찍어줘")
             assertNull(t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라")))
-            // 모델이 딜레마 질문만 하고 턴을 끝냄(도구 0회) → IDLE
-            t.noteExecuted(succeeded = true, screenChanged = true)
+            // 모델이 딜레마 질문만 하고 턴을 끝냄(도구 0회) → 답변 대기(AWAITING_CLARIFY)
             t.onTurnCompleted(keepForPendingWork = false)
+            t.onModelAskedQuestion()
+            assertEquals("AWAITING_CLARIFY", t.currentGoalStatus())
+            assertEquals("사진 찍어줘", t.currentGoal())
             // 선택지 답변 턴
             t.onNewTurn(reply)
             assertFalse("$reply must not lock the turn", t.isLocked())
-            assertNull("$reply open_app blocked", t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라")))
-            assertNull("$reply open_app Instagram blocked", t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "인스타그램")))
             assertNull("$reply tap blocked", t.checkTool("tap", null))
+            val namesInstagram = reply.contains("인스타")
+            if (namesInstagram) {
+                // 인스타를 고른 답이니 기본 카메라 앱을 여는 open_app 은 범위 밖으로 막는다(code 76 다른 앱 열기 차단).
+                val other = t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라"))
+                assertNotNull("$reply: default camera is not the named app", other)
+                assertEquals(ActionScopeGuard.REASON_OTHER_APP, other!!.reasonCode)
+                assertNull("$reply open_app Instagram blocked", t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "인스타그램")))
+            } else {
+                assertNull("$reply open_app blocked", t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "카메라")))
+                assertNull("$reply open_app Instagram blocked", t.checkTool("open_app", ActionScopeGuard.ToolIntentArgs(appName = "인스타그램")))
+            }
             for (target in shutterTargets()) {
                 assertNull("$reply shutter blocked: ${target.label}", ActionScopeGuard.evaluateTargetTap(t.currentProfile(), target))
             }

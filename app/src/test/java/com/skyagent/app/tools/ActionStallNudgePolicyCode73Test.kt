@@ -73,10 +73,24 @@ class ActionStallNudgePolicyCode73Test {
 
     @Test
     fun unfinishedWorkNudgesEvenWhenTranscriptIsEmpty() {
+        // code 73 자산 보존(오디오 없이 전사만 빈 침묵 정지) → 종전처럼 깨운다.
         val p = ActionStallNudgePolicy()
         val d = p.decide(input(transcript = "   ", tools = 1, unfinished = true))
         assertTrue(d != null)
         assertEquals(ActionStallNudgePolicy.KIND_UNFINISHED_WORK, d!!.kind)
+        // v1.2.10-test (code 76): 모델이 오디오를 냈는데 전사가 비어 있으면(질문·보고가 늦게 전사되는 중) 넛지 금지.
+        val pAudio = ActionStallNudgePolicy()
+        assertNull(
+            "spoken audio with blank transcript must not be nudged",
+            pAudio.decide(ActionStallNudgePolicy.Input(
+                actionRequestTurn = true, goalStatus = "EXECUTING", toolCallsThisTurn = 1,
+                outputTranscript = "   ", unfinishedWork = true, modelSpokeAudioSinceLastTool = true
+            ))
+        )
+        // 진행 중 작업이 없으면(IDLE — 완료·취소·비동작 턴) 넛지하지 않는다.
+        val pIdle = ActionStallNudgePolicy()
+        assertNull(pIdle.decide(input(transcript = "인스타를 열었어요.", tools = 3, unfinished = true, status = "IDLE")))
+        assertNull(pIdle.decide(input(transcript = "이제 다음 거 할게요.", tools = 2, multiTask = true, status = "IDLE")))
     }
 
     @Test

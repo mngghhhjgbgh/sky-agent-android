@@ -73,13 +73,27 @@ class ActionScopeGuardCode65Test {
 
     @Test
     fun unrelatedAppIsNoLongerScopeBlockedInExecuteTurn() {
-        // code 67: EXECUTE 턴은 모든 동작 도구를 허용한다(대상 선택은 prormpt 규칙으로 통제).
+        // v1.2.10-test (code 76): 발화가 지목한 앱("인스타")이 아닌 다른 앱(유튜브)을 여는 open_app 은 범위 밖으로 차단한다.
         val profile = ActionScopeGuard.analyze("인스타 디엠 눌러")
         val youtube = ActionScopeGuard.ToolIntentArgs(appName = "YouTube", packageName = "com.google.android.youtube")
         assertFalse(ActionScopeGuard.mentionsApp(profile.normalized, youtube))
+        val blocked = ActionScopeGuard.violationForTool(profile, "open_app", youtube)
+        assertNotNull("open_app to another app than the named one is blocked", blocked)
+        assertEquals(ActionScopeGuard.REASON_OTHER_APP, blocked!!.reasonCode)
+        assertFalse(blocked.stopTurn)
+        // 발화가 지목한 앱은 열 수 있다.
         assertNull(
-            "open_app is allowed at scope level in EXECUTE",
-            ActionScopeGuard.violationForTool(profile, "open_app", youtube)
+            ActionScopeGuard.violationForTool(
+                profile, "open_app",
+                ActionScopeGuard.ToolIntentArgs(appName = "인스타그램", packageName = "com.instagram.android")
+            )
+        )
+        // 발화가 앱을 지목하지 않으면("사진 찍어줘" → 카메라) 허용한다.
+        assertNull(
+            ActionScopeGuard.violationForTool(
+                ActionScopeGuard.analyze("사진 찍어줘"), "open_app",
+                ActionScopeGuard.ToolIntentArgs(appName = "카메라")
+            )
         )
         // DRAW 턴에서는 여전히 open_app 이 막힌다.
         val draw = ActionScopeGuard.analyze("동그라미 그려줘")

@@ -33,7 +33,9 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         /** v1.2.10 (code 73): 이번 사용자 발화가 여러 일(순차 연결어·여러 동작)을 한 번에 요청했는가. */
         val multiTaskTurn: Boolean = false,
         /** v1.2.10 (code 73): 이번 턴에 사용자 바지인·수동 정지가 있었다(그 뒤 빈 자막 종료에 넛지 금지 — Gemini R2 P1-2). */
-        val userInterrupted: Boolean = false
+        val userInterrupted: Boolean = false,
+        /** v1.2.10-test (code 76): 마지막 도구 호출 이후 모델이 오디오를 냈는가(빈 전사 + 오디오 → 질문·보고 중일 수 있어 넛지 금지). */
+        val modelSpokeAudioSinceLastTool: Boolean = false
     )
 
     data class Decision(val text: String, val kind: String)
@@ -76,8 +78,14 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         if (input.userInterrupted) return null
         val st = input.goalStatus.trim().uppercase()
         if (st == "AWAITING_CLARIFY" || st == "AWAITING_CONFIRM") return null
+        // v1.2.10-test (code 76): 진행 중인 작업이 없으면(IDLE — 완료·취소·비동작 턴) 넛지하지 않는다.
+        if (st == "IDLE") return null
         if (input.claimCorrectionIssuedThisTurn) return null
         val text = input.outputTranscript.trim()
+        // v1.2.10-test (code 76): 모델이 오디오를 냈는데 전사가 아직 비어 있으면(질문·완료 보고가 늦게 전사되는 중일 수 있다)
+        //  넛지 금지 — 사용자가 말하지 않았는데 다음 도구를 강제로 호출시키지 않는다.
+        //  오디오 없이 전사만 빈 "침묵 정지"는 아래 Mode B(unfinishedWork + EXECUTING)에서만 종전처럼 깨운다(code 73 자산 보존).
+        if (text.isEmpty() && input.modelSpokeAudioSinceLastTool) return null
         if (hasQuestionMarker(text)) return null
         if (hasUnavailableMarker(text)) return null
         if (nudgesSentThisTurn >= maxNudgesPerTurn) return null

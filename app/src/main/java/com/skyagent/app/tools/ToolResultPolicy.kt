@@ -179,6 +179,7 @@ object ToolResultPolicy {
      */
     fun nextStepHint(): String =
         "Check the updated screen and ui_elements. If the user's goal is not yet visible on screen, call the next tool silently without speaking. " +
+            "STOP as soon as the requested scope is done — do not scroll, tap, open apps or like/repost/share/follow anything the user did not ask for. " +
             "Continue only the steps the user actually asked for; never tap unrelated side-effect buttons (like/repost/share/follow/delete/save/pay/send) or swipe/search randomly. " +
             "If the target is not in ui_elements, re-check once, judge an English/unlabeled icon from the screenshot + icon_hint/res_id/row_context and tap its center, " +
             "or make one normal scroll/back for the requested screen; if it is still missing, say in one short sentence that you cannot find it." +

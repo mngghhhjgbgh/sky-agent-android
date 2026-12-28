@@ -53,11 +53,33 @@ object ActionScopeGuard {
     const val REASON_BLOCKED_STREAK = "REPEATED_BLOCKED_ACTIONS"
     const val REASON_STALE_CANCELLED = "STALE_TURN_CANCELLED"
 
+    // v1.2.10-test (code 76): "시키지 않은 작업" 차단 — 비동작 발화·턴 종료 후 잔존 권한·중지 발화·비요청 소셜 부작용·다른 앱 열기.
+    const val REASON_NO_ACTION_REQUEST = "NO_ACTION_REQUESTED"
+    const val REASON_TURN_CLOSED = "TURN_CLOSED"
+    const val REASON_CANCEL_STOP = "CANCEL_STOP_TURN"
+    const val REASON_UNREQUESTED_SIDE_EFFECT = "UNREQUESTED_SIDE_EFFECT"
+    const val REASON_OTHER_APP = "OTHER_APP_OUT_OF_SCOPE"
+
     const val NEXT_STOP_REPORT = "STOP_AND_REPORT_TO_USER"
     const val NEXT_FIND_TARGET = "FIND_REQUESTED_TARGET_OR_REPORT"
     const val NEXT_USE_SUBMIT_FALSE = "USE_INPUT_TEXT_SUBMIT_FALSE_OR_ASK_USER"
     const val NEXT_ANSWER_ONLY = "ANSWER_FROM_SCREEN_WITHOUT_ACTION"
     const val NEXT_CONFIRM_ONCE = "CONFIRM_ONCE_THEN_RETRY"
+    const val NEXT_REPLY_ONLY = "REPLY_WITHOUT_ACTION"
+    const val NEXT_DO_REQUESTED_ONLY = "CONTINUE_REQUESTED_ONLY_OR_REPORT"
+
+    /**
+     * v1.2.10-test (code 76): 발화에 없으면 **질문 없이 조용히 차단**하는 사회적 부작용 4종.
+     *  - 좋아요·리포스트·공유·팔로우: 남에게 보이거나 바깥 효과가 생기는 동작이라 "요청하지 않았으면" 누르지 않는다.
+     *  - SAVE(저장/북마크)는 설정 화면의 저장 버튼처럼 정상 흐름의 일부일 수 있어 넣지 않는다.
+     *  - SEARCH 는 탐색(되돌리기 쉬움)이라 넣지 않는다.
+     */
+    val UNREQUESTED_SOCIAL_4: Set<SideEffect> = setOf(
+        SideEffect.LIKE,
+        SideEffect.REPOST,
+        SideEffect.SHARE,
+        SideEffect.FOLLOW
+    )
 
     /** v1.2.9-test (code 67): 의도 3분류. EXECUTE 가 기본(모든 동작 허용 + 부작용 게이트·예산·스톨). */
     enum class Intent { OBSERVE_ONLY, DRAW, EXECUTE }
@@ -137,7 +159,15 @@ object ActionScopeGuard {
         val allowsDraw: Boolean = true,
         val allowedSideEffects: Set<SideEffect> = emptySet(),
         /** v1.2.9-test (code 67): 같은/직전 턴에 input_text 가 있었거나 전송 맥락이면 true — SEND 즉시 허용. */
-        val sendContextUnlocked: Boolean = false
+        val sendContextUnlocked: Boolean = false,
+        /** v1.2.10-test (code 76): 이번 발화가 기기 동작을 요청한 턴인가(명령·요청형만 true). */
+        val actionRequest: Boolean = false,
+        /** v1.2.10-test (code 76): 동작 요청이 아닌 발화(잡담·평서문·상태 질문·잡음) — ACTION_TOOLS 전부 차단. */
+        val noActionRequest: Boolean = false,
+        /** v1.2.10-test (code 76): 중지·취소 발화("그만/하지마/취소") — ACTION_TOOLS 전부 차단. */
+        val cancelStop: Boolean = false,
+        /** v1.2.10-test (code 76): 대상 없는 순수 탭·승인("그거 눌러줘/그걸로/응 어") — 비요청 소셜 부작용 탭만 예외 허용. */
+        val genericTapApproval: Boolean = false
     )
 
     /** 차단 결과. */
@@ -294,6 +324,134 @@ object ActionScopeGuard {
     /** 강한 실행 동사 — 이게 있으면 질문 표지가 있어도 OBSERVE_ONLY 로 보지 않는다. */
     private val STRONG_ACTION_CUES: List<String> get() =
         TAP_CUES + OPEN_CUES + SCROLL_CUES + INPUT_STRONG_CUES + BACK_CUES + HOME_CUES + DRAW_CUES + SIDE_EFFECT_REQUEST_VERBS + PHOTO_ACTION_CUES
+
+    /**
+     * v1.2.10-test (code 76): 동작 요청 판정(isActionRequestUtterance)에만 쓰는 보강 큐.
+     *  - "켜/꺼/바꿔/줄여/올려/캡처" 처럼 STRONG_ACTION_CUES 에 없던 짧은 명령.
+     *  - 관찰 질문 판정(hasStrongAction)에는 넣지 않는다 — "와이파이 켜져 있어?" 같은 상태 질문은 그대로 OBSERVE_ONLY.
+     */
+    private val EXTRA_REQUEST_CUES: List<String> = listOf(
+        "켜줘", "켜 줘", "켜라", "꺼줘", "꺼 줘", "꺼라", "켜", "꺼", "틀어줘", "틀어 줘", "세워", "멈춰줘",
+        "일시정지", "재생해", "다음 곡", "이전 곡", "음소거", "잠가", "올려", "내려", "줄여", "늘려", "낮춰", "높여",
+        "바꿔", "맞춰", "캡처", "스크린샷", "녹화해", "녹음해",
+        // Gemini Round 1 F1: 교정·전환 구문·기억 지시
+        "그게 아니라", "그게아니라", "말고", "대신", "기억해", "잊어",
+        "turn on", "turn off", "switch on", "switch off", "mute", "unmute", "volume up", "volume down",
+        "screenshot", "go back", "go home", "play it", "pause it"
+    )
+
+    /**
+     * v1.2.10-test (code 76, Gemini Round 1 F1): 짧은 UI 제어·탐색 명령 — **문장 끝**에 올 때만 요청으로 본다
+     *  ("재생 중이야"·"설정이 어렵다" 같은 상태·잡담 부분문자열 오탐 방지).
+     */
+    private val SHORT_PRIMITIVE_CUES: List<String> = listOf(
+        "열어", "닫아", "뒤로", "홈으로", "위로", "아래로", "넘겨", "새로고침", "복사", "붙여넣기", "지워", "삭제", "재생",
+        "첫 번째", "두 번째", "세 번째", "맨 위", "맨 아래", "스크롤", "스와이프"
+    )
+
+    /** v1.2.10-test (code 76): 제어 대상 명사 — **짧은 발화**(compact ≤ 8자)의 단독 호출("와이파이", "알람 꺼")만 요청으로 본다. */
+    private val TARGET_NOUN_CUES: List<String> = listOf(
+        "와이파이", "블루투스", "볼륨", "밝기", "알람", "타이머", "손전등", "플래시", "설정", "메모", "갤러리", "카메라"
+    )
+
+    /** v1.2.10-test (code 76): 영문 요청 구문 보강(동작 요청 판정에만 사용). */
+    private val ENGLISH_REQUEST_CUES: List<String> = listOf(
+        "send a", "send the", "send message", "send dm", "delete the", "call ", "dial ", "pay ", "buy ", "order ",
+        "follow ", "share ", "like the", "like this", "save the", "search ", "look up", "type ", "write ",
+        "find ", "tap ", "press ", "click ", "open ", "close ", "swipe", "take a", "record", "set an alarm",
+        "set a timer", "play ", "pause", "go to", "switch to", "next ", "previous ", "copy ", "paste ", "refresh", "capture"
+    )
+
+    /** v1.2.10-test (code 76): 영문 한 단어 명령. */
+    private val ENGLISH_SINGLE_COMMANDS: Set<String> = setOf(
+        "back", "home", "next", "previous", "copy", "paste", "delete", "refresh", "capture", "screenshot",
+        "play", "pause", "mute", "unmute", "scroll", "swipe", "tap", "click", "press", "open", "close",
+        "stop", "cancel", "go"
+    )
+
+    /**
+     * v1.2.10-test (code 76): APP_ALIAS_GROUPS 중 "앱 이름"으로 쓸 때만 의미 있는 브랜드 묶음만 본다.
+     *  - "설정"·"카메라"·"메시지"·"전화" 같은 일반명사는 발화에 들어가도 "다른 앱 지목"으로 보지 않는다
+     *    ("알람 설정해줘"에서 시계 앱 열기를 막으면 안 된다).
+     */
+    private val GENERIC_APP_GROUPS: Set<String> = setOf(
+        "설정", "카메라", "갤러리", "계산기", "시계", "메시지", "전화", "캘린더", "지도", "문서", "포토", "파일", "노트", "구글", "드라이브"
+    )
+
+    /** v1.2.10-test (code 76): 발화에 언급된 브랜드 앱 별칭 묶음(일반명사 묶음 제외). */
+    fun strongAppGroupsMentioned(normalizedUtterance: String): List<List<String>> {
+        val c = compact(normalizedUtterance)
+        if (c.isEmpty()) return emptyList()
+        val out = ArrayList<List<String>>()
+        for (g in APP_ALIAS_GROUPS) {
+            if (g.first() in GENERIC_APP_GROUPS) continue
+            if (g.any { a -> compact(a).let { it.length >= 2 && c.contains(it) } }) out.add(g)
+        }
+        return out
+    }
+
+    /** v1.2.10-test (code 76): open_app 인자(app_name·package_name)가 이 앱 별칭 묶음의 앱인가. */
+    fun argsMatchAliasGroup(group: List<String>, args: ToolIntentArgs?): Boolean {
+        if (args == null) return false
+        val tokens = ArrayList<String>()
+        val app = compact(args.appName)
+        if (app.isNotEmpty()) tokens.add(app)
+        for (p in args.packageName.lowercase().split('.', '_', '-', ' ')) {
+            val cp = compact(p)
+            if (cp.length >= 2) tokens.add(cp)
+        }
+        if (tokens.isEmpty()) return false
+        return group.any { alias ->
+            val ca = compact(alias)
+            ca.length >= 2 && tokens.any { tok ->
+                tok == ca || tok.contains(ca) || ca.contains(tok) ||
+                    (ca.length >= 3 && tok.startsWith(ca.take(3))) || (tok.length >= 3 && ca.startsWith(tok.take(3)))
+            }
+        }
+    }
+
+    /** v1.2.10-test (code 76): 이 발화가 실제로 기기 동작을 요청하는가(명령·요청형). */
+    fun isActionRequestUtterance(normalized: String): Boolean {
+        val norm = normalize(normalized)
+        if (norm.isBlank()) return false
+        if (hasAny(norm, STRONG_ACTION_CUES)) return true
+        if (hasAny(norm, REQUEST_QUESTION_CUES)) return true
+        if (endsWithAnyCompact(norm, IMPERATIVE_TAILS)) return true
+        if (endsWithAnyCompact(norm, SHORT_PRIMITIVE_CUES)) return true
+        if (hasAny(norm, EXTRA_REQUEST_CUES)) return true
+        if (hasAny(norm, ENGLISH_REQUEST_CUES)) return true
+        val trimmed = norm.trim().trimEnd('.', '!', '?', '~', ',')
+        if (trimmed in ENGLISH_SINGLE_COMMANDS) return true
+        if (strongAppGroupsMentioned(norm).isNotEmpty()) return true
+        val c = compact(norm)
+        if (c.length <= 8 && TARGET_NOUN_CUES.any { c.contains(it) }) return true
+        return false
+    }
+
+    /**
+     * v1.2.10-test (code 76): 대상 없는 순수 탭·승인 발화인가("그거 눌러줘", "두 번째 눌러", "그걸로", "응 해").
+     *  - 요청하지 않은 좋아요·리포스트·공유·팔로우 탭의 예외 허용에만 쓴다.
+     *  - "인스타에서 디엠 눌러"처럼 대상을 지목한 발화는 해당하지 않는다(나머지 글자가 남는다).
+     */
+    fun isGenericTapApproval(normalized: String): Boolean {
+        val c = compact(normalized)
+        if (c.isEmpty()) return false
+        var rest = c
+        for (tok in GENERIC_TAP_TOKENS.sortedByDescending { it.length }) {
+            val ct = compact(tok)
+            if (ct.isNotEmpty()) rest = rest.replace(ct, "")
+        }
+        return rest.isEmpty()
+    }
+
+    private val GENERIC_TAP_TOKENS: List<String> = listOf(
+        "눌러주세요", "눌러줘", "눌러봐", "눌러라", "눌러", "누르세요", "누르", "클릭해", "클릭", "탭해", "탭", "터치해", "터치",
+        "선택해", "선택", "골라줘", "골라", "그거", "이거", "저거", "그것", "이것", "저것", "그걸로", "이걸로", "저걸로",
+        "그걸", "그건", "이건", "저건", "그부분", "여기", "저기", "부분", "버튼", "두번째", "첫번째", "세번째", "마지막",
+        "응", "어", "그래", "그래그래", "맞아", "좋아", "오케이", "네", "예", "굿", "ㅇㅋ", "ㅇㅇ", "해줘요", "해주세요",
+        "해줘", "해봐", "해라", "해요", "하세요", "해", "줘", "줘요", "주세요", "그럼", "그리고", "좀", "빨리", "얼른",
+        "ok", "okay", "yes", "go", "please", "it", "that", "this"
+    )
 
     /** 문장 끝이 명령형이면 "?"가 붙어도 질문(관찰)으로 보지 않는다. */
     private val IMPERATIVE_TAILS: List<String> = listOf(
@@ -566,6 +724,13 @@ object ActionScopeGuard {
         if (norm.isEmpty()) {
             return Profile(raw = raw, normalized = "", intent = Intent.EXECUTE, empty = true, allowedSideEffects = emptySet())
         }
+        // v1.2.10-test (code 76): 중지·취소 발화("그만/하지마/취소/멈춰")는 조작 권한을 전부 닫는다(늦게 온 toolCall 포함 차단).
+        if (isHardCancelRequest(norm)) {
+            return Profile(
+                raw = raw, normalized = norm, intent = Intent.EXECUTE, empty = false,
+                allowedSideEffects = sideEffects, actionRequest = false, cancelStop = true
+            )
+        }
         val observeCue = hasAny(norm, OBSERVE_CUES) || hasAny(norm, LOCATION_QUESTION_CUES)
         val imperativeTail = endsWithAnyCompact(norm, IMPERATIVE_TAILS)
         val requestQuestion = hasAny(norm, REQUEST_QUESTION_CUES)
@@ -601,13 +766,23 @@ object ActionScopeGuard {
                 allowsTap = false, allowsScroll = false, allowsSwipe = false,
                 allowsOpenApp = false, allowsBack = true, allowsHome = false,
                 allowsInput = false, allowsDraw = true,
-                allowedSideEffects = sideEffects
+                allowedSideEffects = sideEffects, actionRequest = true
             )
         }
-        // EXECUTE — 기본 실행 모드: 모든 동작 도구 허용(부작용 게이트·예산·스톨은 별도 적용).
+        // v1.2.10-test (code 76): 동작 요청이 아닌 발화(잡담·평서문·상태 질문·배경음·깨진 STT)는 조작 도구 전부 차단.
+        val actionRequest = hasStrongAction || requestQuestion || imperativeTail || isActionRequestUtterance(norm)
+        if (!actionRequest) {
+            return Profile(
+                raw = raw, normalized = norm, intent = Intent.EXECUTE, empty = false,
+                allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
+                allowsBack = false, allowsHome = false, allowsInput = false, allowsDraw = false,
+                allowedSideEffects = emptySet(), actionRequest = false, noActionRequest = true
+            )
+        }
+        // EXECUTE — 동작 요청: 모든 동작 도구 허용(부작용 게이트·예산·스톨·요청 범위는 별도 적용).
         return Profile(
             raw = raw, normalized = norm, intent = Intent.EXECUTE, empty = false,
-            allowedSideEffects = sideEffects
+            allowedSideEffects = sideEffects, actionRequest = true, genericTapApproval = isGenericTapApproval(norm)
         )
     }
 
@@ -637,6 +812,11 @@ object ActionScopeGuard {
             if (c.startsWith(p)) c = c.removePrefix(p)
         }
         if (c.isEmpty()) return false
+        // v1.2.10-test (code 76, Gemini Round 1 F2): 후속 동작 절이 붙은 명령("이거 취소하고 다시 검색해줘", "그거 말고 ")
+        //  은 중지가 아니라 새 요청·교정이다.
+        if (COMPOUND_CLAUSE_MARKERS.any { c.contains(it) }) return false
+        // 미디어·알람·주문 등 대상 제어 명령("음악 멈춰줘", "타이머 취소해", "알람 꺼")은 에이전트 중지가 아니다.
+        if (CONTROLLED_TARGET_NOUNS.any { c.contains(it) }) return false
         val cues = listOf(
             "취소", "그만", "그만해", "그만해줘", "그만둬", "하지마", "하지마요", "하지마세요", "하지말",
             "중지", "중지해", "중단", "멈춰", "멈춰줘", "됐어", "됐어요", "됐다", "스탑", "stop", "cancel",
@@ -644,6 +824,14 @@ object ActionScopeGuard {
         )
         return cues.any { cue -> c == cue || c == cue + "해" || c == cue + "해줘" || c == cue + "해주세요" }
     }
+
+    /** v1.2.10-test (code 76): 중지 뒤에 이어지는 복합 절 표지. */
+    private val COMPOUND_CLAUSE_MARKERS: List<String> = listOf("하고", "말고", "대신", "그리고", "해서", "후에", "다음에", "그후")
+
+    /** v1.2.10-test (code 76): 에이전트 중지와 구분해야 하는 대상 제어 명사(음악 끄기·타이머 취소 등). */
+    private val CONTROLLED_TARGET_NOUNS: List<String> = listOf(
+        "음악", "노래", "영상", "동영상", "타이머", "알람", "녹음", "주문", "구독", "결제", "재생", "플레이", "통화"
+    )
 
     /**
      * v1.2.9-test (code 69.1 — Gemini Round 2 P0-1): "계속/다시/이어/하던/마저" 같은 **명시적 재개·재시도** 표현.
@@ -663,7 +851,7 @@ object ActionScopeGuard {
             raw = raw, normalized = norm, intent = Intent.OBSERVE_ONLY, empty = norm.isEmpty(), observeOnly = true,
             allowsTap = false, allowsScroll = false, allowsSwipe = false, allowsOpenApp = false,
             allowsBack = false, allowsHome = false, allowsInput = false, allowsDraw = false,
-            allowedSideEffects = emptySet()
+            allowedSideEffects = emptySet(), actionRequest = false
         )
     }
 
@@ -776,14 +964,11 @@ object ActionScopeGuard {
     fun violationForTool(profile: Profile, tool: String, args: ToolIntentArgs?): Block? {
         if (profile.empty) return null
         val name = CommandDeduplicator.canonicalToolName(tool)
-        if (profile.observeOnly && name in ACTION_TOOLS) {
-            return Block(
-                reasonCode = REASON_OBSERVE_ONLY,
-                message = "화면 읽기 질문이라 조작하지 않았어요. 최신 화면·ui_elements를 읽어 바로 답하거나 highlight_screen만 쓰세요.",
-                nextAction = NEXT_ANSWER_ONLY,
-                stopTurn = true,
-                nextStepHint = "This was a screen-reading question. Do NOT tap, swipe, scroll, or open apps. Answer immediately from the visible screen/ui_elements (highlight_screen is allowed). Do not ask the user back."
-            )
+        if (name in ACTION_TOOLS) {
+            // v1.2.10-test (code 76): 중지 발화 · 비동작 발화 · 관찰 질문은 조작 도구 전부 차단.
+            if (profile.cancelStop) return cancelStopBlock()
+            if (profile.observeOnly) return observeOnlyBlock()
+            if (profile.noActionRequest) return noActionBlock()
         }
         return when (name) {
             "tap", "tap_id", "tap_text" -> if (!profile.allowsTap) outOfScope("탭") else null
@@ -805,16 +990,32 @@ object ActionScopeGuard {
                     )
                 } else null
             }
-            "open_app" -> if (!profile.allowsOpenApp && !mentionsApp(profile.normalized, args) &&
-                !hasAppContext(profile.normalized)
-            ) {
-                outOfScope("앱 열기")
-            } else null
+            "open_app" -> {
+                if (!profile.allowsOpenApp && !mentionsApp(profile.normalized, args) &&
+                    !hasAppContext(profile.normalized)
+                ) {
+                    outOfScope("앱 열기")
+                } else if (profile.actionRequest && mentionsOtherAppOnly(profile.normalized, args)) {
+                    // v1.2.10-test (code 76): 발화가 브랜드 앱을 지목했는데 다른 앱을 열려는 경우 차단.
+                    otherAppBlock()
+                } else null
+            }
             "press_back" -> if (!profile.allowsBack) outOfScope("뒤로 가기") else null
             "press_home" -> if (!profile.allowsHome) outOfScope("홈 이동") else null
             "draw_path", "draw_shape" -> if (!profile.allowsDraw) outOfScope("그리기") else null
             else -> null
         }
+    }
+
+    /** v1.2.10-test (code 76): 발화가 브랜드 앱 A 를 지목했는데 open_app 인자가 A 가 아닐 때만 true. */
+    private fun mentionsOtherAppOnly(normalizedUtterance: String, args: ToolIntentArgs?): Boolean {
+        if (args == null) return false
+        if (args.appName.isBlank() && args.packageName.isBlank()) return false
+        val groups = strongAppGroupsMentioned(normalizedUtterance)
+        if (groups.isEmpty()) return false
+        if (groups.any { argsMatchAliasGroup(it, args) }) return false
+        if (mentionsApp(normalizedUtterance, args)) return false
+        return true
     }
 
     private fun outOfScope(what: String): Block = Block(
@@ -831,23 +1032,26 @@ object ActionScopeGuard {
     /**
      * 탭 대상 하나에 대한 최종 검사(부작용 게이트 + 관찰 전용 + DRAW 턴 탭 금지).
      * v1.2.9-test (code 67): 게이트는 GATED_SIDE_EFFECTS 5종만. 차단은 stopTurn=false(턴 잠금 없음).
+     * v1.2.10-test (code 76): 중지·비동작·관찰 전용 차단 + 요청하지 않은 좋아요·리포스트·공유·팔로우 4종은
+     *  **질문 없이** 차단(UNREQUESTED_SIDE_EFFECT). 요청했거나 대상 없는 순수 탭·승인이면 허용.
      */
     fun evaluateTargetTap(profile: Profile, target: Target): Block? {
         if (profile.empty) return null
+        val blockedLabel = target.label
+        if (profile.cancelStop) return cancelStopBlock().copy(blockedTarget = blockedLabel)
         if (profile.observeOnly) {
-            return Block(
-                reasonCode = REASON_OBSERVE_ONLY,
-                message = "화면 읽기 질문이라 누르지 않았어요. 최신 화면·ui_elements로 바로 답하거나 highlight_screen만 쓰세요.",
-                nextAction = NEXT_ANSWER_ONLY,
-                stopTurn = true,
-                nextStepHint = "This was a screen-reading question. Do NOT tap. Answer immediately from the visible screen/ui_elements (highlight_screen is allowed). Do not ask the user back.",
-                blockedTarget = target.label
-            )
+            return observeOnlyBlock().copy(blockedTarget = blockedLabel)
         }
+        if (profile.noActionRequest) return noActionBlock().copy(blockedTarget = blockedLabel)
         if (!profile.allowsTap) {
             return outOfScope("탭").copy(blockedTarget = target.label)
         }
         val cat = classifyTarget(target) ?: return null
+        if (cat in UNREQUESTED_SOCIAL_4) {
+            if (cat in profile.allowedSideEffects) return null
+            if (profile.genericTapApproval) return null
+            return unrequestedSideEffectBlock(target, cat)
+        }
         if (cat !in GATED_SIDE_EFFECTS) return null
         if (cat in profile.allowedSideEffects) return null
         if (cat == SideEffect.SEND && profile.sendContextUnlocked) return null
@@ -862,6 +1066,64 @@ object ActionScopeGuard {
             category = cat.id
         )
     }
+
+    private fun observeOnlyBlock(): Block = Block(
+        reasonCode = REASON_OBSERVE_ONLY,
+        message = "화면 읽기 질문이라 조작하지 않았어요. 최신 화면·ui_elements를 읽어 바로 답하거나 highlight_screen만 쓰세요.",
+        nextAction = NEXT_ANSWER_ONLY,
+        stopTurn = true,
+        nextStepHint = "This was a screen-reading question. Do NOT tap, swipe, scroll, or open apps. Answer immediately from the visible screen/ui_elements (highlight_screen is allowed). Do not ask the user back."
+    )
+
+    /** v1.2.10-test (code 76): 중지·취소 발화 뒤 어떤 조작도 차단. */
+    fun cancelStopBlock(): Block = Block(
+        reasonCode = REASON_CANCEL_STOP,
+        message = "사용자가 멈추거나 취소했어요 — 어떤 동작도 하지 않았어요. 짧게 확인만 하고 새 요청을 기다리세요.",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = true,
+        nextStepHint = "The user told you to stop or cancel. Do NOT call any action tool. Reply with one short sentence acknowledging the stop and wait for the next request."
+    )
+
+    /** v1.2.10-test (code 76): 동작 요청이 아닌 발화(잡담·평서문·상태 질문·잡음) — 조작 없이 말로만 답한다. */
+    fun noActionBlock(): Block = Block(
+        reasonCode = REASON_NO_ACTION_REQUEST,
+        message = "동작 요청이 아니에요 — 조작하지 않았어요. 누르거나 열지 말고 말로만 짧게 답하세요.",
+        nextAction = NEXT_REPLY_ONLY,
+        stopTurn = true,
+        nextStepHint = "This turn did not ask for any device action (chatter, statement, question, or noise). Do NOT call action tools. Answer briefly in words from the visible screen if it is a screen question; act only after the user asks for an action."
+    )
+
+    /** v1.2.10-test (code 76): 이미 끝난 요청 뒤 새 요청 없이 들어온 toolCall — 잔존 권한으로 실행하지 않는다. */
+    fun turnClosedBlock(): Block = Block(
+        reasonCode = REASON_TURN_CLOSED,
+        message = "지금은 사용자 요청이 진행 중이 아니에요 — 새 요청 없이 동작하지 않았어요. 방금 말한 요청이 있다면 그 전사가 도착한 뒤 그 요청만 처리하고, 없으면 짧게 결과만 말하거나 기다리세요.",
+        nextAction = NEXT_STOP_REPORT,
+        stopTurn = false,
+        nextStepHint = "No user request is active right now (session just started, the previous request already ended, or it was interrupted). Do NOT call action tools on your own and do not guess. If the user has just spoken, wait for their complete transcript and act only on what they actually asked; otherwise reply with one short line about the result or wait for the next request."
+    )
+
+    /** v1.2.10-test (code 76): 요청하지 않은 좋아요·리포스트·공유·팔로우 탭 — 질문 없이 차단. */
+    private fun unrequestedSideEffectBlock(target: Target, cat: SideEffect): Block {
+        val name = target.label.ifBlank { target.resId.ifBlank { target.iconHint } }.take(60)
+        return Block(
+            reasonCode = REASON_UNREQUESTED_SIDE_EFFECT,
+            message = "'$name'은(는) 요청하지 않은 동작이에요 — 누르지 않았어요. 사용자가 말한 동작만 하세요.",
+            nextAction = NEXT_DO_REQUESTED_ONLY,
+            stopTurn = false,
+            nextStepHint = "This '$name' button is an unrequested ${cat.id} action — it did NOT run. Never tap like/repost/share/follow buttons the user did not ask for, and do not ask about them. Continue only with what the user actually asked, or stop and report in one short sentence.",
+            blockedTarget = name,
+            category = cat.id
+        )
+    }
+
+    /** v1.2.10-test (code 76): 발화가 지목한 앱이 아닌 다른 앱 열기 차단. */
+    private fun otherAppBlock(): Block = Block(
+        reasonCode = REASON_OTHER_APP,
+        message = "요청에 없는 다른 앱은 열지 않았어요. 사용자가 말한 앱만 여세요.",
+        nextAction = NEXT_DO_REQUESTED_ONLY,
+        stopTurn = false,
+        nextStepHint = "open_app was blocked: the user named a different app in this request. Do not open another app — open only the app the user named, or continue with what the user asked. Do not ask follow-up questions."
+    )
 
     // ------------------------------------------------------------------ 차단 응답 문구
 
@@ -933,6 +1195,12 @@ class ActionScopeTracker(
     private var goalUpdatedAtMs: Long = 0L
     /** 새 턴의 첫 조각이 맞장구였는지 — 다음 조각에서 진짜 요청이 이어지면 새 턴으로 초기화한다. */
     private var ackInherited: Boolean = false
+    /** v1.2.10-test (code 76): 이번 사용자 턴의 조작 권한이 열려 있는가. 초기·턴 종료·인터럽트 뒤에는 닫힘(true). */
+    private var turnClosed: Boolean = true
+    /** v1.2.10-test (code 76): 모델이 던진 질문(AWAITING_CLARIFY)의 답으로 시작된 턴인가 — 원래 목표를 유지하고 EXECUTE 로 연다. */
+    private var answerTurn: Boolean = false
+    /** v1.2.10-test (code 76): 답변 턴이 이어서 처리할 원래 요청 텍스트. */
+    private var answerGoalText: String = ""
     /** 부작용 차단 뒤 대기 중인 확인 요청(단일 슬롯, TTL 45초). */
     private var pendingConfirmation: PendingConfirmationPolicy.Pending? = null
     /** 확인으로 1회 허용된 카테고리(그 턴 동안만 유지). */
@@ -988,28 +1256,35 @@ class ActionScopeTracker(
      * 이어가기 발화 — 최근 작업이면 다시 EXECUTING 으로 연다.
      *  - INTERRUPTED(바지인 직후)는 INTERRUPTED_GOAL_TTL_MS(40초) 안에서만, 완료(IDLE) 후 복원은 RESUME_GOAL_WINDOW_MS 이내만.
      */
-     private fun resumeGoalLocked() {
-        if (lastGoal.isBlank()) return
-        val window = if (goalStatus == GoalStatus.INTERRUPTED) INTERRUPTED_GOAL_TTL_MS else RESUME_GOAL_WINDOW_MS
+     private fun resumeGoalLocked(): Boolean {
+        if (lastGoal.isBlank()) return false
+        val window = when (goalStatus) {
+            GoalStatus.INTERRUPTED -> INTERRUPTED_GOAL_TTL_MS
+            GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM -> AWAITING_GOAL_TTL_MS
+            GoalStatus.EXECUTING -> ACTIVE_GOAL_TTL_MS
+            else -> RESUME_GOAL_WINDOW_MS
+        }
         if (goalUpdatedAtMs > 0L && clock() - goalUpdatedAtMs > window) {
             clearGoalLocked()
-            return
+            return false
         }
         goalStatus = GoalStatus.EXECUTING
         goalTurnId = turnCounter
         goalUpdatedAtMs = clock()
+        return true
     }
 
     /**
      * v1.2.9-test (code 69.1 — P0-1): 이어가기·긍정 발화에서 목표를 되살릴지 판정.
      *  - EXECUTING·AWAITING_*·INTERRUPTED: 같은 작업의 연속이므로 되살린다.
      *  - IDLE(이미 완료): 단순 긍정("응/어/그래")으로는 절대 되살리지 않고, "계속/다시/이어" 같은 명시적 재개 발화만 허용.
+     *  - v1.2.10-test (code 76): 되살렸으면 true — true 일 때만 그 턴의 조작 권한을 연다.
      */
-    private fun maybeResumeGoalLocked(t: String) {
-        when (goalStatus) {
+    private fun maybeResumeGoalLocked(t: String): Boolean {
+        return when (goalStatus) {
             GoalStatus.EXECUTING, GoalStatus.AWAITING_CLARIFY, GoalStatus.AWAITING_CONFIRM, GoalStatus.INTERRUPTED ->
                 resumeGoalLocked()
-            GoalStatus.IDLE -> if (ActionScopeGuard.isExplicitResumeRequest(t)) resumeGoalLocked()
+            GoalStatus.IDLE -> if (ActionScopeGuard.isExplicitResumeRequest(t)) resumeGoalLocked() else false
         }
     }
 
@@ -1088,6 +1363,9 @@ class ActionScopeTracker(
         )
         inheritedProfile = true
         ackInherited = false
+        turnClosed = false
+        answerTurn = false
+        answerGoalText = ""
         // v1.2.9-test (code 69): 확인 후 실행 단계로 복귀.
         if (lastGoal.isNotBlank()) {
             goalStatus = GoalStatus.EXECUTING
@@ -1121,6 +1399,7 @@ class ActionScopeTracker(
 
     private fun allAllowed(p: ActionScopeGuard.Profile): ActionScopeGuard.Profile = p.copy(
         intent = ActionScopeGuard.Intent.EXECUTE, observeOnly = false,
+        noActionRequest = false, cancelStop = false, actionRequest = true, genericTapApproval = true,
         allowsTap = true, allowsScroll = true, allowsSwipe = true, allowsOpenApp = true,
         allowsBack = true, allowsHome = true, allowsInput = true, allowsDraw = true
     )
@@ -1170,6 +1449,9 @@ class ActionScopeTracker(
                         profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
                         inheritedProfile = false
                         ackInherited = false
+                        turnClosed = false
+                        answerTurn = false
+                        answerGoalText = ""
                         // v1.2.9-test (code 69): 거부된 작업은 진행 중 목표가 아니다.
                         clearGoalLocked()
                         return
@@ -1221,6 +1503,9 @@ class ActionScopeTracker(
                         profile = ActionScopeGuard.observeOnlyProfile(t).copy(sendContextUnlocked = sendContextNow())
                         inheritedProfile = false
                         ackInherited = false
+                        turnClosed = false
+                        answerTurn = false
+                        answerGoalText = ""
                         // v1.2.9-test (code 69): 확인 질문을 거부한 작업은 닫는다.
                         clearGoalLocked()
                         return
@@ -1235,11 +1520,22 @@ class ActionScopeTracker(
         }
         // 3) 능동 긍정·이어가기 — 이전 프로파일을 이어받되 observeOnly 는 EXECUTE 로 승격, 고위험 4종은 제거.
         //    SEND 는 전송 맥락(input_text 직후) 또는 SEND 발화 직후 1턴까지만 유지한다(Round 3: 무기한 상속 방지).
+        //    v1.2.10-test (code 76): 진행 중인 작업(EXECUTING/AWAITING/INTERRUPTED TTL)이나 명시적 재개
+        //    ("계속/다시/이어/하던/마저/한번더/진행", 완료 후 180초)일 때만 권한을 연다 — 완료된 턴 뒤의
+        //    "어/응"·추임새·깨진 STT 는 맞장구로만 두고 어떤 도구도 열지 않는다.
         if (ActionScopeGuard.isActiveAffirmative(t) || ActionScopeGuard.isContinuationRequest(t) || ActionScopeGuard.isPureAck(t)) {
             locked = false
             actionsUsed = 0
             noProgressStreak = 0
             blockedStreak = 0
+            val resuming = maybeResumeGoalLocked(t)
+            if (!resuming) {
+                // 활동 중인 작업 없음: 맞장구는 기존 프로파일·turnClosed 를 그대로 둔다(권한 열지 않음).
+                ackInherited = true
+                inheritedProfile = false
+                answerTurn = false
+                return
+            }
             val base = if (profile.empty) ActionScopeGuard.analyze("") else profile
             val wasObserve = base.observeOnly || base.intent == ActionScopeGuard.Intent.OBSERVE_ONLY
             var kept = base.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4
@@ -1250,25 +1546,59 @@ class ActionScopeTracker(
                 raw = t,
                 normalized = ActionScopeGuard.normalize(t),
                 allowedSideEffects = kept,
-                sendContextUnlocked = sendContextNow()
+                sendContextUnlocked = sendContextNow(),
+                cancelStop = false,
+                noActionRequest = false,
+                actionRequest = true,
+                genericTapApproval = ActionScopeGuard.isGenericTapApproval(ActionScopeGuard.normalize(t)) || base.genericTapApproval
             )
             inheritedProfile = true
             ackInherited = true
+            turnClosed = false
             // v1.2.9-test (code 69.1 — P0-1): 진행 중·인터럽트된 작업만 이어가기로 되살리고, 완료(IDLE)된 작업은
             //  "계속/다시/이어" 같은 명시적 재개 발화일 때만 복원한다(단순 "응/어"로 옛 목표 부활 금지).
-            maybeResumeGoalLocked(t)
             return
         }
         // 4) 일반 새 요청.
         ackInherited = false
-        utterance = t
         actionsUsed = 0
         noProgressStreak = 0
         blockedStreak = 0
         locked = false
         val prev = profile
         val p = ActionScopeGuard.analyze(t)
-        val keepEffects = !prev.empty && repeatAllowed && p.allowedSideEffects.isEmpty() && prev.allowedSideEffects.isNotEmpty()
+        // 4-pre) v1.2.10-test (code 76): 모델이 던진 질문(AWAITING_CLARIFY, clarifyPending 없음)의 답이면
+        //        원래 요청·허용을 유지한 채 그 요청을 이어서 실행한다("기본 카메라", "인스타", "지금 거" …).
+        val awaitingModelQuestion = goalStatus == GoalStatus.AWAITING_CLARIFY && clarifyPending == null && lastGoal.isNotBlank()
+        if (awaitingModelQuestion && !p.observeOnly && !p.cancelStop && !ActionScopeGuard.isHardCancelRequest(t)) {
+            val fresh = clock()
+            val within = goalUpdatedAtMs <= 0L || fresh - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS
+            if (within) {
+                val base = if (profile.empty) ActionScopeGuard.analyze(lastGoal) else profile
+                val opened = allAllowed(base)
+                val merged = (opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4) + p.allowedSideEffects
+                answerGoalText = lastGoal
+                utterance = (lastGoal + " " + t).trim().take(240)
+                profile = opened.copy(
+                    raw = t,
+                    normalized = p.normalized,
+                    allowedSideEffects = merged,
+                    sendContextUnlocked = sendContextNow() || p.sendContextUnlocked
+                )
+                if (ActionScopeGuard.SideEffect.SEND in merged) sendRequestTurnId = turnCounter
+                inheritedProfile = true
+                answerTurn = true
+                goalStatus = GoalStatus.EXECUTING
+                goalTurnId = turnCounter
+                goalUpdatedAtMs = fresh
+                turnClosed = false
+                return
+            }
+        }
+        answerTurn = false
+        answerGoalText = ""
+        utterance = t
+        val keepEffects = !prev.empty && repeatAllowed && p.actionRequest && p.allowedSideEffects.isEmpty() && prev.allowedSideEffects.isNotEmpty()
         profile = when {
             clarifyCorrection -> p.copy(
                 allowedSideEffects = (p.allowedSideEffects + prev.allowedSideEffects) - ActionScopeGuard.GATED_HIGH_RISK_4,
@@ -1279,11 +1609,15 @@ class ActionScopeTracker(
         }.copy(sendContextUnlocked = sendContextNow() || clarifyCorrection)
         if (clarifyCorrection || ActionScopeGuard.SideEffect.SEND in profile.allowedSideEffects) sendRequestTurnId = turnCounter
         inheritedProfile = keepEffects || clarifyCorrection
+        // v1.2.10-test (code 76): 발화가 비어 있으면(전사 없음) 권한을 열지 않는다.
+        turnClosed = !p.empty
         // v1.2.9-test (code 69): 새 독립 요청은 지금 진행 중인 작업으로 등록(이전 작업은 대체).
         //  - 반복 요청(keepEffects)은 직전 목표 텍스트를 유지하고 TTL 만 갱신.
-        //  - 순수 취소("그만/취소/하지마")는 진행 중 작업을 닫는다.
+        //  - 순수 취소("그만/취소/하지마")·비동작 발화·관찰 질문은 진행 중 작업을 닫는다(권한은 profile 이 막는다).
         when {
-            clarifyCorrection || !keepEffects -> if (ActionScopeGuard.isHardCancelRequest(t)) clearGoalLocked() else setGoalExecutingLocked(t)
+            p.cancelStop || ActionScopeGuard.isHardCancelRequest(t) -> clearGoalLocked()
+            !clarifyCorrection && (p.noActionRequest || p.observeOnly) -> clearGoalLocked()
+            clarifyCorrection || !keepEffects -> setGoalExecutingLocked(t)
             else -> refreshGoalLocked()
         }
     }
@@ -1306,6 +1640,9 @@ class ActionScopeTracker(
         )
         inheritedProfile = true
         ackInherited = false
+        turnClosed = false
+        answerTurn = false
+        answerGoalText = ""
         // v1.2.9-test (code 69): 승인됨 — 진행 중 작업으로 복귀.
         if (lastGoal.isNotBlank()) {
             goalStatus = GoalStatus.EXECUTING
@@ -1381,6 +1718,35 @@ class ActionScopeTracker(
             }
         }
         utterance = t
+        if (answerTurn) {
+            // v1.2.10-test (code 76): 모델 질문의 답이 누적되는 중 — 원래 요청 텍스트·허용을 유지한 채 구체화한다.
+            val analyzedAnswer = ActionScopeGuard.analyze(t)
+            if (analyzedAnswer.cancelStop || ActionScopeGuard.isHardCancelRequest(t)) {
+                answerTurn = false
+                answerGoalText = ""
+                profile = analyzedAnswer.copy(sendContextUnlocked = sendContextNow())
+                turnClosed = false
+                clearGoalLocked()
+                return
+            }
+            if (!analyzedAnswer.observeOnly) {
+                val opened = allAllowed(profile)
+                val merged = (opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4) + analyzedAnswer.allowedSideEffects
+                profile = opened.copy(
+                    raw = t,
+                    normalized = analyzedAnswer.normalized,
+                    allowedSideEffects = merged,
+                    sendContextUnlocked = sendContextNow() || profile.sendContextUnlocked,
+                    genericTapApproval = ActionScopeGuard.isGenericTapApproval(analyzedAnswer.normalized)
+                )
+                utterance = (answerGoalText + " " + t).trim().take(240)
+                turnClosed = false
+                inheritedProfile = true
+                return
+            }
+            answerTurn = false
+            answerGoalText = ""
+        }
         if (inheritedProfile && ActionScopeGuard.isContinuationRequest(t)) {
             // 아직 이어가기·재개 발화가 누적 중 — 상속한 이전 프로파일을 유지한다(raw/normalized만 갱신).
             profile = profile.copy(raw = t, normalized = ActionScopeGuard.normalize(t), sendContextUnlocked = sendContextNow())
@@ -1413,8 +1779,23 @@ class ActionScopeTracker(
             analyzed.copy(sendContextUnlocked = hadSendCtx)
         }
         inheritedProfile = false
-        // v1.2.9-test (code 69): 같은 턴 안의 누적 발화가 확정되면 그 문장을 진행 중 요청으로 반영.
-        if (ActionScopeGuard.isHardCancelRequest(t)) clearGoalLocked() else setGoalExecutingLocked(t)
+        turnClosed = !analyzed.empty
+        if (analyzed.actionRequest && !analyzed.observeOnly && !analyzed.cancelStop && !analyzed.noActionRequest) {
+            // v1.2.10-test (code 76): 같은 턴 누적 자막이 실제 동작 요청으로 확정되면, 앞선 비동작·관찰 차단으로
+            //  잠긴 잠금을 풀고 질문-답변 턴 표시를 지운다(요청은 정상 실행되게).
+            if (profile.observeOnly.not() && profile.noActionRequest.not()) {
+                locked = false
+            }
+            answerTurn = false
+            answerGoalText = ""
+        }
+        // v1.2.9-test (code 69): 같은 턴 안의 누적 발화가 확정되면 그 문장을 진행 중 요청으로 반영한다.
+        // v1.2.10-test (code 76): 중지·비동작·관찰 발화는 목표를 닫는다(프로파일이 조작을 막는다).
+        when {
+            analyzed.cancelStop || ActionScopeGuard.isHardCancelRequest(t) -> clearGoalLocked()
+            analyzed.noActionRequest || analyzed.observeOnly -> clearGoalLocked()
+            else -> setGoalExecutingLocked(t)
+        }
     }
 
     @Synchronized fun currentUtterance(): String = utterance
@@ -1439,23 +1820,73 @@ class ActionScopeTracker(
      */
     @Synchronized
     fun onTurnCompleted(keepForPendingWork: Boolean = false) {
-        if (goalStatus == GoalStatus.IDLE) return
         val awaiting = clarifyPending != null || pendingConfirmation != null
-        if (awaiting || keepForPendingWork) {
-            if (goalStatus == GoalStatus.EXECUTING) {
-                goalStatus = if (pendingConfirmation != null) GoalStatus.AWAITING_CONFIRM
-                else if (clarifyPending != null) GoalStatus.AWAITING_CLARIFY
-                else GoalStatus.EXECUTING
+        if (goalStatus != GoalStatus.IDLE) {
+            if (awaiting || keepForPendingWork) {
+                if (goalStatus == GoalStatus.EXECUTING) {
+                    goalStatus = if (pendingConfirmation != null) GoalStatus.AWAITING_CONFIRM
+                    else if (clarifyPending != null) GoalStatus.AWAITING_CLARIFY
+                    else GoalStatus.EXECUTING
+                }
+                goalUpdatedAtMs = clock()
+            } else {
+                goalStatus = GoalStatus.IDLE
             }
-            goalUpdatedAtMs = clock()
-            return
         }
-        goalStatus = GoalStatus.IDLE
+        // v1.2.10-test (code 76, Gemini Round 1 RC-10): 턴 정상 종료 — 조작 권한을 닫는다.
+        //  사용자 답을 기다리는 AWAITING_*(질문·승인·확인 슬롯)에서도 닫는다: 답이 오면 onNewTurn 의 승인·답변 경로가 연다.
+        //  keepForPendingWork(클라이언트 넛지·정정·배치 잔여)만 같은 요청의 연속으로 보고 권한을 유지한다.
+        if (!keepForPendingWork) {
+            turnClosed = true
+            answerTurn = false
+            answerGoalText = ""
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 76): 세션 시작·재연결 완료 — 조작 권한을 닫는다.
+     *  - [진행 중인 작업] 문맥은 F8 안내용으로만 남고(goalStatus 유지), 사용자가 말하기 전에는 도구를 호출할 수 없다.
+     */
+    @Synchronized
+    fun onSessionConnected() {
+        turnClosed = true
+        answerTurn = false
+        answerGoalText = ""
+    }
+
+    /**
+     * v1.2.10-test (code 76): 지금 프로파일이 "동작 요청 턴"인가 — CompletionClaimGuard·질문 판정의 발동 조건.
+     *  잡담·상태 질문·관찰·중지·비동작 턴이면 false.
+     */
+    @Synchronized
+    fun isActionRequestTurn(): Boolean =
+        profile.actionRequest && !profile.cancelStop && !profile.observeOnly && !profile.noActionRequest
+
+    /**
+     * v1.2.10-test (code 76): 모델이 도구 없이 말로 질문하고 턴을 끝냈을 때 호출 — "답변 대기" 상태로 둔다.
+     *  - 기존 AWAITING_CLARIFY 상태(20초 TTL·재연결 "사용자 답변 대기 중" 문구·넛지 금지)를 재사용한다.
+     *  - 다음 사용자 발화는 원래 요청을 이어서 실행하는 답변 턴으로 열린다("기본 카메라", "인스타", …).
+     */
+    @Synchronized
+    fun onModelAskedQuestion(nowMs: Long = clock()) {
+        val goalText = lastGoal.ifBlank { utterance }.trim()
+        if (goalText.isEmpty()) return
+        if (lastGoal.isBlank()) lastGoal = goalText.take(240)
+        goalStatus = GoalStatus.AWAITING_CLARIFY
+        goalTurnId = turnCounter
+        goalUpdatedAtMs = nowMs
+        turnClosed = true
+        answerTurn = false
+        answerGoalText = ""
     }
 
     /** v1.2.9-test (code 69): 사용자가 말로 끼어들어 모델 응답이 중단(onInterrupted)됐을 때 호출. */
     @Synchronized
     fun onInterrupted() {
+        // v1.2.10-test (code 76): 바지인·필러 중단 직후 잔존 권한으로 toolCall 이 실행되지 않게 권한을 닫는다.
+        turnClosed = true
+        answerTurn = false
+        answerGoalText = ""
         if (goalStatus == GoalStatus.IDLE) return
         goalStatus = GoalStatus.INTERRUPTED
         goalUpdatedAtMs = clock()
@@ -1478,6 +1909,9 @@ class ActionScopeTracker(
         locked = false
         inheritedProfile = false
         ackInherited = false
+        turnClosed = true
+        answerTurn = false
+        answerGoalText = ""
         lastGoal = ""
         goalStatus = GoalStatus.IDLE
         goalTurnId = -1L
@@ -1499,7 +1933,17 @@ class ActionScopeTracker(
     @Synchronized
     fun checkTool(tool: String, args: ActionScopeGuard.ToolIntentArgs? = null): ActionScopeGuard.Block? {
         val name = CommandDeduplicator.canonicalToolName(tool)
+        // v1.2.10-test (code 76): 장기 기억 쓰기·삭제는 비동작·중지·턴 종료 뒤·배경음 에코 턴에서 막는다(기억 오염·임의 삭제 방지).
+        if (name == "remember_memory" || name == "forget_memory") {
+            if (profile.cancelStop) return ActionScopeGuard.cancelStopBlock()
+            if (profile.noActionRequest) return ActionScopeGuard.noActionBlock()
+            if (turnClosed) return ActionScopeGuard.turnClosedBlock()
+            return null
+        }
         if (!ActionScopeGuard.isActionTool(name)) return null
+        // v1.2.10-test (code 76): 사용자 요청이 열려 있지 않으면(세션 시작·턴 종료·사용자 대기·바레인 뒤) 조작 도구를 차단한다.
+        //  registerBlocked 를 부르지 않는다(잠금·반복 카운트 없이 거절만) — 전사가 늦게 도착해 턴이 열리면 바로 이어갈 수 있게.
+        if (turnClosed) return ActionScopeGuard.turnClosedBlock()
         if (locked) return ActionScopeGuard.lockedBlock()
         // v1.2.10 (code 73): 2단 상한 — 멀티태스크 발화만 36회, 단일 작업은 16회(Gemini Round 2 P1-3).
         val cap = if (ActionStallNudgePolicy.isMultiTaskUtterance(utterance)) {

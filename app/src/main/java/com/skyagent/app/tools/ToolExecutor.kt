@@ -250,6 +250,37 @@ class ToolExecutor(
         }
     }
 
+    /**
+     * v1.2.10-test (code 76): 모델이 도구 없이 말로 질문하고 턴을 끝냈을 때 호출.
+     *  - "사용자 답변 대기(AWAITING_CLARIFY)" 상태로 두어 넛지를 막고, 다음 발화가 원래 요청을 이어서 실행하는
+     *    답변 턴("기본 카메라", "인스타", …)으로 열리게 한다.
+     */
+    fun onModelAskedQuestion() {
+        try {
+            scopeGuard.onModelAskedQuestion()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.10-test (code 76): 세션 연결·재개 직후 — 턴 권한과 남은 배치를 닫는다(사용자 발화 없이 자발 호출 금지). */
+    fun onSessionConnected() {
+        try {
+            scopeGuard.onSessionConnected()
+        } catch (_: Throwable) {
+        }
+        try {
+            checklist.reset()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.10-test (code 76): 이번 턴이 동작 요청 턴인가(완료 클레임 가드·질문 판정의 발동 조건). */
+    fun isActionRequestTurn(): Boolean = try {
+        scopeGuard.isActionRequestTurn()
+    } catch (_: Throwable) {
+        false
+    }
+
     fun handleToolCall(id: String, name: String, args: JSONObject) {
         // v1.2.7-test (code 51): interrupted / toolCallCancellation 으로 취소된 call.id 가 다시 와도 실행하지 않는다.
         val cleanId = id.trim()
