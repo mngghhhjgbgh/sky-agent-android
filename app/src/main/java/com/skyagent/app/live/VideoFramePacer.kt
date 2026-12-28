@@ -42,7 +42,11 @@ class VideoFramePacer(
 
     enum class Kind { PERIODIC, FRESH, FORCE }
 
-    data class Decision(val send: Boolean, val reason: String)
+    /**
+     * v1.2.10-test (code 75): rate_limited 일 때 **남은 쿨다운 + [RETRY_MARGIN_MS] 마진**을 돌려준다.
+     * 서비스는 이 값으로 보류 슬롯([PendingVideoFrame])의 재전송을 예약해, 쿨다운 만료 직후 1장을 보낸다.
+     */
+    data class Decision(val send: Boolean, val reason: String, val retryAfterMs: Long = 0L)
 
     private var hasSent: Boolean = false
     private var lastSentAtMs: Long = 0L
@@ -79,8 +83,14 @@ class VideoFramePacer(
     @Synchronized
     fun decide(kind: Kind, nowMs: Long, digest: Long, changed: Boolean): Decision {
         // 1) 1 FPS 하드 쿨다운: 어떤 종류든 마지막 전송 후 minIntervalMs 안에는 보내지 않는다.
-        if (hasSent && nowMs - lastSentAtMs < minIntervalMs) {
-            return Decision(false, "rate_limited")
+        //    v1.2.10-test (code 75): 버리지 않고 얼마 뒤에 다시 보내면 되는지(retryAfterMs)를 함께 돌려준다.
+        //    (메인 핸들러·타이머 지터를 고려해 RETRY_MARGIN_MS 마진을 더한다 — Gemini Round 1)
+        if (hasSent) {
+            val elapsed = nowMs - lastSentAtMs
+            if (elapsed < minIntervalMs) {
+                val remaining = (minIntervalMs - elapsed).coerceAtLeast(0L)
+                return Decision(false, "rate_limited", retryAfterMs = remaining + RETRY_MARGIN_MS)
+            }
         }
         // 2) 재연결/세션 재개 직후 강제 1장.
         if (kind == Kind.FORCE) {
@@ -120,5 +130,8 @@ class VideoFramePacer(
 
         /** 적응형 네트워크 모드에서 허용하는 최대 최소 간격(상한). */
         const val MAX_MIN_INTERVAL_MS = 3_000L
+
+        /** v1.2.10-test (code 75): rate_limited 재예약 지연에 더하는 지터 마진(ms). */
+        const val RETRY_MARGIN_MS = 30L
     }
 }

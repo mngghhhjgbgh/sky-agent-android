@@ -33,9 +33,9 @@ class AdaptiveNetworkPolicyTest {
     @Test
     fun singleCongestedSampleDoesNotThrottleButTwoInARowDo() {
         val policy = AdaptiveNetworkPolicy()
-        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(400_000L, 900L))
+        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(700_000L, 900L))
         assertEquals("한 번은 아직 기준 유지", AdaptiveNetworkPolicy.BASELINE, policy.params())
-        assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.onSample(400_000L, 900L))
+        assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.onSample(700_000L, 900L))
         assertEquals(AdaptiveNetworkPolicy.THROTTLED, policy.params())
         // 픽셀 크기·MEDIA_RESOLUTION_HIGH 유지, 품질·간격만 낮춘다
         assertEquals(1280, policy.params().maxLongSide)
@@ -55,8 +55,8 @@ class AdaptiveNetworkPolicyTest {
     @Test
     fun recoveryRestoresBaselineAfterTwoClearSamples() {
         val policy = AdaptiveNetworkPolicy()
-        policy.onSample(500_000L, 1000L)
-        policy.onSample(500_000L, 1000L)
+        policy.onSample(700_000L, 1000L)
+        policy.onSample(700_000L, 1000L)
         assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.mode)
         // 한 번 맑아져도 아직 복귀 안 함
         assertEquals(AdaptiveNetworkPolicy.Mode.THROTTLED, policy.onSample(10_000L, 20L))
@@ -71,9 +71,9 @@ class AdaptiveNetworkPolicyTest {
     @Test
     fun intermittentCongestionDoesNotEnterThrottledWithoutTwoInARow() {
         val policy = AdaptiveNetworkPolicy()
-        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(400_000L, 0L))
+        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(700_000L, 0L))
         assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(1_000L, 10L))
-        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(400_000L, 0L))
+        assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.onSample(700_000L, 0L))
         assertEquals(AdaptiveNetworkPolicy.Mode.NORMAL, policy.mode)
     }
 

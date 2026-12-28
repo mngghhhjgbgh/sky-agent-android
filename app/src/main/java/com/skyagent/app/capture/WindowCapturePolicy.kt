@@ -273,6 +273,26 @@ object WindowCapturePolicy {
         return Choice(SOURCE_WINDOW, top, "window")
     }
 
+    /**
+     * v1.2.10-test (code 75, Gemini Round 1 P0): `takeScreenshotOfWindow` 는 시스템 최소 간격(≈333ms)이 있어
+     * toolResponse 용 fresh 캡처 직후 정기 틱이 ~333ms 안에 겹치면 `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT`
+     * 로 실패하고 쿨다운(1.2초)·MediaProjection 폴백을 불렀다. 요청 간 최소 간격을 이 값으로 지킨다.
+     */
+    const val SCREENSHOT_MIN_GAP_MS = 350L
+
+    /** 마지막 창 캡처 요청으로부터 최소 간격이 지나려면 얼마나 더 기다려야 하는가(0 = 지금 가능). */
+    fun minGapRemainingMs(nowMs: Long, lastRequestAtMs: Long, minGapMs: Long = SCREENSHOT_MIN_GAP_MS): Long {
+        if (lastRequestAtMs <= 0L) return 0L
+        return (minGapMs - (nowMs - lastRequestAtMs)).coerceAtLeast(0L)
+    }
+
+    /**
+     * v1.2.10-test (code 75): inFlight 요청의 콜백이 오지 않아 굪은 경우 판정.
+     * (콜백 1회 유실로 inFlight 가 영구 true 가 되면 창 캡처가 재시작 전까지 0 FPS 가 됐다 — 워치독용)
+     */
+    fun inFlightTimedOut(nowMs: Long, inFlightSinceMs: Long, timeoutMs: Long): Boolean =
+        inFlightSinceMs > 0L && nowMs - inFlightSinceMs >= timeoutMs
+
     fun cooldownAfterFailure(errorCode: Int): Long = when (errorCode) {
         CODE_INTERVAL_TIME_SHORT -> COOLDOWN_INTERVAL_SHORT_MS
         CODE_INVALID_WINDOW, CODE_INVALID_DISPLAY -> COOLDOWN_INVALID_WINDOW_MS

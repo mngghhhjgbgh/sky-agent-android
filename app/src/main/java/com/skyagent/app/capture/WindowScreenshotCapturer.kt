@@ -73,6 +73,28 @@ class WindowScreenshotCapturer(
     @Volatile
     private var inFlight: Boolean = false
 
+    /** v1.2.10-test (code 75): inFlight 요청 시작 시각(워치독용) · 마지막 요청 시각(시스템 333ms 최소 간격 가드). */
+    @Volatile
+    private var inFlightSinceMs: Long = 0L
+
+    @Volatile
+    private var lastRequestAtMs: Long = 0L
+
+    /** v1.2.10-test (code 75): inFlight 중 fresh 요청이 와서 캐시를 먼저 돌려준 경우, 완료 직후 1장 더 캡처. */
+    @Volatile
+    private var rerunAfterInFlight: Boolean = false
+
+    /** v1.2.10-test (code 75): inFlight 워치독으로 복구한 횟수(진단·계측). */
+    @Volatile
+    var inflightRecoveries: Long = 0L
+        private set
+
+    /** v1.2.10-test (code 75): 마지막으로 전달한 프레임의 내용 다이제스트(CRC32). 0 이면 미전달. */
+    @Volatile
+    private var lastDeliveredDigestValue: Long = 0L
+
+    private var digestPixels: IntArray = IntArray(0)
+
     @Volatile
     private var lastFrameJpeg: ByteArray? = null
 
@@ -150,6 +172,9 @@ class WindowScreenshotCapturer(
     override fun frameStateKey(): String = lastFrameStateKey
 
     override fun lastDeliveredWasCache(): Boolean = lastDeliveredFromCache
+
+    /** v1.2.10-test (code 75): 창 캡처도 내용 다이제스트를 제공한다(예전엔 0 → noteFrameChangedFromSource 조기 반환). */
+    override fun lastDeliveredDigest(): Long = lastDeliveredDigestValue
 
     private val loop = object : Runnable {
         override fun run() {
@@ -255,11 +280,40 @@ class WindowScreenshotCapturer(
             if (fromFreshRequest) deliverFreshFromCacheOrDrop()
             return
         }
+        // v1.2.10-test (code 75, Gemini Round 1 P0): 시스템 최소 간격(≈333ms) 가드.
+        //  - fresh·정기 요청이 350ms 안에 겹치면 ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT → 쿨다운·폴백.
+        //  - fresh 는 남은 간격 뒤 다시 시도(콜백 유지), 정기 틱은 이번 틱을 건너뛴다(다음 1000ms 틱이 처리).
+        val gapWait = WindowCapturePolicy.minGapRemainingMs(now, lastRequestAtMs)
+        if (gapWait > 0L) {
+            if (fromFreshRequest) {
+                try {
+                    handler?.postDelayed({ if (running) attempt(fromFreshRequest = true) }, gapWait.coerceAtLeast(1L))
+                } catch (_: Throwable) {
+                }
+            }
+            return
+        }
         if (inFlight) {
-            if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+            // v1.2.10-test (code 75): inFlight 워치독 — 콜백 유실로 굳으면 자동 복구(영구 0 FPS 방지).
+            if (WindowCapturePolicy.inFlightTimedOut(now, inFlightSinceMs, IN_FLIGHT_TIMEOUT_MS)) {
+                inFlight = false
+                inFlightSinceMs = 0L
+                inflightRecoveries += 1L
+                Log.w(TAG, "window capture inFlight timeout — recovering")
+                handleFailure(WindowCapturePolicy.CODE_INTERNAL, "inflight_timeout")
+                if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+                return
+            }
+            if (fromFreshRequest) {
+                // 질문·발화 시점의 FRESH 는 캐시를 먼저 주고, inFlight 가 끝나면 1장 더 캡처하게 한다.
+                rerunAfterInFlight = true
+                deliverFreshFromCacheOrDrop()
+            }
             return
         }
         inFlight = true
+        inFlightSinceMs = now
+        lastRequestAtMs = now
         val executor = Executor { r -> handler?.post(r) ?: r.run() }
         val callback = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
@@ -270,13 +324,17 @@ class WindowScreenshotCapturer(
                     Log.w(TAG, "window screenshot handle failed: ${t.message}")
                 } finally {
                     inFlight = false
+                    inFlightSinceMs = 0L
+                    scheduleRerunAfterInFlight()
                 }
             }
 
             override fun onFailure(errorCode: Int) {
                 inFlight = false
+                inFlightSinceMs = 0L
                 handleFailure(errorCode, null)
                 if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+                scheduleRerunAfterInFlight()
             }
         }
         val started = try {
@@ -287,8 +345,21 @@ class WindowScreenshotCapturer(
         }
         if (!started) {
             inFlight = false
+            inFlightSinceMs = 0L
             handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
             if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+        }
+    }
+
+    /** v1.2.10-test (code 75): inFlight 중 들어온 fresh 요청이 있으면 간격 가드를 지켜 한 번 더 캡처한다. */
+    private fun scheduleRerunAfterInFlight() {
+        if (!rerunAfterInFlight) return
+        rerunAfterInFlight = false
+        if (!running) return
+        val wait = WindowCapturePolicy.minGapRemainingMs(nowMs(), lastRequestAtMs).coerceAtLeast(1L)
+        try {
+            handler?.postDelayed({ if (running) attempt(fromFreshRequest = false) }, wait)
+        } catch (_: Throwable) {
         }
     }
 
@@ -369,6 +440,8 @@ class WindowScreenshotCapturer(
             } else {
                 displayFrame
             }
+            // v1.2.10-test (code 75): 창 캡처 내용 다이제스트(CRC32) — lastDeliveredDigest() 로 노출한다.
+            val shotDigest = computeContentDigest(scaled)
             // v1.2.8-test (code 59) #1: 도구 결과 스크린샷 요청이 있으면 JPEG 압축 없이 Bitmap 을 넘긴다.
             val shotCbs = drainShots()
             if (shotCbs.isNotEmpty()) {
@@ -381,6 +454,7 @@ class WindowScreenshotCapturer(
                 lastFrameCh = outH
                 lastFrameStateKey = stateKey
                 lastDeliveredFromCache = false
+                if (shotDigest != 0L) lastDeliveredDigestValue = shotDigest
                 framesCaptured += 1
                 lastErrorCode = 0
                 cooldownUntilMs = 0L
@@ -430,6 +504,7 @@ class WindowScreenshotCapturer(
             lastFrameCw = outW
             lastFrameCh = outH
             lastFrameStateKey = stateKey
+            if (shotDigest != 0L) lastDeliveredDigestValue = shotDigest
             framesCaptured += 1
             lastErrorCode = 0
             cooldownUntilMs = 0L
@@ -456,6 +531,37 @@ class WindowScreenshotCapturer(
                 hb?.close()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 75): 스케일된 프레임의 내용 다이제스트(CRC32). 4픽셀 중 1개만 읽어
+     * 1 FPS 캡처에서 비용을 낮추면서 화면 변화는 놓치지 않는다. 0 은 $"미전달"로 쓰므로 1로 대체.
+     */
+    private fun computeContentDigest(bitmap: Bitmap): Long {
+        return try {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w <= 0 || h <= 0) return 0L
+            val n = w * h
+            if (digestPixels.size < n) digestPixels = IntArray(n)
+            val px = digestPixels
+            bitmap.getPixels(px, 0, w, 0, 0, w, h)
+            val crc = java.util.zip.CRC32()
+            val buf = ByteArray(4)
+            var i = 0
+            while (i < n) {
+                val p = px[i]
+                buf[0] = (p and 0xFF).toByte()
+                buf[1] = ((p ushr 8) and 0xFF).toByte()
+                buf[2] = ((p ushr 16) and 0xFF).toByte()
+                crc.update(buf)
+                i += 4
+            }
+            val v = crc.value
+            if (v == 0L) 1L else v
+        } catch (_: Throwable) {
+            0L
         }
     }
 
@@ -552,6 +658,10 @@ class WindowScreenshotCapturer(
         private const val TAG = "SkyWindowCapture"
 
         /** takeScreenshotOfWindow 는 시스템 최소 간격이 있어 1 FPS 보다 살짝 길게 시도한다. */
-        const val INTERVAL_MS = 1_100L
+        /** v1.2.10-test (code 75): 캡처 주기 — 페이서 쿨다운(1100ms)보다 약간 짧게 두어 격자 앨리어싱을 줄인다(Gemini Round 1). */
+        const val INTERVAL_MS = 1_000L
+
+        /** v1.2.10-test (code 75): inFlight 워치독 임계 — 3×INTERVAL_MS(3000ms) 초과 시 자동 복구. */
+        const val IN_FLIGHT_TIMEOUT_MS = INTERVAL_MS * 3
     }
 }

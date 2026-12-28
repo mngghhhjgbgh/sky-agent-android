@@ -15,7 +15,10 @@ package com.skyagent.app.live
  * 히스테리시스(진입 2회 / 복귀 2회)로 임계값 근처에서 깜빡이지 않는다.
  */
 class AdaptiveNetworkPolicy(
-    private val enterBacklogBytes: Long = 300_000L,
+    // v1.2.10-test (code 75, Gemini Round 1): 300_000 → 600_000(약 2프레임분). 576×1280 JPEG80 한 장의
+    // base64 가 107~333KB 라 단발 큰 프레임 1장만으로 THROTTLED(JPEG64·1650ms → ~0.45 FPS)에 빠졌다.
+    // 연속 enterSamples(2)회 유지 시에만 진입하는 기존 히스테리시스와 함께 진짜 적체만 잡는다.
+    private val enterBacklogBytes: Long = 600_000L,
     private val enterWaitMs: Long = 700L,
     private val exitBacklogBytes: Long = 60_000L,
     private val exitWaitMs: Long = 150L,

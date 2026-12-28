@@ -3906,10 +3906,24 @@ class SkyAccessibilityService : AccessibilityService() {
             }
             fun isNonAppPkg(p: String): Boolean =
                 p.isEmpty() || p == packageName || p == imePkg || p == "com.android.systemui" || p == "android"
-            var pkg = try {
-                activeRoot?.packageName?.toString().orEmpty()
+            var pkg = ""
+            // v1.2.10-test (code 75, code74 Round3 P2): 기본 IME 패키지명과 무관하게 IME 창 자체를 원천 제외한다.
+            //  (서드파티 키보드·음성 IME 가 SYSTEM_APPLICATION 패키지를 쓰면서 "포그라운드 앱"으로 새는 경우
+            //   SendAttemptGuard 의 다른 앱 면제가 Fail-Open 으로 눌리는 것을 막는다.)
+            var activeWin: AccessibilityWindowInfo? = null
+            val activeIsIme = try {
+                activeWin = activeRoot?.window
+                activeWin?.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
             } catch (_: Throwable) {
-                ""
+                false
+            }
+            recycleWindowCompat(activeWin)
+            if (!activeIsIme) {
+                pkg = try {
+                    activeRoot?.packageName?.toString().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }
             }
             recycleNodeCompat(activeRoot)
             if (isNonAppPkg(pkg)) {

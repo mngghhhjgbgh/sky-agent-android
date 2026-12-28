@@ -135,11 +135,6 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         /** v1.2.10 (code 73): 다단계 작업에서 한 턴에 허용하는 총 넛지 횟수. */
         const val MAX_NUDGES_PER_TURN = 3
 
-        private val QUESTION_MARKERS_KO: List<String> = listOf(
-            "까요", "나요", "누구", "어느", "맞나요", "할까요", "될까요", "있나요", "뭐예요", "뭐야", "일까요", "ㄹ까요"
-        )
-        private val QUESTION_MARKERS_EN: List<String> = listOf("which", "who ", "should i", "shall i", "would you like")
-
         private val UNAVAILABLE_MARKERS_KO: List<String> = listOf(
             "이미 ", "이미", "없어요", "없어", "없네", "못 찾", "못찾", "안 보여", "안보여", "불가능", "할 수 없", "할수 없", "안 돼", "안돼", "실패"
         )
@@ -182,12 +177,12 @@ class ActionStallNudgePolicy(private val maxNudgesPerTurn: Int = MAX_NUDGES_PER_
         /** v1.2.10 (code 73): 한국어 연결어미("열고 ", "검색하며 ")로 두 가지 일을 이은 발화. */
         private val MULTITASK_CONNECTIVE_REGEX = Regex("[가-힣](고|며)\\s")
 
-        fun hasQuestionMarker(text: String): Boolean {
-            if (text.contains("?")) return true
-            if (QUESTION_MARKERS_KO.any { text.contains(it) }) return true
-            val lower = text.lowercase()
-            return QUESTION_MARKERS_EN.any { lower.contains(it) }
-        }
+        /**
+         * v1.2.10-test (code 75): 질문 표지는 [QuestionMarkerPolicy] 단일 진실원천을 쓴다.
+         * 기존 code 71 표지 + 구두점 없는 딜레마 질문의 닫힌 질문구("골라 주세요"·"어떤 걸로" 등)를
+         * 함께 인정해, 질문 턴에 stall 넛지가 덮어쓰지 않게 한다.
+         */
+        fun hasQuestionMarker(text: String): Boolean = QuestionMarkerPolicy.hasQuestionMarker(text)
 
         fun hasUnavailableMarker(text: String): Boolean {
             if (UNAVAILABLE_MARKERS_KO.any { text.contains(it) }) return true

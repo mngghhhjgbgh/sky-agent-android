@@ -283,14 +283,11 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
     /** 화면 JPEG 프레임을 우선순위 큐의 최신 1장 슬롯에 넣는다. 수락되면 true. */
     override fun sendVideoFrame(jpeg: ByteArray): Boolean {
         if (!isReady() || jpeg.isEmpty()) return false
-        // v1.2.8-test (code 59) 백프레셔: OkHttp 송신 버퍼가 256KB 를 넘으면 주기적 비디오 프레임을 버린다
+        // v1.2.8-test (code 59) 백프레셔: OkHttp 송신 버퍼가 너무 크면 주기적 비디오 프레임을 버린다
         // (toolResponse·오디오 우선 — 16MB 오버플로로 소켓이 끊기는 것을 막는다). 페이서는 전송 성공 시에만 갱신된다.
-        val backlog = try {
-            socket?.queueSize() ?: 0L
-        } catch (_: Throwable) {
-            0L
-        }
-        if (backlog > MAX_WS_BACKLOG_BYTES) return false
+        // v1.2.10-test (code 75, Gemini Round 1 P0): 고정 256KB 게이트는 576×1280 JPEG80 한 장(base64 107~333KB)
+        // 자체만으로도 걸려 정상망에서도 프레임을 버렸다. 이제 "지금 보낼 payload 까지 포함한 전송 후 큐"가
+        // payload 기반 상한(하드 900KB)을 넘을 때만 버린다 — 단일 대용량 프레임 통과 + 음성 HoL 보호.
         val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val msg = JSONObject().put(
             "realtimeInput",
@@ -300,9 +297,16 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
                     .put("data", b64)
                     .put("mimeType", LiveProtocol.INPUT_VIDEO_MIME)
             )
-        )
-        val q = sendQueue ?: return sendRaw(msg.toString())
-        return q.offerVideo(msg.toString())
+        ).toString()
+        val payloadBytes = msg.length.toLong()
+        val queue = try {
+            socket?.queueSize() ?: 0L
+        } catch (_: Throwable) {
+            0L
+        }
+        if (queue + payloadBytes > maxVideoBacklogLimit(payloadBytes)) return false
+        val q = sendQueue ?: return sendRaw(msg)
+        return q.offerVideo(msg)
     }
 
     /** v1.2.8-test (code 53): 송신 적체(OkHttp 버퍼 + 우선순위 큐 대기량). */
@@ -627,8 +631,27 @@ class GeminiLiveClient(private val listener: Listener) : LiveSessionClient {
     companion object {
         private const val TAG = "SkyLiveClient"
 
-        /** v1.2.8-test (code 59): WebSocket 송신 버퍼가 이 크기를 넘으면 비디오 프레임을 던진다. */
-        const val MAX_WS_BACKLOG_BYTES = 256L * 1024L
+        /** v1.2.8-test (code 59): WebSocket 송신 버퍼가 이 크기를 넘으면 비디오 프레임을 던진다. v1.2.10 (code 75): payload 하한(512KB). */
+        const val MAX_WS_BACKLOG_BYTES = 512L * 1024L
+
+        /** v1.2.10-test (code 75): payload 기반 비디오 백로그 상한 상수(Gemini Round 1). */
+        const val MAX_VIDEO_BACKLOG_HARD_CAP_BYTES = 900_000L
+        const val VIDEO_BACKLOG_HEADROOM_BYTES = 128_000L
+
+        /**
+         * v1.2.10-test (code 75): 비디오 전송 게이트 상한 —
+         * `min(900KB, max(512KB, payloadBytes*2 + 128KB))`.
+         *  - 빈 큐에 333KB 프레임 1장: 333+333? → limit=max(512, 794KB) → 통과.
+         *  - 직전 1장이 아직 나가는 중(queue 300KB) + 새 333KB = 633KB ≤ limit(794KB) → 통과.
+         *  - 상한 900KB(OkHttp 16MB 큐의 ≈5.6%)에서 적체를 끊어 느린 망에서도 음성 HoL 지연을 제한한다.
+         */
+        fun maxVideoBacklogLimit(payloadBytes: Long): Long {
+            val p = payloadBytes.coerceAtLeast(0L)
+            return minOf(
+                MAX_VIDEO_BACKLOG_HARD_CAP_BYTES,
+                maxOf(MAX_WS_BACKLOG_BYTES, p * 2L + VIDEO_BACKLOG_HEADROOM_BYTES)
+            )
+        }
 
         /** v1.2.6 (code 47): toolResponse 첨부 스크린샷의 displayName (response.screen_after.$ref 와 같은 값). */
         const val SCREENSHOT_DISPLAY_NAME = "after_action_screen"

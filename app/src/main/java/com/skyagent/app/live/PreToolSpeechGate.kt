@@ -1,6 +1,8 @@
 package com.skyagent.app.live
 
 import com.skyagent.app.tools.ActionScopeGuard
+import com.skyagent.app.tools.CommandDeduplicator
+import com.skyagent.app.tools.QuestionMarkerPolicy
 
 /**
  * v1.2.9-test (code 71): "행동 먼저, 말은 나중" — 행동 요청 턴에서 모델이 toolCall을 보내기 전에 내는
@@ -45,7 +47,15 @@ class PreToolSpeechGate(
         val isEmpty: Boolean get() = pcmChunks.isEmpty() && transcript.isEmpty()
     }
 
-    data class Dropped(val pcmBytes: Int, val transcriptChars: Int, val holdMs: Long = 0L) {
+    data class Dropped(
+        val pcmBytes: Int,
+        val transcriptChars: Int,
+        val holdMs: Long = 0L,
+        /** v1.2.10-test (code 75): 읽기 전용 도구가 함께 왔고 보류분이 질문이어서 폐기 대신 플러시함. */
+        val questionFlushed: Boolean = false,
+        /** v1.2.10-test (code 75): 질문이었는데 액션 도구가 함께 와 폐기됨(프롬프트 위반 계측용). */
+        val questionDropped: Boolean = false
+    ) {
         val isEmpty: Boolean get() = pcmBytes == 0 && transcriptChars == 0
     }
 
@@ -185,11 +195,18 @@ class PreToolSpeechGate(
     }
 
     /**
-     * toolCall 수신 — 보류 중이던 사전 발화(오디오·전사)를 통째로 폐기한다.
-     * 폐기한 오디오는 절대 나중에 재생하지 않는다(낡은 예고가 끝에 재생되는 것을 방지).
+     * toolCall 수신 — 보류 중이던 사전 발화(오디오·전사)를 처리한다.
+     *
+     * v1.2.10-test (code 75): 보류분이 **질문**이면(예: ④ 경로 딜레마 선택지 확인) 경우에 따라 살린다.
+     *  - [readOnlyTool] = 읽기 전용 조회 도구(get_ui_tree·get_screen_elements)가 함께 왔으면
+     *    모델이 화면을 확인하려고 질문 직후 조회를 부른 것 → 폐기하지 않고 즉시 플러시(state=ARMED).
+     *    (예전에는 질문 음성·전사가 통째로 사라져 사용자가 아무것도 못 들었다 — "고친거 질문 안하던데")
+     *  - 상태 변경 액션 도구(open_app·tap·execute_actions 등)와 함께 온 질문은 "묻는 동시에 실행"이 되어
+     *    모순이므로 종전처럼 폐기하되 [Dropped.questionDropped] 로 표시해 서비스가 위반율을 로깅·계측한다.
+     *  - 비질문 사전 예고("인스타그램 열어볼게요")는 도구 종류와 무관하게 종전처럼 폐기한다(code 71 자산).
      */
     @Synchronized
-    fun onToolCall(nowMs: Long): Dropped {
+    fun onToolCall(nowMs: Long, readOnlyTool: Boolean = false): Dropped {
         if (state != State.HOLDING) {
             // PASS_THROUGH 에서 늦게 toolCall 이 온 경우에도 세그먼트를 닫고, 다음 세그먼트는
             // toolResponse 뒤 재장전(armAfterToolResponse)에서 정한다.
@@ -201,7 +218,17 @@ class PreToolSpeechGate(
             return Dropped(0, 0)
         }
         val holdMs = if (holdingSinceMs > 0L) (nowMs - holdingSinceMs).coerceAtLeast(0L) else 0L
-        val dropped = Dropped(heldPcmBytes, heldTranscript.length, holdMs)
+        val question = try {
+            QuestionMarkerPolicy.isQuestionLike(heldTranscript.toString())
+        } catch (_: Throwable) {
+            false
+        }
+        if (question && readOnlyTool) {
+            // 질문 + 읽기 전용 조회 도구: 즉시 플러시하고 다음 세그먼트 재장전을 위해 ARMED 로 둔다.
+            flushNow(State.ARMED, nowMs)
+            return Dropped(0, 0, holdMs, questionFlushed = true)
+        }
+        val dropped = Dropped(heldPcmBytes, heldTranscript.length, holdMs, questionDropped = question)
         if (!dropped.isEmpty) {
             droppedSegments += 1
             droppedPcmBytesTotal += dropped.pcmBytes
@@ -317,6 +344,15 @@ class PreToolSpeechGate(
          */
         fun isTerminalVisualTool(toolName: String): Boolean = when (toolName.trim().lowercase()) {
             "highlight_screen", "draw_path", "draw_shape" -> true
+            else -> false
+        }
+
+        /**
+         * v1.2.10-test (code 75): 화면을 바꾸지 않는 읽기 전용 조회 도구인가.
+         * 질문 직후 이 도구가 오면 질문을 폐기하지 않고 플러시한다(non-readonly 는 폐기 + 위반 로깅).
+         */
+        fun isReadOnlyQueryTool(toolName: String): Boolean = when (CommandDeduplicator.canonicalToolName(toolName)) {
+            "get_ui_tree", "get_screen_elements" -> true
             else -> false
         }
 
