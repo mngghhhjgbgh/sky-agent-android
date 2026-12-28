@@ -1495,7 +1495,28 @@ class SkyForegroundService : Service() {
         val wc = windowCapturer
         if (windowCaptureActive && wc != null) {
             try {
-                if (wc.requestFreshScreenshot(onCaptured)) return true
+                var fellBack = false
+                // v1.2.10-test (code 75, Gemini Round 2 P1): 창 캡처가 실패·비대상(IME·전환 등)으로 캐시 대신 null 을 주면
+                //  액션 전 캐시 스크린샷을 toolResponse 에 싣지 않고 MediaProjection 신선 프레임으로 1회 폴백한다.
+                val wrapped: (Bitmap?, ByteArray?, Int, Int) -> Unit = { b, j, cw, ch ->
+                    if (b == null && j == null) {
+                        val c = if (!fellBack) screenCapturer else null
+                        if (c != null) {
+                            fellBack = true
+                            val retried = try {
+                                c.requestFreshScreenshot(onCaptured)
+                            } catch (_: Throwable) {
+                                false
+                            }
+                            if (!retried) onCaptured(null, null, cw, ch)
+                        } else {
+                            onCaptured(null, null, cw, ch)
+                        }
+                    } else {
+                        onCaptured(b, j, cw, ch)
+                    }
+                }
+                if (wc.requestFreshScreenshot(wrapped)) return true
             } catch (_: Throwable) {
             }
         }
@@ -1591,11 +1612,24 @@ class SkyForegroundService : Service() {
                 }
             }
             val deferred = CompletableDeferred<Boolean>()
+            // v1.2.10-test (code 75, Gemini Round 2 P1): 900ms 타임아웃 뒤에 뒤늦게 도착한 fresh 콜백은 버린다
+            //  (지연 Bitmap 이 다음 toolResponse 에 스테일로 실리지 않게, Bitmap 은 recycle).
+            val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
             val accepted = try {
                 // v1.2.8-test (code 59) #1·#3: 도구 직후 화면은 Bitmap 으로 받아 배지를 그린 뒤 JPEG 1회만
                 // 인코딩해 toolResponse.parts[].inlineData 로 **한 번만** 보낸다(realtimeInput.video 이중 전송 제거).
                 requestFreshShotActive { bitmap, jpegFallback, cw, ch ->
                     try {
+                        if (abandoned.get()) {
+                            if (bitmap != null) {
+                                try {
+                                    bitmap.recycle()
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            if (!deferred.isCompleted) deferred.complete(false)
+                            return@requestFreshShotActive
+                        }
                         // v1.2.7-test (code 50): 이 프레임이 획득된 시점의 화면 상태 키와 캐시 폴백 여부를 함께 보관한다.
                         pendingToolScreenshotStateKey = activeFrameStateKey()
                         pendingToolScreenshotFromCache = activeLastDeliveredWasCache()
@@ -1616,11 +1650,13 @@ class SkyForegroundService : Service() {
                 false
             }
             if (!accepted) return false
-            return try {
-                withTimeoutOrNull(timeoutMs) { deferred.await() } == true
+            val result = try {
+                withTimeoutOrNull(timeoutMs) { deferred.await() }
             } catch (_: Throwable) {
                 false
             }
+            if (result != true) abandoned.set(true)
+            return result == true
         } finally {
             if (depthAcquired) {
                 try {
@@ -1729,100 +1765,102 @@ class SkyForegroundService : Service() {
             clearPendingVideoFrame()
             return false
         }
-        // v1.2.10-test (code 75, Gemini Round 1 P1): 채팅·정정·SoM 가드로 잠시 막힌 프레임은 버리지 않고
-        // 보류 슬롯에 넣어 **가드가 풀리는 시점**에 바로 보낸다(해제 직후 다음 1.1초 틱을 또 기다리지 않게).
-        val pauseNow = SystemClock.elapsedRealtime()
-        var guardUntilMs = 0L
-        var guardReason = ""
+        // v1.2.10-test (code 75, Gemini Round 2 P0): 가드(채팅·정정·SoM) 중 캡처는 보류하지 않고 폐기 후 skip —
+        //  가드 만료 시점에 구 프레임(배지 없는 옛 화면)을 지연 발사하면 toolResponse SoM 앵커를 덮어쓴다.
+        //  (보류 슬롯은 rate_limited·socket 재시도 전용. 가드 해제 후 최신 화면은 다음 정기 틱/새 캡처가 나른다.)
+        val now = SystemClock.elapsedRealtime()
         if (!force) {
             if (chatTurnVideoPauseUntil > 0L) {
-                if (pauseNow < chatTurnVideoPauseUntil) {
-                    guardUntilMs = maxOf(guardUntilMs, chatTurnVideoPauseUntil)
-                    guardReason = "chat_turn_pause"
-                } else {
-                    chatTurnVideoPauseUntil = 0L
+                if (now < chatTurnVideoPauseUntil) {
+                    clearPendingVideoFrame()
+                    lastFrameSkipReason = "chat_turn_pause"
+                    refreshDiagnostics()
+                    return false
                 }
+                chatTurnVideoPauseUntil = 0L
             }
             if (completionCorrectionVideoPauseUntil > 0L) {
-                if (pauseNow < completionCorrectionVideoPauseUntil) {
-                    if (completionCorrectionVideoPauseUntil > guardUntilMs) guardReason = "correction_pause"
-                    guardUntilMs = maxOf(guardUntilMs, completionCorrectionVideoPauseUntil)
-                } else {
-                    completionCorrectionVideoPauseUntil = 0L
+                if (now < completionCorrectionVideoPauseUntil) {
+                    clearPendingVideoFrame()
+                    lastFrameSkipReason = "correction_pause"
+                    refreshDiagnostics()
+                    return false
                 }
+                completionCorrectionVideoPauseUntil = 0L
             }
-            if (lastUiElementsResponseAt > 0L) {
-                val somUntil = lastUiElementsResponseAt + SOM_TOOL_FRAME_GUARD_MS
-                if (pauseNow < somUntil) {
-                    if (somUntil > guardUntilMs) guardReason = "som_guard"
-                    guardUntilMs = maxOf(guardUntilMs, somUntil)
+            if (lastUiElementsResponseAt > 0L && now - lastUiElementsResponseAt < SOM_TOOL_FRAME_GUARD_MS) {
+                clearPendingVideoFrame()
+                lastFrameSkipReason = "som_guard"
+                refreshDiagnostics()
+                return false
+            }
+        }
+        // v1.2.10-test (code 75, Gemini Round 2 P0): decide→send→onSent→clear 를 videoSendLock 으로 직렬화한다
+        //  (캡처 스레드 deliverFrame 과 mainHandler flushPendingVideoFrame 이 동시에 decide==true 를 받아
+        //  2 FPS 버스트·순서 역전·ABA 유실을 만드는 것을 막는다).
+        synchronized(videoSendLock) {
+            // v1.2.8-test (code 53): 송신 적체·비디오 대기 시간을 보고 적응형 네트워크 모드를 갱신한다.
+            sampleAdaptiveNetwork()
+            val kind = when {
+                force -> VideoFramePacer.Kind.FORCE
+                else -> VideoFramePacer.Kind.PERIODIC
+            }
+            // v1.2.8-test (code 59) #2: 판정은 마지막으로 **전송된** 프레임 다이제스트 기준으로 한다.
+            val seqBefore = pendingVideoSlot.seq()
+            val decision = videoPacer.decide(
+                kind,
+                now,
+                digest,
+                digest != videoPacer.lastSentDigestValue()
+            )
+            if (!decision.send) {
+                lastFrameSkipReason = decision.reason
+                refreshDiagnostics()
+                if (decision.reason == "rate_limited") {
+                    // v1.2.10-test (code 75, Gemini Round 1 P0): 쿨다운에 걸린 프레임을 버리지 않고 보류 슬롯에 넣어
+                    // 쿨다운 만료(+30ms 마진) 시점에 다시 보낸다 — 1 FPS 하드 상한은 그대로 유지.
+                    framesRateLimitedTotal += 1L
+                    val f = pendingVideoSlot.offer(jpeg, cw, ch, digest, force, now)
+                    val ttlLeft = PendingVideoFrame.TTL_MS - (now - f.queuedAtMs)
+                    if (decision.retryAfterMs > ttlLeft) {
+                        // P2: TTL 안에 쿨다운이 끝나지 않으면 헛기상 대신 즉시 폐기.
+                        clearPendingVideoFrame()
+                    } else {
+                        scheduleVideoResend(decision.retryAfterMs)
+                    }
                 }
+                return@synchronized false
             }
-        }
-        if (guardUntilMs > pauseNow) {
-            lastFrameSkipReason = guardReason
-            refreshDiagnostics()
-            val f = pendingVideoSlot.offer(jpeg, cw, ch, digest, false, pauseNow)
-            val ttlLeft = PendingVideoFrame.TTL_MS - (pauseNow - f.queuedAtMs)
-            val delay = minOf(guardUntilMs - pauseNow, ttlLeft)
-            if (delay > 0L) scheduleVideoResend(delay) else clearPendingVideoFrame()
-            return false
-        }
-        val now = pauseNow
-        // v1.2.8-test (code 53): 송신 적체·비디오 대기 시간을 보고 적응형 네트워크 모드를 갱신한다.
-        sampleAdaptiveNetwork()
-        val kind = when {
-            force -> VideoFramePacer.Kind.FORCE
-            else -> VideoFramePacer.Kind.PERIODIC
-        }
-        // v1.2.8-test (code 59) #2: 판정은 마지막으로 **전송된** 프레임 다이제스트 기준으로 한다.
-        val decision = videoPacer.decide(
-            kind,
-            now,
-            digest,
-            digest != videoPacer.lastSentDigestValue()
-        )
-        if (!decision.send) {
-            lastFrameSkipReason = decision.reason
-            refreshDiagnostics()
-            if (decision.reason == "rate_limited") {
-                // v1.2.10-test (code 75, Gemini Round 1 P0): 쿨다운에 걸린 프레임을 버리지 않고 보류 슬롯에 넣어
-                // 쿨다운 만료(+30ms 마진) 시점에 다시 보낸다 — 1 FPS 하드 상한은 그대로 유지.
-                framesRateLimitedTotal += 1L
-                val f = pendingVideoSlot.offer(jpeg, cw, ch, digest, force, now)
-                val ttlLeft = PendingVideoFrame.TTL_MS - (now - f.queuedAtMs)
-                val delay = minOf(decision.retryAfterMs, ttlLeft)
-                if (delay > 0L) scheduleVideoResend(delay) else clearPendingVideoFrame()
+            val sent = try {
+                liveClient?.sendVideoFrame(jpeg) ?: false
+            } catch (_: Throwable) {
+                false
             }
-            return false
-        }
-        val sent = try {
-            liveClient?.sendVideoFrame(jpeg) ?: false
-        } catch (_: Throwable) {
-            false
-        }
-        if (sent) {
-            pendingVideoSlot.clear()
-            videoPacer.onSent(now, digest)
-            lastSentFrameDigest = digest
-            framesSentTotal += 1L
-            lastFrameSendAt = now
-            lastFrameSendReason = decision.reason
-            lastFrameSkipReason = "-"
-            lastFrameSentBytes = jpeg.size
-            refreshDiagnostics()
-        } else {
-            // v1.2.10-test (code 75): socket_not_ready/backlog — 250ms 간격 최대 2회 재시도(새 프레임이 와도 상한 유지).
-            lastFrameSkipReason = "socket_not_ready"
-            pendingVideoSlot.offer(jpeg, cw, ch, digest, force, now)
-            if (pendingVideoSlot.canRetrySocket()) {
-                scheduleVideoResend(pendingVideoSlot.socketRetryDelay())
+            if (sent) {
+                // Gemini Round 2 P0: 세대 대조 clear — 전송 중 새 프레임이 들어왔으면 살린다.
+                pendingVideoSlot.clearIfSeq(seqBefore)
+                mainHandler.removeCallbacks(videoResendRunnable)
+                videoPacer.onSent(now, digest)
+                lastSentFrameDigest = digest
+                framesSentTotal += 1L
+                lastFrameSendAt = now
+                lastFrameSendReason = decision.reason
+                lastFrameSkipReason = "-"
+                lastFrameSentBytes = jpeg.size
+                refreshDiagnostics()
             } else {
-                pendingVideoSlot.clear()
+                // v1.2.10-test (code 75): socket_not_ready/backlog — 250ms 간격 최대 2회 재시도(새 프레임이 써도 상한 유지).
+                lastFrameSkipReason = "socket_not_ready"
+                pendingVideoSlot.offer(jpeg, cw, ch, digest, force, now)
+                if (pendingVideoSlot.canRetrySocket()) {
+                    scheduleVideoResend(pendingVideoSlot.socketRetryDelay())
+                } else {
+                    pendingVideoSlot.clear()
+                }
+                refreshDiagnostics()
             }
-            refreshDiagnostics()
+            sent
         }
-        return sent
     }
 
     /** v1.2.10-test (code 75): 재전송 예약(이전 예약은 취소하고 가장 최근 결정으로 대체). */
@@ -1837,7 +1875,7 @@ class SkyForegroundService : Service() {
         }
     }
 
-    /** v1.2.10-test (code 75): 보류 슬롯·예약 취소(fresh 스크린샷·세션 종료·도구 시작 시). */
+    /** v1.2.10-test (code 75): 보류 슬롯·예약 취소(fresh 스크린샷·가드 진입·도구 시작·세션 종료 시). */
     private fun clearPendingVideoFrame() {
         try {
             pendingVideoSlot.clear()
@@ -1846,96 +1884,80 @@ class SkyForegroundService : Service() {
         }
     }
 
-    /** 아직 풀리지 않은 정기 프레임 가드(채팅·정정·SoM)의 해제 시각과 사유. */
-    private fun periodicGuardUntilAndReason(nowMs: Long): Pair<Long, String> {
-        var until = 0L
-        var reason = ""
-        if (chatTurnVideoPauseUntil > nowMs) {
-            until = chatTurnVideoPauseUntil
-            reason = "chat_turn_pause"
-        }
-        if (completionCorrectionVideoPauseUntil > nowMs && completionCorrectionVideoPauseUntil > until) {
-            until = completionCorrectionVideoPauseUntil
-            reason = "correction_pause"
-        }
-        if (lastUiElementsResponseAt > 0L) {
-            val somUntil = lastUiElementsResponseAt + SOM_TOOL_FRAME_GUARD_MS
-            if (somUntil > nowMs && somUntil > until) {
-                until = somUntil
-                reason = "som_guard"
-            }
-        }
-        return until to reason
+    /** 아직 풀리지 않은 정기 프레임 가드(채팅·정정·SoM)가 있는가. */
+    private fun periodicGuardActive(nowMs: Long): Boolean {
+        if (chatTurnVideoPauseUntil > nowMs) return true
+        if (completionCorrectionVideoPauseUntil > nowMs) return true
+        if (lastUiElementsResponseAt > 0L && nowMs - lastUiElementsResponseAt < SOM_TOOL_FRAME_GUARD_MS) return true
+        return false
     }
 
     /**
-     * v1.2.10-test (code 75, Gemini Round 1 P0): 보류 슬롯의 최신 프레임을 쿨다운 만료·가드 해제 시점에 재전송한다.
-     *  - 페이서 decide() 재판정으로 1 FPS 하드 쿨다운을 그대로 지킨다.
-     *  - rate_limited 면 같은 프레임 최대 1회만 더 재예약, socket_not_ready 는 250ms×2회.
-     *  - TTL(1800ms) 지난 프레임·도구 실행 중 보류본·바뀐 화면은 보내지 않는다.
+     * v1.2.10-test (code 75): 보류 슬롯의 최신 프레임을 쿨다운 만료 시점에 재전송한다(rate_limited·socket 재시도 전용).
+     *  - Gemini Round 2 P0: deliverFrame 과 같은 videoSendLock 으로 decide→send→onSent 를 직렬화하고,
+     *    전송 성공 뒤에는 clearIfSeq(seqBefore) 로 정리한다(전송 중 새 프레임이 들어오면 그 프레임은 살린다).
+     *  - 가드(채팅·정정·SoM)나 도구 실행이 시작되면 보류본을 폐기한다(구 프레임 지연 발사 금지).
+     *  - rate_limited 면 같은 프레임 최대 1회만 더 재예약, socket_not_ready 는 250ms×2회. TTL(1800ms) 초과 프레임은 버린다.
      */
     private fun flushPendingVideoFrame() {
-        if (!running) {
-            pendingVideoSlot.clear()
-            return
-        }
-        val now = SystemClock.elapsedRealtime()
-        val f = pendingVideoSlot.peek(now) ?: return
-        if (currentToolName != null) {
-            // 도구 실행이 시작되면 toolResponse fresh 가 화면을 나르므로 보류본은 폐기한다.
-            clearPendingVideoFrame()
-            return
-        }
-        val (guardUntil, guardReason) = periodicGuardUntilAndReason(now)
-        if (guardUntil > now) {
-            val ttlLeft = PendingVideoFrame.TTL_MS - (now - f.queuedAtMs)
-            val wait = minOf(guardUntil - now, ttlLeft)
-            lastFrameSkipReason = guardReason
-            refreshDiagnostics()
-            if (wait > 0L) scheduleVideoResend(wait) else clearPendingVideoFrame()
-            return
-        }
-        val kind = if (f.force) VideoFramePacer.Kind.FORCE else VideoFramePacer.Kind.PERIODIC
-        val decision = videoPacer.decide(kind, now, f.digest, f.digest != videoPacer.lastSentDigestValue())
-        if (!decision.send) {
-            lastFrameSkipReason = decision.reason
-            refreshDiagnostics()
-            when (decision.reason) {
-                "rate_limited" -> {
-                    if (!pendingVideoSlot.canRetryRateLimited()) return
-                    val ttlLeft = PendingVideoFrame.TTL_MS - (now - f.queuedAtMs)
-                    val delay = minOf(decision.retryAfterMs, ttlLeft)
-                    if (delay > 0L) scheduleVideoResend(delay) else clearPendingVideoFrame()
-                }
-                else -> pendingVideoSlot.clear() // unchanged 등 — 보낼 필요 없음
-            }
-            return
-        }
-        sampleAdaptiveNetwork()
-        val sent = try {
-            liveClient?.sendVideoFrame(f.jpeg) ?: false
-        } catch (_: Throwable) {
-            false
-        }
-        if (sent) {
-            pendingVideoSlot.clear()
-            videoPacer.onSent(now, f.digest)
-            lastSentFrameDigest = f.digest
-            framesSentTotal += 1L
-            pendingResendsSentTotal += 1L
-            lastFrameSendAt = now
-            lastFrameSendReason = if (f.force) "resend_force" else "resend_${decision.reason}"
-            lastFrameSkipReason = "-"
-            lastFrameSentBytes = f.jpeg.size
-            refreshDiagnostics()
-        } else {
-            lastFrameSkipReason = "socket_not_ready"
-            if (pendingVideoSlot.canRetrySocket()) {
-                scheduleVideoResend(pendingVideoSlot.socketRetryDelay())
-            } else {
+        synchronized(videoSendLock) {
+            if (!running) {
                 pendingVideoSlot.clear()
+                return
             }
-            refreshDiagnostics()
+            val now = SystemClock.elapsedRealtime()
+            val f = pendingVideoSlot.peek(now) ?: return
+            if (currentToolName != null || periodicGuardActive(now)) {
+                clearPendingVideoFrame()
+                return
+            }
+            val seqBefore = pendingVideoSlot.seq()
+            val kind = if (f.force) VideoFramePacer.Kind.FORCE else VideoFramePacer.Kind.PERIODIC
+            val decision = videoPacer.decide(kind, now, f.digest, f.digest != videoPacer.lastSentDigestValue())
+            if (!decision.send) {
+                lastFrameSkipReason = decision.reason
+                refreshDiagnostics()
+                when (decision.reason) {
+                    "rate_limited" -> {
+                        if (!pendingVideoSlot.canRetryRateLimited()) return
+                        val ttlLeft = PendingVideoFrame.TTL_MS - (now - f.queuedAtMs)
+                        if (decision.retryAfterMs > ttlLeft) {
+                            clearPendingVideoFrame()
+                        } else {
+                            scheduleVideoResend(decision.retryAfterMs)
+                        }
+                    }
+                    else -> pendingVideoSlot.clear() // unchanged 등 — 보낼 필요 없음
+                }
+                return
+            }
+            sampleAdaptiveNetwork()
+            val sent = try {
+                liveClient?.sendVideoFrame(f.jpeg) ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            if (sent) {
+                pendingVideoSlot.clearIfSeq(seqBefore)
+                mainHandler.removeCallbacks(videoResendRunnable)
+                videoPacer.onSent(now, f.digest)
+                lastSentFrameDigest = f.digest
+                framesSentTotal += 1L
+                pendingResendsSentTotal += 1L
+                lastFrameSendAt = now
+                lastFrameSendReason = if (f.force) "resend_force" else "resend_${decision.reason}"
+                lastFrameSkipReason = "-"
+                lastFrameSentBytes = f.jpeg.size
+                refreshDiagnostics()
+            } else {
+                lastFrameSkipReason = "socket_not_ready"
+                if (pendingVideoSlot.canRetrySocket()) {
+                    scheduleVideoResend(pendingVideoSlot.socketRetryDelay())
+                } else {
+                    pendingVideoSlot.clear()
+                }
+                refreshDiagnostics()
+            }
         }
     }
 

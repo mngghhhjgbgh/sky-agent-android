@@ -39,9 +39,32 @@ object QuestionMarkerPolicy {
      * "잠시만요, 뭐로 할까요?" 같은 진짜 질문을 예고로 오분류하지 않는다).
      */
     private val ACTION_PREAMBLE_MARKERS_KO: List<String> = listOf(
-        "할게요", "볼게요", "드릴게요", "하겠습니다", "하겠어요", "열게요", "누를게요", "찍을게요", "촬영할게요"
+        "할게요", "볼게요", "드릴게요", "하겠습니다", "하겠어요", "열게요", "누를게요", "찍을게요", "촬영할게요",
+        // v1.2.10-test (code 75, Gemini Round 2 P1): 진행형 예고(질문 아님) — "어느 버튼인지 확인 중입니다" 류 오플러시 방지
+        "확인 중", "확인중", "찾고 있", "보고 있", "찾는 중", "살펴보", "체크 중", "체크중"
     )
-    private val ACTION_PREAMBLE_MARKERS_EN: List<String> = listOf("i'll", "i will", "let me", "going to")
+    private val ACTION_PREAMBLE_MARKERS_EN: List<String> = listOf(
+        "i'll", "i will", "let me", "going to",
+        // v1.2.10-test (code 75, Gemini Round 2 P1): "Checking which app is open"·"Looking up who sent it"
+        "checking", "looking", "searching"
+    )
+
+    /**
+     * v1.2.10-test (code 75, Gemini Round 2 P1): PreToolSpeechGate 전용 **엄격한 직접 질문** 판정.
+     *  - `?` 또는 질문 종결 어미(까요·나요) · 닫힌 요청 질문구(골라 주세요·어느 쪽 등)만 인정한다.
+     *  - `hasQuestionMarker` 의 넓은 단일어(누구·어느·which·who)는 포함하지 않는다 —
+     *    "어느 버튼인지 확인 중입니다"·"누구 채팅방인지 찾고 있어요"·"Checking which app is open" 같은
+     *    진행형 예고가 질문으로 오분류되어 code 71 침묵 규칙을 깨지 않게 한다.
+     *  - ActionStallNudgePolicy 는 종전처럼 넓은 [hasQuestionMarker] 를 쓴다(넛지 과잉 억제 방지).
+     */
+    private val STRICT_QUESTION_PHRASES_KO: List<String> = listOf(
+        "까요", "나요", "골라 주세요", "골라주세요", "선택해 주세요", "선택해주세요", "알려 주세요", "알려주세요",
+        "말해 주세요", "말해주세요", "중 어느", "중 어떤", "어떤 걸로", "어떤 거", "어떤 쪽", "어느 쪽", "어느 것", "어느 앱"
+    )
+    private val STRICT_QUESTION_PHRASES_EN: List<String> = listOf(
+        "which one", "which app", "choose one", "pick one", "which do you",
+        "should i", "shall i", "would you like", "do you want", "or the default"
+    )
 
     fun hasQuestionMarker(text: String): Boolean {
         if (text.isEmpty()) return false
@@ -69,5 +92,18 @@ object QuestionMarkerPolicy {
         if (t.contains("?")) return true
         if (hasActionPreambleMarker(t)) return false
         return hasQuestionMarker(t)
+    }
+
+    /**
+     * PreToolSpeechGate 보류분이 "직접 질문"인가 — `?`·질문 종결 어미·닫힌 요청 질문구만 인정(넓은 단어 배제).
+     */
+    fun isStrictDirectQuestion(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        if (t.contains("?")) return true
+        if (hasActionPreambleMarker(t)) return false
+        if (STRICT_QUESTION_PHRASES_KO.any { t.contains(it) }) return true
+        val lower = t.lowercase()
+        return STRICT_QUESTION_PHRASES_EN.any { lower.contains(it) }
     }
 }

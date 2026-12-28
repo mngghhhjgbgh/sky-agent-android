@@ -117,9 +117,20 @@ class VideoResendCode75Test {
         assertTrue("FORCE 우선순위 보존", forced.force)
         assertEquals("FORCE 는 보관 시각을 새로 잡는다", 10_300L, forced.queuedAtMs)
         assertEquals(0, forced.rateRetries)
-        // FORCE 보관 뒤 같은 화면의 정기 프레임이 와도 FORCE 우선순위는 유지된다(같은 digest 라도 쿨다운 후 보낸다).
+        // Gemini Round 2 P0(스티키 FORCE): FORCE 보관 뒤 같은 화면의 정기 프레임이 와도
+        //  force 우선순위는 유지되고, queuedAtMs·재시도 카운터는 절대 리셋되지 않는다(TTL·재시도 상한 무력화 방지).
+        assertTrue(slot.canRetrySocket()) // socketRetries 0→1
         val afterPeriodic = slot.offer(byteArrayOf(1), 576, 1280, 100L, false, 10_900L)
         assertTrue("FORCE flag survives later periodic capture of the same screen", afterPeriodic.force)
+        assertEquals("sticky FORCE keeps original queuedAtMs", 10_300L, afterPeriodic.queuedAtMs)
+        assertEquals("sticky FORCE keeps socketRetries", 1, afterPeriodic.socketRetries)
+        assertNull("TTL 은 원래 보관 시각 기준 — 10_300+1_801 에 만료", slot.peek(10_300L + 1_801L))
+        // 들어오는 쪽이 FORCE 이면 새로 잡는다.
+        slot.offer(byteArrayOf(2), 576, 1280, 200L, false, 12_000L)
+        slot.canRetrySocket()
+        val incomingForce = slot.offer(byteArrayOf(2), 576, 1280, 200L, true, 12_300L)
+        assertEquals(12_300L, incomingForce.queuedAtMs)
+        assertEquals(0, incomingForce.socketRetries)
         slot.clear()
         assertFalse(slot.hasPending())
     }
@@ -149,6 +160,25 @@ class VideoResendCode75Test {
         val s2 = slot.seq()
         slot.clear()
         assertEquals("이미 빈 슬롯 clear 는 seq 를 올리지 않는다", s2, slot.seq())
+    }
+
+    @Test
+    fun clearIfSeqOnlyClearsWhenGenerationMatches() {
+        val slot = PendingVideoFrame()
+        assertFalse("빈 슬롯은 false", slot.clearIfSeq(slot.seq()))
+        slot.offer(byteArrayOf(1), 576, 1280, 100L, false, 10_000L)
+        val oldSeq = slot.seq()
+        // 같은 seq 는 비운다
+        assertTrue(slot.clearIfSeq(oldSeq))
+        assertFalse(slot.hasPending())
+        // 전송 도중 새 프레임이 들어와 seq 가 바뀌면(ABA) 낡은 seq 로는 지워지지 않는다
+        slot.offer(byteArrayOf(2), 576, 1280, 200L, false, 11_000L)
+        val seqAtSendStart = slot.seq()
+        slot.offer(byteArrayOf(3), 576, 1280, 300L, true, 11_200L) // 새 FORCE
+        assertFalse("stale seq must not wipe newer frame", slot.clearIfSeq(seqAtSendStart))
+        assertEquals(300L, slot.peek(11_200L)!!.digest)
+        assertTrue(slot.clearIfSeq(slot.seq()))
+        assertFalse(slot.hasPending())
     }
 
     // ── GeminiLiveClient 백로그 게이트 ─────────────────────────────────────────

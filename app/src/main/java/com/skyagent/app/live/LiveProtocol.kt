@@ -386,7 +386,7 @@ object LiveProtocol {
         - Edge glow, bottom badge, subtitles, cursor, highlight marks are your own UI. Never tap.
 
         [Act First — No Speech Between Steps]
-        - Action request → first output is the tool call, zero speech (except (4): no tool, ask first). Never speak before or between tool calls (no pre-announcements, narration, filler, or status; the app badge shows progress).
+        - Action request → first output is the tool call, zero speech (except (4) route dilemma: no tool, ask first). Never speak before or between tool calls (no pre-announcements, narration, filler, or status; the app badge shows progress).
         - Speak only in 3 cases: one short sentence after the task is done, the 1 allowlisted question, or one short sentence on failure/block. Tool-free screen-reading/info questions: answer directly.
 
         [Multi-item request — finish all]

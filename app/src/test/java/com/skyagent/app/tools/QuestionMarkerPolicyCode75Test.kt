@@ -64,6 +64,25 @@ class QuestionMarkerPolicyCode75Test {
         assertFalse(QuestionMarkerPolicy.isQuestionLike("   "))
     }
 
+    @Test
+    fun strictDirectQuestionRejectsProgressPreambles() {
+        // Gemini Round 2 P1: 넓은 단어(누구·어느·which·who)는 진행형 예고를 질문으로 오분류한다.
+        assertFalse(QuestionMarkerPolicy.isStrictDirectQuestion("어느 버튼인지 확인 중입니다"))
+        assertFalse(QuestionMarkerPolicy.isStrictDirectQuestion("누구 채팅방인지 찾고 있어요"))
+        assertFalse(QuestionMarkerPolicy.isStrictDirectQuestion("Checking which app is open"))
+        assertFalse(QuestionMarkerPolicy.isStrictDirectQuestion("Looking up who sent it"))
+        assertFalse(QuestionMarkerPolicy.isQuestionLike("어느 버튼인지 확인 중입니다"))
+        assertFalse(QuestionMarkerPolicy.isQuestionLike("Checking which app is open"))
+        // 직접 질문은 통과
+        assertTrue(QuestionMarkerPolicy.isStrictDirectQuestion("기본 카메라 아니면 인스타 카메라 골라 주세요"))
+        assertTrue(QuestionMarkerPolicy.isStrictDirectQuestion("기본 카메라로 할까요?"))
+        assertTrue(QuestionMarkerPolicy.isStrictDirectQuestion("어느 쪽으로 할지 알려 주세요"))
+        assertTrue(QuestionMarkerPolicy.isStrictDirectQuestion("Which one do you want, choose one"))
+        assertTrue(QuestionMarkerPolicy.isStrictDirectQuestion("Default camera or Instagram?"))
+        // 넓은 표지는 여전히 ActionStallNudgePolicy 용으로 유지된다
+        assertTrue(QuestionMarkerPolicy.hasQuestionMarker("누구에게 보낼까요?"))
+    }
+
     // ── PreToolSpeechGate: 질문 + 도구 동시 호출 ────────────────────────────────
 
     private fun armedGate(): PreToolSpeechGate {
@@ -89,8 +108,11 @@ class QuestionMarkerPolicyCode75Test {
         assertNotNull("읽기 전용 도구 + 질문 → 즉시 플러시", flush)
         assertEquals("기본 카메라 아니면 인스타 카메라 골라 주세요", flush!!.transcript)
         assertEquals(4, flush.pcmBytes)
-        assertEquals(PreToolSpeechGate.State.ARMED, g.state)
+        // Gemini Round 2 P1: 플러시 뒤에는 BYPASS — 같은 발화의 꼬리 PCM 이 다시 HOLDING 에 잡혀 끝 음절이 끊기지 않게.
+        assertEquals(PreToolSpeechGate.State.BYPASS, g.state)
         assertEquals("폐기 카운터에 잡히지 않는다", 0, g.droppedSegments)
+        // 꼬리 청크는 그대로 통과한다.
+        assertEquals(PreToolSpeechGate.Feed.PASS, g.feedTranscript(" ", 1_105L))
     }
 
     @Test

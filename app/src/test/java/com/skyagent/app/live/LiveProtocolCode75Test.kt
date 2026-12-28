@@ -48,13 +48,13 @@ class LiveProtocolCode75Test {
 
     @Test
     fun englishActFirstAndRouteDilemmaCarryExceptions() {
-        assertTrue(en.contains("first output is the tool call, zero speech (except (4): no tool, ask first)."))
+        assertTrue(en.contains("first output is the tool call, zero speech (except (4) route dilemma: no tool, ask first)."))
         assertTrue(en.contains("first output is the tool call, zero speech"))
         assertTrue(en.contains("briefly name the choices once with no tool, then end the turn."))
         assertTrue(en.contains("briefly name the choices once"))
         assertTrue(en.contains("(4) Route dilemma"))
         assertTrue(en.contains("Named or obvious route → act immediately; once answered, never re-ask."))
-        assertTrue(en.indexOf("(except (4): no tool, ask first)") < en.indexOf("Never speak before or between tool calls"))
+        assertTrue(en.indexOf("(except (4) route dilemma: no tool, ask first)") < en.indexOf("Never speak before or between tool calls"))
     }
 
     @Test
@@ -82,6 +82,14 @@ class LiveProtocolCode75Test {
         assertTrue(ko.contains("내장 전용 도구·권한이 없는 작업(사진 촬영·알람 등)도 거절하지 말고 해당 앱을 열어 화면 조작으로 수행한다"))
         assertTrue(ko.contains("[여러 일 — 완주]"))
         assertTrue(en.contains("[Multi-item request — finish all]"))
+    }
+
+    @Test
+    fun guideStatesOpenAppIsNotAnObviousRoute() {
+        // Gemini Round 2: "앱이 열려 있음 ≠ 경로 명백" — 모델이 '이미 앱이 열려 있으니 즉시 실행'으로 합리화하는 것을 차단.
+        assertTrue(ManipulationGuide.KOREAN.contains("단순히 앱이 열려 있는 것만으로 인앱 경로가 명백하다고 보지 마라."))
+        assertTrue(ManipulationGuide.ENGLISH.contains("An open app alone does not make its in-app route obvious."))
+        assertEquals("EN 가이드 한글 0자", 0, hangul.findAll(ManipulationGuide.ENGLISH).count().toInt())
     }
 
     @Test

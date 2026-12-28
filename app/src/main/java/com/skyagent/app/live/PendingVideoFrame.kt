@@ -57,13 +57,15 @@ class PendingVideoFrame(
         val cur = current
         val next = when {
             cur != null && cur.digest == digest -> {
-                if (force || cur.force) {
-                    // 같은 화면이라도 FORCE 우선순위를 보존하고(FORCE 뒤 정기 프레임이 와도 유지),
-                    // 보관 시각·재시도 카운터를 새로 잡는다.
-                    Frame(jpeg, cw, ch, digest, true, nowMs, 0, 0)
-                } else {
+                when {
+                    // 들어오는 프레임이 FORCE 일 때만 보관 시각·재시도 카운터를 새로 잡는다.
+                    force -> Frame(jpeg, cw, ch, digest, true, nowMs, 0, 0)
+                    // 스티키 FORCE(Gemini Round 2 P0): FORCE 보관 뒤 같은 화면의 정기 프레임이 와도 force 를 유지하며,
+                    //  queuedAtMs·rateRetries·socketRetries 는 절대 리셋하지 않는다 — 매초 리셋되면 TTL 1800ms 와
+                    //  MAX_SOCKET_RETRIES 2 가 무력화되어 250ms 무한 재전송 루프가 된다.
+                    cur.force -> Frame(jpeg, cw, ch, digest, true, cur.queuedAtMs, cur.rateRetries, cur.socketRetries)
                     // 같은 화면 반복 캡처 — TTL 기준 시각·재시도 카운터를 유지해 TTL 을 무한 연장하지 않는다.
-                    Frame(jpeg, cw, ch, digest, false, cur.queuedAtMs, cur.rateRetries, cur.socketRetries)
+                    else -> Frame(jpeg, cw, ch, digest, false, cur.queuedAtMs, cur.rateRetries, cur.socketRetries)
                 }
             }
             else -> Frame(jpeg, cw, ch, digest, force, nowMs, 0, 0)
@@ -118,6 +120,19 @@ class PendingVideoFrame(
             current = null
             seqCounter += 1L
         }
+    }
+
+    /**
+     * v1.2.10-test (code 75, Gemini Round 2 P0): 전송 시작 전 [expectedSeq] 와 지금 seq 가 같을 때만 비우는
+     * 세대 대조 clear(ABA 방지) — 전송 도중 새 프레임이 들어왔으면 그 프레임은 살린다.
+     */
+    @Synchronized
+    fun clearIfSeq(expectedSeq: Long): Boolean {
+        if (seqCounter != expectedSeq) return false
+        if (current == null) return false
+        current = null
+        seqCounter += 1L
+        return true
     }
 
     fun socketRetryDelay(): Long = socketRetryDelayMs

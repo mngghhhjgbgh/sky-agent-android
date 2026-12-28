@@ -219,13 +219,16 @@ class PreToolSpeechGate(
         }
         val holdMs = if (holdingSinceMs > 0L) (nowMs - holdingSinceMs).coerceAtLeast(0L) else 0L
         val question = try {
-            QuestionMarkerPolicy.isQuestionLike(heldTranscript.toString())
+            // Gemini Round 2 P1: 넓은 hasQuestionMarker 대신 엄격한 직접 질문 판정 — 진행형 예고 오플러시 방지.
+            QuestionMarkerPolicy.isStrictDirectQuestion(heldTranscript.toString())
         } catch (_: Throwable) {
             false
         }
         if (question && readOnlyTool) {
-            // 질문 + 읽기 전용 조회 도구: 즉시 플러시하고 다음 세그먼트 재장전을 위해 ARMED 로 둔다.
-            flushNow(State.ARMED, nowMs)
+            // 질문 + 읽기 전용 조회 도구: 즉시 플러시한다.
+            // Gemini Round 2 P1: 플러시 뒤 상태는 BYPASS — 같은 발화의 꼬리 PCM 턍크가 다시 HOLDING 에 잡혀
+            //  질문 끝 음절이 1.1초 끊기거나 폐기되는 것을 막는다. 재장전은 armAfterToolResponse 가 한다.
+            flushNow(State.BYPASS, nowMs)
             return Dropped(0, 0, holdMs, questionFlushed = true)
         }
         val dropped = Dropped(heldPcmBytes, heldTranscript.length, holdMs, questionDropped = question)

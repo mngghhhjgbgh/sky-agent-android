@@ -77,6 +77,12 @@ class WindowScreenshotCapturer(
     @Volatile
     private var inFlightSinceMs: Long = 0L
 
+    /** v1.2.10-test (code 75, Gemini Round 2 P1): 요청 세대 번호 — 뒤늦은 이전 콜백이 새 요청의 inFlight 를 덮지 않게. */
+    private var nextReqId: Long = 0L
+
+    @Volatile
+    private var inFlightReqId: Long = 0L
+
     @Volatile
     private var lastRequestAtMs: Long = 0L
 
@@ -239,6 +245,11 @@ class WindowScreenshotCapturer(
     private fun attempt(fromFreshRequest: Boolean) {
         if (!running) return
         val now = nowMs()
+        // v1.2.10-test (code 75, Gemini Round 2 P1): fresh 우선권 — 대기 중인 fresh 콜백이 있으면 정기 틱은 양보한다.
+        if (!fromFreshRequest && hasQueuedFreshRequests()) {
+            if (inFlight) rerunAfterInFlight = true
+            return
+        }
         val (dw, dh) = try {
             displaySizeProvider()
         } catch (_: Throwable) {
@@ -277,7 +288,7 @@ class WindowScreenshotCapturer(
         val target = choice.target
         if (choice.source != WindowCapturePolicy.SOURCE_WINDOW || target == null) {
             setActive(false, choice.reason)
-            if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+            if (fromFreshRequest) failFreshRequests()
             return
         }
         // v1.2.10-test (code 75, Gemini Round 1 P0): 시스템 최소 간격(≈333ms) 가드.
@@ -296,44 +307,58 @@ class WindowScreenshotCapturer(
         if (inFlight) {
             // v1.2.10-test (code 75): inFlight 워치독 — 콜백 유실로 굳으면 자동 복구(영구 0 FPS 방지).
             if (WindowCapturePolicy.inFlightTimedOut(now, inFlightSinceMs, IN_FLIGHT_TIMEOUT_MS)) {
+                // Gemini Round 2 P1: 세대 번호를 무효화해 뒤늦은 이전 콜백을 무시한다.
                 inFlight = false
                 inFlightSinceMs = 0L
+                inFlightReqId = 0L
                 inflightRecoveries += 1L
                 Log.w(TAG, "window capture inFlight timeout — recovering")
                 handleFailure(WindowCapturePolicy.CODE_INTERNAL, "inflight_timeout")
-                if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+                if (fromFreshRequest) failFreshRequests()
                 return
             }
             if (fromFreshRequest) {
-                // 질문·발화 시점의 FRESH 는 캐시를 먼저 주고, inFlight 가 끝나면 1장 더 캡처하게 한다.
+                // Gemini Round 2 P1: fresh 는 액션 전 캐시를 주지 않는다 — inFlight 완료 직후 attempt(true) 로 신선 1장.
                 rerunAfterInFlight = true
-                deliverFreshFromCacheOrDrop()
             }
             return
         }
         inFlight = true
         inFlightSinceMs = now
         lastRequestAtMs = now
+        val reqId = ++nextReqId
+        inFlightReqId = reqId
         val executor = Executor { r -> handler?.post(r) ?: r.run() }
         val callback = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                if (inFlightReqId != reqId) {
+                    // 세대 불일치(워치독 복구 후 뒤늦은 콜백) — 버퍼만 닫고 무시한다.
+                    try {
+                        screenshot.hardwareBuffer.close()
+                    } catch (_: Throwable) {
+                    }
+                    return
+                }
                 try {
                     handleSuccess(screenshot, target)
                 } catch (t: Throwable) {
                     handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
                     Log.w(TAG, "window screenshot handle failed: ${t.message}")
                 } finally {
-                    inFlight = false
-                    inFlightSinceMs = 0L
+                    if (inFlightReqId == reqId) {
+                        inFlight = false
+                        inFlightSinceMs = 0L
+                    }
                     scheduleRerunAfterInFlight()
                 }
             }
 
             override fun onFailure(errorCode: Int) {
+                if (inFlightReqId != reqId) return
                 inFlight = false
                 inFlightSinceMs = 0L
                 handleFailure(errorCode, null)
-                if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+                if (fromFreshRequest) failFreshRequests()
                 scheduleRerunAfterInFlight()
             }
         }
@@ -346,19 +371,38 @@ class WindowScreenshotCapturer(
         if (!started) {
             inFlight = false
             inFlightSinceMs = 0L
+            inFlightReqId = 0L
             handleFailure(WindowCapturePolicy.CODE_INTERNAL, null)
-            if (fromFreshRequest) deliverFreshFromCacheOrDrop()
+            if (fromFreshRequest) failFreshRequests()
         }
     }
 
-    /** v1.2.10-test (code 75): inFlight 중 들어온 fresh 요청이 있으면 간격 가드를 지켜 한 번 더 캡처한다. */
+    private fun hasQueuedFreshRequests(): Boolean =
+        freshCallbacks.isNotEmpty() || !freshShotCallbacks.isEmpty()
+
+    /**
+     * v1.2.10-test (code 75, Gemini Round 2 P1): fresh 가 캐시(액션 전 스크린샷)로 폴백하지 않게 —
+     * 콜백을 미도착(null)으로 끝내 서비스가 MediaProjection 폴백·타임아웃 경로로 가게 한다.
+     */
+    private fun failFreshRequests() {
+        val pendingShots = drainShots()
+        for (cb in pendingShots) {
+            try {
+                cb(null, null, 0, 0)
+            } catch (_: Throwable) {
+            }
+        }
+        freshCallbacks.clear()
+    }
+
+    /** v1.2.10-test (code 75): inFlight 중 들어온 fresh 요청이 있으면 간격 가드를 지켜 신선 캡처를 다시 실행한다. */
     private fun scheduleRerunAfterInFlight() {
         if (!rerunAfterInFlight) return
         rerunAfterInFlight = false
         if (!running) return
         val wait = WindowCapturePolicy.minGapRemainingMs(nowMs(), lastRequestAtMs).coerceAtLeast(1L)
         try {
-            handler?.postDelayed({ if (running) attempt(fromFreshRequest = false) }, wait)
+            handler?.postDelayed({ if (running) attempt(fromFreshRequest = true) }, wait)
         } catch (_: Throwable) {
         }
     }
@@ -547,15 +591,14 @@ class WindowScreenshotCapturer(
             if (digestPixels.size < n) digestPixels = IntArray(n)
             val px = digestPixels
             bitmap.getPixels(px, 0, w, 0, 0, w, h)
+            // v1.2.10-test (code 75, Gemini Round 2 P1): 0-alloc — 재사용 버퍼 + getPixels 1회, 샘플링(4픽셀 중 1개)만.
             val crc = java.util.zip.CRC32()
-            val buf = ByteArray(4)
             var i = 0
             while (i < n) {
                 val p = px[i]
-                buf[0] = (p and 0xFF).toByte()
-                buf[1] = ((p ushr 8) and 0xFF).toByte()
-                buf[2] = ((p ushr 16) and 0xFF).toByte()
-                crc.update(buf)
+                crc.update(p and 0xFF)
+                crc.update((p ushr 8) and 0xFF)
+                crc.update((p ushr 16) and 0xFF)
                 i += 4
             }
             val v = crc.value
@@ -592,55 +635,6 @@ class WindowScreenshotCapturer(
             out.add(cb)
         }
         return out
-    }
-
-    private fun deliverFreshFromCacheOrDrop() {
-        val pendingShots = drainShots()
-        if (pendingShots.isNotEmpty()) {
-            val jpeg = lastFrameJpeg
-            if (jpeg != null && lastFrameCw > 0 && lastFrameCh > 0) {
-                lastDeliveredFromCache = true
-                val bmp = try {
-                    android.graphics.BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
-                } catch (_: Throwable) {
-                    null
-                }
-                for ((idx, cb) in pendingShots.withIndex()) {
-                    try {
-                        if (bmp != null) {
-                            val shot = if (idx == pendingShots.lastIndex) bmp else try {
-                                bmp.copy(Bitmap.Config.ARGB_8888, true)
-                            } catch (_: Throwable) {
-                                null
-                            }
-                            cb(shot, null, lastFrameCw, lastFrameCh)
-                        } else {
-                            cb(null, jpeg, lastFrameCw, lastFrameCh)
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
-            } else {
-                for (cb in pendingShots) {
-                    try {
-                        cb(null, null, 0, 0)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-        }
-        val pending = ArrayList(freshCallbacks)
-        freshCallbacks.clear()
-        if (pending.isEmpty()) return
-        val jpeg = lastFrameJpeg
-        if (jpeg == null || lastFrameCw <= 0 || lastFrameCh <= 0) return
-        lastDeliveredFromCache = true
-        for (cb in pending) {
-            try {
-                cb(jpeg, lastFrameCw, lastFrameCh)
-            } catch (_: Throwable) {
-            }
-        }
     }
 
     private fun handleFailure(errorCode: Int, reasonOverride: String?) {
