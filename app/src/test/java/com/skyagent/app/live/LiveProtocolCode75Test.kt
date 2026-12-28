@@ -38,7 +38,9 @@ class LiveProtocolCode75Test {
         assertTrue(ko.contains("경로가 명시됐거나 한쪽만 명백하면 즉시 실행, 답이 오면 재질문 없이 바로 실행한다"))
         // 절차는 ④ 안(④ 경로 딜레마 ~ 긍정(응/어/맞아/보내) 사이)에 있어야 한다.
         val idx = ko.indexOf("도구 없이 말로 묻고 턴을 끝내 답을 기다린다")
-        assertTrue(idx > ko.indexOf("④ 경로 딜레마"))
+        val dilemmaItem = ko.indexOf("④ 경로 딜레마: 경로가 미지정이고")
+        assertTrue(dilemmaItem > 0)
+        assertTrue(idx > dilemmaItem)
         assertTrue(idx < ko.indexOf("긍정(응/어/맞아/보내)"))
         // 조건 예시("예: 인스타에서 '사진 찍어줘'")는 넣지 않는다(Gemini Round 1: 카메라 전용 앵커·예산 낭비)
         assertFalse(ko.contains("예: 인스타에서"))

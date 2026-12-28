@@ -35,8 +35,12 @@ class LiveProtocolCode74Test {
         assertTrue(ko.contains("사용자에게 물을 수 있는 경우는 다음 4가지뿐이다"))
         assertTrue(ko.contains("④ 경로 딜레마"))
         // Gemini Round 2 P1: ④는 허용 목록 ①·②·③바로 뒤에 인접 배치(목록의 4번째 항목으로 읽히게).
-        assertTrue(ko.indexOf("④ 경로 딜레마") > ko.indexOf("③ 부작용 차단"))
-        assertTrue(ko.indexOf("④ 경로 딜레마") < ko.indexOf("긍정(응/어/맞아/보내)"))
+        // v1.2.10-test (code 75): [행동 먼저] 첫 줄 예외("(단, ④ 경로 딜레마는 도구 없이 먼저 말로 묻는다)")가
+        //  먼저 나오므로, 허용 목록 항목 자체("④ 경로 딜레마: 경로가 미지정이고")를 기준으로 순서를 확인한다.
+        val dilemmaItem = ko.indexOf("④ 경로 딜레마: 경로가 미지정이고")
+        assertTrue(dilemmaItem > 0)
+        assertTrue(dilemmaItem > ko.indexOf("③ 부작용 차단"))
+        assertTrue(dilemmaItem < ko.indexOf("긍정(응/어/맞아/보내)"))
         // 일반 원칙(카메라 전용 아님): 인앱 기능 vs 기본 앱, 복수 앱·채널·계정·방식
         assertTrue(ko.contains("경로가 미지정이고 실행 수단이 2개 이상 실제로 경합할 때"))
         assertTrue(ko.contains("열린 앱 인앱 기능 대 기본 앱, 복수 앱·채널·계정·방식"))
