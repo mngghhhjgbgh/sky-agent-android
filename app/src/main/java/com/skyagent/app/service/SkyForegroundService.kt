@@ -1798,7 +1798,7 @@ class SkyForegroundService : Service() {
         // v1.2.10-test (code 75, Gemini Round 2 P0): decide→send→onSent→clear 를 videoSendLock 으로 직렬화한다
         //  (캡처 스레드 deliverFrame 과 mainHandler flushPendingVideoFrame 이 동시에 decide==true 를 받아
         //  2 FPS 버스트·순서 역전·ABA 유실을 만드는 것을 막는다).
-        synchronized(videoSendLock) {
+        return synchronized(videoSendLock) {
             // v1.2.8-test (code 53): 송신 적체·비디오 대기 시간을 보고 적응형 네트워크 모드를 갱신한다.
             sampleAdaptiveNetwork()
             val kind = when {
