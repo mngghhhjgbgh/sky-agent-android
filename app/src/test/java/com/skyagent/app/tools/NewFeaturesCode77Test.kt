@@ -121,8 +121,8 @@ class NewFeaturesCode77Test {
     fun quickShortcutsSanitizeLimitsAndRoundTrip() {
         assertEquals(4, QuickShortcuts.defaults(true).size)
         assertEquals(4, QuickShortcuts.defaults(false).size)
-        assertTrue(QuickShortcuts.defaults(true).all { it.any { ch -> ch in '가'..'힣' } })
-        assertTrue(QuickShortcuts.defaults(false).none { ch -> ch in '\uAC00'..'\uD7A3' })
+        assertTrue(QuickShortcuts.defaults(true).all { s -> s.any { ch -> ch.code in 0xAC00..0xD7A3 } })
+        assertTrue(QuickShortcuts.defaults(false).none { s -> s.any { ch -> ch.code in 0xAC00..0xD7A3 } })
 
         val cleaned = QuickShortcuts.sanitize(listOf("  인스타 열어줘  ", "", "인스타 열어줘", "줄바꿈\n문구", "x".repeat(200)))
         assertEquals(3, cleaned.size)
