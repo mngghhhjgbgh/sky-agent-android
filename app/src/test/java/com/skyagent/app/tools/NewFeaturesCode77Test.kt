@@ -95,8 +95,8 @@ class NewFeaturesCode77Test {
         }
         assertEquals(DiagnosticJournal.MAX_TURNS, DiagnosticJournal.turnCount())
         val report = DiagnosticJournal.render(nowMs = 1_700_000_000_000L)
-        assertFalse("오래된 턴은 밀려난다", report.contains("요청 1"))
-        assertTrue(report.contains("요청 12"))
+        assertFalse("오래된 턴은 밀려난다", report.contains("사용자: 요청 1\n"))
+        assertTrue(report.contains("사용자: 요청 12\n"))
         assertTrue(report.contains("기록 턴: 8"))
     }
 
@@ -167,7 +167,8 @@ class NewFeaturesCode77Test {
         // 맥락 초기화 — 목표·승인 슬롯·확인 질문 슬롯이 비워진다.
         t.reset()
         assertEquals("" to "", t.contextGoal())
-        assertEquals("IDLE", t.currentGoalStatus())
+        assertNull(t.activeGoalValue())
+        assertEquals("", t.currentGoalStatus())
         assertNull(t.pendingConfirmationValue())
         assertNull(t.pendingClarifyValue())
         assertTrue(t.currentProfile().empty)

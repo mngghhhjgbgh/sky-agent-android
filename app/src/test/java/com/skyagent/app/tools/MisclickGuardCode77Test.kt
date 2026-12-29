@@ -3,6 +3,7 @@ package com.skyagent.app.tools
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -101,7 +102,7 @@ class MisclickGuardCode77Test {
         m.update(listOf(input(0, 500, 500)), now + 100, stateKey = "h1")
         assertTrue(m.contentMatches("anything"))
         m.clear()
-        assertFalse(m.stateMatches("h1"))
+        assertNull("번호표를 비우면 resolve 는 null", m.resolve(1, now + 2_000L))
         assertTrue(m.contentMatches("anything"))
     }
 

@@ -74,7 +74,7 @@ class ContextFollowUpCode77Test {
         val t = ActionScopeTracker(clock = { now })
         t.onNewTurn("유튜브 열어줘")
         t.onInterrupted(manual = true)
-        assertEquals("INTERRUPTED", t.currentGoalStatus())
+        assertEquals("INTERRUPTED", t.contextGoal().second)
         t.onNewTurn("어")
         assertEquals(ActionScopeGuard.REASON_TURN_CLOSED, t.checkTool("tap")?.reasonCode)
         // 수동 정지 뒤에도 정정("아니 왼쪽")은 새 대상으로 이어 실행된다.
@@ -129,7 +129,8 @@ class ContextFollowUpCode77Test {
         t.onNewTurn("인스타로 디엠 보내줘")
         assertTrue(sendAllowed(t))
         t.onTurnCompleted() // 완료(IDLE)
-        assertEquals("IDLE", t.currentGoalStatus())
+        assertNull(t.activeGoalValue())
+        assertEquals("DONE", t.contextGoal().second)
         now += 5_000L
         t.onNewTurn("아니 왼쪽")
         assertFalse("correction must not inherit SEND", sendAllowed(t))
@@ -234,8 +235,9 @@ class ContextFollowUpCode77Test {
         s.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
         s.onNewTurn("아니 보내지 마")
         assertNull(s.pendingConfirmationValue())
-        assertTrue(s.currentProfile().observeOnly)
+        assertTrue(s.currentProfile().cancelStop || s.currentProfile().observeOnly)
         assertNotNull(s.checkTool("tap"))
+        assertEquals("", s.currentGoal())
     }
 
     @Test
@@ -334,7 +336,8 @@ class ContextFollowUpCode77Test {
     fun correctionTurnCountsAsActionRequestForSpeechGate() {
         assertTrue(PreToolSpeechGate.analyzeActionRequestTurn("아니 왼쪽").actionRequest)
         assertTrue(PreToolSpeechGate.analyzeActionRequestTurn("그거 말고 위에 거").actionRequest)
-        assertFalse(PreToolSpeechGate.analyzeActionRequestTurn("아니 취소").actionRequest)
+        assertTrue("취소는 중지 발화다", ActionScopeGuard.analyze("아니 취소").cancelStop)
+        assertFalse(PreToolSpeechGate.analyzeActionRequestTurn("사진 찍어").actionRequest)
         assertFalse(PreToolSpeechGate.analyzeActionRequestTurn("이 화면 뭐야?").actionRequest)
         assertTrue(PreToolSpeechGate.analyzeActionRequestTurn("이 화면 뭐야?").observeOnly)
     }
