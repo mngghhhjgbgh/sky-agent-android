@@ -355,4 +355,78 @@ class ContextFollowUpCode77Test {
         assertTrue(t.isLocked())
         assertEquals(ActionScopeGuard.REASON_LOCKED, t.checkTool("tap")?.reasonCode)
     }
+
+    // ------------------------------------------------------------ Gemini Round 2 P1: 칩(independent)·백업 창
+
+    @Test
+    fun independentChipClearsPendingConfirmationAndFollowUpContext() {
+        var now = 1_000L
+        val t = ActionScopeTracker(clock = { now })
+        t.onNewTurn("이거 삭제 눌러")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "delete", targetLabel = "삭제")
+        val oldPending = t.pendingConfirmationValue()
+        assertNotNull(oldPending)
+        // 승인·정정 키워드가 섞였어도 칩(독립 새 요청)은 옛 확인 슬롯을 승인하지 않고 폐기한다.
+        t.onNewTurn("설정 확인해줘", independent = true)
+        assertNull("독립 칩은 이전 확인 슬롯을 폐기한다", t.pendingConfirmationValue())
+        assertFalse("독립 칩은 이전 DELETE 확인을 승인하지 않는다", ActionScopeGuard.SideEffect.DELETE in t.currentProfile().allowedSideEffects)
+        assertEquals("설정 확인해줘", t.currentGoal())
+        assertEquals("EXECUTING", t.currentGoalStatus())
+
+        // 질문 대기 중 "응" 칩도 이전 질문의 답(answer)으로 소비하지 않는다.
+        var now2 = 1_000L
+        val q = ActionScopeTracker(clock = { now2 })
+        q.onNewTurn("사진 찍어줘")
+        q.onModelAskedQuestion()
+        q.onNewTurn("응", independent = true)
+        assertFalse("칩 \"응\"은 옛 질문의 답 턴으로 합쳐지지 않는다", q.currentUtterance().contains("사진 찍어줘"))
+        assertEquals("", q.contextGoal().first)
+    }
+
+    @Test
+    fun rejectedGoalBackupIsShortLivedAndDeicticNeverReadsIt() {
+        var now = 1_000L
+        val t = ActionScopeTracker(clock = { now })
+        t.onNewTurn("인스타로 디엠 보내줘")
+        t.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        // bare "아니" 거부(부분 전사) → 백업은 5초짜리
+        t.onNewTurn("아니")
+        assertEquals("", t.currentGoal())
+        // 같은 턴 직후 누적 자막 정정은 열린다.
+        t.onUtterance("아니 왼쪽")
+        assertNull(t.checkTool("tap"))
+        assertEquals("EXECUTING", t.currentGoalStatus())
+
+        // 거부 10초 뒤 지시어("첫 번째 거") — 백업·거부 목표를 부활시키지 않는다.
+        var now2 = 1_000L
+        val r = ActionScopeTracker(clock = { now2 })
+        r.onNewTurn("인스타로 디엠 보내줘")
+        r.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        r.onNewTurn("아니")
+        now2 += 10_000L
+        r.onNewTurn("첫 번째 거")
+        assertEquals(ActionScopeGuard.REASON_NO_ACTION_REQUEST, r.checkTool("tap")?.reasonCode)
+        assertEquals("", r.currentGoal())
+
+        // 거부 6초 뒤에도 정정("아니 왼쪽")은 백업 5초 창을 넘어 부활하지 않는다.
+        var now3 = 1_000L
+        val c = ActionScopeTracker(clock = { now3 })
+        c.onNewTurn("인스타로 디엠 보내줘")
+        c.noteBlocked(ActionScopeGuard.REASON_SIDE_EFFECT, stopTurn = false, category = "send", targetLabel = "보내기")
+        c.onNewTurn("아니")
+        now3 += 6_000L
+        c.onNewTurn("아니 왼쪽")
+        assertEquals(ActionScopeGuard.REASON_NO_ACTION_REQUEST, c.checkTool("tap")?.reasonCode)
+        assertEquals("", c.currentGoal())
+
+        // reset() 은 백업을 반드시 비운다.
+        var now4 = 1_000L
+        val z = ActionScopeTracker(clock = { now4 })
+        z.onNewTurn("사진 찍어줘")
+        z.onModelAskedQuestion()
+        z.onNewTurn("아니")
+        z.reset()
+        z.onNewTurn("아니 왼쪽")
+        assertEquals(ActionScopeGuard.REASON_NO_ACTION_REQUEST, z.checkTool("tap")?.reasonCode)
+    }
 }

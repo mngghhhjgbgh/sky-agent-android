@@ -4975,8 +4975,23 @@ class SkyAccessibilityService : AccessibilityService() {
      *    재캡처 2회·배지 없는 스크린샷을 만들지 않는다.
      *  - 화면 전환·키보드·대화상자·인앱 탭 이동은 그대로 감지한다.
      */
+    /**
+     * v1.2.10-test (code 77, Gemini Round 2 P1): 캡처↔스캔 일치 판정용 frameSyncKey = 하드 키 + 클릭 가능 요소 레이아웃 앵커.
+     *  스크롤·리스트 밀림은 클릭 요소 중심 양자화 좌표가 바뀌어 해시가 달라지고, 숫자·시계·커서·타이핑 변화는 그대로다.
+     */
     fun screenStateKey(): String = try {
-        somHardStateKey()
+        val (sw, sh) = screenSize()
+        val active = try {
+            rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+        val layout = try {
+            clickableLayoutHash(active, sw, sh)
+        } catch (_: Throwable) {
+            "none"
+        }
+        SomStatePolicy.frameSyncKey(somHardStateKey(), layout)
     } catch (_: Throwable) {
         ""
     }
@@ -5208,15 +5223,16 @@ class SkyAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 상단 17% 영역의 비휘발성 글자 라벨 수집(구조 앵커용 — 깊이·개수 제한). */
+    /** 상단 17% 라벨 + 하단 12% 탭 선택 상태("~s:" 선택 / "~:" 비선택) + 시트/다이얼로그 표식("#sheet") — 구조 앵커용(깊이·개수 제한). */
     private fun topAnchorLabels(active: AccessibilityNodeInfo?, w: Int, h: Int): List<String> {
         if (active == null || w <= 0 || h <= 0) return emptyList()
         val maxY = h * SomStatePolicy.TOP_ANCHOR_MAX_NORM_Y / 1000
+        val minBottomY = h * 880 / 1000
         val out = ArrayList<String>(SomStatePolicy.TOP_ANCHOR_MAX_LABELS * 2)
         val counter = intArrayOf(0)
         val rect = Rect()
         try {
-            collectTopAnchorLabels(active, out, counter, 0, rect, maxY)
+            collectTopAnchorLabels(active, out, counter, 0, rect, maxY, minBottomY)
         } catch (_: Throwable) {
         }
         return out
@@ -5228,21 +5244,30 @@ class SkyAccessibilityService : AccessibilityService() {
         counter: IntArray,
         depth: Int,
         rect: Rect,
-        maxY: Int
+        maxY: Int,
+        minBottomY: Int
     ) {
         if (depth > 16 || counter[0] >= 60 || out.size >= SomStatePolicy.TOP_ANCHOR_MAX_LABELS * 2) return
         counter[0]++
         try {
-            if (!isPasswordNode(node)) {
+            val cls = node.className?.toString().orEmpty()
+            val rid = node.viewIdResourceName.orEmpty()
+            if (cls.contains("BottomSheet") || cls.contains("Dialog") || rid.contains("bottom_sheet") || rid.contains("dialog")) {
+                out.add("#sheet")
+            } else if (!isPasswordNode(node)) {
                 val t = node.text?.toString()?.trim().orEmpty()
                 val d = node.contentDescription?.toString()?.trim().orEmpty()
                 val raw = if (t.isNotEmpty()) t else d
-                if (raw.isNotEmpty()) {
-                    node.getBoundsInScreen(rect)
-                    if (rect.height() > 0 && (rect.top + rect.bottom) / 2 <= maxY) {
-                        val n = SomStatePolicy.normalizeAnchorLabel(raw)
-                        if (n.isNotEmpty()) out.add(n)
-                    }
+                node.getBoundsInScreen(rect)
+                val cy = (rect.top + rect.bottom) / 2
+                val h0 = rect.height()
+                val tail = if (rid.isNotEmpty()) rid.substringAfterLast('/') else ""
+                if (cy > maxY && cy >= minBottomY && h0 > 0 && (raw.isNotEmpty() || tail.isNotEmpty())) {
+                    val base = SomStatePolicy.normalizeAnchorLabel(if (raw.isNotEmpty()) raw else tail)
+                    if (base.isNotEmpty()) out.add((if (node.isSelected) "~s:" else "~:") + base)
+                } else if (raw.isNotEmpty() && h0 > 0 && cy <= maxY) {
+                    val n = SomStatePolicy.normalizeAnchorLabel(raw)
+                    if (n.isNotEmpty()) out.add(n)
                 }
             }
         } catch (_: Throwable) {
@@ -5260,7 +5285,62 @@ class SkyAccessibilityService : AccessibilityService() {
                 null
             } ?: continue
             try {
-                collectTopAnchorLabels(child, out, counter, depth + 1, rect, maxY)
+                collectTopAnchorLabels(child, out, counter, depth + 1, rect, maxY, minBottomY)
+            } finally {
+                recycleNodeCompat(child)
+            }
+        }
+    }
+
+    /** 화면 내 보이는 클릭 가능 요소 중심을 24px 격자로 양자화해 목록 해시로 만든다(최대 24개, 깊이 14·80노드 제한). */
+    private fun clickableLayoutHash(active: AccessibilityNodeInfo?, w: Int, h: Int): String {
+        if (active == null || w <= 0 || h <= 0) return "none"
+        val pts = ArrayList<String>(24)
+        val counter = intArrayOf(0)
+        val rect = Rect()
+        try {
+            collectClickablePoints(active, pts, counter, 0, rect, w, h)
+        } catch (_: Throwable) {
+        }
+        return SomStatePolicy.layoutHash(pts)
+    }
+
+    private fun collectClickablePoints(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        counter: IntArray,
+        depth: Int,
+        rect: Rect,
+        w: Int,
+        h: Int
+    ) {
+        if (depth > 14 || counter[0] >= 80 || out.size >= 24) return
+        counter[0]++
+        try {
+            if (node.isClickable && (node.isVisibleToUser || depth == 0)) {
+                node.getBoundsInScreen(rect)
+                if (rect.width() > 0 && rect.height() > 0 && rect.right > 0 && rect.bottom > 0 && rect.left < w && rect.top < h) {
+                    val cx = (rect.left + rect.right) / 2
+                    val cy = (rect.top + rect.bottom) / 2
+                    out.add(SomStatePolicy.quantizePoint(cx, cy))
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            if (counter[0] >= 80 || out.size >= 24) break
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            try {
+                collectClickablePoints(child, out, counter, depth + 1, rect, w, h)
             } finally {
                 recycleNodeCompat(child)
             }

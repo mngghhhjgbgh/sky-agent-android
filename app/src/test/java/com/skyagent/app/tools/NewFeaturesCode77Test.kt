@@ -199,4 +199,29 @@ class NewFeaturesCode77Test {
         assertTrue("EN prompt ≤ 9000", en.length <= 9000)
         assertEquals("EN 프롬프트 한글 0자", 0, hangul.findAll(en).count())
     }
+
+    // ------------------------------------------------------------ Gemini Round 2 P1: 전사·목표의 계좌·카드·OTP 마스킹
+
+    @Test
+    fun journalMasksAccountCardAndOtpInTranscriptGoalAndTargets() {
+        DiagnosticJournal.reset()
+        DiagnosticJournal.onUserTurn("계좌 110-123-456789 로 보내줘 인증번호 482910 입력해줘", independent = false)
+        DiagnosticJournal.onGoal("카드 1234-5678-9012-3456 결제 확인", "EXECUTING")
+        DiagnosticJournal.onToolCall("tap_text", org.json.JSONObject().put("text", "비밀번호 482910"))
+        DiagnosticJournal.onToolResult(
+            "tap_text",
+            org.json.JSONObject()
+                .put("status", "error")
+                .put("reason", "x")
+                .put("tapped_target", org.json.JSONObject().put("label", "인증번호 482910"))
+        )
+        DiagnosticJournal.onModelOutput("인증번호 482910 를 입력할게요")
+        val r = DiagnosticJournal.render()
+        for (secret in listOf("110-123-456789", "1234-5678-9012-3456", "482910")) {
+            assertFalse("leaked $secret", r.contains(secret))
+        }
+        assertTrue(r.contains("***-***-******"))
+        assertTrue(r.contains("****-****-****-****"))
+        assertTrue(r.contains("****"))
+    }
 }

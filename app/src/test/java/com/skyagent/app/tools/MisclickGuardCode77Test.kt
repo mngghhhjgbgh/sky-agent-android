@@ -2,6 +2,7 @@ package com.skyagent.app.tools
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -163,5 +164,32 @@ class MisclickGuardCode77Test {
         // moving beyond tolerance is still rejected in strict mode.
         val far = TapTargetSnap.checkLiveMove("보내기", "composer_send", 100, 100, live, strict = true)
         assertTrue(far.moved)
+    }
+
+    // ------------------------------------------------------------ Gemini Round 2 P1: frameSyncKey·하단 탭/시트 앵커
+
+    @Test
+    fun frameSyncKeySeparatesScrollShiftFromNumberChanges() {
+        val hard = "com.instagram.android|0|none|1|abc"
+        val base = listOf("540,180", "936,400", "120,900")
+        val sameAgain = listOf("540,180", "936,400", "120,900")
+        val shifted = listOf("540,205", "936,430", "120,900")
+        val k0 = SomStatePolicy.frameSyncKey(hard, SomStatePolicy.layoutHash(base))
+        val k1 = SomStatePolicy.frameSyncKey(hard, SomStatePolicy.layoutHash(sameAgain))
+        val k2 = SomStatePolicy.frameSyncKey(hard, SomStatePolicy.layoutHash(shifted))
+        assertEquals("레이아웃이 같으면 frameSyncKey 같다(숫자·커서 변화 무시)", k0, k1)
+        assertNotEquals("스크롤로 클릭 요소가 밀리면 frameSyncKey 가 달라진다", k0, k2)
+        assertEquals("24px 격자 양자화", "1,1", SomStatePolicy.quantizePoint(30, 40))
+        assertEquals("none", SomStatePolicy.layoutHash(emptyList()))
+    }
+
+    @Test
+    fun anchorHashSeparatesBottomTabSelectionAndSheetFromTopOnlyChanges() {
+        val base = SomStatePolicy.topAnchorHash(listOf("Instagram", "검색", "~:홈", "~:게시물", "~s:프로필"))
+        val tabSwitched = SomStatePolicy.topAnchorHash(listOf("Instagram", "검색", "~s:홈", "~:게시물", "~:프로필"))
+        val sheetOpened = SomStatePolicy.topAnchorHash(listOf("Instagram", "검색", "~:홈", "~:게시물", "~s:프로필", "#sheet"))
+        assertNotEquals(base, tabSwitched)
+        assertNotEquals(base, sheetOpened)
+        assertEquals(base, SomStatePolicy.topAnchorHash(listOf("Instagram", "검색", "~:홈", "~:게시물", "~s:프로필")))
     }
 }

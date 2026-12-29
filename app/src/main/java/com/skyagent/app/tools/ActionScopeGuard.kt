@@ -1429,7 +1429,7 @@ class ActionScopeTracker(
             return FollowUpRef(lastGoal, maxOf(goalUpdatedAtMs, goalCompletedAtMs), goalStatus == GoalStatus.AWAITING_CLARIFY)
         }
         if (lastGoalBackup.isNotBlank() && lastGoalBackupAtMs > 0L &&
-            nowMs - lastGoalBackupAtMs <= ActionScopeTracker.FOLLOWUP_GOAL_TTL_MS
+            nowMs - lastGoalBackupAtMs <= ActionScopeTracker.BACKUP_GOAL_TTL_MS
         ) {
             return FollowUpRef(lastGoalBackup, lastGoalBackupAtMs, false)
         }
@@ -1498,22 +1498,20 @@ class ActionScopeTracker(
             openFollowUpLocked(t, p, ref, "answer")
             return true
         }
-        // 2) 정정("아니 왼쪽", "그거 말고 위에 거") — 정정 표지가 있고 활성·완료·백업 목표가 45초 안에 있을 때만.
-        val refFresh = ref.atMs > 0L && now - ref.atMs <= FOLLOWUP_GOAL_TTL_MS
+        // 2) 정정("아니 왼쪽", "그거 말고 위에 거") — 정정 표지가 있고 활성·완료 목표 45초(백업은 같은 턴 복구용 5초) 안일 때만.
+        val refWindow = if (lastGoal.isBlank()) BACKUP_GOAL_TTL_MS else FOLLOWUP_GOAL_TTL_MS
+        val refFresh = ref.atMs > 0L && now - ref.atMs <= refWindow
         if (refFresh && ActionScopeGuard.hasCorrectionMarker(t) && ActionScopeGuard.isCorrectionPayload(t)) {
             openFollowUpLocked(t, p, ref, "correction")
             return true
         }
-        // 3) 방향·위치·순번 지시어("첫 번째 거", "밑에 거") — 활성 질문 대기·방금 완료·백업(40초)일 때만.
-        //    중단(INTERRUPTED) 뒤에는 맨 지시어만으로 열지 않는다(명시 재개·정정은 각각 기존 경로).
+        // 3) 방향·위치·순번 지시어("첫 번째 거", "밑에 거") — 활성·방금 완료 목표(45초)일 때만. 백업은 읽지 않는다(중단 제외).
         if (ActionScopeGuard.isDeicticFollowUp(t)) {
             val activeRecent = (goalStatus == GoalStatus.EXECUTING || goalStatus == GoalStatus.AWAITING_CLARIFY ||
                 goalStatus == GoalStatus.AWAITING_CONFIRM) && goalUpdatedAtMs > 0L &&
                 now - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS
             val completedRecent = goalCompletedAtMs > 0L && now - goalCompletedAtMs <= FOLLOWUP_GOAL_TTL_MS
-            val backupRecent = lastGoal.isBlank() && lastGoalBackupAtMs > 0L &&
-                now - lastGoalBackupAtMs <= FOLLOWUP_GOAL_TTL_MS
-            if (activeRecent || completedRecent || backupRecent) {
+            if (activeRecent || completedRecent) {
                 openFollowUpLocked(t, p, ref, "deictic")
                 return true
             }
@@ -1632,6 +1630,25 @@ class ActionScopeTracker(
             val nowSpeech = clock()
             lastUserSpeechAtMs = nowSpeech
             turnFirstTranscriptAtMs = nowSpeech
+        }
+        // v1.2.10-test (code 77, Gemini Round 2 P1): 빠른 실행 칩(independent)은 항상 독립 새 요청이다 —
+        //  승인·확인·질문 대기 슬롯과 직전 목표·백업·답변 문맥을 먼저 전부 폐기해 옛 작업을 승인하거나 답으로 소비하지 않는다.
+        if (independent) {
+            pendingConfirmation = null
+            confirmedGrant = null
+            clarifyPending = null
+            clarifyConfirmedText = ""
+            clarifyConfirmedTurnId = -1L
+            lastGoal = ""
+            lastGoalBackup = ""
+            lastGoalBackupAtMs = 0L
+            goalStatus = GoalStatus.IDLE
+            goalCompletedAtMs = 0L
+            goalUpdatedAtMs = 0L
+            answerTurn = false
+            answerGoalText = ""
+            inheritedProfile = false
+            ackInherited = false
         }
         val pending = pendingConfirmation
         if (pending != null) {
@@ -2355,8 +2372,15 @@ class ActionScopeTracker(
          */
         const val AWAITING_GOAL_TTL_MS = 45_000L
 
-        /** v1.2.10-test (code 77, Gemini Round 1): 정정·후속 지시어 연결 창 — 활성·완료·백업 목표에서 45초. */
+        /** v1.2.10-test (code 77, Gemini Round 1): 정정·후속 지시어 연결 창 — 활성·완료 목표에서 45초. */
         const val FOLLOWUP_GOAL_TTL_MS = 45_000L
+
+        /**
+         * v1.2.10-test (code 77, Gemini Round 2 P1): 부분 전사("아니" → "아니 왼쪽") 복구용 직전 목표 백업 창.
+         *  같은 턴 안 누적 자막이 이어질 시간만 짧게(5초) 둔다 — 거부·완료된 옛 목표가 지시어("첫 번째 거")로
+         *  한참 뒤 부활하지 않게 deictic 경로는 백업을 읽지 않는다.
+         */
+        const val BACKUP_GOAL_TTL_MS = 5_000L
 
         /** 바지인 직후 이어가기("계속해")를 받아 줄 수 있는 보존 시간. */
         const val INTERRUPTED_GOAL_TTL_MS = 40_000L

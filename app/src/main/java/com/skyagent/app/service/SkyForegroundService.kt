@@ -1199,24 +1199,19 @@ class SkyForegroundService : Service() {
     fun resetContext(): Boolean {
         if (!running) return false
         return try {
-            val pending = toolExecutor?.onManualBargeIn().orEmpty()
-            if (pending.isNotEmpty()) {
-                val cancelledJson = JSONObject().apply {
-                    put("status", "cancelled_by_user")
-                    put("reason", "context_reset")
-                }
-                for ((id, name) in pending) {
-                    try {
-                        sendOrQueueToolResponse(id, name, cancelledJson)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
+            // v1.2.10-test (code 77, Gemini Round 2 P0 확인): 진행 중·보류 중 도구 job 을 모두 취소하고
+            //  call id 마다 cancelled_by_user 를 respondedIds 단일 응답 보장으로 정확히 1회만 보낸다.
+            val cancelled = toolExecutor?.cancelAllForContextReset() ?: 0
+            if (cancelled > 0) Log.i(TAG, "context reset cancelled $cancelled in-flight/held tool calls")
             try {
                 speechGate.cancel()
             } catch (_: Throwable) {
             }
             val ok = toolExecutor?.resetContext() ?: false
+            try {
+                userTurnTracker.reset()
+            } catch (_: Throwable) {
+            }
             AgentState.clearInterim()
             publishContext()
             updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)

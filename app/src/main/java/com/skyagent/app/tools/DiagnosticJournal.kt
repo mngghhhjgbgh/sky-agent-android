@@ -37,6 +37,10 @@ object DiagnosticJournal {
     private val PHONE = Regex("(?<!\\d)(0\\d{1,2})[-. ]?(\\d{3,4})[-. ]?(\\d{4})(?!\\d)")
     private val EMAIL = Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
     private val RRN = Regex("(?<!\\d)\\d{6}[- ]?\\d{7}(?!\\d)")
+    // v1.2.10-test (code 77, Gemini Round 2 P1 프라이버시): 카드번호(16자리)·계좌번호꼴(하이픈 2~3군)·OTP/비밀번호 숫자.
+    private val CARD = Regex("(?<!\\d)\\d{4}[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{4}(?!\\d)")
+    private val ACCOUNT = Regex("(?<!\\d)\\d{2,4}-\\d{2,6}-\\d{2,7}(?!\\d)")
+    private val OTP_LABELED = Regex("(?i)((?:인증\\s?번호|인증\\s?코드|비밀\\s?번호|비번|otp|password|passcode)[^0-9]{0,8})\\d{4,8}")
 
     @Synchronized
     fun reset() {
@@ -53,6 +57,9 @@ object DiagnosticJournal {
         var out = SecretRedactor.redact(text)
         out = EMAIL.replace(out, "***@***")
         out = RRN.replace(out, "******-*******")
+        out = CARD.replace(out, "****-****-****-****")
+        out = ACCOUNT.replace(out, "***-***-******")
+        out = OTP_LABELED.replace(out, "$1****")
         out = PHONE.replace(out, "***-****-****")
         return out
     }

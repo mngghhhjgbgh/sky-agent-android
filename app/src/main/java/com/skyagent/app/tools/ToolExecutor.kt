@@ -306,6 +306,32 @@ class ToolExecutor(
         }
     }
 
+    /**
+     * v1.2.10-test (code 77, Gemini Round 2 P0 확인): 맥락 초기화용 일괄 취소.
+     *  - 진행 중·전사 보류 중인 모든 도구 job 을 취소하고, 각 call id 마다 cancelled_by_user 응답을
+     *    **정확히 1회** deliverToolResult(respondedIds 단일 응답 보장)로 보낸다 — 중복 응답 1007 단절·보류 미응답 교착 둘 다 없게.
+     *  - SendAttemptGuard(12초 중복 전송 방어)는 건드리지 않는다.
+     */
+    fun cancelAllForContextReset(): Int {
+        val pending = onManualBargeIn()
+        var sent = 0
+        val cancelledJson = JSONObject().apply {
+            put("status", "cancelled_by_user")
+            put("reason", "context_reset")
+            put("ok", false)
+            put("executed_now", false)
+            put("not_done_yet", true)
+        }
+        for ((id, name) in pending) {
+            try {
+                deliverToolResult(id, name, cancelledJson)
+                sent++
+            } catch (_: Throwable) {
+            }
+        }
+        return sent
+    }
+
     /** v1.2.10-test (code 76): 세션 연결·재개 직후 — 턴 권한과 남은 배치를 닫는다(사용자 발화 없이 자발 호출 금지). */
     fun onSessionConnected() {
         try {

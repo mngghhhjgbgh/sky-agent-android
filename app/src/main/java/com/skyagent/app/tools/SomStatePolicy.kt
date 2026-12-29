@@ -70,6 +70,24 @@ object SomStatePolicy {
     fun isHardStale(storedHard: String, currentHard: String): Boolean =
         storedHard.isNotEmpty() && storedHard != currentHard
 
+    /**
+     * v1.2.10-test (code 77, Gemini Round 2 P1): 캡처↔스캔 일치(frameSynced)용 레이아웃 앵커.
+     *  클릭 가능 요소 중심을 [LAYOUT_CELL] 격자에 양자화해 목록으로 만든다 — 스크롤·리스트 밀림으로 요소들이
+     *  옮겨지면 해시가 달라지고, 숫자·시각·커서·타이핑 표시 변화는 중심이 그대로라 해시가 같다.
+     *  (하드 키는 tap_id stale 판정에 그대로 두고, frameSyncKey 에만 더한다.)
+     */
+    const val LAYOUT_CELL = 24
+
+    fun quantizePoint(x: Int, y: Int): String = "${x / LAYOUT_CELL},${y / LAYOUT_CELL}"
+
+    fun layoutHash(points: List<String>): String {
+        if (points.isEmpty()) return "none"
+        return Integer.toHexString(points.joinToString("|").hashCode())
+    }
+
+    /** 구조 앵커 라벨(하단 탭 선택 표시 "~s"·시트/다이얼로그 "#sheet" 포함)을 그대로 받므로 하단 전환도 구분된다. */
+    fun frameSyncKey(hardKey: String, layout: String): String = "$hardKey|$layout"
+
     /** tap_id 신선도 판정 결과. */
     enum class TapFreshness {
         /** 하드 키 일치 + 라이브 요소 일치(또는 내용 변화 없음) → 탭 진행. */
