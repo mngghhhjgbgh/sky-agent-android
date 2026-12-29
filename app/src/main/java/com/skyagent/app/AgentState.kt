@@ -73,6 +73,18 @@ object AgentState {
     val toolLog = MutableStateFlow<List<String>>(emptyList())
     val accessibilityConnected = MutableStateFlow(false)
 
+    /**
+     * v1.2.10-test (code 77): 지금 기억하고 있는 목표·상태(목표·맥락 카드용).
+     *  - 값이 실제로 바뀔 때만 방출한다(Gemini Round 1: 불필요한 UI 재구성 방지).
+     */
+    val goalText = MutableStateFlow("")
+    val goalStatus = MutableStateFlow("")
+
+    fun setGoalContext(text: String, status: String) {
+        if (goalText.value != text) goalText.value = text
+        if (goalStatus.value != status) goalStatus.value = status
+    }
+
     /** v1.0.4: 마지막으로 잡은 오류/크래시 요약. 메인 화면에 보여 줘 원인을 바로 알 수 있게 한다. */
     val lastCrash = MutableStateFlow("")
 

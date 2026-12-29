@@ -375,7 +375,15 @@ class PreToolSpeechGate(
             } catch (_: Throwable) {
                 false
             }
-            return TurnIntent(actionRequest = strong, observeOnly = profile.observeOnly)
+            // v1.2.10-test (code 77): "아니 왼쪽"·"그거 말고 위에 거" 같은 정정도 직전 목표를 이어가는 행동 턴이다
+            //  (중지·관찰 질문은 제외). 사전 발화 게이트·예고-멈춤 넛지가 정정 턴에서도 작동한다.
+            val correction = try {
+                !profile.observeOnly && !ActionScopeGuard.isHardCancelRequest(utterance) &&
+                    ActionScopeGuard.isCorrectionPayload(utterance)
+            } catch (_: Throwable) {
+                false
+            }
+            return TurnIntent(actionRequest = strong || correction, observeOnly = profile.observeOnly)
         }
 
         /**

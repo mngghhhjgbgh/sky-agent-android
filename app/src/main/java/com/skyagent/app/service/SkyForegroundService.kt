@@ -73,6 +73,7 @@ import com.skyagent.app.overlay.OverlayController
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
 import com.skyagent.app.tools.CommandDeduplicator
+import com.skyagent.app.tools.DiagnosticJournal
 import com.skyagent.app.tools.ActionStallNudgePolicy
 import com.skyagent.app.tools.QuestionMarkerPolicy
 import com.skyagent.app.tools.PostActionVerification
@@ -1118,7 +1119,9 @@ class SkyForegroundService : Service() {
                 } catch (_: Throwable) {
                     0L
                 }
-            }
+            },
+            // v1.2.10-test (code 77): 목표·맥락·턴 상태 변경 시 메인 화면 목표 카드·진단 저널에 반영한다.
+            onContextChanged = { publishContext() }
         )
 
         connectLive()
@@ -1163,6 +1166,65 @@ class SkyForegroundService : Service() {
             AgentState.addToolLog(L.t("화면 캡처 없이 시작 (음성 + 접근성)", "Started without screen capture (voice + accessibility)"))
         }
 
+    }
+
+    /**
+     * v1.2.10-test (code 77): 목표·맥락을 UI(AgentState.goalText/goalStatus)와 진단 저널에 반영한다.
+     *  - 상태 코드: EXECUTING / AWAITING_CLARIFY / AWAITING_CONFIRM / INTERRUPTED / DONE(방금 완료) / "".
+     *  - 값이 바뀔 때만 상태 플로우를 갱신한다(AgentState.setGoalContext).
+     */
+    private fun publishContext() {
+        try {
+            val summary = toolExecutor?.contextSummary().orEmpty()
+            val goal = summary.substringBefore('|')
+            val code = summary.substringAfter('|', "")
+            val label = when (code) {
+                "EXECUTING" -> L.t("실행 중", "Running")
+                "AWAITING_CLARIFY" -> L.t("질문 답변 대기", "Waiting for answer")
+                "AWAITING_CONFIRM" -> L.t("확인 대기", "Waiting for confirmation")
+                "INTERRUPTED" -> L.t("중단됨", "Interrupted")
+                "DONE" -> L.t("방금 완료", "Just finished")
+                else -> ""
+            }
+            AgentState.setGoalContext(goal, label)
+            DiagnosticJournal.onGoal(goal, label)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 77): 메인 화면 '맥락 초기화' 1탭 — 진행 중 작업 취소·목표/확인/체크리스트 초기화.
+     *  SendAttemptGuard(12초 중복 전송 방어)는 건드리지 않는다.
+     */
+    fun resetContext(): Boolean {
+        if (!running) return false
+        return try {
+            val pending = toolExecutor?.onManualBargeIn().orEmpty()
+            if (pending.isNotEmpty()) {
+                val cancelledJson = JSONObject().apply {
+                    put("status", "cancelled_by_user")
+                    put("reason", "context_reset")
+                }
+                for ((id, name) in pending) {
+                    try {
+                        sendOrQueueToolResponse(id, name, cancelledJson)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            try {
+                speechGate.cancel()
+            } catch (_: Throwable) {
+            }
+            val ok = toolExecutor?.resetContext() ?: false
+            AgentState.clearInterim()
+            publishContext()
+            updateStatus(L.t("듣는 중", "Listening"), COLOR_GREEN)
+            DiagnosticJournal.onUserTurn(L.t("맥락 초기화 버튼", "Context reset button"), independent = true)
+            ok
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**
@@ -2957,7 +3019,18 @@ class SkyForegroundService : Service() {
                 // v1.1.4: 도구까지 진행했던 작업이 중단됐으면 중단됨으로 기록한다.
                 recordMemoryTurn(prefixOverride = L.t("중단됨", "Interrupted"))
                 // v1.2.9-test (code 69): 바지인으로 모델 응답이 끊겼다 — 진행 중 목표를 INTERRUPTED 로(재연결 비주입).
-                toolExecutor?.onModelInterrupted()
+                // v1.2.10-test (code 77, Gemini Round 1 RC-A8): 모델이 질문을 말하는 도중의 바지인이면 질문 대기(AWAITING_*)를
+                //  유지한다 — 사용자의 다음 말은 "그 질문의 답"이다. 음성 출력 전사가 질문 어미를 담고 있으면 실행 중이었어도
+                //  질문 대기로 올린다(바지인으로 끊긴 응답도 답을 기다린다).
+                val interruptedOut = try {
+                    userTurnOutputTranscript.toString()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val questionHeard = interruptedOut.isNotBlank() &&
+                    QuestionMarkerPolicy.isStrictDirectQuestion(interruptedOut) &&
+                    !QuestionMarkerPolicy.isCourtesyClosingQuestion(interruptedOut)
+                toolExecutor?.onModelInterrupted(manual = false, modelAskedQuestion = questionHeard)
                 synchronized(memoryLock) { memoryAwaitingUser = true }
                 // 끊긴 답변은 여기서 턴을 닫아, 뒤이어 들어오는 사용자의 새 말이 새 턴 자막으로 보이게 한다.
                 AgentState.closeTurn()
@@ -3029,6 +3102,11 @@ class SkyForegroundService : Service() {
                 // v1.2.7-test (code 51): 조각(delta)이 아니라 이번 턴의 누적 전체 발화를 넘겨야
                 //  의도-범위 가드·체크리스트가 "인스타에서 디엠 눌러" 전체를 본다.
                 val fullUtterance = userTurnTracker.currentUtterance()
+                try {
+                    if (turnEvent.newTurn) DiagnosticJournal.onUserTurn(fullUtterance)
+                    else DiagnosticJournal.onUserUtterance(fullUtterance)
+                } catch (_: Throwable) {
+                }
                 if (turnEvent.newTurn || turnEvent.repeatAllowed) {
                     if (turnEvent.newTurn) {
                         // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
@@ -3621,6 +3699,10 @@ class SkyForegroundService : Service() {
             noteMemoryOutput(clean)
             AgentState.appendAgentText(clean)
             overlay.updateTranscript(AgentState.turns.value)
+            try {
+                DiagnosticJournal.onModelOutput(clean)
+            } catch (_: Throwable) {
+            }
             // v1.2.9-test (code 66.2): 자막은 누적만 하고, 판정은 turnComplete 시점의 완성 턴 자막으로 1회 한다
             //  (스트리밍 중간 조각의 "전송했"…이 뒤의 "나요?/는데"를 보기 전에 오탐하던 문제 방지).
             // v1.2.9-test (code 66.3): UI 경고 배지는 스트리밍 중에도 즉시 띄운다(정정 문구·횟수는 소모하지 않음).
@@ -3867,7 +3949,7 @@ class SkyForegroundService : Service() {
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
             // v1.2.9-test (code 69): 남은 응답을 끝냈으니 진행 중 작업은 중단 상태로 닫는다.
-            toolExecutor?.onModelInterrupted()
+            toolExecutor?.onModelInterrupted(manual = true)
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false
@@ -4622,7 +4704,7 @@ class SkyForegroundService : Service() {
      * v1.0.6: 채팅(텍스트)으로 사용자 명령을 보낸다. Gemini Live API 의 clientContent 로 전송하고
      * 자막(오버레이 + AgentState)에도 사용자 말로 잠깐 표시한다. 마이크가 음소거되어 있어도 동작한다.
      */
-    fun sendUserText(text: String): Boolean {
+    fun sendUserText(text: String, independent: Boolean = false): Boolean {
         val t = text.trim()
         if (t.isEmpty() || !running) return false
         // v1.2.9-test (code 65): 모델이 아직 응답 중이거나 IN_PROGRESS 보류 중이면, 강제 인터럽트가 보장되는
@@ -4650,6 +4732,7 @@ class SkyForegroundService : Service() {
             AgentState.closeTurn()
             AgentState.appendUserText(t)
             overlay.updateTranscript(AgentState.turns.value)
+            DiagnosticJournal.onUserTurn(t, independent)
         } catch (_: Throwable) {
         }
         return try {
@@ -4668,8 +4751,8 @@ class SkyForegroundService : Service() {
                 rotatedSinceLastUserTurn = false
                 // v1.2.6 (code 47): 새 사용자 턴 — 전송 클레임 가드 초기화.
                 completionClaimGuard.onNewUserTurn()
-                // v1.2.9-test (code 65): 채팅은 완성 문장 — 미완성 발화 보류(650ms)를 건너뛴다.
-                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true)
+                // v1.2.9-test (code 65): 채팅은 완성 문장 — 맥락 없는 새 요청(빠른 실행 칩 independent=true)으로 연다.
+                toolExecutor?.onNewUserTurn(turnEvent.repeatAllowed, t, fromChat = true, independent = independent)
                 // v1.2.9-test (code 71): 채팅 명령도 새 사용자 턴 — 게이트·넛지 초기화 후 행동 요청 여부를 판정한다.
                 try {
                     onSpeechGateNewUserTurn()
@@ -4911,7 +4994,7 @@ class SkyForegroundService : Service() {
             userTurnTracker.onModelInterrupted()
             completionClaimGuard.onModelTurnComplete()
             // v1.2.9-test (code 69): 사용자가 멈춘 작업 — 진행 중 목표를 INTERRUPTED 로(재연결 비주입).
-            toolExecutor?.onModelInterrupted()
+            toolExecutor?.onModelInterrupted(manual = true)
             modelGenerating = false
             modelRespondedInTurn = false
             speakingNotified = false

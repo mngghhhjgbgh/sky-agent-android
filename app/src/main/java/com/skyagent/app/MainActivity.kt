@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -112,6 +113,8 @@ import com.skyagent.app.overlay.OverlayPermissionPolicy
 import com.skyagent.app.service.SkyForegroundService
 import com.skyagent.app.settings.ModelPresets
 import com.skyagent.app.settings.SecureSettings
+import com.skyagent.app.tools.DiagnosticJournal
+import com.skyagent.app.tools.QuickShortcuts
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -232,6 +235,24 @@ fun MainScreen() {
     // v1.2.7-test (code 50): "최근 로그 10건 복사" 버튼이 복사할 텍스트와 방금 복사했는지 표시.
     val tapLogText by AgentState.tapLogText.collectAsState()
     var tapLogCopied by remember { mutableStateOf(false) }
+    // v1.2.10-test (code 77): 현재 목표·맥락 카드 + 진단 리포트 내보내기 + 빠른 실행 칩 상태.
+    val goalText by AgentState.goalText.collectAsState()
+    val goalStatus by AgentState.goalStatus.collectAsState()
+    var goalCardExpanded by remember { mutableStateOf(false) }
+    var reportCopied by remember { mutableStateOf(false) }
+    val uiPrefs = remember { context.getSharedPreferences("sky_agent_ui", Context.MODE_PRIVATE) }
+    var shortcuts by remember {
+        mutableStateOf(
+            QuickShortcuts.decode(uiPrefs.getString("quick_shortcuts", null))
+                .ifEmpty { QuickShortcuts.defaults(L.isKo) }
+        )
+    }
+    var chipsEditing by remember { mutableStateOf(false) }
+    fun updateShortcuts(next: List<String>) {
+        val clean = QuickShortcuts.sanitize(next)
+        shortcuts = clean
+        uiPrefs.edit().putString("quick_shortcuts", QuickShortcuts.encode(clean)).apply()
+    }
     val resumeTick by AgentState.resumeTick.collectAsState()
     val micLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -498,6 +519,141 @@ fun MainScreen() {
                         }
                     }
 
+                    // v1.2.10-test (code 77): 지금 기억하는 목표·맥락 카드 — 1탭 맥락 초기화·최근 실행 이력 펼침.
+                    if (running || goalText.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Surface2)
+                                .border(1.dp, BorderSubtle, RoundedCornerShape(14.dp))
+                                .animateContentSize()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    L.t("지금 기억하는 목표", "Current goal"),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextSecondary
+                                )
+                                if (goalStatus.isNotBlank()) {
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(goalStatus, fontSize = 11.sp, color = AccentLive, fontWeight = FontWeight.Medium)
+                                }
+                                Spacer(Modifier.weight(1f))
+                                TextButton(
+                                    onClick = { goalCardExpanded = !goalCardExpanded },
+                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                ) {
+                                    Text(
+                                        if (goalCardExpanded) L.t("접기", "Less") else L.t("자세히", "Details"),
+                                        fontSize = 11.sp,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                            Text(
+                                goalText.ifBlank {
+                                    L.t("기억 중인 목표 없음 — 새로 말하면 여기에 표시돼요.", "No remembered goal — it will show here.")
+                                },
+                                fontSize = 13.sp,
+                                color = if (goalText.isBlank()) TextTertiary else TextPrimary,
+                                maxLines = if (goalCardExpanded) 6 else 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (goalCardExpanded) {
+                                Text(
+                                    L.t("최근 실행 이력", "Recent actions"),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = TextSecondary
+                                )
+                                Text(
+                                    tapLogText.ifBlank { L.t("아직 실행 이력이 없어요.", "No actions yet.") }
+                                        .lines().take(8).joinToString("\n"),
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                    color = TextSecondary
+                                )
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        val svc = SkyForegroundService.instance
+                                        val ok = svc?.resetContext() ?: false
+                                        message = if (ok) {
+                                            L.t("기억한 맥락을 초기화했어요.", "Context cleared.")
+                                        } else {
+                                            L.t("실행 중일 때 맥락을 초기화할 수 있어요.", "Clear context while the agent is running.")
+                                        }
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp)
+                                ) {
+                                    Text(L.t("맥락 초기화", "Clear context"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+
+                    // v1.2.10-test (code 77): 자주 쓰는 요청 빠른 실행 칩 — 탭 1번으로 독립 새 요청 전송.
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(L.t("빠른 실행", "Quick"), fontSize = 11.sp, color = TextTertiary)
+                        shortcuts.forEach { label ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(if (chipsEditing) DangerTint else Surface3)
+                                    .clickable {
+                                        if (chipsEditing) {
+                                            updateShortcuts(QuickShortcuts.remove(shortcuts, label))
+                                        } else {
+                                            val svc = SkyForegroundService.instance
+                                            val ok = svc?.sendUserText(label, independent = true) ?: false
+                                            message = if (ok) "" else L.t("먼저 에이전트를 시작해 주세요.", "Start the agent first.")
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    (if (chipsEditing) "\u2715 " else "") + label,
+                                    fontSize = 12.sp,
+                                    color = if (chipsEditing) Danger else TextBody,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = { chipsEditing = !chipsEditing },
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text(if (chipsEditing) L.t("완료", "Done") else L.t("편집", "Edit"), fontSize = 11.sp)
+                        }
+                        if (chipsEditing) {
+                            TextButton(
+                                onClick = {
+                                    val t = chatText.trim()
+                                    if (t.isNotBlank()) {
+                                        updateShortcuts(QuickShortcuts.add(shortcuts, t))
+                                        chatText = ""
+                                    } else {
+                                        message = L.t("입력칸에 추가할 문구를 적고 눌러 주세요.", "Type the phrase in the box, then tap to add.")
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 6.dp)
+                            ) {
+                                Text(L.t("+ 입력칸 추가", "+ Add typed"), fontSize = 11.sp)
+                            }
+                        }
+                    }
+
                     // v1.0.6: 채팅 입력창 + 전송 — 말을 못 하거나 마이크를 끈 상태에서도 글자로 AI에게 시킬 수 있다.
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -605,6 +761,38 @@ fun MainScreen() {
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                        // v1.2.10-test (code 77): 최근 8턴 진단 리포트(전사·목표·도구·탭 대상·검증·stale 이유, 민감정보 마스킹) 복사/공유.
+                        TextButton(
+                            onClick = {
+                                try {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                    cm.setPrimaryClip(android.content.ClipData.newPlainText("Sky Agent diagnostic report", DiagnosticJournal.render()))
+                                    reportCopied = true
+                                } catch (t: Throwable) {
+                                    reportCopied = false
+                                }
+                            }
+                        ) {
+                            Text(
+                                if (reportCopied) L.t("리포트 복사됨", "Report copied") else L.t("진단 리포트 복사", "Copy report"),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                try {
+                                    val send = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, DiagnosticJournal.render())
+                                    }
+                                    context.startActivity(Intent.createChooser(send, L.t("진단 리포트 공유", "Share diagnostic report")))
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        ) {
+                            Text(L.t("공유", "Share"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }

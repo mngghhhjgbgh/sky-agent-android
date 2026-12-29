@@ -37,8 +37,11 @@ class ActionScopeGuardCode70Test {
     }
 
     @Test
-    fun awaitingGoalInjectionExpiresAfterTwentySeconds() {
-        assertEquals(20_000L, ActionScopeTracker.AWAITING_GOAL_TTL_MS)
+    fun awaitingGoalInjectionExpiresAfterFortyFiveSeconds() {
+        // v1.2.10-test (code 77): 20초 → 45초. 질문을 들은 뒤 20초 넘게 생각해도 짧은 답("어", "기본 카메라")이
+        //  문맥을 잃고 비동작으로 막히던 문제를 고치기 위해, 대기 문맥 창을 승인·확인 슬롯 유효시간(45초)과 같게 맞췄다.
+        assertEquals(45_000L, ActionScopeTracker.AWAITING_GOAL_TTL_MS)
+        assertEquals(45_000L, ActionScopeTracker.FOLLOWUP_GOAL_TTL_MS)
         var now = 1_000_000L
         val t = ActionScopeTracker(clock = { now })
         t.onNewTurn("사랑래라 보내줘")
@@ -46,6 +49,8 @@ class ActionScopeGuardCode70Test {
         t.onTurnCompleted()
         assertEquals("AWAITING_CLARIFY", t.currentGoalStatus())
         now += 20_000L
+        assertEquals("사랑래라 보내줘", t.currentGoal())
+        now += 25_000L
         assertEquals("사랑래라 보내줘", t.currentGoal())
         now += 1L
         assertEquals("", t.currentGoal())

@@ -74,6 +74,8 @@ class SomElementMap(
     private var updatedAtMs: Long = Long.MIN_VALUE
     private var byElementIndex: Map<Int, Int> = emptyMap()
     private var screenStateKey: String = ""
+    /** v1.2.10-test (code 77): 스냅샷을 만든 화면의 내용 지문(하드 키가 같을 때 라이브 대조 강도 결정용). */
+    private var screenContentKey: String = ""
     private var revision: Long = 0L
 
     private enum class Bucket { INPUT_SEND, TOP, BODY, BOTTOM }
@@ -87,10 +89,11 @@ class SomElementMap(
 
     /**
      * 최신 ui_elements 의 후보 목록을 받아 번호표를 새로 매긴다(이전 번호표는 교체).
-     * @param stateKey 이 스냅샷을 만든 화면 상태 키(선택). tap_id 실행 직전 검증에 쓴다.
+     * @param stateKey 이 스냅샷을 만든 화면의 **하드(구조) 키** — tap_id 실행 직전 검증에 쓴다.
+     * @param contentKey 이 스냅샷을 만든 화면의 **내용 지문** — 하드 키가 같을 때 라이브 대조 강도에만 쓴다.
      * @return elementIndex → tap_id (번호를 받지 못한 요소는 맵에 없다)
      */
-    fun update(inputs: List<Input>, nowMs: Long, stateKey: String = ""): Map<Int, Int> {
+    fun update(inputs: List<Input>, nowMs: Long, stateKey: String = "", contentKey: String = ""): Map<Int, Int> {
         val buckets = Array(4) { ArrayList<Input>() }
         for (inp in inputs) {
             if (!interactive(inp) || !inp.enabled) continue
@@ -168,6 +171,7 @@ class SomElementMap(
         updatedAtMs = nowMs
         byElementIndex = out
         screenStateKey = stateKey
+        screenContentKey = contentKey
         revision += 1L
         return out
     }
@@ -238,12 +242,23 @@ class SomElementMap(
     /** 이 elementIndex 에 매긴 번호(없으면 0). */
     fun idForElement(elementIndex: Int): Int = byElementIndex[elementIndex] ?: 0
 
-    /** 이 번호표가 만들어진 화면 상태 키(없으면 ""). */
+    /** 이 번호표가 만들어진 화면의 하드(구조) 키(없으면 ""). */
     fun stateKey(): String = screenStateKey
 
-    /** 지금 화면 상태 키가 스냅샷 때와 같은가. 키가 없으면(테스트·구버전) 항상 true. */
+    /** 이 번호표가 만들어진 화면의 내용 지문(없으면 ""). */
+    fun contentKey(): String = screenContentKey
+
+    /** 지금 화면의 하드(구조) 키가 스냅샷 때와 같은가. 키가 없으면(테스트·구버전) 항상 true. */
     fun stateMatches(currentStateKey: String): Boolean =
         screenStateKey.isEmpty() || currentStateKey == screenStateKey
+
+    /**
+     * v1.2.10-test (code 77): 내용 지문이 스냅샷 때와 같은가.
+     *  - 하드 키가 같아도 내용이 바뀌었으면 서비스가 라이브 대조를 strict 모드로 실행한다.
+     *  - 내용 키가 저장돼 있지 않으면(구버전·테스트) "바뀌지 않음"으로 본다.
+     */
+    fun contentMatches(currentContentKey: String): Boolean =
+        screenContentKey.isEmpty() || currentContentKey == screenContentKey
 
     /** 번호표 스냅샷 리비전(매 update 마다 +1, clear 로는 줄지 않음). */
     fun revision(): Long = revision
@@ -253,6 +268,7 @@ class SomElementMap(
         updatedAtMs = Long.MIN_VALUE
         byElementIndex = emptyMap()
         screenStateKey = ""
+        screenContentKey = ""
     }
 
     companion object {

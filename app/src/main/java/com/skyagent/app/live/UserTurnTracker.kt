@@ -94,8 +94,11 @@ class UserTurnTracker(
     }
 
     companion object {
-        /** 같은 발화의 자막 조각 사이 허용 간격: 1.8초. 이보다 길게 끊기면 새 발화로 본다. */
-        const val DEFAULT_INACTIVITY_GAP_MS = 1_800L
+        /** 같은 발화의 자막 조각 사이 허용 간격: v1.2.10-test (code 77) 1.8초 → 3.5초. 말 중간 숨고르기·생각 사이 멈춤에서
+         *  한 문장이 두 턴으로 쪼개져 앞 조각 맥락이 사라지는 것을 막는다. 모델 turnComplete·interrupted 뒤에는
+         *  onModelTurnComplete/onModelInterrupted 가 awaitingNewTurn=true 로 강제 경계를 만들기 때문에
+         *  "AI 응답 뒤 새 발화"는 간격과 무관하게 항상 새 턴이다(Gemini Round 1). */
+        const val DEFAULT_INACTIVITY_GAP_MS = 3_500L
 
         const val MAX_TEXT_CHARS = 240
 

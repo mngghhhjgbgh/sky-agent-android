@@ -59,7 +59,10 @@ object QuestionMarkerPolicy {
      */
     private val STRICT_QUESTION_PHRASES_KO: List<String> = listOf(
         "까요", "나요", "골라 주세요", "골라주세요", "선택해 주세요", "선택해주세요", "알려 주세요", "알려주세요",
-        "말해 주세요", "말해주세요", "중 어느", "중 어떤", "어떤 걸로", "어떤 거", "어떤 쪽", "어느 쪽", "어느 것", "어느 앱"
+        "말해 주세요", "말해주세요", "중 어느", "중 어떤", "어떤 걸로", "어떤 거", "어떤 쪽", "어느 쪽", "어느 것", "어느 앱",
+        // v1.2.10-test (code 77, Gemini Round 1): 음성 출력 전사에 '?'가 빠진 구두 질문 어미 — 닫힌 것만 추가.
+        //  "인가"("로딩 중인가 봐요")·"어때"("이 결과 어때요?")는 일반 마무리문 오탐이 있어 넣지 않는다.
+        "할래", "할래요", "인가요", "어느 걸", "어느걸", "뭐로 할", "뭘로 할", "어느 쪽으로"
     )
     private val STRICT_QUESTION_PHRASES_EN: List<String> = listOf(
         "which one", "which app", "choose one", "pick one", "which do you",

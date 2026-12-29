@@ -249,7 +249,9 @@ object TapTargetSnap {
         maxMoveNorm: Int = MAX_MOVE_NORM,
         prevClassName: String = "",
         prevRowContext: String = "",
-        prevZone: String = ""
+        prevZone: String = "",
+        /** v1.2.10-test (code 77, Gemini Round 1 F2): 내용 지문이 바뀐 화면에서의 엄격 모드. */
+        strict: Boolean = false
     ): MoveVerdict {
         val pool = live.filter { it.enabled && it.clickable }
         fun dist(l: Live): Float = hypot((l.centerX - prevX).toFloat(), (l.centerY - prevY).toFloat())
@@ -257,6 +259,11 @@ object TapTargetSnap {
         val rid = prevResId.trim()
         val lbl = prevLabel.trim().take(LABEL_MATCH_CHARS)
         val cls = prevClassName.trim()
+        // v1.2.10-test (code 77): 내용이 바뀐 화면에서 텍스트·res_id·class 가 모두 없는 익명 노드는
+        //  근접 매칭으로 다른 요소를 잡을 수 있다 → 거부.
+        if (strict && rid.isEmpty() && lbl.isEmpty()) {
+            return MoveVerdict(false, true, -1, -1, 0, 0, "strict_anonymous")
+        }
         val sameRes: (Live) -> Boolean = { it.resId.trim().equals(rid, ignoreCase = true) }
         val sameLabel: (Live) -> Boolean = {
             it.label.trim().take(LABEL_MATCH_CHARS).equals(lbl, ignoreCase = true)
@@ -322,6 +329,24 @@ object TapTargetSnap {
             return MoveVerdict(false, true, -1, -1, 0, 0, "none")
         }
         val hit = m!!
+        // v1.2.10-test (code 77, Gemini Round 1 F2): 엄격 모드 모호성 — 내용이 바뀐 화면에서 허용 반경 안에
+        //  같은 의미의 후보가 여러 개(피드의 반복 좋아요·팔로우·더보기 등)이고 행 맥락으로 하나만 정확히
+        //  골랐다고 확인되지 않으면, 가까운 것을 찍지 말고 거부한다.
+        if (strict) {
+            val exactResolved = ctx.isNotEmpty() &&
+                UiDuplicateDisambiguator.norm(hit.rowContext) == UiDuplicateDisambiguator.norm(ctx)
+            if (!exactResolved) {
+                val rival = nearHits.firstOrNull { other ->
+                    other !== hit && dist(other) <= radius.toFloat() &&
+                        (ctx.isEmpty() || UiDuplicateDisambiguator.rowContextCompatible(ctx, other.rowContext)) &&
+                        UiDuplicateDisambiguator.zoneCompatible(hit.zone, other.zone) &&
+                        (kotlin.math.abs(other.centerX - hit.centerX) > 4 || kotlin.math.abs(other.centerY - hit.centerY) > 4)
+                }
+                if (rival != null) {
+                    return MoveVerdict(true, true, hit.centerX, hit.centerY, 0, 0, "strict_ambiguous")
+                }
+            }
+        }
         val dx = hit.centerX - prevX
         val dy = hit.centerY - prevY
         val moved = if (hit.hasRect) {

@@ -66,7 +66,9 @@ class ToolExecutor(
      * v1.2.8-test (code 61): 배치(execute_actions) 스텝 진행 콜백 — step 은 1부터, total 은 전체 스텝 수.
      * 배지에 "누르는 중 · 2/4" 처럼 보여 주는 데 쓴다(취소된 다음 스텝은 호출하지 않는다).
      */
-    private val onToolProgress: (step: Int, total: Int, stepName: String) -> Unit = { _, _, _ -> }
+    private val onToolProgress: (step: Int, total: Int, stepName: String) -> Unit = { _, _, _ -> },
+    /** v1.2.10-test (code 77): 목표·맥락·턴 상태가 바뀌었을 때 서비스가 UI(목표 카드·진단 저널)를 갱신하도록 알린다. */
+    private val onContextChanged: () -> Unit = {}
 ) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -153,7 +155,7 @@ class ToolExecutor(
     fun isBusy(): Boolean = jobs.isNotEmpty()
 
     /** v1.2.6: 서비스가 새 사용자 발화/채팅을 받을 때 호출 — 턴 단위 중복 차단의 턴을 올린다. */
-    fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "", fromChat: Boolean = false) {
+    fun onNewUserTurn(repeatAllowed: Boolean, userText: String = "", fromChat: Boolean = false, independent: Boolean = false) {
         // v1.2.9-test (code 65): 채팅 입력 턴이면 미완성 발화 보류를 건너뛴다.
         chatTextTurn = fromChat
         // v1.2.8-test (code 57): "계속해/다시말해봐/하던 거 다시 해/응 해" 같은 이어가기·재개 발화도
@@ -173,7 +175,8 @@ class ToolExecutor(
         }
         // v1.2.7-test (code 51): 새 사용자 턴의 전체 발화로 의도-범위 가드·예산·스톨을 초기화한다.
         try {
-            scopeGuard.onNewTurn(userText, allowRepeat)
+            // v1.2.10-test (code 77): independent=true(빠른 실행 칩)면 질문 답변·정정 후속으로 합치지 않고 독립 새 요청으로 연다.
+            scopeGuard.onNewTurn(userText, allowRepeat, independent)
         } catch (_: Throwable) {
         }
         // v1.2.6 (code 47): 전혀 다른 새 요청이 오면 작업 체크리스트를 깔끔하게 리셋한다.
@@ -182,7 +185,11 @@ class ToolExecutor(
         } catch (_: Throwable) {
             false
         }
-        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$allowRepeat, checklistReset=$reset)")
+        try {
+            onContextChanged()
+        } catch (_: Throwable) {
+        }
+        Log.i(TAG, "new user turn (id=${deduplicator.currentTurnId()}, repeatAllowed=$allowRepeat, independent=$independent, checklistReset=$reset)")
     }
 
     /**
@@ -240,12 +247,24 @@ class ToolExecutor(
             scopeGuard.onTurnCompleted(keepForPendingWork = pendingChecklist || keepForPendingWork)
         } catch (_: Throwable) {
         }
+        try {
+            onContextChanged()
+        } catch (_: Throwable) {
+        }
     }
 
-    /** v1.2.9-test (code 69): 사용자 바지인으로 모델 응답이 중단됐을 때 호출 — 진행 중 작업을 INTERRUPTED 로 둔다(재연결 비주입). */
-    fun onModelInterrupted() {
+    /**
+     * v1.2.9-test (code 69): 사용자 바지인으로 모델 응답이 중단됐을 때 호출 — 진행 중 작업을 INTERRUPTED 로 둔다(재연결 비주입).
+     * v1.2.10-test (code 77, Gemini Round 1 RC-A8): [manual] = 수동 정지(배지 ■·필러 루프 중단),
+     *  [modelAskedQuestion] = 그 턴의 모델 출력이 질문이었는가 — 질문 답변 도중 음성 바지인이면 질문 대기를 유지한다.
+     */
+    fun onModelInterrupted(manual: Boolean = false, modelAskedQuestion: Boolean = false) {
         try {
-            scopeGuard.onInterrupted()
+            scopeGuard.onInterrupted(answerable = modelAskedQuestion, manual = manual)
+        } catch (_: Throwable) {
+        }
+        try {
+            onContextChanged()
         } catch (_: Throwable) {
         }
     }
@@ -258,7 +277,32 @@ class ToolExecutor(
     fun onModelAskedQuestion() {
         try {
             scopeGuard.onModelAskedQuestion()
+            onContextChanged()
         } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * v1.2.10-test (code 77): 현재 목표·맥락·확인 슬롯·체크리스트를 비운다(메인 화면 '맥락 초기화' 버튼).
+     *  - SendAttemptGuard(12초 중복 전송 방어)는 절대 초기화하지 않는다(Gemini Round 1 프라이버시·안전 경계).
+     *  - 진행 중 도구 job 취소는 서비스가 onManualBargeIn() 으로 먼저 처리한다.
+     */
+    fun resetContext(): Boolean {
+        return try {
+            scopeGuard.reset()
+            try {
+                checklist.reset()
+            } catch (_: Throwable) {
+            }
+            try {
+                resolverSnapshot = CorrectionReferenceResolver.Snapshot()
+                lastUiFingerprint = null
+            } catch (_: Throwable) {
+            }
+            onContextChanged()
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -270,6 +314,10 @@ class ToolExecutor(
         }
         try {
             checklist.reset()
+        } catch (_: Throwable) {
+        }
+        try {
+            onContextChanged()
         } catch (_: Throwable) {
         }
     }
@@ -738,6 +786,10 @@ class ToolExecutor(
 
     private fun launchToolCall(id: String, name: String, args: JSONObject, canonicalArgs: String, stateToken: Long, instanceKey: String = "") {
         val commandKey = CommandDeduplicator.commandKey(name, canonicalArgs, stateToken, instanceKey)
+        try {
+            DiagnosticJournal.onToolCall(CommandDeduplicator.canonicalToolName(name), args)
+        } catch (_: Throwable) {
+        }
         val job = scope.launch {
             onToolStarted(name)
             val revBefore = safeFrameRevision()
@@ -836,6 +888,10 @@ class ToolExecutor(
             }
             cancelResponseWatchdog(key)
         }
+        try {
+            DiagnosticJournal.onToolResult(CommandDeduplicator.canonicalToolName(name), response)
+        } catch (_: Throwable) {
+        }
         onToolResult(id, name, response)
     }
 
@@ -920,6 +976,18 @@ class ToolExecutor(
             scopeGuard.onUtterance(userText)
         } catch (_: Throwable) {
         }
+        try {
+            onContextChanged()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** v1.2.10-test (code 77): 목표·맥락 카드용 — 현재 목표 텍스트(진행 중이 아니어도 최근 완료·백업 포함은 비공개). */
+    fun contextSummary(): String = try {
+        val (goal, code) = scopeGuard.contextGoal()
+        if (goal.isBlank()) "" else "$goal|$code"
+    } catch (_: Throwable) {
+        ""
     }
 
     /**

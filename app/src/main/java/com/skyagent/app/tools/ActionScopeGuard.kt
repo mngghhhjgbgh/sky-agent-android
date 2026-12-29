@@ -442,22 +442,78 @@ object ActionScopeGuard {
     fun isGenericTapApproval(normalized: String): Boolean {
         val c = compact(normalized)
         if (c.isEmpty()) return false
+        // v1.2.10-test (code 77, Gemini Round 1 P0): 탭 동사가 하나도 없으면 "대상 없는 순수 탭·승인"이 아니다.
+        //  code 76 은 "어/그걸로/첫 번째" 같은 단순 긍정·지시어만으로도 true 를 돌려줬고, 답변 턴(onUtterance answerTurn)
+        //  이 그 값을 그대로 실어 좋아요·공유 차단(F6)이 통째로 풀렸다. 동사(눌러/클릭/탭/선택/골라)가 있을 때만 인정한다.
+        var verbFound = false
         var rest = c
-        for (tok in GENERIC_TAP_TOKENS.sortedByDescending { it.length }) {
+        for (tok in GENERIC_TAP_VERBS.sortedByDescending { it.length }) {
+            val ct = compact(tok)
+            if (ct.isNotEmpty() && rest.contains(ct)) {
+                verbFound = true
+                rest = rest.replace(ct, "")
+            }
+        }
+        if (!verbFound) return false
+        for (tok in GENERIC_TAP_FILLERS.sortedByDescending { it.length }) {
             val ct = compact(tok)
             if (ct.isNotEmpty()) rest = rest.replace(ct, "")
         }
         return rest.isEmpty()
     }
 
-    private val GENERIC_TAP_TOKENS: List<String> = listOf(
+    /** code 77: 순수 지시 탭 승인에 반드시 있어야 하는 탭 동사. */
+    private val GENERIC_TAP_VERBS: List<String> = listOf(
         "눌러주세요", "눌러줘", "눌러봐", "눌러라", "눌러", "누르세요", "누르", "클릭해", "클릭", "탭해", "탭", "터치해", "터치",
-        "선택해", "선택", "골라줘", "골라", "그거", "이거", "저거", "그것", "이것", "저것", "그걸로", "이걸로", "저걸로",
+        "선택해", "선택", "골라줘", "골라"
+    )
+
+    /** code 77: 탭 동사와 함께면 지울 수 있는 지시어·순번·긍정 필러. */
+    private val GENERIC_TAP_FILLERS: List<String> = listOf(
+        "그거", "이거", "저거", "그것", "이것", "저것", "그걸로", "이걸로", "저걸로",
         "그걸", "그건", "이건", "저건", "그부분", "여기", "저기", "부분", "버튼", "두번째", "첫번째", "세번째", "마지막",
         "응", "어", "그래", "그래그래", "맞아", "오케이", "네", "예", "굿", "ㅇㅋ", "ㅇㅇ", "해줘요", "해주세요",
         "해줘", "해봐", "해라", "해요", "하세요", "해", "줘", "줘요", "주세요", "그럼", "그리고", "좀", "빨리", "얼른",
         "ok", "okay", "yes", "go", "please", "it", "that", "this"
     )
+
+    // ------------------------------------------------------------ v1.2.10-test (code 77): 후속 지시어(방향·위치·순번)
+
+    /** code 77: 정정 접두 없이도 직전 목표의 후속 클릭으로 이어지는 닫힌 지시어 집합. */
+    private val DEICTIC_FOLLOWUP_TOKENS: Set<String> = setOf(
+        "왼쪽", "오른쪽", "위", "아래", "위쪽", "아래쪽", "위에", "밑에", "아래에", "밑", "옆", "옆에",
+        "저쪽", "이쪽", "반대쪽", "맨위", "맨아래",
+        "첫번째", "두번째", "세번째", "네번째",
+        "그거", "이거", "저거", "그것", "이것", "저것", "그쪽", "여기", "저기", "거기"
+    )
+
+    private val DEICTIC_SUFFIXES: List<String> = listOf(
+        "쪽으로", "쪽에", "쪽의", "걸로", "것을", "거야", "거요", "버튼", "쪽", "거", "것", "으로", "로", "에", "의", "이요", "예요"
+    )
+
+    /**
+     * v1.2.10-test (code 77, Gemini Round 1 RC-A9): "첫 번째 거"·"밑에 거"·"왼쪽 거"·"위에 거" 같은
+     * 방향·위치·순번 단문 후속 지시어인가. 조사·접미(거/것/쪽/으로/에…) 하나만 떼고 정확히 닫힌 집합과 비교한다.
+     *  - 이 발화 자체는 동작 요청이 아니지만, 직전 목표가 활성·방금 완료(AWAITING/EXECUTING/INTERRUPTED/40초 내 완료)일 때만
+     *    후속 턴으로 열린다(ActionScopeTracker 쪽 판정). 유휴 초기 상태에서는 기존처럼 NO_ACTION_REQUESTED 로 막힌다.
+     */
+    fun isDeicticFollowUp(text: String): Boolean {
+        var c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        if (c.isEmpty() || c.length > 16) return false
+        for (s in DEICTIC_SUFFIXES.sortedByDescending { it.length }) {
+            if (c.length > s.length && c.endsWith(s)) {
+                c = c.removeSuffix(s)
+                break
+            }
+        }
+        return c in DEICTIC_FOLLOWUP_TOKENS
+    }
+
+    /** code 77: "아니"·"아니야" 같은 부정 접두만 있고 내용이 아직 없는 조각(부분 전사) — 곧 정정·취소가 이어진다. */
+    fun isBareDenialPrefix(text: String): Boolean {
+        val c = compact(text).trimEnd('.', '!', '?', '~', ',')
+        return c in setOf("아니", "아니야", "아냐", "아니요", "아뇨", "그게아니라", "그게아니야")
+    }
 
     /** 문장 끝이 명령형이면 "?"가 붙어도 질문(관찰)으로 보지 않는다. */
     private val IMPERATIVE_TAILS: List<String> = listOf(
@@ -719,6 +775,19 @@ object ActionScopeGuard {
         // "아니 보내지 마", "아니야 취소해", "아니 됐어" → 정정이 아니라 중단
         if (CANCEL_MARKERS.any { c.contains(it) } && c.length <= 8) return false
         return true
+    }
+
+    /**
+     * v1.2.10-test (code 77): 발화에 실제 정정 표지(아니/말고/그게 아니라/틀려/대신)가 있는가.
+     *  isCorrectionPayload 는 부정어를 지우고 남은 내용만 보기 때문에 "첫 번째 거" 같은 일반 문구도 true 가 된다 —
+     *  후속 문맥 판정에서는 이 표지까지 함께 요구해 정정과 방향·순번 지시어를 가른다.
+     */
+    fun hasCorrectionMarker(text: String): Boolean {
+        val c = normalize(UtteranceNormalizer.normalize(text))
+            .replace(Regex("[\\s\\p{Punct}~…]"), "")
+        if (c.isEmpty()) return false
+        if (CORRECTION_DENIALS.any { c.contains(it) }) return true
+        return c.contains("대신") || c.contains("그게아니")
     }
 
     // ------------------------------------------------------------------ 의도 분석 (code 67: 3분류)
@@ -1196,6 +1265,11 @@ class ActionScopeTracker(
      *    정상 턴 완료(onTurnCompleted)·바지인(onInterrupted)·취소·TTL 만료되면 IDLE 이 되어 주입되지 않는다.
      */
     private var lastGoal: String = ""
+    /** v1.2.10-test (code 77): 부분 전사로 목표가 먼저 지워져도 정정·후속을 잇기 위한 직전 목표 백업(45초 후속 창). */
+    private var lastGoalBackup: String = ""
+    private var lastGoalBackupAtMs: Long = 0L
+    /** v1.2.10-test (code 77): 정상 완료(onTurnCompleted→IDLE) 시각 — 완료 직후 40초 안의 후속 지시어("첫 번째 거" 등) 판정용. */
+    private var goalCompletedAtMs: Long = 0L
     private var goalStatus: GoalStatus = GoalStatus.IDLE
     private var goalTurnId: Long = -1L
     private var goalUpdatedAtMs: Long = 0L
@@ -1253,12 +1327,21 @@ class ActionScopeTracker(
         goalStatus = GoalStatus.EXECUTING
         goalTurnId = turnCounter
         goalUpdatedAtMs = clock()
+        // v1.2.10-test (code 77): 부분 전사("아니" → "아니 왼쪽")로 목표가 먼저 지워져도 정정·후속을 이어 갈 수 있게
+        //  직전 목표 텍스트를 짧은 후속 창(FOLLOWUP_GOAL_TTL_MS) 동안 백업해 둔다.
+        lastGoalBackup = lastGoal
+        lastGoalBackupAtMs = goalUpdatedAtMs
+        goalCompletedAtMs = 0L
     }
 
     private fun refreshGoalLocked() {
         val st = goalStatus
         if (st == GoalStatus.EXECUTING || st == GoalStatus.AWAITING_CLARIFY || st == GoalStatus.AWAITING_CONFIRM) {
             goalUpdatedAtMs = clock()
+            if (lastGoal.isNotBlank()) {
+                lastGoalBackup = lastGoal
+                lastGoalBackupAtMs = goalUpdatedAtMs
+            }
         }
     }
 
@@ -1281,6 +1364,11 @@ class ActionScopeTracker(
         goalStatus = GoalStatus.EXECUTING
         goalTurnId = turnCounter
         goalUpdatedAtMs = clock()
+        goalCompletedAtMs = 0L
+        if (lastGoal.isNotBlank()) {
+            lastGoalBackup = lastGoal
+            lastGoalBackupAtMs = goalUpdatedAtMs
+        }
         return true
     }
 
@@ -1301,11 +1389,17 @@ class ActionScopeTracker(
         }
     }
 
-    private fun clearGoalLocked() {
+    /**
+     * 진행 중 목표를 비운다.
+     * v1.2.10-test (code 77): [keepBackupForFollowUp] = true 면 직전 목표 텍스트를 45초 후속 창에 남긴다
+     *  (승인 질문에 대한 "아니"가 부분 전사로 먼저 온 뒤 "왼쪽"으로 이어지는 경우, 관찰 질문 뒤가 아니라 중단·취소 뒤가 아닐 때만).
+     */
+    private fun clearGoalLocked(keepBackupForFollowUp: Boolean = false) {
         lastGoal = ""
         goalStatus = GoalStatus.IDLE
         goalTurnId = -1L
         goalUpdatedAtMs = 0L
+        if (!keepBackupForFollowUp) lastGoalBackupAtMs = 0L
     }
 
     private fun activeGoalLocked(nowMs: Long): ActiveGoal? {
@@ -1317,12 +1411,114 @@ class ActionScopeTracker(
             else -> ACTIVE_GOAL_TTL_MS
         }
         if (goalUpdatedAtMs > 0L && nowMs - goalUpdatedAtMs > ttl) {
-            clearGoalLocked()
+            clearGoalLocked(keepBackupForFollowUp = true)
             return null
         }
         // 바지인 직후에는 재연결 컨텍스트로 주입하지 않는다(사용자가 중단/수정하려는 상황).
         if (st == GoalStatus.INTERRUPTED) return null
         return ActiveGoal(lastGoal, st, goalTurnId, goalUpdatedAtMs)
+    }
+
+    // ------------------------------------------------------------ v1.2.10-test (code 77): 후속 문맥(질문 답변·정정·지시어) 단일 경로
+
+    /** 후속 판정에 쓰는 직전 목표 참조(활성 목표 우선, 없으면 45초 백업). */
+    private data class FollowUpRef(val text: String, val atMs: Long, val awaitingQuestion: Boolean)
+
+    private fun followUpRefLocked(nowMs: Long): FollowUpRef? {
+        if (lastGoal.isNotBlank()) {
+            return FollowUpRef(lastGoal, maxOf(goalUpdatedAtMs, goalCompletedAtMs), goalStatus == GoalStatus.AWAITING_CLARIFY)
+        }
+        if (lastGoalBackup.isNotBlank() && lastGoalBackupAtMs > 0L &&
+            nowMs - lastGoalBackupAtMs <= ActionScopeTracker.FOLLOWUP_GOAL_TTL_MS
+        ) {
+            return FollowUpRef(lastGoalBackup, lastGoalBackupAtMs, false)
+        }
+        return null
+    }
+
+    /** 발화가 스스로 새 브랜드 앱 + 강한 동작 동사를 가진 독립 새 요청인가("아니 유튜브 열어줘"). */
+    private fun isIndependentNewCommand(p: ActionScopeGuard.Profile): Boolean =
+        p.actionRequest && ActionScopeGuard.isExplicitActionRequest(p.normalized) &&
+            ActionScopeGuard.strongAppGroupsMentioned(p.normalized).isNotEmpty()
+
+    /**
+     * v1.2.10-test (code 77): 짧은 답·정정·지시어를 직전 목표의 연장으로 여는 단일 경로.
+     *  - [kind] = "answer": 모델이 질문(AWAITING_CLARIFY)하고 턴을 끝낸 뒤의 답변 — 원 요청 권한(고위험 4종 제외) 승계.
+     *  - [kind] = "correction": "아니 왼쪽"/"그거 말고 위에 거" 정정 — 고위험 4종·SEND 비승계(Gemini Round 1).
+     *  - [kind] = "deictic": "첫 번째 거"/"밑에 거" — 고위험 4종·SEND 비승계.
+     *  genericTapApproval 은 항상 false(승인으로 좋아요·공유 차단이 풀리지 않게).
+     */
+    private fun openFollowUpLocked(t: String, p: ActionScopeGuard.Profile, ref: FollowUpRef, kind: String) {
+        val now = clock()
+        val prevUsable = !profile.empty && profile.actionRequest && !profile.observeOnly && !profile.noActionRequest
+        val base = if (prevUsable) profile else ActionScopeGuard.analyze(ref.text)
+        val opened = allAllowed(base)
+        var kept = opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4
+        if (kind != "answer") kept = kept - ActionScopeGuard.SideEffect.SEND
+        val merged = kept + p.allowedSideEffects
+        val combined = (ref.text + " " + t).trim().take(240)
+        answerGoalText = ref.text
+        utterance = combined
+        profile = opened.copy(
+            raw = t,
+            normalized = ActionScopeGuard.normalize(combined),
+            allowedSideEffects = merged,
+            sendContextUnlocked = sendContextNow() || (kind == "answer" && p.sendContextUnlocked) ||
+                ActionScopeGuard.SideEffect.SEND in p.allowedSideEffects,
+            genericTapApproval = false
+        )
+        if (ActionScopeGuard.SideEffect.SEND in merged) sendRequestTurnId = turnCounter
+        inheritedProfile = true
+        ackInherited = false
+        answerTurn = true
+        goalStatus = GoalStatus.EXECUTING
+        goalTurnId = turnCounter
+        goalUpdatedAtMs = now
+        if (lastGoal.isBlank()) lastGoal = ref.text.take(240)
+        goalCompletedAtMs = 0L
+        turnClosed = false
+    }
+
+    /**
+     * 후속 문맥 판정·적용(단일 지점) — onNewTurn 과 onUtterance(누적 자막) 가 공유한다.
+     *  - 모델 질문 답변(AWAITING_CLARIFY, TTL 45초) / 정정("아니 왼쪽", 활성·완료·백업 45초) / 방향·순번 지시어(활성·40초 완료).
+     *  - 관찰 질문·중지·독립 새 명령("아니 유튜브 열어줘")은 후속으로 가로채지 않는다.
+     * @return true 면 후속 턴으로 열었으므로 일반 분류를 건너뛴다.
+     */
+    private fun tryOpenFollowUpLocked(t: String, p: ActionScopeGuard.Profile, independent: Boolean): Boolean {
+        if (independent || p.empty || p.observeOnly || p.cancelStop) return false
+        if (ActionScopeGuard.isHardCancelRequest(t)) return false
+        if (isIndependentNewCommand(p)) return false
+        val now = clock()
+        val ref = followUpRefLocked(now) ?: return false
+        // 1) 모델의 질문(AWAITING_CLARIFY)에 대한 답 — 원 요청·권한 유지(code 76 F4 그대로, TTL 만 45초).
+        if (ref.awaitingQuestion && goalStatus == GoalStatus.AWAITING_CLARIFY && clarifyPending == null &&
+            lastGoal.isNotBlank() && (goalUpdatedAtMs <= 0L || now - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS)
+        ) {
+            openFollowUpLocked(t, p, ref, "answer")
+            return true
+        }
+        // 2) 정정("아니 왼쪽", "그거 말고 위에 거") — 정정 표지가 있고 활성·완료·백업 목표가 45초 안에 있을 때만.
+        val refFresh = ref.atMs > 0L && now - ref.atMs <= FOLLOWUP_GOAL_TTL_MS
+        if (refFresh && ActionScopeGuard.hasCorrectionMarker(t) && ActionScopeGuard.isCorrectionPayload(t)) {
+            openFollowUpLocked(t, p, ref, "correction")
+            return true
+        }
+        // 3) 방향·위치·순번 지시어("첫 번째 거", "밑에 거") — 활성 질문 대기·방금 완료·백업(40초)일 때만.
+        //    중단(INTERRUPTED) 뒤에는 맨 지시어만으로 열지 않는다(명시 재개·정정은 각각 기존 경로).
+        if (ActionScopeGuard.isDeicticFollowUp(t)) {
+            val activeRecent = (goalStatus == GoalStatus.EXECUTING || goalStatus == GoalStatus.AWAITING_CLARIFY ||
+                goalStatus == GoalStatus.AWAITING_CONFIRM) && goalUpdatedAtMs > 0L &&
+                now - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS
+            val completedRecent = goalCompletedAtMs > 0L && now - goalCompletedAtMs <= FOLLOWUP_GOAL_TTL_MS
+            val backupRecent = lastGoal.isBlank() && lastGoalBackupAtMs > 0L &&
+                now - lastGoalBackupAtMs <= FOLLOWUP_GOAL_TTL_MS
+            if (activeRecent || completedRecent || backupRecent) {
+                openFollowUpLocked(t, p, ref, "deictic")
+                return true
+            }
+        }
+        return false
     }
 
     /** v1.2.9-test (code 68): 발화가 불명확해 모델이 확인 질문을 하도록 막을 때 호출 — 대기 슬롯을 연다. */
@@ -1429,7 +1625,7 @@ class ActionScopeTracker(
      *  4) 일반 발화 → 새로 분석.
      */
     @Synchronized
-    fun onNewTurn(text: String, repeatAllowed: Boolean = false) {
+    fun onNewTurn(text: String, repeatAllowed: Boolean = false, independent: Boolean = false) {
         val t = text.trim()
         turnCounter += 1L
         if (t.isNotEmpty()) {
@@ -1458,9 +1654,15 @@ class ActionScopeTracker(
                     pendingConfirmation = null
                     confirmedGrant = null
                     val analyzed = ActionScopeGuard.analyze(t)
+                    // v1.2.10-test (code 77): "아니 왼쪽" 같은 리다이렉트 정정은 확인 거부로 닫지 않고
+                    //  아래 후속 정정 경로에서 처리한다(승인 슬롯은 이미 폐기 — 고위험 권한 비승계).
+                    val redirectCorrection = !independent && !analyzed.observeOnly &&
+                        ActionScopeGuard.hasCorrectionMarker(t) && ActionScopeGuard.isCorrectionPayload(t) &&
+                        !ActionScopeGuard.isHardCancelRequest(t) &&
+                        followUpRefLocked(clock()) != null
                     // 거부("아니/취소/하지마")는 새 실행 요청이 아니면 조작을 막고 멈춘다(폴스루로 다른 버튼을 누르지 않게).
-                    if (!ActionScopeGuard.isExplicitActionRequest(analyzed.normalized) ||
-                        ActionScopeGuard.isCancelOrStopRequest(analyzed.normalized)
+                    if (!redirectCorrection && (!ActionScopeGuard.isExplicitActionRequest(analyzed.normalized) ||
+                            ActionScopeGuard.isCancelOrStopRequest(analyzed.normalized))
                     ) {
                         utterance = t
                         actionsUsed = 0
@@ -1474,10 +1676,11 @@ class ActionScopeTracker(
                         answerTurn = false
                         answerGoalText = ""
                         // v1.2.9-test (code 69): 거부된 작업은 진행 중 목표가 아니다.
-                        clearGoalLocked()
+                        // v1.2.10-test (code 77): 단독 "아니"는 부분 전사일 수 있어 직전 목표를 45초 백업으로 남긴다("아니"→"아니 왼쪽").
+                        clearGoalLocked(keepBackupForFollowUp = ActionScopeGuard.isBareDenialPrefix(t))
                         return
                     }
-                    // "아니 그거 말고 두 번째 눌러" 처럼 새 실행 동사가 있으면 아래 일반 분류로 진행.
+                    // "아니 그거 말고 두 번째 눌러"·"아니 왼쪽" 처럼 새 내용이 있으면 아래로 계속.
                 }
                 PendingConfirmationPolicy.Outcome.NONE -> {
                     pendingConfirmation = null
@@ -1528,7 +1731,8 @@ class ActionScopeTracker(
                         answerTurn = false
                         answerGoalText = ""
                         // v1.2.9-test (code 69): 확인 질문을 거부한 작업은 닫는다.
-                        clearGoalLocked()
+                        // v1.2.10-test (code 77): 단독 "아니"는 부분 전사일 수 있어 백업을 남긴다.
+                        clearGoalLocked(keepBackupForFollowUp = ActionScopeGuard.isBareDenialPrefix(t))
                         return
                     }
                 }
@@ -1544,7 +1748,8 @@ class ActionScopeTracker(
         //    v1.2.10-test (code 76): 진행 중인 작업(EXECUTING/AWAITING/INTERRUPTED TTL)이나 명시적 재개
         //    ("계속/다시/이어/하던/마저/한번더/진행", 완료 후 180초)일 때만 권한을 연다 — 완료된 턴 뒤의
         //    "어/응"·추임새·깨진 STT 는 맞장구로만 두고 어떤 도구도 열지 않는다.
-        if (ActionScopeGuard.isActiveAffirmative(t) || ActionScopeGuard.isContinuationRequest(t) || ActionScopeGuard.isPureAck(t)) {
+        //    v1.2.10-test (code 77): independent(빠른 실행 칩)는 질문 답변·정정으로 합치지 않고 항상 독립 새 요청으로 연다.
+        if (!independent && (ActionScopeGuard.isActiveAffirmative(t) || ActionScopeGuard.isContinuationRequest(t) || ActionScopeGuard.isPureAck(t))) {
             locked = false
             actionsUsed = 0
             noProgressStreak = 0
@@ -1588,37 +1793,10 @@ class ActionScopeTracker(
         locked = false
         val prev = profile
         val p = ActionScopeGuard.analyze(t)
-        // 4-pre) v1.2.10-test (code 76): 모델이 던진 질문(AWAITING_CLARIFY, clarifyPending 없음)의 답이면
-        //        원래 요청·허용을 유지한 채 그 요청을 이어서 실행한다("기본 카메라", "인스타", "지금 거" …).
-        val awaitingModelQuestion = goalStatus == GoalStatus.AWAITING_CLARIFY && clarifyPending == null && lastGoal.isNotBlank()
-        if (!clarifyCorrection && awaitingModelQuestion && !p.observeOnly && !p.cancelStop && !ActionScopeGuard.isHardCancelRequest(t)) {
-            val fresh = clock()
-            val within = goalUpdatedAtMs <= 0L || fresh - goalUpdatedAtMs <= AWAITING_GOAL_TTL_MS
-            if (within) {
-                val base = if (profile.empty) ActionScopeGuard.analyze(lastGoal) else profile
-                val opened = allAllowed(base)
-                val merged = (opened.allowedSideEffects - ActionScopeGuard.GATED_HIGH_RISK_4) + p.allowedSideEffects
-                val combined = (lastGoal + " " + t).trim().take(240)
-                answerGoalText = lastGoal
-                utterance = combined
-                // v1.2.10-test (code 76, Gemini Round 2 P0-1): 답변 문자열만이 아니라 원 요청+답변을 힙쳐 정규화해
-                //  F7(다른 앱 열기) 이 원 요청의 앱·대상 문맥을 그대로 보게 한다("사진 찍어줘 인스타").
-                profile = opened.copy(
-                    raw = t,
-                    normalized = ActionScopeGuard.normalize(combined),
-                    allowedSideEffects = merged,
-                    sendContextUnlocked = sendContextNow() || p.sendContextUnlocked
-                )
-                if (ActionScopeGuard.SideEffect.SEND in merged) sendRequestTurnId = turnCounter
-                inheritedProfile = true
-                answerTurn = true
-                goalStatus = GoalStatus.EXECUTING
-                goalTurnId = turnCounter
-                goalUpdatedAtMs = fresh
-                turnClosed = false
-                return
-            }
-        }
+        // 4-pre) v1.2.10-test (code 77): 후속 문맥 단일 경로 — 모델 질문 답변(AWAITING_CLARIFY, TTL 45초),
+        //        정정("아니 왼쪽"/"그거 말고 위에 거", 45초), 방향·순번 지시어("첫 번째 거"/"밑에 거", 40초)를
+        //        원 요청·허용을 유지한 채 이어서 실행한다. 고위험 4종·정정 시 SEND 는 승계하지 않고 genericTapApproval=false.
+        if (!clarifyCorrection && tryOpenFollowUpLocked(t, p, independent)) return
         answerTurn = false
         answerGoalText = ""
         utterance = t
@@ -1638,9 +1816,12 @@ class ActionScopeTracker(
         // v1.2.9-test (code 69): 새 독립 요청은 지금 진행 중인 작업으로 등록(이전 작업은 대체).
         //  - 반복 요청(keepEffects)은 직전 목표 텍스트를 유지하고 TTL 만 갱신.
         //  - 순수 취소("그만/취소/하지마")·비동작 발화·관찰 질문은 진행 중 작업을 닫는다(권한은 profile 이 막는다).
+        //  - v1.2.10-test (code 77): 단독 "아니" 부분 전사·관찰 질문은 clearGoalLocked(keepBackup=false) 로 백업을 끊는다.
         when {
             p.cancelStop || ActionScopeGuard.isHardCancelRequest(t) -> clearGoalLocked()
-            !clarifyCorrection && (p.noActionRequest || p.observeOnly) -> clearGoalLocked()
+            !clarifyCorrection && (p.noActionRequest || p.observeOnly) -> clearGoalLocked(
+                keepBackupForFollowUp = p.noActionRequest && ActionScopeGuard.isBareDenialPrefix(t)
+            )
             clarifyCorrection || !keepEffects -> setGoalExecutingLocked(t)
             else -> refreshGoalLocked()
         }
@@ -1764,7 +1945,8 @@ class ActionScopeTracker(
                     normalized = ActionScopeGuard.normalize(combined),
                     allowedSideEffects = merged,
                     sendContextUnlocked = sendContextNow() || profile.sendContextUnlocked,
-                    genericTapApproval = ActionScopeGuard.isGenericTapApproval(analyzedAnswer.normalized)
+                    // v1.2.10-test (code 77, Gemini Round 1 P0): 답변 자막("어"/"그걸로")으로 genericTapApproval 을 열지 않는다.
+                    genericTapApproval = false
                 )
                 turnClosed = false
                 inheritedProfile = true
@@ -1794,6 +1976,8 @@ class ActionScopeTracker(
             inheritedProfile = false
         }
         val analyzed = ActionScopeGuard.analyze(t)
+        // v1.2.10-test (code 77): 부분 전사("아니" → "아니 왼쪽")로 목표가 닫힌 뒤 누적 자막이 정정·지시어가 되면 후속으로 잇는다.
+        if (!inheritedProfile && tryOpenFollowUpLocked(t, analyzed, independent = false)) return
         val hadSendCtx = profile.sendContextUnlocked && sendContextNow()
         val grant = confirmedGrant
         profile = if (grant != null) {
@@ -1819,7 +2003,9 @@ class ActionScopeTracker(
         // v1.2.10-test (code 76): 중지·비동작·관찰 발화는 목표를 닫는다(프로파일이 조작을 막는다).
         when {
             analyzed.cancelStop || ActionScopeGuard.isHardCancelRequest(t) -> clearGoalLocked()
-            analyzed.noActionRequest || analyzed.observeOnly -> clearGoalLocked()
+            analyzed.noActionRequest || analyzed.observeOnly -> clearGoalLocked(
+                keepBackupForFollowUp = analyzed.noActionRequest && ActionScopeGuard.isBareDenialPrefix(t)
+            )
             else -> setGoalExecutingLocked(t)
         }
     }
@@ -1837,6 +2023,29 @@ class ActionScopeTracker(
 
     /** 현재 진행 중인(재연결 컨텍스트로 주입할 수 있는) 작업. 없으면 null. */
     @Synchronized fun activeGoalValue(nowMs: Long = clock()): ActiveGoal? = activeGoalLocked(nowMs)
+
+    /**
+     * v1.2.10-test (code 77): 목표·맥락 카드용 — 지금 기억하고 있는 목표와 상태 코드.
+     *  - 활성 목표(EXECUTING/AWAITING_*): 그대로. INTERRUPTED: 45초 안이면 중단된 목표 표시.
+     *  - IDLE 이지만 방금 완료(45초 안): 같은 목표를 DONE 으로 표시. 그 밖의 복구 백업(45초)도 text 로 보인다.
+     *  - 아무것도 없으면 ("", "") — UI 는 카드에 "기억 중인 목표 없음"을 표시한다.
+     */
+    @Synchronized
+    fun contextGoal(nowMs: Long = clock()): Pair<String, String> {
+        val text = when {
+            goalStatus != GoalStatus.IDLE && lastGoal.isNotBlank() -> lastGoal
+            goalCompletedAtMs > 0L && lastGoal.isNotBlank() && nowMs - goalCompletedAtMs <= FOLLOWUP_GOAL_TTL_MS -> lastGoal
+            lastGoalBackupAtMs > 0L && lastGoalBackup.isNotBlank() && nowMs - lastGoalBackupAtMs <= FOLLOWUP_GOAL_TTL_MS -> lastGoalBackup
+            else -> ""
+        }
+        if (text.isBlank()) return "" to ""
+        val code = when {
+            goalStatus == GoalStatus.IDLE && lastGoal.isBlank() -> "INTERRUPTED"
+            goalStatus == GoalStatus.IDLE -> "DONE"
+            else -> goalStatus.name
+        }
+        return text to code
+    }
 
     /**
      * v1.2.9-test (code 69): 모델 턴이 정상 종료(turnComplete)됐을 때 호출.
@@ -1857,6 +2066,8 @@ class ActionScopeTracker(
                 goalUpdatedAtMs = clock()
             } else {
                 goalStatus = GoalStatus.IDLE
+                // v1.2.10-test (code 77): 정상 완료 시각 — 완료 직후 40초 안의 후속 지시어("첫 번째 거"·"밑에 거") 판정용.
+                goalCompletedAtMs = clock()
             }
         }
         // v1.2.10-test (code 76, Gemini Round 1 RC-10): 턴 정상 종료 — 조작 권한을 닫는다.
@@ -1941,16 +2152,38 @@ class ActionScopeTracker(
         answerGoalText = ""
     }
 
-    /** v1.2.9-test (code 69): 사용자가 말로 끼어들어 모델 응답이 중단(onInterrupted)됐을 때 호출. */
+    /**
+     * v1.2.9-test (code 69): 사용자가 말로 끼어들어 모델 응답이 중단(onInterrupted)됐을 때 호출.
+     * v1.2.10-test (code 77, Gemini Round 1 RC-A8):
+     *  - 음성 바지인([manual] = false)이 이미 질문·승인 대기 중(AWAITING_CLARIFY / AWAITING_CONFIRM)에 들어오면
+     *    그 바지인은 질문에 대한 **답의 시작**이다 — 전사 판정과 무관하게 대기 상태를 유지한다.
+     *    (모델이 질문을 말하는 도중이면 outputTranscription 이 200~500ms 늦게 와 질문 어미가 아직 없을 수 있다.)
+     *  - 모델이 질문을 말하던 중이었거나([answerable]) 실행 중이었으면 질문 대기(AWAITING_CLARIFY)로 올려 답을 받는다.
+     *  - 수동 정지 버튼([manual] = true)과 그 밖의 바지인은 종전대로 INTERRUPTED(명시 재개어만 허용).
+     */
     @Synchronized
-    fun onInterrupted() {
+    fun onInterrupted(answerable: Boolean = false, manual: Boolean = false) {
         // v1.2.10-test (code 76): 바지인·필러 중단 직후 잔존 권한으로 toolCall 이 실행되지 않게 권한을 닫는다.
         turnClosed = true
         answerTurn = false
         answerGoalText = ""
         if (goalStatus == GoalStatus.IDLE) return
+        val now = clock()
+        if (!manual && (goalStatus == GoalStatus.AWAITING_CLARIFY || goalStatus == GoalStatus.AWAITING_CONFIRM)) {
+            goalUpdatedAtMs = now
+            return
+        }
+        if (!manual && answerable && goalStatus == GoalStatus.EXECUTING && lastGoal.isNotBlank()) {
+            goalStatus = GoalStatus.AWAITING_CLARIFY
+            goalUpdatedAtMs = now
+            return
+        }
         goalStatus = GoalStatus.INTERRUPTED
-        goalUpdatedAtMs = clock()
+        goalUpdatedAtMs = now
+        if (lastGoal.isNotBlank()) {
+            lastGoalBackup = lastGoal
+            lastGoalBackupAtMs = now
+        }
     }
 
     @Synchronized fun currentProfile(): ActionScopeGuard.Profile = profile
@@ -1974,6 +2207,9 @@ class ActionScopeTracker(
         answerTurn = false
         answerGoalText = ""
         lastGoal = ""
+        lastGoalBackup = ""
+        lastGoalBackupAtMs = 0L
+        goalCompletedAtMs = 0L
         goalStatus = GoalStatus.IDLE
         goalTurnId = -1L
         goalUpdatedAtMs = 0L
@@ -2113,8 +2349,14 @@ class ActionScopeTracker(
          * 확인 질문(clarify)·부작용 승인 대기 상태를 재연결 프롬프트에 주입하는 최대 시간.
          * v1.2.9-test (code 70): 45초 → 20초. 승인/확인 슬롯 자체의 유효시간(45초)은 그대로 두고,
          * 오래된 "대기 중" 문구가 새 요청을 막고 되묻게 만드는 창만 줄인다.
+         * v1.2.10-test (code 77): 20초 → 45초. 사용자 제보 "말 맥락을 이해 못 함" — 질문을 듣고 20초 넘게
+         * 생각하면 짧은 답("어", "그거", "기본 카메라")이 일반 비동작 발화로 떨어져 차단되고 목표까지 지워졌다.
+         * 슬롯 유효시간(45초)과 같게 맞춰 답변 문맥이 질문 창 전체에서 유지되게 한다.
          */
-        const val AWAITING_GOAL_TTL_MS = 20_000L
+        const val AWAITING_GOAL_TTL_MS = 45_000L
+
+        /** v1.2.10-test (code 77, Gemini Round 1): 정정·후속 지시어 연결 창 — 활성·완료·백업 목표에서 45초. */
+        const val FOLLOWUP_GOAL_TTL_MS = 45_000L
 
         /** 바지인 직후 이어가기("계속해")를 받아 줄 수 있는 보존 시간. */
         const val INTERRUPTED_GOAL_TTL_MS = 40_000L

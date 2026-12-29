@@ -33,6 +33,7 @@ import com.skyagent.app.tools.ActionScopeGuard
 import com.skyagent.app.tools.ScreenSettlePolicy
 import com.skyagent.app.tools.SendVerificationPolicy
 import com.skyagent.app.tools.SomElementMap
+import com.skyagent.app.tools.SomStatePolicy
 import com.skyagent.app.tools.TapDiagnosticLog
 import com.skyagent.app.tools.TapSnapshotGuard
 import com.skyagent.app.tools.TapTargetSnap
@@ -4581,14 +4582,20 @@ class SkyAccessibilityService : AccessibilityService() {
             )
         }
         val assigned = if (mp.reliable) {
-            // v1.2.7-test (code 48): 이 스냅샷을 만든 화면 상태 키를 함께 저장한다(tap_id 실행 직전 비교용).
-            val stateKey = try {
-                // v1.2.10 (code 73): 이미 읽은 창 스캔을 넘겨 내부 scanWindows() 재호출을 없엤다.
-                somStateKey(scan)
+            // v1.2.10-test (code 77, Gemini Round 1 F2): 번호표 스냅샷에 하드(구조) 키와 내용 지문을 따로 저장한다.
+            //  - 하드 키(패키지·IME·포커스·창 구조·상단 구조 앵커)가 다르면 화면이 바뀐 것 → stale_som_id.
+            //  - 하드 키가 같고 내용 지문만 다르면(영상 시간·좋아요 숫자·커서·타이핑) 거부하지 않고 라이브 대조를 strict 로.
+            val hardKey = try {
+                somHardStateKey(scan)
             } catch (_: Throwable) {
                 ""
             }
-            somMap.update(inputs, now, stateKey)
+            val contentKey = try {
+                somContentKey(scan)
+            } catch (_: Throwable) {
+                ""
+            }
+            somMap.update(inputs, now, hardKey, contentKey)
         } else {
             // v1.2.7-test (code 48): 캡처 영역 원점을 믿을 수 없으면(단일 앱 공유 등) 배지·tap_id 를 주지 않는다.
             somMap.clear()
@@ -4733,14 +4740,23 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             null
         }
-        val currentKey = try {
-            somStateKey(preScanForId)
+        val currentHard = try {
+            somHardStateKey(preScanForId)
         } catch (_: Throwable) {
             ""
         }
-        if (!somMap.stateMatches(currentKey)) {
+        val contentChanged = if (somMap.stateMatches(currentHard)) {
+            try {
+                !somMap.contentMatches(somContentKey(preScanForId))
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+        if (!somMap.stateMatches(currentHard)) {
             return errorJson(
-                "tap_id $id 는 화면이 바뀌기 전 번호표예요 — 누르지 않았어요(키보드·화면 변경 감지). 첨부된 최신 ui_elements 의 tap_id 로 다시 골라 주세요.",
+                "tap_id $id 는 화면이 바뀌기 전 번호표예요 — 누르지 않았어요(키보드·화면 전환 감지). 첨부된 최신 ui_elements 의 tap_id 로 다시 골라 주세요.",
                 retryable = true
             )
                 .put("tap_id", id)
@@ -4749,16 +4765,34 @@ class SkyAccessibilityService : AccessibilityService() {
                 .put("executed_now", false)
         }
         // v1.2.7-test (code 49): 라이브 이동 검사 — 누르기 직전 실제 화면에서 같은 요소의 현재 중심을 찾는다.
+        // v1.2.10-test (code 77): 내용 지문이 바뀐 화면이면 strict 모드(익명 노드 거부·모호 후보 거부)로 대조한다.
         val mp = mapping()
         val verdict = try {
-            liveMoveVerdict(item, mp, preScanForId)
+            liveMoveVerdict(item, mp, preScanForId, strict = contentChanged)
         } catch (_: Throwable) {
             null
+        }
+        val freshness = SomStatePolicy.evaluateTapFreshness(
+            hardMatches = somMap.stateMatches(currentHard),
+            contentChanged = contentChanged,
+            verdictFound = verdict?.found == true,
+            verdictMoved = verdict?.moved == true
+        )
+        if (freshness == SomStatePolicy.TapFreshness.STALE_CONTENT_UNVERIFIED) {
+            Log.i(TAP_TAG, "tap_id $id rejected: content changed and live scan unavailable")
+            return errorJson(
+                "tap_id $id 는 번호표를 만든 뒤 화면 내용이 바뀌었는데 대상을 다시 확인하지 못했어요 — 누르지 않았어요. 첨부된 최신 ui_elements 의 tap_id 로 다시 골라 주세요.",
+                retryable = true
+            )
+                .put("tap_id", id)
+                .put("stale_tap_id", true)
+                .put("reason", "stale_som_content")
+                .put("executed_now", false)
         }
         if (verdict != null && verdict.moved) {
             Log.i(
                 TAP_TAG,
-                "tap_id $id rejected: moved found=${verdict.found} match=${verdict.matchBy} " +
+                "tap_id $id rejected: moved found=${verdict.found} match=${verdict.matchBy} strict=$contentChanged " +
                     "dx=${verdict.dxNorm} dy=${verdict.dyNorm} prev=(${item.centerX},${item.centerY}) live=(${verdict.liveX},${verdict.liveY})"
             )
             val e = errorJson(
@@ -4869,7 +4903,8 @@ class SkyAccessibilityService : AccessibilityService() {
     private fun liveMoveVerdict(
         item: SomElementMap.SomItem,
         mp: CoordinateSpace.Mapping,
-        preScan: WindowScan? = null
+        preScan: WindowScan? = null,
+        strict: Boolean = false
     ): TapTargetSnap.MoveVerdict? {
         val scan = preScan ?: scanWindows()
         if (scan.roots.isEmpty()) return null
@@ -4928,16 +4963,20 @@ class SkyAccessibilityService : AccessibilityService() {
             item.label, item.resId, item.centerX, item.centerY, live,
             prevClassName = item.className,
             prevRowContext = item.rowContext,
-            prevZone = item.zone
+            prevZone = item.zone,
+            strict = strict
         )
     }
 
     /**
      * v1.2.7-test (code 49): 캡처↔스캔 일관성 확인용 공개 래퍼(현재 화면 상태 키).
-     * ToolExecutor 가 fresh 캡처 전후로 비교해 애니메이션 도중 프레임을 걸러 낸다.
+     * v1.2.10-test (code 77, Gemini Round 1 B2): 내용 지문이 아니라 **하드(구조) 키**를 돌려준다.
+     *  - dynamic 화면(영상 시간·좋아요 숫자·타이핑)에서 캡처와 스캔이 조금 다른 순간이어도 같은 화면으로 보고
+     *    재캡처 2회·배지 없는 스크린샷을 만들지 않는다.
+     *  - 화면 전환·키보드·대화상자·인앱 탭 이동은 그대로 감지한다.
      */
     fun screenStateKey(): String = try {
-        somStateKey()
+        somHardStateKey()
     } catch (_: Throwable) {
         ""
     }
@@ -5082,7 +5121,14 @@ class SkyAccessibilityService : AccessibilityService() {
      * tap_id 스냅샷 시점과 누르기 직전을 비교해, 키보드가 올라오거나 화면이 바뀐 뒤의 엉뚱한 탭을 막는다.
      * v1.2.10 (code 73): 이미 캐처한 창 스캔(preScan)을 넘기면 내부 scanWindows() 를 생략한다(도구 1회당 중복 스캔 제거).
      */
-    private fun somStateKey(preScan: WindowScan? = null, activeRoot: AccessibilityNodeInfo? = null): String {
+    /**
+     * v1.2.10-test (code 77, Gemini Round 1 F2): **하드(구조) 상태 키** — 화면 전환 판정용.
+     *  = 패키지 + IME 상단 + 포커스 입력창 bounds + 창 구조 요약 + 상단 17% 구조 앵커(SomStatePolicy).
+     *  영상 타임라인·좋아요 숫자·입력 커서·채팅 타이핑 표시 같은 내용 변화에는 흔들리지 않고,
+     *  앱 전환·키보드·대화상자·인앱 탭 이동/채팅방 진입(상단 타이틀 변경)은 즉시 달라진다.
+     *  v1.2.10 (code 73): 이미 캐처한 창 스캔(preScan)을 넘기면 내부 scanWindows() 를 생략한다.
+     */
+    private fun somHardStateKey(preScan: WindowScan? = null, activeRoot: AccessibilityNodeInfo? = null): String {
         val active = try {
             activeRoot ?: rootInActiveWindow
         } catch (_: Throwable) {
@@ -5111,11 +5157,6 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             ""
         }
-        val fp = try {
-            activeAppFingerprint(active, scan)
-        } catch (_: Throwable) {
-            -1L
-        }
         // v1.2.7-test (code 50): 창 구조 요약(Z-order·종류·활성·경계)을 키에 포함 — 팝업·대화상자가 새로 뜨거나
         //  알림창이 내려오면 노드 해시가 같아도 상태 키가 달라진다.
         val winSummary = try {
@@ -5138,7 +5179,92 @@ class SkyAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             0L
         }
-        return "$pkg|$imeTop|$focus|$fp|$winSummary"
+        val anchor = try {
+            val (sw, sh) = screenSize()
+            val labels = topAnchorLabels(active, sw, sh)
+            SomStatePolicy.topAnchorHash(labels)
+        } catch (_: Throwable) {
+            "none"
+        }
+        return "$pkg|$imeTop|$focus|$winSummary|$anchor"
+    }
+
+    /** v1.2.10-test (code 77): 화면 **내용 지문**(휘발성 텍스트·숫자 포함). 하드 키가 같을 때 라이브 대조를 strict 로 할지 정하는 데만 쓴다. */
+    private fun somContentKey(preScan: WindowScan? = null, activeRoot: AccessibilityNodeInfo? = null): String {
+        val active = try {
+            activeRoot ?: rootInActiveWindow
+        } catch (_: Throwable) {
+            null
+        }
+        val scan = try {
+            preScan ?: scanWindows()
+        } catch (_: Throwable) {
+            null
+        }
+        return try {
+            activeAppFingerprint(active, scan).toString()
+        } catch (_: Throwable) {
+            "-1"
+        }
+    }
+
+    /** 상단 17% 영역의 비휘발성 글자 라벨 수집(구조 앵커용 — 깊이·개수 제한). */
+    private fun topAnchorLabels(active: AccessibilityNodeInfo?, w: Int, h: Int): List<String> {
+        if (active == null || w <= 0 || h <= 0) return emptyList()
+        val maxY = h * SomStatePolicy.TOP_ANCHOR_MAX_NORM_Y / 1000
+        val out = ArrayList<String>(SomStatePolicy.TOP_ANCHOR_MAX_LABELS * 2)
+        val counter = intArrayOf(0)
+        val rect = Rect()
+        try {
+            collectTopAnchorLabels(active, out, counter, 0, rect, maxY)
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private fun collectTopAnchorLabels(
+        node: AccessibilityNodeInfo,
+        out: MutableList<String>,
+        counter: IntArray,
+        depth: Int,
+        rect: Rect,
+        maxY: Int
+    ) {
+        if (depth > 16 || counter[0] >= 60 || out.size >= SomStatePolicy.TOP_ANCHOR_MAX_LABELS * 2) return
+        counter[0]++
+        try {
+            if (!isPasswordNode(node)) {
+                val t = node.text?.toString()?.trim().orEmpty()
+                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                val raw = if (t.isNotEmpty()) t else d
+                if (raw.isNotEmpty()) {
+                    node.getBoundsInScreen(rect)
+                    if (rect.height() > 0 && (rect.top + rect.bottom) / 2 <= maxY) {
+                        val n = SomStatePolicy.normalizeAnchorLabel(raw)
+                        if (n.isNotEmpty()) out.add(n)
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        val count = try {
+            node.childCount
+        } catch (_: Throwable) {
+            0
+        }
+        for (i in 0 until count) {
+            if (counter[0] >= 60 || out.size >= SomStatePolicy.TOP_ANCHOR_MAX_LABELS * 2) break
+            val child = try {
+                node.getChild(i)
+            } catch (_: Throwable) {
+                null
+            } ?: continue
+            try {
+                collectTopAnchorLabels(child, out, counter, depth + 1, rect, maxY)
+            } finally {
+                recycleNodeCompat(child)
+            }
+        }
     }
 
     /** 활성 앱(rootInActiveWindow 와 같은 패키지) 노드만 해시한다 — 상태바 시계 등 시스템 UI 변화에 흔들리지 않게. */
