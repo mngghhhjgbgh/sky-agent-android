@@ -57,10 +57,11 @@ object DiagnosticJournal {
         var out = SecretRedactor.redact(text)
         out = EMAIL.replace(out, "***@***")
         out = RRN.replace(out, "******-*******")
+        // 전화번호(010-1234-5678)가 계좌꼴(3군 숫자)로 먼저 먹지 않게 PHONE 을 CARD·ACCOUNT 보다 먼저 적용한다.
+        out = PHONE.replace(out, "***-****-****")
         out = CARD.replace(out, "****-****-****-****")
         out = ACCOUNT.replace(out, "***-***-******")
         out = OTP_LABELED.replace(out, "$1****")
-        out = PHONE.replace(out, "***-****-****")
         return out
     }
 
